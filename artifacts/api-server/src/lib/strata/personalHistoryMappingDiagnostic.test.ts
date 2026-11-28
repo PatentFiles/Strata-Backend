@@ -84,3 +84,42 @@ test('mapping diagnostics remain bounded and do not start an application logging
   assert.deepEqual(emptySnapshot(identity,read,[request]),failed,'logging failure cannot change the refusal');
  }finally{console.warn=prior;}
 });
+
+test('legacy Sold Yes order maps to original BUY NO and losing terminal fill; price and quantity remain exact',()=>{
+ const no:Request={...request,side:'NO',limitMicros:510000};
+ const r=fixture();
+ r.orders=[{order_id:'synthetic-order',client_order_id:no.clientOrderId,ticker:no.market,
+   status:'executed',side:'yes',action:'sell',yes_price_dollars:'0.4900',
+   initial_count_fp:'3.00',fill_count_fp:'3.00'}];
+ r.fills=[{order_id:'synthetic-order',trade_id:'synthetic-fill',ticker:no.market,count_fp:'3.00',
+   yes_price_dollars:'0.4900',no_price_dollars:'0.5100',fee_cost:'0.052500',
+   created_time:'2026-11-27T05:15:38.438691Z'}];
+ r.settlements=[{ticker:no.market,yes_count_fp:'0.00',no_count_fp:'3.00',
+    market_result:'yes',revenue:0,settled_time:'2026-11-27T05:30:05.920121Z'}];
+ const result=personalAccountSnapshot(identity,r,[no]);assert.ok('identity' in result);
+ if(!('identity' in result))return;
+ assert.equal(result.orders[0]!.request,no);assert.equal(result.fills[0]!.side,'NO');
+ assert.equal(result.fills[0]!.grossMicros,'1530000');assert.equal(result.fills[0]!.feeMicros,'52500');
+ assert.equal(result.settlements[0]!.payoutMicros,'0');
+});
+
+test('incomplete, contradictory or malformed side metadata does not bypass the original intent',()=>{
+ for(const overrides of [{book_side:'ask'}, {book_side:null}, {book_side:'unknown'},
+    {book_side:'bid',side:'ask'}, {book_side:undefined,side:'yes'}, {outcome_side:'no'}, {outcome_side:null}]){
+  const r=fixture(), rec=r.orders[0] as Record<string,unknown>;
+  Object.assign(rec,overrides);const result=map(r);assert.deepEqual(result,failed);
+  assert.equal(historyMappingDiagnostic(result)?.stage,'order_book_side');
+ }
+ const r=fixture(), rec=r.orders[0] as Record<string,unknown>;
+ delete rec.book_side;delete rec.action;
+ assert.equal(historyMappingDiagnostic(map(r))?.stage,'order_book_side');
+});
+
+test('legacy mapping does not weaken order limit, quantity or identity gates',()=>{
+ for(const [key,value,stage] of [['yes_price_dollars','0.5200','order_limit'],
+  ['initial_count_fp','4.00','order_quantity'],['client_order_id','different-id','order_request']]){
+  const r=fixture(), rec=r.orders[0] as Record<string,unknown>;
+  delete rec.book_side;rec[key!]=value;
+  const result=map(r);assert.deepEqual(result,failed);assert.equal(historyMappingDiagnostic(result)?.stage,stage);
+ }
+});
