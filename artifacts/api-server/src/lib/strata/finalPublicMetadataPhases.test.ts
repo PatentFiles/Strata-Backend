@@ -37,3 +37,40 @@ test('supervisor STOP and KILL discard metadata before disarming the lease',asyn
   assert.deepEqual(calls,action==='KILL'?['abort','discard','disarm']:['discard','disarm']);
  }
 });
+
+test('an early FINAL capture whose prepared policy differs from the worker scope performs no reads',async()=>{
+ const f=fixture(),c=context();
+ f.phases.start('FINAL_MARKET',{...c,policyHash:'c'.repeat(64)});
+ await settle();
+ assert.equal(f.calls.length,0);
+ assert.equal(f.coordinator.diagnostics().accounts,0);
+});
+
+test('early public FINAL does not start a public WIRE capture',async()=>{
+ const f=fixture(),c=context();
+ f.phases.start('FINAL_MARKET',c);
+ await settle();
+ assert.equal(f.calls.length,5);
+ await f.phases.finalMarket(c,async()=>{
+   const a=f.phases.consumeFinalMarket(market)!;
+   await a.read(`/markets/${market}`);
+   assert.equal(a.capture().records.length,5);
+ });
+ await settle();assert.equal(f.calls.length,5);
+ f.now=1700;f.phases.start('WIRE_FEE',c);await settle();
+ const b=f.phases.consumeWire('v13p-'+c.intentId,market)!;
+ await b.read(`/markets/${market}`);
+ assert.ok(b.capture().records.every(record=>record.requestStartedAtMs>=1700));
+ assert.equal(f.calls.length,10);
+ f.phases.finish(c.intentId,c.invocation);await settle();
+ assert.equal(f.coordinator.diagnostics().accounts,0);
+});
+
+test('pre-commit FINAL capture cannot cross to a different committed policy',async()=>{
+ const f=fixture(),c=context();
+ f.phases.start('FINAL_MARKET',c);
+ await settle();
+ await assert.rejects(f.phases.finalMarket({...c,policyHash:'d'.repeat(64)},async()=>f.phases.consumeFinalMarket(market)),/policy_changed/);
+ await settle();
+ assert.equal(f.coordinator.diagnostics().accounts,0);
+});

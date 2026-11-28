@@ -157,13 +157,17 @@ export class ProductionWorker {
           return;
         }
         this.entryHoldReported=false;
-        const id=await this.executor.captureIndependentEntry();
+        const prefetch=this.executor.prefetchDirectPublicMetadata;
+        const id=await this.executor.captureIndependentEntry(prefetch?hint=>{
+          if(!this.metadataAttempt&&this.lifecycle===tickLifecycle&&this.entriesOpen())
+            this.metadataAttempt=prefetch(hint);
+        }:undefined);
         if(!id)return;
         if(!this.entriesOpen()||this.lifecycle!==tickLifecycle){audit("ENTRY_GATE","entry_gate_closed_after_observation",id);return;}
         let intent:string;
-        try{intent=await this.executor.prepareEntry(id);}
+        try{intent=await this.executor.prepareEntry(id,()=>this.lifecycle===tickLifecycle&&this.entriesOpen());}
         catch(error){audit("PREPARE",liveAnalyticsFailure(error),id,error);throw error;}
-        if(!this.entriesOpen()||this.lifecycle!==tickLifecycle){audit("ENTRY_GATE","entry_gate_closed_before_dispatch",id);return;}
+        if(!this.entriesOpen()||this.lifecycle!==tickLifecycle){this.executor.abandonPreparedPublic(intent);audit("ENTRY_GATE","entry_gate_closed_before_dispatch",id);return;}
         try{await this.executor.dispatch(intent);}
         catch(error){audit("DISPATCH",liveAnalyticsFailure(error),id,error);throw error;}
         // A dispatcher callback returning is not proof of an order or fill.
