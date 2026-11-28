@@ -17,13 +17,16 @@ const same=(a:WarrenObservation,b:WarrenObservation)=>a.target===b.target&&a.ope
 /** Isolated research only. Consumes observations and at most one shared public book per
  * evaluation. Never connect these outputs to an executor; matches are not orders/fills. */
 export class ChampionWarrenResearch {
- #warren=new WarrenBuffettResearch();
+ #warren:WarrenBuffettResearch|undefined;
+ constructor(mode:'COMBINED'|'CHAMPION_ONLY'='COMBINED'){
+  this.#warren=mode==='COMBINED'?new WarrenBuffettResearch():undefined;
+ }
  #previous:WarrenObservation|undefined;
  #points:WarrenObservation[]=[];
  #pending:Pending|undefined;
  #seen=new Map<string,number>();
  #last=0;
- #reset(){this.#priorReset();this.#warren.invalidate();}
+ #reset(){this.#priorReset();this.#warren?.invalidate();}
  #priorReset(){this.#previous=undefined;this.#points=[];}
  observe(raw:WarrenObservation):ResearchResult {
   this.#pending=undefined;
@@ -43,15 +46,15 @@ export class ChampionWarrenResearch {
   if(!continuous)this.#points=[];
   this.#points=[...this.#points.filter(p=>o.receivedAtMs-p.receivedAtMs<=30000),o].slice(-180);
   this.#previous=o;
-  const research=this.#warren.observe(o);
+  const research=this.#warren?.observe(o);
   if(this.#seen.has(o.market))return out('DUPLICATE',{market:o.market});
-  if(!continuous||!prev||research.outcome==='ERROR')return out('NO_CANDIDATE',{market:o.market});
+  if(!continuous||!prev||research?.outcome==='ERROR')return out('NO_CANDIDATE',{market:o.market});
   const first=this.#points[0]!;
   const elapsed=o.receivedAtMs-first.receivedAtMs;
   const velocity=elapsed>0?(o.btc-first.btc)/(elapsed/60000):null;
   const input={marketTicker:o.market,btcPrice:o.btc,target:o.target,previousBuffer:prev.btc-o.target,velocity,position:null,freshness:'current' as const};
   const champion=needsV13EntryPrice(input);
-  const warren=research.outcome==='QUOTE_REQUIRED'&&!research.candidate?.freshCrossAtObservation?research.candidate:undefined;
+  const warren=research?.outcome==='QUOTE_REQUIRED'&&!research.candidate?.freshCrossAtObservation?research.candidate:undefined;
   if(!champion&&!warren)return out('NO_CANDIDATE',{market:o.market});
   this.#pending={champion,warren,input,observation:o};
   const candidates:Lane[]=champion?['C52_C53']:[];if(warren)candidates.push('WARREN_DELAYED');
@@ -81,7 +84,7 @@ export class ChampionWarrenResearch {
     return out('SHADOW_MATCH',{market:o.market,lane:'C52_C53',signal:c.signal,direction:c.direction,offer:c.entrySideOffer});
    }
   }
-  if(warren){
+  if(warren&&this.#warren){
    const w=this.#warren.price(warren,quote,nowMs);
    if(w.outcome==='QUALIFIED'&&w.referenceOffer!==undefined){
     this.#seen.set(o.market,o.closeMs);
