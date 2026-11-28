@@ -71,3 +71,20 @@ test('new market qualifies independently once prior market closes',()=>{
  assert.equal(e.price(quote(o),o.nowMs+50).status,'SHADOW_MATCH');
 });
 test('missing book reports route and consumes a pending price request',()=>{const e=new ChampionWarrenResearch(),o=obs(2,10); assert.deepEqual(run(e,[-1,3,10])?.candidates,['WARREN_DELAYED']); assert.deepEqual(e.price(null,o.nowMs+50),{status:'BOOK_INVALID',market,lane:'WARREN_DELAYED',reason:'BOOK_MISSING',executionAuthority:'NONE'}); assert.equal(e.price(quote(o),o.nowMs+60).status,'NO_CANDIDATE');});
+
+test('whole-market baseline distinguishes a genuinely added market from an earlier replacement',()=>{
+ const evaluate=(values:number[])=>{
+  const baseline=new ChampionWarrenResearch('CHAMPION_ONLY'),combined=new ChampionWarrenResearch();
+  let baselineFirst:string|undefined,combinedFirst:string|undefined;
+  values.forEach((d,i)=>{
+   const o=obs(i,d),b=baseline.observe(o),w=combined.observe(o);
+   const shared=b.status==='BOOK_REQUIRED'||w.status==='BOOK_REQUIRED'?Object.freeze(quote(o)):null;
+   if(b.status==='BOOK_REQUIRED')baselineFirst??=baseline.price(shared,o.nowMs+50).lane;
+   if(w.status==='BOOK_REQUIRED')combinedFirst??=combined.price(shared,o.nowMs+50).lane;
+  });
+  return {baselineFirst,combinedFirst};
+ };
+ assert.deepEqual(evaluate([-1,3,10,12]),{baselineFirst:undefined,combinedFirst:'WARREN_DELAYED'});
+ assert.deepEqual(evaluate([-1,3,10,-11]),{baselineFirst:'C52_C53',combinedFirst:'WARREN_DELAYED'});
+ assert.deepEqual(evaluate([-1,10,12]),{baselineFirst:'C52_C53',combinedFirst:'C52_C53'});
+});
