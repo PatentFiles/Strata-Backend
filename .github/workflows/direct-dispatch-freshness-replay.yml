@@ -49,3 +49,5 @@ jobs:
           node "$runner" "$replay" durable/candidate/mismatch
           node "$runner" "$replay" durable/candidate/duplicate_latency
           node "$runner" "$replay" reviewed/candidate/protective_cycle
+          node "$runner" "$replay" reviewed/candidate/yes_1523_lock/same_rest
+          node "$runner" "$replay" durable/candidate/yes_1523_lock/same_rest

@@ -40,6 +40,7 @@ export class FinalPublicMetadataPhases implements FinalPublicMetadataHooks {
   const context=this.contexts.getStore();if(!context)return undefined;
   const entry=this.attempts.get(context.intentId);
   if(entry&&entry.context.invocation!==context.invocation)throw Error('phase_metadata_invocation_mismatch');
+  if(entry&&context.policyHash!==undefined&&this.scope().policyHash!==context.policyHash)throw Error('phase_metadata_policy_changed');
   return this.consume(context.intentId,market,'FINAL_MARKET',context.source);
  }
  consumeWire(clientOrderId:string,market:string):PrefetchedPublicMetadata|undefined {

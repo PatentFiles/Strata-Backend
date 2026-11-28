@@ -22,6 +22,8 @@ const finalPublicMetadataPrefetch=readPublicMetadataPrefetchConfig(process.env.S
 if(finalPublicMetadataPrefetch.source==="invalid"){
   try{console.warn("strata_final_public_metadata_prefetch_config_invalid",{enabled:false});}catch{}
 }
+const overlapInitialMarketRead=readPublicMetadataPrefetchConfig(process.env.STRATA_OVERLAP_INITIAL_MARKET_READ_ENABLED);
+const earlyDirectPublicMetadataPrefetch=readPublicMetadataPrefetchConfig(process.env.STRATA_EARLY_DIRECT_PUBLIC_METADATA_PREFETCH_ENABLED);
 const finalAccountSnapshotOverlap=readPublicMetadataPrefetchConfig(process.env.STRATA_FINAL_ACCOUNT_SNAPSHOT_OVERLAP_ENABLED);
 const boundedHistoryReads=readPublicMetadataPrefetchConfig(process.env.STRATA_BOUNDED_HISTORY_READS_ENABLED);
 for(const [label,config] of [["strata_final_account_snapshot_overlap_config_invalid",finalAccountSnapshotOverlap],["strata_bounded_history_reads_config_invalid",boundedHistoryReads]] as const){
@@ -32,6 +34,8 @@ export const personalTradingSession = createProductionPersonalSession(pool, {
   boundedHistoryReads:boundedHistoryReads.enabled,
   publicMetadataPrefetch: publicMetadataPrefetch.enabled,
   finalPublicMetadataPrefetch:finalPublicMetadataPrefetch.enabled,
+  earlyDirectPublicMetadataPrefetch:earlyDirectPublicMetadataPrefetch.enabled,
+  overlapInitialMarketRead:overlapInitialMarketRead.enabled,
 });
 export const personalTradingControls = createDatabaseUserScopePort(pool, {
   session: personalTradingSession,

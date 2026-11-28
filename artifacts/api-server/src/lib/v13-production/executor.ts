@@ -76,7 +76,7 @@ export type FirstReadReceiptWriter = Readonly<{
  pin:FirstReadReceiptWorkerPin;
  database:Pick<ProductionLedger["pool"],"query">;
 }>;
-type PreparedPublicHandoff=Readonly<{id:string;capability:string;policyHash:string;source:FinalPublicMetadataContext["source"]}>;
+type PreparedPublicHandoff=Readonly<{invocation?:symbol;id:string;capability:string;policyHash:string;source:FinalPublicMetadataContext["source"]}>;
 export class ProductionExecutor {
   static #fences = new WeakSet<() => Promise<void>>();
   static readonly #seenFirstReadErrors = new WeakSet<object>();
@@ -141,6 +141,8 @@ export class ProductionExecutor {
        receipt.crossingKey,receipt.sourceId,receipt.sourceSha256]);
     return result.rows.length===1&&result.rows[0]?.recorded===true;
   }
+  /** Telemetry-only bound source identity; does not grant execution authority. */
+  get observedBotId():string|null{return this.#directSource?.strategyId??null;}
   get independentSourceBound():boolean{return this.#directSource!==null;}
   get independentSimulationBound():boolean{return this.independentSourceBound&&this.exchange.mode==="SIMULATION";}
   private assertDirectBinding(source:DirectEntrySource):void{
@@ -222,13 +224,25 @@ export class ProductionExecutor {
   finalPublicMetadata:FinalPublicMetadataHooks|null=null;
   // One bounded handoff of public source coordinates for a newly committed ENTRY.
   #preparedPublic:PreparedPublicHandoff|null=null;
+  /** Discard public evidence when the owner worker stops before dispatch.
+   * Does not alter the committed intent or settlement and cannot be recalled by
+   * the next invocation. The authoritative STOP fences still apply. */
+  abandonPreparedPublic(id:string):void {
+    const prepared=this.#preparedPublic;
+    if(!prepared||prepared.id!==id)return;
+    this.#preparedPublic=null;
+    if(prepared.invocation)this.finalPublicMetadata?.finish(id,prepared.invocation);
+  }
   /** Internal opt-in scheduling only; no client or authority input. */
   overlapFinalAccountSnapshot = false;
+  /** Off by default. Changes public GET scheduling only, never order authority. */
+  earlyDirectPublicMetadataPrefetch = false;
+  overlapInitialMarketRead = false;
   private phaseContext(i:Intent,invocation:symbol|undefined):FinalPublicMetadataContext|null {
     if(!invocation)return null;
     const source=i.decision?.source as Record<string,any>|undefined;
     if(!source||typeof source!=="object")return null;
-    try{return {intentId:i.id,invocation,source:{evaluationId:(i.direct_source_id??i.evaluation_id)!,marketTicker:i.market,
+    try{return {intentId:i.id,invocation,policyHash:i.policy_hash,source:{evaluationId:(i.direct_source_id??i.evaluation_id)!,marketTicker:i.market,
       evaluatedAtMs:new Date(source.evaluated_at).getTime(),btcProviderAgeMs:source.btc_provider_age_ms,
       btcReceiveAgeMs:source.btc_receive_age_ms,marketAgeMs:source.market_age_ms}};}catch{return null;}
   }
@@ -366,15 +380,15 @@ export class ProductionExecutor {
     }catch(error){this.#economicReconciledSnapshot=null;done("rejected",{error});throw error;}
   }
 
-  async prepareEntry(evaluationId: string): Promise<string> {
+  async prepareEntry(evaluationId: string, invocationActive?:()=>boolean): Promise<string> {
     this.assertEntrySourceAvailable();
     const done=this.startTiming("prepare_entry",{evaluationId});
     const diagnostics: {price?: EntryPriceDiagnostics;sizing?:EntrySizingDiagnostics;subtimings:ExecutionSubtimings;prepareReads?:PrepareReadCapture} = {subtimings:new ExecutionSubtimings(),
       prepareReads:this.timingObserver&&this.#directSource&&this.accountOwnerUserId&&this.exchange.mode==="LIVE"?new PrepareReadCapture():undefined};
-    try{const id=await this.prepareEntryMeasured(evaluationId, diagnostics);done("completed",{entryPrice:diagnostics.price,entrySizing:diagnostics.sizing,substageTimings:diagnostics.subtimings.snapshot(true),prepareReadTiming:diagnostics.prepareReads?.snapshot(false)});return id;}
+    try{const id=await this.prepareEntryMeasured(evaluationId, diagnostics, invocationActive);done("completed",{entryPrice:diagnostics.price,entrySizing:diagnostics.sizing,substageTimings:diagnostics.subtimings.snapshot(true),prepareReadTiming:diagnostics.prepareReads?.snapshot(false)});return id;}
     catch(error){done("rejected",{error,entryPrice:diagnostics.price,entrySizing:diagnostics.sizing,substageTimings:diagnostics.subtimings.snapshot(false),prepareReadTiming:diagnostics.prepareReads?.snapshot(true)});throw error;}
   }
-  private async prepareEntryMeasured(evaluationId: string, diagnostics: {price?: EntryPriceDiagnostics;sizing?:EntrySizingDiagnostics;subtimings:ExecutionSubtimings;prepareReads?:PrepareReadCapture}): Promise<string> {
+  private async prepareEntryMeasured(evaluationId: string, diagnostics: {price?: EntryPriceDiagnostics;sizing?:EntrySizingDiagnostics;subtimings:ExecutionSubtimings;prepareReads?:PrepareReadCapture}, invocationActive?:()=>boolean): Promise<string> {
     const subtimings=diagnostics.subtimings;subtimings.mark("source_read_and_validation");
     const direct=this.#directSource;
     if(direct)this.assertDirectBinding(direct);
@@ -409,14 +423,15 @@ export class ProductionExecutor {
       evaluatedAtMs:new Date(source.evaluated_at).getTime(),
       btcProviderAgeMs:source.btc_provider_age_ms,btcReceiveAgeMs:source.btc_receive_age_ms,marketAgeMs:source.market_age_ms,
     });
-    let book:MarketEvidence|null;
-    try{book=feedAlreadyExpired?null:await readBook();}
+    const invocationOpen=()=>invocationActive?.()??true;
+    const readInitialBook=async()=>{
+    try{return feedAlreadyExpired?null:await readBook();}
     catch(error){
       // Only this await is before transaction acquisition. The later
       // compatibility read and FINAL/dispatch must never mark this proof.
       const failureStage=getOwnedFeeFailureStage(error);
       const sourceSha256=direct&&failureStage?DirectEntrySource.validatedSourceDigest(source):undefined;
-      if(error!==null&&typeof error==="object"&&failureStage&&sourceSha256){
+      if(invocationOpen()&&error!==null&&typeof error==="object"&&failureStage&&sourceSha256){
         const seen=ProductionExecutor.#seenFirstReadErrors;
         if(seen.has(error)){
           ProductionExecutor.#ambiguousFirstReadErrors.add(error);
@@ -433,15 +448,42 @@ export class ProductionExecutor {
       }
       throw error;
     }
-    // Diagnostics are bounded, best-effort, and never feed admission or sizing.
-    if(book) diagnostics.price = captureEntryPriceDiagnostics(source, book);
+    };
+    // Start the existing read in the outer worker context. The order transaction
+    // may only consume a settled result; it is never blocked on this promise.
+    const overlap=this.overlapInitialMarketRead&&direct?.environment==='LIVE_OBSERVATION'&&
+      this.accountOwnerUserId!==null&&this.exchange.mode==='LIVE'&&!feedAlreadyExpired&&invocationActive!==undefined&&invocationOpen()&&
+      /^KXBTC15M-[A-Z0-9-]+$/.test(source.market_ticker);
+    let finished:{ok:true;book:MarketEvidence|null}|{ok:false;error:unknown}|undefined;
+    const readPending=overlap?readInitialBook().then(
+      book=>{finished={ok:true,book};}, error=>{finished={ok:false,error};}):null;
+    let book:MarketEvidence|null=readPending?null:await readInitialBook();
+    const collectReadyBook=()=>{if(!finished)return;
+      if(!finished.ok)throw finished.error;
+      book=finished.book;
+      if(book)diagnostics.price=captureEntryPriceDiagnostics(source,book);};
+    if(book)diagnostics.price=captureEntryPriceDiagnostics(source,book);
     subtimings.mark("transaction_acquire");
     const prepare = async () => {
       let handoff:PreparedPublicHandoff|null=null;
+      const speculative=this.earlyDirectPublicMetadataPrefetch&&book&&!feedAlreadyExpired&&direct?.environment==='LIVE_OBSERVATION'&&
+        this.finalPublicMetadata&&this.overlapFinalAccountSnapshot&&this.accountOwnerUserId&&this.authorizeFinalEntry
+        ?{intentId:randomUUID(),invocation:Symbol("early-final-read-only"),source:Object.freeze({
+          evaluationId,marketTicker:source.market_ticker,evaluatedAtMs:new Date(source.evaluated_at).getTime(),
+          btcProviderAgeMs:source.btc_provider_age_ms,btcReceiveAgeMs:source.btc_receive_age_ms,marketAgeMs:source.market_age_ms})}:null;
+      if(speculative)this.finalPublicMetadata?.start("FINAL_MARKET",speculative);
+      let retained=false;
+      try {
       const result=await this.ledger.transaction(async (tx, a) => {
+      if(readPending)requireProof(invocationOpen(),"production_prepare_invocation_closed");
       subtimings.mark("duplicate_and_authority");
       const prior = await observePrepareRead(diagnostics.prepareReads,'duplicate_lookup',()=>tx.query<Intent>(direct?"SELECT * FROM v13_production_intent WHERE account_id=$1 AND (direct_source_id=$2 OR crossing_key=$3)":"SELECT * FROM v13_production_intent WHERE account_id=$1 AND (evaluation_id=$2 OR crossing_key=$3)", [a.id, evaluationId, source.crossing_key]));
-      if (prior.rows.length) {this.assertIntentSourceKind(prior.rows[0]!);return prior.rows[0]!.id;} // duplicate event: no new reservation/capability
+      if (prior.rows.length) {
+        // On a duplicate, preserve a pending first-read failure/refresh and
+        // release this transaction before waiting for the result. Never reserve twice.
+        if(readPending){if(!finished)return null;collectReadyBook();}
+        this.assertIntentSourceKind(prior.rows[0]!);return prior.rows[0]!.id;
+      }
       await observePrepareRead(diagnostics.prepareReads,'authority_gate',()=>this.gate(tx,a,false,null,false,true,diagnostics.prepareReads));
       subtimings.mark("policy_and_window");
       const p = await this.ledger.policy(tx, a);
@@ -477,6 +519,7 @@ export class ProductionExecutor {
           (!feedAlreadyExpired || source[k] + initialSourceElapsed! <= p.maxQuoteAgeMs)), "production_source_feed_stale_or_changed");
       // Wider legacy policies may still admit this observation. Release locks
       // before real provider reads, then repeat all authoritative checks below.
+      if(book === null&&readPending)collectReadyBook();
       if(book === null) return null;
       const classified = assertChampionSourceReference(source);
       requireProof(classified.signal === source.signal && classified.direction === source.direction &&
@@ -515,7 +558,7 @@ export class ProductionExecutor {
       requireProof(pf.ok, pf.ok ? "" : pf.reason);
       if(pf.cashRisk)requireProof(book.fee.cashRisk&&book.fee.cashRisk.marketTicker===source.market_ticker&&book.fee.cashRisk.side===side&&
         book.fee.cashRisk.policyHash===p.policyHash,"production_cash_risk_identity_invalid");
-      const id = randomUUID(), clientOrderId = `v13p-${id}`;
+      const id = speculative?.intentId??randomUUID(), clientOrderId = `v13p-${id}`;
       const request: Request = { market: source.market_ticker, side, action: "BUY", contracts: pf.plan.contracts,
         limitMicros: Math.round(pf.plan.limitPrice * 1_000_000), timeInForce: "IOC", reduceOnly: false, clientOrderId };
       const preparedBook=pf.selectedFeeEvidence?{...book,fee:pf.selectedFeeEvidence}:book;
@@ -538,28 +581,43 @@ export class ProductionExecutor {
       await this.ledger.persist(tx, a);
       await this.ledger.assertConservation(tx, a);
       if(direct&&this.finalPublicMetadata&&this.overlapFinalAccountSnapshot&&this.exchange.mode==="LIVE"&&this.accountOwnerUserId&&this.authorizeFinalEntry){
-        handoff={id,capability:cap,policyHash:pf.policyHash,source:Object.freeze({evaluationId,marketTicker:request.market,
+        handoff={id,invocation:speculative?.invocation,capability:cap,policyHash:pf.policyHash,source:Object.freeze({evaluationId,marketTicker:request.market,
           evaluatedAtMs:new Date(source.evaluated_at).getTime(),btcProviderAgeMs:source.btc_provider_age_ms,
           btcReceiveAgeMs:source.btc_receive_age_ms,marketAgeMs:source.market_age_ms})};
       }
       return id;
       },diagnostics.prepareReads?{prepareReads:diagnostics.prepareReads}:undefined);
-      if(handoff)this.#preparedPublic=handoff;
+      if(handoff){
+        const old=this.#preparedPublic;
+        if(old?.invocation)this.finalPublicMetadata?.finish(old.id,old.invocation);
+        this.#preparedPublic=handoff;
+        retained=true;
+      }
       return result;
+      } finally {
+        if(speculative&&!retained)this.finalPublicMetadata?.finish(speculative.intentId,speculative.invocation);
+      }
     };
+    try {
     const prepared = await prepare();
     if(prepared !== null){
       if(typeof prepared!=="string")throw Error("live_money_best_ask_above_signal_ceiling");
       return prepared;
     }
     subtimings.mark("market_evidence");
-    book = await readBook();
-    diagnostics.price = captureEntryPriceDiagnostics(source,book);
+    if(readPending){await readPending;collectReadyBook();}
+    else book = await readBook();
+    if(book)diagnostics.price = captureEntryPriceDiagnostics(source,book);
     subtimings.mark("transaction_acquire");
+    if(readPending)requireProof(invocationOpen(),"production_prepare_invocation_closed");
     const retried = await prepare();
     requireProof(retried !== null, "production_source_feed_stale_or_changed");
     if(typeof retried!=="string")throw Error("live_money_best_ask_above_signal_ceiling");
     return retried;
+    } finally {
+      // No detached fee/market work after refusals; all order locks are released.
+      if(readPending)await readPending;
+    }
   }
 
   async prepareExit(parentId: string, minimumExitPrice: number, directHeldId?:string): Promise<string> {
@@ -626,8 +684,8 @@ export class ProductionExecutor {
     // Scope exit is synchronous and returns the exact existing promise.
     return withoutFeeAuthorityTiming(()=>{
     if(!this.finalPublicMetadata)return this.dispatchWithPhases(id);
-    const invocation=Symbol("dispatch-metadata");
     const prepared=this.#preparedPublic?.id===id?this.#preparedPublic:null;
+    const invocation=prepared?.invocation??Symbol("dispatch-metadata");
     if(prepared)this.#preparedPublic=null;
     const operation=()=>{
       if(prepared)this.finalPublicMetadata?.start("FINAL_MARKET",{intentId:id,invocation,source:prepared.source,policyHash:prepared.policyHash});

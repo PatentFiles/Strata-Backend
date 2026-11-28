@@ -1,3 +1,5 @@
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {FinalPublicMetadataPhases} from './finalPublicMetadataPhases';
 import {AccountScopedExchange} from './accountProductionSession';
 import {processCommittedPublicMetadata} from './committedPublicMetadata';
 import {HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,HISTORICAL_FEE_VERSION,HISTORICAL_SOURCE_KIND} from './historicalOwnerFeeBaseline';
@@ -405,7 +407,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline", sameRestOverlap=false){
  const stages:Record<string,number>={}, durations:Record<string,number>={};
  let transportReached=0, mockWireCalls=0, recordedFailure="";
  const originalTiming=ProductionExecutor.prototype.startTiming, originalGate=ProductionExecutor.prototype.gate;
@@ -416,7 +418,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  let providerAt=0,finalGateFinished=0;
  const originalMarket=AccountScopedExchange.prototype.market,originalDispatch=ProductionExecutor.prototype.dispatch;
  const borders:Record<string,number>={};
- const feeReads:Array<{start:number,end:number,elapsedMs:number}>=[];
+ const feeReads:Array<{start:number,end:number,elapsedMs:number,phase?:'FINAL_MARKET'|'WIRE_FEE'}>=[];
+ const phaseScope=new AsyncLocalStorage<'FINAL_MARKET'|'WIRE_FEE'>();
+ const oldPhaseStart=FinalPublicMetadataPhases.prototype.start;
+ if(second&&sameRestOverlap)FinalPublicMetadataPhases.prototype.start=function(phase,context){
+    return phaseScope.run(phase,()=>oldPhaseStart.call(this,phase,context));
+ };
  const originalTransaction=ProductionLedger.prototype.transaction, originalWireClock=ProductionLedger.prototype.assertFinalWireClock;
  if(adverse==="wire_expiry")ProductionLedger.prototype.assertFinalWireClock=function(){
   // Isolated test thread only. Delay the synchronous, post-sign wire clock itself.
@@ -560,12 +567,13 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
 
      const start=Date.now();
      // FINAL prefetch may start inside the durable claim, before the dispatch timer.
-     const began=performance.now(),minimum=second?(durations.prepare_entry?1124:493):665;
+     const phase=phaseScope.getStore();
+     const began=performance.now(),minimum=second?(phase||durations.prepare_entry?1124:493):665;
      const wireFeeDeadline=adverse==="wire_fee_deadline"&&Boolean(durations.prepare_entry)&&
        feeReads.some(r=>r.start>=stages.prepare_entry!+durations.prepare_entry!);
      const deadline=began+(wireFeeDeadline?3000:minimum);
      while(performance.now()<deadline)await pause(Math.ceil(deadline-performance.now()));
-     feeReads.push({start,end:Date.now(),elapsedMs:performance.now()-began});
+     feeReads.push({start,end:Date.now(),elapsedMs:performance.now()-began,phase});
     }
     if(path.endsWith('/orderbook')&&!stages.dispatch)await pad(stages.prepare_entry,second?493:927);
     if(path.endsWith('/portfolio/settlements')&&stages.final_signed_snapshot){
@@ -659,7 +667,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    await setup.query(readFileSync('../../supabase/migrations/20261127154500_economic_discharge_join_order.sql','utf8'));
   }
   cash=Number(held.snapshot.cashMicros);
-  control=createProductionPersonalSession(db,replay?{overlapFinalAccountSnapshot:replay==='candidate'||replay==='overlap',finalPublicMetadataPrefetch:replay==='candidate'||replay==='final_only'}:{});controls.push(control);
+  control=createProductionPersonalSession(db,replay?{overlapFinalAccountSnapshot:replay==='candidate'||replay==='overlap',finalPublicMetadataPrefetch:replay==='candidate'||replay==='final_only',earlyDirectPublicMetadataPrefetch:sameRestOverlap,overlapInitialMarketRead:sameRestOverlap}:{});controls.push(control);
   const started=await control.start({userId:owner,accountId:account,action:'START'});
   assert.equal(started.workerStarted,true,JSON.stringify({started,httpErrors}));
   const describe=async()=>({submitted,httpErrors,cash,qty,reads,
@@ -677,7 +685,9 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    const intentState=(await setup.query("SELECT state FROM v13_production_intent WHERE account_id=$1 AND market=$2",[account,successor])).rows.map(r=>r.state);
    console.log('DISPATCH_PROFILE',JSON.stringify({replay,durable,adverse,...(second?{feeReads:feeReads.filter(r=>!transportReached||r.start<=transportReached).map(r=>({start:r.start-oldest,end:r.end-oldest})),gateTimes,transactionTimes:transactionTimes.map(t=>({...t,queries:Object.fromEntries(Object.entries(t.queries).map(([k,x])=>[k,{count:x.count,ms:Math.round(x.ms)}]))})),boundaries:Object.fromEntries(Object.entries(borders).map(([k,v])=>[k,k.endsWith("Ms")?v:v-oldest]))}:{}),mockWireCalls,intentState,recordedFailure,durations,at:Object.fromEntries(Object.entries(stages).map(([k,v])=>[k,v-oldest])),wireAge:transportReached?transportReached-oldest:null,mockHttpErrors:httpErrors.length}));
    if(second&&replay==="candidate"){
-    const postPrepare=feeReads.filter(r=>r.start>=stages.prepare_entry!+durations.prepare_entry!&&r.start<=transportReached);
+    const postPrepare=feeReads.filter(r=>r.start<=transportReached&&(sameRestOverlap?
+      r.phase!==undefined:r.start>=stages.prepare_entry!+durations.prepare_entry!));
+    if(sameRestOverlap)assert.deepEqual(postPrepare.map(r=>r.phase),['FINAL_MARKET','WIRE_FEE']);
     assert.equal(postPrepare.length,2,'one independent raw FINAL and one raw WIRE fee GET');
     assert.ok(postPrepare.every(r=>r.elapsedMs>=1124),'both raw reads incurred the measured provider latency');
     assert.ok(postPrepare[1]!.start>=postPrepare[0]!.end,'WIRE started after its distinct FINAL capture');
@@ -751,7 +761,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  }finally{
   try{for(const c of controls)await c.stop({userId:owner,accountId:account,action:'KILL'});}
   finally{
-   ProductionLedger.prototype.assertFinalWireClock=originalWireClock;
+   FinalPublicMetadataPhases.prototype.start=oldPhaseStart;ProductionLedger.prototype.assertFinalWireClock=originalWireClock;
    ProductionLedger.prototype.transaction=originalTransaction;
    ProductionExecutor.prototype.dispatch=originalDispatch;
    AccountScopedExchange.prototype.market=originalMarket;
