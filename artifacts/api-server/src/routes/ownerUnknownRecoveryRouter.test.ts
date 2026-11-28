@@ -289,3 +289,26 @@ test('production composition binds recovery only to the shared owner worker regi
  assert.match(source, /unknownAccountingRecovery:\s*createOwnerUnknownRecoveryService\(\{\s*db:\s*pool,\s*now:\s*Date\.now,\s*isScheduled:\s*\(owner,\s*account\)\s*=>\s*personalTradingSession\.isScheduled\(owner,\s*account\),\s*material:\s*loadedMaterial,\s*readFeeds:\s*readOwnedKalshiFeeds,?\s*\}\)/);
  assert.match(source, /return verifySupabaseAccessToken\(token,\s*\{\s*supabaseUrl:\s*url,\s*keys:\s*keysFor\(url\)\s*\}\)/);
 });
+
+test('owner-only candidate lookup is AAL2 scoped, read-only and never calls the exchange',async()=>{
+ const h=await harness({actualService:true});
+ const a=await dispatch(h.router,prefix+'/candidates','GET',`Bearer ${await token()}`);
+ assert.equal(a.status,200,JSON.stringify(a));
+ assert.equal(a.body.ok,true);
+ assert.equal(a.body.version,'OWNER_UNKNOWN_ENTRY_CANDIDATES_V1');
+ assert.deepEqual(a.body.candidates,[]);
+ assert.equal(a.body.readOnly,true);
+ assert.equal(a.body.ordersSubmitted,false);
+ assert.equal(a.body.tradingAuthorized,false);
+ assert.equal(h.calls.db.length,1);
+ assert.deepEqual(h.calls.db[0]!.args,[owner]);
+ assert.match(h.calls.db[0]!.sql,/a\.owner_user_id=\$1::uuid/);
+ assert.match(h.calls.db[0]!.sql,/a\.subaccount=1 AND a\.exchange_index=2/);
+ const foreign=await dispatch(h.router,prefix+'/candidates','GET',`Bearer ${await token({sub:foreignOwner})}`);
+ assert.equal(foreign.status,200);
+ assert.deepEqual(h.calls.db[1]!.args,[foreignOwner]);
+ assert.equal(h.calls.material,0);assert.equal(h.calls.feeds,0);assert.equal(h.calls.connects,0);
+ const anon=await dispatch(h.router,prefix+'/candidates','GET');
+ assert.equal(anon.status,401);
+ assert.equal(h.calls.db.length,2);
+});
