@@ -1003,10 +1003,16 @@ export class ProductionExecutor {
         ProductionExecutor.#fences.add(final);
         // One full fresh proof at the transport's last asynchronous boundary.
         // Durable authorization locks remain held through signing and sending.
-        await (i.kind==="ENTRY"&&feeAuthorityTiming.capture?feeAuthorityTiming.capture.run(()=>withFeeAuthorityTimingPurpose("FINAL_MARKET",()=>this.exchange.submit(i.request,final))):withoutFeeAuthorityTiming(()=>this.exchange.submit(i.request, final)));
+        const response = await (i.kind==="ENTRY"&&feeAuthorityTiming.capture?feeAuthorityTiming.capture.run(()=>withFeeAuthorityTimingPurpose("FINAL_MARKET",()=>this.exchange.submit(i.request,final))):withoutFeeAuthorityTiming(()=>this.exchange.submit(i.request, final)));
         this.fault("after_post_before_commit");
         await tx.query("UPDATE v13_production_intent SET state='UNKNOWN' WHERE id=$1", [id]);
-        await this.ledger.observe(tx, "POST_ATTEMPT", { id, clientOrderId: i.client_order_id, outcome: "GET_RECONCILIATION_REQUIRED" });
+        const acknowledgedOrderId = response?.orderId;
+        await this.ledger.observe(tx, "POST_ATTEMPT", { id, clientOrderId: i.client_order_id,
+          outcome: "GET_RECONCILIATION_REQUIRED",
+          ...(this.exchange.mode === "LIVE" && this.accountOwnerUserId &&
+            typeof acknowledgedOrderId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(acknowledgedOrderId)
+            ? { acknowledgedOrderId } : {}),
+        });
         await this.ledger.persist(tx, a);
       });
       dispatchTiming("reconciliation_required",{feeAuthorityReads:feeAuthorityTiming.capture?.snapshot()});
