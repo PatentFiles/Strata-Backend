@@ -4,6 +4,9 @@ import type {Request,MarketEvidence} from "../v13-production/types";
 import type {ProtectiveExitDispatch} from "../v13-production/consumer";
 import type {EmergencyExitOrder} from "./ownerFeeEmergencyExit";
 
+export class ProtectiveExitBookMoved extends Error {
+ constructor(){super("protective_exit_orderbook_changed_after_financial_preparation");}
+}
 type Selection=Parameters<ProtectiveExitDispatch>[0];
 const CLIENT=/^v13p-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /**
@@ -40,7 +43,7 @@ export function sealedFinancialProtectiveExitOrder(
    minimumExitMicros:financial.limitMicros});
  if(!plan.ok||BigInt(plan.plan.plannedHundredths)!==quantity||
     plan.plan.limitMicros<financial.limitMicros)
-  throw Error("protective_exit_orderbook_changed_after_financial_preparation");
+  throw new ProtectiveExitBookMoved();
  const ticks=financial.limitMicros/100;
  const yesTicks=selection.side==="YES"?ticks:10_000-ticks;
  if(yesTicks<1||yesTicks>9999)throw Error("protective_exit_yes_price_invalid");

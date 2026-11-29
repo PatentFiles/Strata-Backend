@@ -7,7 +7,7 @@ import type {Snapshot} from "../v13-production/types";
  */
 export async function reconciledFlatEntryEvidence(
  db:{query(sql:string,params:unknown[]):Promise<{rows:Record<string,unknown>[]}>},
- input:{accountId:string;ownerId:string;snapshot:Snapshot;nowMs:number},
+ input:{accountId:string;ownerId:string;snapshot:Snapshot;nowMs:number;fence?:{holderId:string;fencingToken:string;fingerprint:string}},
 ):Promise<boolean>{
  try {
   const s=input.snapshot,age=input.nowMs-s.observedAtMs;
@@ -24,8 +24,13 @@ export async function reconciledFlatEntryEvidence(
         WHERE r.execution_account_id=a.id AND r.state IN ('PREPARED','DISPATCHED','UNKNOWN')${economicExitNotDischarged("r.execution_account_id","r.client_order_id")}) AS exits,
       (SELECT count(*)::text FROM v13_production_position p WHERE p.account_id=a.id
         AND (p.quantity_hundredths<>0 OR p.basis_micros<>0)) AS positions
-    FROM v13_production_account a WHERE a.id=$1 AND a.owner_user_id=$2::uuid`,
-   [input.accountId,input.ownerId]);
+    FROM v13_production_account a WHERE a.id=$1 AND a.owner_user_id=$2::uuid
+    ${input.fence?`AND EXISTS (SELECT 1 FROM private.kalshi_account_worker_lease w
+      WHERE w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
+      AND w.holder_id=$3 AND w.fencing_token=$4::bigint AND w.credential_fingerprint=$5
+      AND a.key_fingerprint=$5 AND w.state='owned' AND w.arm_requested AND NOT w.account_kill
+      AND w.heartbeat_at BETWEEN clock_timestamp()-interval '5 seconds' AND clock_timestamp())`:''}`,
+   [input.accountId,input.ownerId,...(input.fence?[input.fence.holderId,input.fence.fencingToken,input.fence.fingerprint]:[])]);
   if(result.rows.length!==1)return false;
   const r=result.rows[0];
   return r.reserved_micros==="0"&&r.cash_micros===s.cashMicros&&

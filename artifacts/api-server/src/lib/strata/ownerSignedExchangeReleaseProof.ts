@@ -12,6 +12,7 @@ import {migrationFlatHistoryCheck} from "./ownerApiFeePolicyMigration";
 import {probeCurrentKalshiFeeApi} from "./twoSourceFeeEvidence";
 import {inspectWalletV4Readiness} from "./walletV4CommissioningReadiness";
 import type {Identity,Request,Snapshot} from "../v13-production/types";
+import {historyMappingDiagnostic,type HistoryMappingStage} from "./personalHistoryMappingDiagnostic";
 import {dedicatedSignerFingerprint} from "./commissioning";
 
 type Row=Record<string,unknown>;
@@ -30,7 +31,8 @@ type ProofDeps={
 };
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const digits=(x:unknown)=>typeof x==="string"&&/^(0|[1-9]\d*)$/.test(x);
-const no=(reason:string,signedExchangeReadAttempted=false)=>({
+const no=(reason:string,signedExchangeReadAttempted=false,settlementRefusalStage?:HistoryMappingStage)=>({
+ ...(settlementRefusalStage?{settlementRefusalStage}:{}),
  ok:false as const,reason,readOnly:true as const,ordersSubmitted:false as const,
  tradingAuthorized:false as const,liveEligible:false as const,
  signedExchangeReadAttempted,
@@ -147,7 +149,10 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  const identity:Identity={subaccount:1,exchangeIndex:2,
   keyFingerprint:String(account.key_fingerprint??"")};
  const mapped=(deps.map??personalAccountSnapshot)(identity,read,requests);
- if(!("identity" in mapped))return no(mapped.reason,true);
+ if(!("identity" in mapped)){
+  const stage=historyMappingDiagnostic(mapped)?.stage;
+  return no(mapped.reason,true,stage?.startsWith("settlement_")?stage:undefined);
+ }
  const excluded=new Set(history!.neverPosted.map(x=>x.clientOrderId));
  const contradicted=mapped.orders.some(o=>excluded.has(o.request.clientOrderId));
  const flat=contradicted?{ok:false as const,reason:"proven_never_posted_provider_record_conflict"}:

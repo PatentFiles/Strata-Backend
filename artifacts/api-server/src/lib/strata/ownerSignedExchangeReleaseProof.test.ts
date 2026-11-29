@@ -1,4 +1,5 @@
 import test from "node:test";
+import {rememberHistoryMappingFailure} from "./personalHistoryMappingDiagnostic";
 import assert from "node:assert/strict";
 import {inspectOwnerSignedExchangeReleaseProof,OWNER_SIGNED_PROOF_ACCOUNT_SQL,OWNER_SIGNED_PROOF_INTENTS_SQL} from "./ownerSignedExchangeReleaseProof";
 const owner="11111111-1111-4111-8111-111111111111";
@@ -142,4 +143,18 @@ test("internal financial check can inspect an approved stopped uncommissioned ac
   assert.equal((await inspectOwnerSignedExchangeReleaseProof(owner,{...(refused.deps as object),allowStoppedUncommissioned:true} as never)).ok,false);
   assert.equal(refused.stats().reads,0);
  }
+});
+
+test('stopped signed proof exposes only the bounded settlement reason, not the rejected provider record',async()=>{
+ const m=mock();
+ const r=await inspectOwnerSignedExchangeReleaseProof(owner,{...(m.deps as object),map:()=>rememberHistoryMappingFailure(
+  {ok:false,reason:"personal_exchange_history_unreconciled"},"settlement_no_open_contracts",
+  {settlements:[{ticker:"must_not_leave_proof",revenue:0}]}),
+ } as never);
+ assert.equal(r.ok,false);
+ if(r.ok)throw Error("unproved account unexpectedly passed");
+ assert.equal(r.settlementRefusalStage,"settlement_no_open_contracts");
+ assert.equal(r.recordPersisted,false);assert.equal(r.tradingAuthorized,false);assert.equal(r.ordersSubmitted,false);
+ assert.doesNotMatch(JSON.stringify(r),/must_not_leave_proof/);
+ assert.deepEqual(m.stats(),{reads:1,feeCalls:0,signerCalls:1});
 });

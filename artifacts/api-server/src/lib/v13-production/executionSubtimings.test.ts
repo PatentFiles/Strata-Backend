@@ -61,7 +61,7 @@ const bodyStart=supervisorSource.indexOf(callbackStart);
 const bodyEnd=supervisorSource.indexOf(callbackEnd,bodyStart);
 assert.ok(bodyStart>=0&&bodyEnd>bodyStart,'actual owned callback source boundary must remain explicit');
 const callbackBody=supervisorSource.slice(bodyStart+callbackStart.length,bodyEnd).replace(/};\s*$/,'').replace('let technicalRenewal: \"deferred\" | \"settled\" | undefined;','let technicalRenewal;');
-const actualCallback=new Function('deps',`const {deployedGitSha,hasContinuousGrantHistory,db,input,renewContinuousTechnicalLease,policyHash,state,now,checkContinuousEligibility,verifyProtectiveExitStartupRelease,reconciledFlatEntryEvidence,technicalRelease}=deps;return async(snapshot,subtimings,scheduling)=>{${callbackBody}}`);
+const actualCallback=new Function('deps',`const {deployedGitSha,hasContinuousGrantHistory,db,input,renewContinuousTechnicalLease,policyHash,state,now,checkContinuousEligibility,verifyProtectiveExitStartupRelease,reconciledFlatEntryEvidence,technicalRelease,holderId,fingerprint,claimed}=deps;let protectiveExitPending=deps.protectiveExitPending===true;const callback=async(snapshot,subtimings,scheduling)=>{${callbackBody}};return Object.assign(callback,{pending:()=>protectiveExitPending});`);
 for(const scenario of [
  {name:'grant current eligible',grant:true,renewed:true,eligible:true,flat:true,expected:true,order:['history','renew','eligible','flat','complete']},
  {name:'renewal denial skips eligibility but retains flat check',grant:true,renewed:false,eligible:true,flat:true,expected:false,order:['history','renew','flat','complete']},
@@ -105,5 +105,20 @@ test('actual owned callback only requests scoped source reuse and scheduling res
    hasContinuousGrantHistory:async()=>true,renewContinuousTechnicalLease:async(input:any)=>{passed=input.allowEarlyRotationDeferral;return{ok:true,earlyRotationDeferred:expected}},checkContinuousEligibility:async()=>false,reconciledFlatEntryEvidence:async()=>true,technicalRelease:{completeReconciliation:(x:unknown)=>{complete=x}}});
   const result=await callback({observedAtMs:100,cashMicros:'25',authenticated:true,complete:true,unexplainedCashActivity:false},undefined,scheduling);
   assert.equal(passed,expected);assert.equal(complete,false);assert.equal(result.technicalRenewal,expected?'deferred':'settled');
+ }
+});
+
+test('actual callback releases only same-session pending protection after a verified armed flat close',async()=>{
+ for(const [arm,authorized,flat,expected] of [[true,true,true,false],[true,true,false,true],[false,true,true,true],[true,false,true,true]]){
+  const state={fencingToken:29,presentedToken:29,entriesAuthorized:authorized,armRequested:arm,globalKill:false,accountKill:false};
+  let proof:unknown;
+  const callback=actualCallback({protectiveExitPending:true,holderId:'holder',fingerprint:'key',claimed:{fencingToken:29},
+   deployedGitSha:()=> 'a'.repeat(40),db:{connect:()=>{}},input:{userId:'owner',accountId:'acct'},policyHash:'policy',state,now:()=>100,
+   hasContinuousGrantHistory:async()=>true,renewContinuousTechnicalLease:async()=>({ok:true}),checkContinuousEligibility:async()=>true,
+   reconciledFlatEntryEvidence:async(input:unknown,args:{fence:unknown})=>{proof=args.fence;return flat},technicalRelease:{completeReconciliation:()=>{}}});
+  await callback({observedAtMs:100,cashMicros:'25',authenticated:true,complete:true,unexplainedCashActivity:false});
+  assert.deepEqual(proof,{holderId:'holder',fencingToken:'29',fingerprint:'key'});
+  assert.equal(callback.pending(),expected);
+  assert.equal(state.entriesAuthorized,authorized,'reconciliation must never override the sticky authorization latch');
  }
 });

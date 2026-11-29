@@ -19,7 +19,7 @@ import {readOwnedEntryMarket} from "./ownedEntryMarketRead";
 import {processCommittedPublicMetadata,type MetadataPrefetchAttempt} from "./committedPublicMetadata";
 import {lockStopAccount,readStopExposure} from "./stopExposure";
 export {classifyStopExposureRow} from "./stopExposure";
-import {reconcileOwnedProtectiveExitOutcome} from "./ownedProtectiveExitOutcome";
+import {reconcileOwnedProtectiveExitOutcome,ProtectiveExitOutcomeReadPending} from "./ownedProtectiveExitOutcome";
 import {annotateFeeFailure} from "./feeFailureDiagnostics";
 import { probeCurrentKalshiFeeApi } from "./twoSourceFeeEvidence";
 import {beginExecutionStage,timedFinalFetch,type TimingObserver} from "../v13-production/stageTiming";
@@ -44,7 +44,7 @@ import { verifyMonetaryFeeContract } from "./monetaryFeeContract";
 import { createGuardedMonetaryFeeFetch } from "./guardedMonetaryFeeWire";
 import { readUnresolvedIntentMode } from "./workerUncertainOrderGate";
 import {reconcileOwnedProtectiveExits} from "./ownerFeeEmergencyExitWorkerRecovery";
-import { sealedFinancialProtectiveExitOrder } from "./ownedProtectiveFinancialIntent";
+import { sealedFinancialProtectiveExitOrder, ProtectiveExitBookMoved } from "./ownedProtectiveFinancialIntent";
 import { reserveOwnedEmergencyExitProof } from "./ownerFeeEmergencyExitReserve";
 import { dispatchReviewedProtectiveExitOnce } from "./ownerFeeEmergencyExitSignedDispatch";
 import { verifyProtectiveExitStartupRelease } from "./protectiveExitStartupRelease";
@@ -594,6 +594,7 @@ export function createProductionPersonalSession(
     const metadataScope=()=>({accountId:input.accountId,ownerId:input.userId,releaseSha:deployedGitSha(),
       holderId,fence:String(state.fencingToken),policyHash});
     let heldRecoveryScope:RecoveryHoldScope|null=null;
+    let protectiveExitPending=false;
     const session = openOwnedExecutionSession({
       pool: db as Pool,
       ownerUserId: input.userId,
@@ -602,7 +603,7 @@ export function createProductionPersonalSession(
       now,
       state,
       timingObserver,
-      entriesOpen: () => technicalRelease.mayEnter(state.entriesAuthorized, state.accountKill),
+      entriesOpen: () => !protectiveExitPending&&technicalRelease.mayEnter(state.entriesAuthorized, state.accountKill),
       // This is the only LIVE exit producer. The source selection comes from
       // the unchanged strategy and owned PostgreSQL position, NOT a browser.
       // The signer and lease are captured from this authenticated vault session.
@@ -658,14 +659,18 @@ export function createProductionPersonalSession(
           });
           if(outcome.diagnosticStage)reportProtectiveDiagnostic("final_fence",outcome.diagnosticStage);
           // Preserve a known local no-send as a temporary reconciliation hold,
-          // never as entry authority. UNKNOWN and failed reads remain sticky.
+          // never as entry authority. Unproven integrity remains sticky.
           await reconcileOwnedProtectiveExitOutcome({
             outcome,ownerId:input.userId,accountId:input.accountId,reservationId:reservation.reservationId,
             technicalRelease,state,reconcile:()=>session.executor.reconcile(),
           });
         } catch (error) {
-          // Exposure after an ambiguous IOC is never replaced by a new entry.
-          state.entriesAuthorized = false;
+          // Keep a recoverable same-session hold separate from operator STOP
+          // or integrity failures. Only the later scoped signed flat pass can clear it.
+          technicalRelease.beginReconciliation();
+          if(error instanceof ProtectiveExitBookMoved||error instanceof ProtectiveExitOutcomeReadPending)
+            protectiveExitPending=true;
+          else state.entriesAuthorized = false;
           throw error;
         }
       },
@@ -678,7 +683,11 @@ export function createProductionPersonalSession(
         },db);
         if(!recovery.ok){
           if(recovery.diagnosticStage)reportProtectiveDiagnostic("restart",recovery.diagnosticStage);
-          state.entriesAuthorized=false;
+          technicalRelease.beginReconciliation();
+          // During this exact recovery episode a temporary signed-history
+          // failure retains the UNKNOWN and blocks the entire tick.
+          if(!protectiveExitPending||recovery.reason!=="authenticated_restart_history_unproven")
+            state.entriesAuthorized=false;
           const recoveryLiveness=protectiveRecoveryLivenessStage({
             enabled:process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED==="true",
             sameFencedSession:!state.accountKill&&!state.globalKill&&
@@ -976,11 +985,16 @@ export function createProductionPersonalSession(
       subtimings?.mark("flat_entry_evidence");
       const flat=await reconciledFlatEntryEvidence(db,{
         accountId:input.accountId,ownerId:input.userId,snapshot,nowMs:now(),
+        ...(protectiveExitPending?{fence:{holderId,fencingToken:String(claimed.fencingToken),fingerprint}}:{}),
       });
+      if(protectiveExitPending&&eligible&&flat&&state.entriesAuthorized===true&&
+         state.armRequested===true&&!state.globalKill&&!state.accountKill&&state.presentedToken===claimed.fencingToken)
+        protectiveExitPending=false;
       technicalRelease.completeReconciliation(eligible&&flat);
       return technicalRenewal?{technicalRenewal}:undefined;
     };
     session.executor.authorizeFinalEntry=async tx=>{
+      if(protectiveExitPending)throw Error("production_protective_exit_reconciliation_pending");
       const sha=deployedGitSha();
       const hasGrant=/^[a-f0-9]{40}$/.test(sha)
         ?await hasContinuousGrantHistory(tx,input.userId,sha):false;
