@@ -128,3 +128,34 @@ test('legacy mapping does not weaken order limit, quantity or identity gates',()
   const result=map(r);assert.deepEqual(result,failed);assert.equal(historyMappingDiagnostic(result)?.stage,stage);
  }
 });
+
+test('closed own round trip with matching gross counts and zero revenue is information only',()=>{
+ const close:Request={...request,clientOrderId:"synthetic-close",action:"SELL",reduceOnly:true,limitMicros:550000};
+ const roundTrip=()=>{
+  const read=fixture();
+  read.orders.push({order_id:"close-order",client_order_id:close.clientOrderId,ticker:request.market,
+    status:"executed",book_side:"ask",reduce_only:true,yes_price_dollars:"0.5500",initial_count_fp:"3.00",fill_count_fp:"3.00"});
+  read.fills.push({order_id:"close-order",trade_id:"close-fill",ticker:request.market,count_fp:"3.00",
+    yes_price_dollars:"0.5700",fee_cost:"0.050000",created_time:"2026-11-27T05:16:00Z"});
+  Object.assign(read.settlements[0] as object,{yes_count_fp:"3.00",no_count_fp:"3.00",revenue:0,fee_cost:"0.102200"});
+  return read;
+ };
+ const valid=personalAccountSnapshot(identity,roundTrip(),[request,close]);
+ assert.ok("identity" in valid);
+ assert.deepEqual(valid.settlements,[]);
+ assert.equal(valid.fills.length,2);
+ for(const alter of [
+  (x:OwnedKalshiRead)=>Object.assign(x.settlements[0] as object,{revenue:1}),
+  (x:OwnedKalshiRead)=>Object.assign(x.settlements[0] as object,{revenue_dollars:"1.0000"}),
+  (x:OwnedKalshiRead)=>Object.assign(x.settlements[0] as object,{no_count_fp:"2.00"}),
+  (x:OwnedKalshiRead)=>Object.assign(x.settlements[0] as object,{fee_cost:"0.000000"}),
+  (x:OwnedKalshiRead)=>Object.assign(x.positions[0] as object,{position_fp:"1.00"}),
+  (x:OwnedKalshiRead)=>Object.assign(x.orders[1] as object,{status:"resting"}),
+  (x:OwnedKalshiRead)=>{x.fills.pop()},
+  (x:OwnedKalshiRead)=>{x.settlements.push(x.settlements[0])},
+ ]){
+   const read=roundTrip();alter(read);
+   const rejected=personalAccountSnapshot(identity,read,[request,close]);assert.deepEqual(rejected,failed);
+   assert.equal(historyMappingDiagnostic(rejected)?.stage,"settlement_both_sides_open");
+ }
+});
