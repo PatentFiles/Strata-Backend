@@ -51,7 +51,12 @@ test('fixed diagnostics identify the rejected field while retaining exact histor
   ['fill_fee',r=>{(r.fills[0] as Record<string,unknown>).fee_cost='invalid';}],
   ['fill_time',r=>{(r.fills[0] as Record<string,unknown>).created_time='invalid';}],
   ['fill_market',r=>{(r.fills[0] as Record<string,unknown>).ticker='foreign';}],
-  ['settlement_contract',r=>{(r.settlements[0] as Record<string,unknown>).market_result='invalid';}],
+  ['settlement_quantity_format',r=>{(r.settlements[0] as Record<string,unknown>).yes_count_fp='--not-a-count';}],
+  ['settlement_no_open_contracts',r=>{(r.settlements[0] as Record<string,unknown>).yes_count_fp='0.00';}],
+  ['settlement_both_sides_open',r=>{(r.settlements[0] as Record<string,unknown>).no_count_fp='1.00';}],
+  ['settlement_result_missing_or_unsupported',r=>{(r.settlements[0] as Record<string,unknown>).market_result='invalid';}],
+  ['settlement_ticker_missing',r=>{(r.settlements[0] as Record<string,unknown>).ticker='';}],
+  ['settlement_time_invalid',r=>{(r.settlements[0] as Record<string,unknown>).settled_time='invalid';}],
   ['settlement_payout',r=>{(r.settlements[0] as Record<string,unknown>).revenue=-1;}],
   ['position_record',r=>{(r.positions[0] as Record<string,unknown>).position_fp='invalid';}],
  ];

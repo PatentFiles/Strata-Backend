@@ -268,8 +268,14 @@ export function personalAccountSnapshot(
       const result = text(record.market_result);
       const id = text(record.ticker);
       const occurredAtMs = Date.parse(text(record.settled_time) ?? "");
-      if (yes === null || no === null || (yes > 0n) === (no > 0n) || (result !== "yes" && result !== "no") ||
-          !id || !Number.isSafeInteger(occurredAtMs)) return refused('settlement_contract');
+      // Diagnostics only: split the existing refusal without accepting a
+      // new record, emitting row data, or changing reconciliation authority.
+      if (yes === null || no === null) return refused('settlement_quantity_format');
+      if (yes === 0n && no === 0n) return refused('settlement_no_open_contracts');
+      if (yes > 0n && no > 0n) return refused('settlement_both_sides_open');
+      if (result !== "yes" && result !== "no") return refused('settlement_result_missing_or_unsupported');
+      if (!id) return refused('settlement_ticker_missing');
+      if (!Number.isSafeInteger(occurredAtMs)) return refused('settlement_time_invalid');
       const side = yes > 0n ? "YES" : "NO";
       const payout = payoutMicros(record);
       if (payout === null) return refused('settlement_payout');

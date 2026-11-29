@@ -1,3 +1,4 @@
+import {economicExitNotDischarged} from "./economicExitDischargeScope";
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {FinalPublicMetadataPhases} from './finalPublicMetadataPhases';
 import {AccountScopedExchange} from './accountProductionSession';
@@ -409,13 +410,15 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline", sameRestOverlap=false,walletAccounting=false,successorRecovery=false){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop", sameRestOverlap=false,walletAccounting=false,successorRecovery=false){
  const stages:Record<string,number>={}, durations:Record<string,number>={};
  let transportReached=0, mockWireCalls=0, recordedFailure="";
  const originalTiming=ProductionExecutor.prototype.startTiming, originalGate=ProductionExecutor.prototype.gate;
  const originalProof=ProductionLedger.prototype.finalAccountProof;
  const fetchDescriptor=Object.getOwnPropertyDescriptor(processCommittedPublicMetadata,'fetchImpl')!;
- const profiled=replay!==undefined&&adverse!=="protective_cycle";
+ const postExit=adverse==="post_exit_resume"||adverse==="post_exit_stop";
+ let refuseExitHistory=postExit,blockedExitReads=0;
+ const profiled=replay!==undefined&&adverse!=="protective_cycle"&&!postExit;
  const second=adverse?.startsWith("yes_1523")===true;
  let providerAt=0,finalGateFinished=0;
  const originalMarket=AccountScopedExchange.prototype.market,originalDispatch=ProductionExecutor.prototype.dispatch;
@@ -584,6 +587,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     }
    }
    const o=held.snapshot.orders[0]!,f=held.snapshot.fills[0]!;
+   if(refuseExitHistory&&submitted.length===2&&path==='/trade-api/v2/portfolio/balance'){blockedExitReads++;return respond({},503);}
    if(path==='/trade-api/v2/portfolio/balance')return respond({balance_dollars:(cash/1000000).toFixed(6),subaccount:1,exchange_index:2});
    if(path.includes('/historical/'))return respond({orders:[],fills:[],cursor:''});
    if(path==='/trade-api/v2/portfolio/orders')return respond({orders:[{
@@ -782,6 +786,30 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal((await setup.query("SELECT count(*)::int n FROM public.v13_production_intent WHERE account_id=$1 AND market=$2 AND kind='ENTRY'",[account,successor])).rows[0].n,1);
   }
   btc=99980;
+  if(postExit){
+   await until(async()=>blockedExitReads>=2,describe);
+   const unknown=(await setup.query("SELECT count(*)::int AS n FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1 AND state='UNKNOWN'"+economicExitNotDischarged("execution_account_id","client_order_id"),[account])).rows[0].n;
+   assert.equal(unknown,1,"one new unresolved live protective marker holds the gate");
+   const before=reads;
+   await pause(200);
+   assert.equal(reads,before,"no market entry observation while the exit is unresolved");
+   assert.equal(submitted.length,2,"the existing exit is never posted again");
+   if(adverse==="post_exit_stop"){
+    assert.deepEqual(await control.stop({userId:owner,accountId:account,action:'STOP'}),{workerStopped:true,managingExposure:true});
+   }
+   refuseExitHistory=false;
+   await until(async()=>Number((await setup.query("SELECT coalesce(sum(quantity_hundredths),0) AS qty FROM public.v13_production_position WHERE account_id=$1",[account])).rows[0].qty)===0,describe);
+   if(adverse==="post_exit_stop"){
+    await until(async()=>(await setup.query("SELECT arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1",[account])).rows[0]?.arm_requested===false,describe);
+    await pause(2750);assert.equal(reads,before,"signed flat recovery never overrides STOP");
+   }else{
+    await until(async()=>reads>before,describe);
+    const leaseRow=(await setup.query("SELECT arm_requested,state FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1",[account])).rows[0];
+    assert.deepEqual(leaseRow,{arm_requested:true,state:'owned'},"entry observations resume without STOP/START");
+   }
+   assert.equal(submitted.length,2);
+   return;
+  }
   await until(async()=>submitted.length===2&&Number((await setup.query("SELECT coalesce(sum(quantity_hundredths),0) AS qty FROM public.v13_production_position WHERE account_id=$1",[account])).rows[0].qty)===0,describe);
   assert.deepEqual(submitted.map(x=>x.reduce),[false,true]);assert.equal(submitted[0]!.count,submitted[1]!.count);
   const stopped=await control.stop({userId:owner,accountId:account,action:'STOP'});assert.deepEqual(stopped,{workerStopped:true,managingExposure:false});
