@@ -4,6 +4,10 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';import {randomUUID} from 'node:crypto';
 import {pool,type Pool,type PoolClient} from '@workspace/db';
 import {economicDischargeFixture} from './economicExitDischargeFixture';
+import {digest} from '../v13-production/types';
+import {economicSettlementFixture} from './ownerEconomicSettlementFixture';
+import {proveEconomicSettlement,economicSettlementPlan} from './ownerEconomicSettlementProof';
+import {commitEconomicSettlement} from './ownerEconomicSettlementCommit';
 import {proveEconomicDischarge,economicDischargePlan} from './economicExitDischargeEvidence';
 import {commitEconomicDischarge,economicDischargeOutcome,cancelEconomicDischarge,type DischargeScope} from './economicExitDischargeCommit';
 import {economicExitNotDischarged,readEconomicExitDischarges,assertNoEconomicExitContradiction} from './economicExitDischargeScope';
@@ -80,6 +84,56 @@ test('native economic discharge atomicity, original UNKNOWN, cancellation, owner
    const receipt=await economicDischargeOutcome(x.scope.ownerId,x.scope.requestId,pool);assert.equal(receipt.ok,true);assert.equal(receipt.status,'RECORDED');
    assert.equal((await run(x)).ok,false);assert.deepEqual(await current(),after);
    assert.deepEqual(await readUnresolvedIntentMode(pool.query.bind(pool),x.f.account.id),{ok:true,mode:'entries'});
+  });
+  await t.test('a second signed settlement books exactly once and discharges separately despite prior economic UNKNOWN',async()=>{
+   const x=await seed();assert.equal((await run(x)).ok,true);
+   const old=x.f,f=economicSettlementFixture(Date.now(),true),a=f.account,mid=await current();
+   const prior=await readEconomicExitDischarges(pool,a.id);assert.equal(prior.length,1);
+   a.revision=mid.revision;a.cash_micros=String(BigInt(mid.cash_micros)+BigInt(String(f.history.events[0]!.cash_delta_micros)));
+   f.snapshot.cashMicros=String(BigInt(a.cash_micros)+3000000n);
+   const [oldEntry,oldExit]=old.history.rows;
+   const currentRows=[...f.history.rows];
+   f.history.rows.unshift({...oldEntry!,reserved_micros:'0'},oldExit!);
+   f.history.requests.unshift(...old.history.requests);
+   f.history.expectedRequests.unshift(old.history.requests[0]!);
+   f.history.economicDischarges=prior;
+   f.snapshot.orders.unshift(...old.snapshot.orders);f.snapshot.fills.unshift(...old.snapshot.fills);
+   f.snapshot.settlements.unshift(...old.snapshot.settlements);
+   const pos=f.history.positions[0]!,ev=f.history.events[0]!,marker=f.history.markers[0]!;
+   f.history.positions.unshift(...old.history.positions);f.history.events.unshift(...old.history.events);
+   f.history.markers.unshift(...old.history.markers);
+   const withoutReceipt=structuredClone(f);withoutReceipt.history.economicDischarges=[];
+   assert.throws(()=>proveEconomicSettlement(withoutReceipt),/evidence_unverified/);
+   const altered=structuredClone(f);altered.history.economicDischarges![0]!.marker_order_digest='0'.repeat(64);
+   assert.throws(()=>proveEconomicSettlement(altered),/evidence_unverified/);
+   const changed=structuredClone(f);changed.snapshot.settlements[0]!.payoutMicros='2999999';
+   assert.throws(()=>proveEconomicSettlement(changed),/final_settlement_unverified/);
+   const late=structuredClone(f);late.snapshot.orders.push({orderId:'late-historical-exit',request:old.history.requests[1]!,terminal:true,filledHundredths:'0'});
+   assert.throws(()=>proveEconomicSettlement(late),/late_order_or_fill_requires_review/);
+   const lateFill=structuredClone(f);lateFill.snapshot.fills.push({...old.snapshot.fills[0]!,id:'late-historical-exit-fill',clientOrderId:old.history.requests[1]!.clientOrderId,action:'SELL'});
+   assert.throws(()=>proveEconomicSettlement(lateFill),/late_order_or_fill_requires_review/);
+   const proof=proveEconomicSettlement(f),plan=economicSettlementPlan(proof);
+   for(const i of currentRows)await pool.query('INSERT INTO public.v13_production_intent VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)',[i.id,a.id,i.parent_id,i.kind,i.state,i.terminal,i.exchange_order_id,i.filled_hundredths,i.reserved_micros,i.client_order_id,i.request,i.decision,i.capability_digest,i.dispatch_at]);
+   await pool.query('INSERT INTO public.v13_production_position VALUES($1,$2,$3,$4,$5,$6,$7)',[pos.id,a.id,pos.market,pos.side,pos.quantity_hundredths,pos.basis_micros,pos.realized_pnl_micros]);
+   await pool.query('INSERT INTO public.v13_production_event VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',[a.id,ev.event_id,ev.intent_id,ev.kind,ev.digest,ev.payload,ev.cash_delta_micros,ev.pnl_micros,ev.occurred_at]);
+   await pool.query("INSERT INTO private.strata_emergency_exit_reservations VALUES($1,$2,$3,$4,'UNKNOWN',false,$5)",[marker.reservation_id,a.owner_user_id,a.id,marker.client_order_id,marker.order_digest]);
+   await pool.query('UPDATE public.v13_production_account SET cash_micros=$2,reserved_micros=$3 WHERE id=$1',[a.id,a.cash_micros,a.reserved_micros]);
+   const scope={...x.scope,requestId:randomUUID(),controlEpoch:mid.owner_control_epoch,workerFence:mid.fencing_token};
+   const deps={db:pool,verifyLocked:locked,now:()=>f.nowMs};
+   const posted=await commitEconomicSettlement(proof,scope,deps);assert.equal(posted.status,'RECORDED',JSON.stringify(posted));
+   assert.equal((await commitEconomicSettlement(proof,scope,deps)).ok,false);
+   const booking=(await pool.query('SELECT * FROM private.strata_economic_settlement_receipt WHERE request_id=$1',[scope.requestId])).rows[0]!;
+   const replay={...f,account:{...a,cash_micros:plan.cashAfterMicros,revision:String(booking.posted_revision)},
+    history:{...f.history,events:(await pool.query('SELECT * FROM public.v13_production_event WHERE account_id=$1',[a.id])).rows,
+    positions:(await pool.query('SELECT * FROM public.v13_production_position WHERE account_id=$1',[a.id])).rows}};
+   const market={ticker:plan.settlement.market,exchange_index:2,market_type:'binary',status:'finalized',result:'no',
+    settlement_ts:f.rawSettlement.settled_time,close_time:new Date(plan.settlement.occurredAtMs-1000).toISOString(),settlement_value_dollars:'0.0000'};
+   const discharge=proveEconomicDischarge({...replay,booking,market,transfers:{subaccount:[],crossExchange:[],complete:true}});
+   const released=await commitEconomicDischarge(discharge,{...scope,requestId:randomUUID()},deps);assert.equal(released.status,'RECORDED',JSON.stringify(released));
+   assert.equal((await readEconomicExitDischarges(pool,a.id)).length,2);
+   assert.deepEqual((await pool.query("SELECT state,terminal FROM public.v13_production_intent WHERE kind='EXIT' ORDER BY id")).rows,
+    [{state:'DISPATCHED',terminal:false},{state:'DISPATCHED',terminal:false}]);
+   assert.deepEqual((await pool.query('SELECT cash_micros,reserved_micros FROM public.v13_production_account')).rows,[{cash_micros:plan.cashAfterMicros,reserved_micros:'0'}]);
   });
   await t.test('verified losing NO keeps negative P&L and zero payout while discharging only reserve and stale lease',async()=>{
    const x=await seed('NO_LOSES');

@@ -69,7 +69,7 @@ const LOCKED_DISCHARGE_BINDINGS=`WITH lease AS MATERIALIZED (
  * locked before reusing evidence. Reads use a short coherent snapshot, not a
  * long database transaction held open while the venue is queried. */
 export type EconomicAlreadyLockedScope={account:Row;pin:NonNullable<Awaited<ReturnType<typeof pinOwnerProtectiveHistory>>>};
-async function capture(db:Query,owner:string,sha:string,now:number,scheduled:Deps['isScheduled'],lock=false,alreadyLocked?:EconomicAlreadyLockedScope){
+async function capture(db:Query,owner:string,sha:string,now:number,scheduled:Deps['isScheduled'],lock=false,alreadyLocked?:EconomicAlreadyLockedScope,diagnosticOnly=false){
  // The writer already read and FOR UPDATE locked this exact current account.
  // Reuse that row, not an earlier preview. The full current identity pin is
  // still reread after every related lock below and must match the preview.
@@ -77,7 +77,8 @@ async function capture(db:Query,owner:string,sha:string,now:number,scheduled:Dep
  const pin=alreadyLocked?.pin??await pinOwnerProtectiveHistory(db,owner,sha);
  requireProof(pin,'economic_settlement_owned_unknown_exit_scope_missing');const id=String(pin.row.account_id);
  const a=alreadyLocked?.account??(await db.query('SELECT * FROM public.v13_production_account WHERE id=$1 AND owner_user_id=$2::uuid',[id,owner])).rows[0] as Row|undefined;
- requireProof(a&&!scheduled(owner,id),'economic_settlement_worker_must_be_stopped');
+ const workerScheduled=scheduled(owner,id);
+ requireProof(a&&(!workerScheduled||(diagnosticOnly&&!lock&&!alreadyLocked)),'economic_settlement_worker_must_be_stopped');
  const combined=lock&&!!alreadyLocked;
  const workers=combined?(await db.query(LOCKED_DISCHARGE_BINDINGS,[id,owner,a.kalshi_connection_id,new Date(now-30000)])).rows:(await db.query(`SELECT w.*,w.xmin::text AS row_revision FROM private.kalshi_account_worker_lease w
   WHERE execution_account_id=$1 AND owner_user_id=$2::uuid${lock?' FOR UPDATE':''}`,[id,owner])).rows as Row[];
@@ -86,6 +87,10 @@ async function capture(db:Query,owner:string,sha:string,now:number,scheduled:Dep
  requireProof(worker.arm_requested===false&&['owned','released','killed'].includes(String(worker.state))&&
   (worker.state==='released'||Number.isSafeInteger(heartbeat)&&heartbeat<=now-30000),
   'economic_settlement_worker_not_stale_or_released');
+ // A scheduled task qualifies only for a read-only diagnostic on an owned,
+ // disarmed stale lease. A fresh heartbeat never enters this branch.
+ if(workerScheduled)requireProof(worker.state==='owned'&&worker.account_kill===false&&
+  Number.isSafeInteger(heartbeat)&&heartbeat<=now-30000,'economic_settlement_worker_not_stale_or_released');
  if(combined)requireProof(worker.__connection_count===1,'economic_settlement_connection_changed');
  if(lock&&!combined){
   // Account -> lease -> owned connection -> credentials -> financial history.
@@ -115,16 +120,16 @@ async function capture(db:Query,owner:string,sha:string,now:number,scheduled:Dep
   const finalPin=await pinOwnerProtectiveHistory(db,owner,sha);
   requireProof(finalPin?.digest===pin.digest,'economic_settlement_locked_identity_changed');
  }
- return {pin,account,history,worker,credentialRows,pendingMoney,finalPinRequiredWithBooking:combined,exitId:String(exit.id),scopeDigest,controlEpoch:String(a.owner_control_epoch),blockedReason:a.blocked_reason};
+ return {pin,account,history,worker,workerScheduled,credentialRows,pendingMoney,finalPinRequiredWithBooking:combined,exitId:String(exit.id),scopeDigest,controlEpoch:String(a.owner_control_epoch),blockedReason:a.blocked_reason};
 }
 
 export function createEconomicSettlementService(deps:Deps){
  const db=deps.db??pool,now=deps.now??Date.now,sha=deps.sha??deployedGitSha,enabled=deps.enabled??economicSettlementEnabled;
  const check=()=>{const build=sha();requireProof(enabled()&&SHA.test(build),'economic_settlement_release_not_qualified');return build;};
- const readCapture=async(owner:string,build:string)=>{
+ const readCapture=async(owner:string,build:string,diagnosticOnly=false)=>{
   const tx=await db.connect();try{
    await tx.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');await tx.query("SET LOCAL statement_timeout='3000ms'");
-   const result=await capture(tx,owner,build,now(),deps.isScheduled);
+   const result=await capture(tx,owner,build,now(),deps.isScheduled,false,undefined,diagnosticOnly);
    const verification=await readVerifiedRoleAuthority(tx,owner,String(result.worker.provider_connection_id),'verification');
    const restricted=await readVerifiedRoleAuthority(tx,owner,String(result.worker.provider_connection_id),'restricted_execution');
    requireProof(verification.ok&&restricted.ok&&restricted.authority.expectedFingerprint===result.account.key_fingerprint,
@@ -132,8 +137,8 @@ export function createEconomicSettlementService(deps:Deps){
    return {...result,verification,restricted};
   }finally{try{await tx.query('ROLLBACK');}finally{tx.release();}}
  };
- const collect=async(owner:string,build:string,expectedScope?:string)=>{
-  const first=await readCapture(owner,build);
+ const collect=async(owner:string,build:string,expectedScope?:string,diagnosticOnly=false)=>{
+  const first=await readCapture(owner,build,diagnosticOnly);
   requireProof(expectedScope===undefined||expectedScope===first.scopeDigest,'economic_settlement_preview_scope_changed');
   const observed=now(),signal=AbortSignal.timeout(5000);
   const get:typeof getOwnedProductionKalshiJson=(c,path,query,fetchImpl,_host,_owner,inner)=>
@@ -152,7 +157,15 @@ export function createEconomicSettlementService(deps:Deps){
   requireProof(settlements.length===1&&positions.length===1,'economic_settlement_exact_market_evidence_missing');
   const proof=proveEconomicSettlement({account:first.account,history:first.history,snapshot,exitId:first.exitId,
    reservationId:String(first.pin.row.reservation_id),rawSettlement:settlements[0]!,rawPosition:positions[0]!,nowMs:now()});
+  if(first.workerScheduled){
+   // Return no reusable approval scope even if the task ends mid-read.
+   const after=await readCapture(owner,build,true);
+   const elapsed=now()-observed;
+   requireProof(check()===build&&after.scopeDigest===first.scopeDigest&&elapsed>=0&&elapsed<=5000,
+    'economic_settlement_diagnostic_scope_changed');
+  }else{
   requireProof(check()===build&&!deps.isScheduled(owner,first.account.id),'economic_settlement_release_or_worker_changed');
+  }
   return {first,proof,build};
  };
  return {
@@ -160,7 +173,9 @@ export function createEconomicSettlementService(deps:Deps){
   async preview(owner:string){
    if(!UUID.test(owner))return no('economic_settlement_authenticated_owner_required');
    try{
-    const build=check(),{first,proof}=await collect(owner,build),p=economicSettlementPlan(proof);
+    const build=check(),{first,proof}=await collect(owner,build,undefined,true);
+    if(first.workerScheduled)return no('economic_settlement_signed_evidence_verified_worker_still_scheduled');
+    const p=economicSettlementPlan(proof);
     return {ok:true as const,reason:'economic_settlement_preview_no_financial_writes',scopeDigest:first.scopeDigest,releaseSha:build,
      market:p.settlement.market,cashBeforeMicros:p.cashBeforeMicros,cashAfterMicros:p.cashAfterMicros,cashDeltaMicros:p.cashDeltaMicros,
      pnlMicros:p.pnlMicros,reservedMicros:p.reservedMicros,observedAt:new Date(p.observedAtMs).toISOString(),
