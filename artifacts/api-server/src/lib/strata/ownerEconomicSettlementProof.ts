@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import {requestQuantityHundredths} from '../v13-production/requestQuantity';
 import {canonical,digest,requireProof,type Snapshot,type Settlement} from '../v13-production/types';
 import {verifyReconciledReleaseRenewalSnapshot,type ReconciledReleaseHistory} from './reconciledReleaseRenewalHistory';
+import {assertEconomicDischargeSettlements} from './economicExitDischargeScope';
 
 type Row=Record<string,unknown>;
 export type EconomicSettlementAccount={id:string;owner_user_id:string;subaccount:number;exchange_index:number;key_fingerprint:string;
@@ -57,6 +58,18 @@ export function proveEconomicSettlement(input:EconomicSettlementInput){
   typeof wire.price==='string'&&/^0\.\d{4}$/.test(wire.price)&&Number.isSafeInteger(exitRequest.limitMicros)&&
   BigInt(wire.price.slice(2))*100n===BigInt(exit.side==='YES'?Number(exitRequest.limitMicros):1000000-Number(exitRequest.limitMicros))&&
   integer(parent.reserved_micros)===integer(parent.exit_fee_micros)&&integer(parent.reserved_micros)>0n,fail);
+ // The retained history loader has already validated each immutable discharge
+ // with the canonical database proof. Cross-bind it here; never convert an
+ // economic discharge into a terminal transport outcome or a no-send receipt.
+ const prior=h.economicDischarges??[];
+ const byExit=new Map(prior.map(d=>[d.exit_intent_id,d]));
+ const byReservation=new Map(prior.map(d=>[d.reservation_id,d]));
+ requireProof(byExit.size===prior.length&&byReservation.size===prior.length&&
+  new Set(prior.map(d=>d.client_order_id)).size===prior.length&&!byExit.has(exitId)&&!byReservation.has(reservationId)&&
+  prior.every(d=>d.execution_account_id===a.id&&d.owner_user_id===a.owner_user_id&&d.transport_outcome==='UNKNOWN'&&
+   d.trading_authorized===false&&h.rows.some(i=>i.id===d.exit_intent_id)&&
+   h.markers.filter(m=>m.reservation_id===d.reservation_id).length===1),fail);
+ assertEconomicDischargeSettlements(prior,s);
  const absent=new Set(h.neverPosted.map(x=>x.intentId));
  for(const i of h.rows){
   const request=json(i.request),decision=json(i.decision);
@@ -64,10 +77,24 @@ export function proveEconomicSettlement(input:EconomicSettlementInput){
    request.side===i.side&&request.timeInForce==='IOC'&&
    i.capability_digest===digest({id:i.id,request,decision,policyHash:i.policy_hash,fee:i.fee_fingerprint}),fail);
   if(i.id===exitId){requireProof(request.action==='SELL'&&request.reduceOnly===true,fail);continue;}
+  const discharged=byExit.get(i.id);
+  if(discharged){
+   requireProof(i.kind==='EXIT'&&i.terminal===false&&['DISPATCHED','UNKNOWN'].includes(String(i.state))&&
+    i.parent_id===discharged.entry_intent_id&&i.client_order_id===discharged.client_order_id&&
+    i.exchange_order_id===null&&integer(i.filled_hundredths)===0n&&integer(i.reserved_micros)===0n&&
+    request.action==='SELL'&&request.reduceOnly===true&&
+    canonical(request)===canonical(json(discharged.exit_request))&&i.capability_digest===discharged.exit_capability_digest&&
+    Number.isFinite(at(i.dispatch_at))&&at(i.dispatch_at)===at(discharged.exit_dispatch_at),fail);
+   continue;
+  }
   requireProof(i.terminal===true&&(absent.has(String(i.id))?i.state==='BLOCKED':i.state==='TERMINAL'&&typeof i.exchange_order_id==='string'&&i.exchange_order_id.length>0),fail);
  }
- requireProof(h.markers.every(m=>m.execution_account_id===a.id&&m.owner_user_id===a.owner_user_id&&m.trading_authorized===false&&
-  (m.reservation_id===reservationId||m.state==='RECONCILED'||m.state==='VOID'&&h.neverPosted.some(n=>n.clientOrderId===m.client_order_id))),fail);
+ requireProof(new Set(h.markers.map(m=>m.client_order_id)).size===h.markers.length&&h.markers.every(m=>{
+  if(m.execution_account_id!==a.id||m.owner_user_id!==a.owner_user_id||m.trading_authorized!==false)return false;
+  const discharged=byReservation.get(m.reservation_id);
+  if(discharged)return m.state==='UNKNOWN'&&m.client_order_id===discharged.client_order_id&&m.order_digest===discharged.marker_order_digest;
+  return m.reservation_id===reservationId||m.state==='RECONCILED'||m.state==='VOID'&&h.neverPosted.some(n=>n.clientOrderId===m.client_order_id);
+ }),fail);
  requireProof(!s.orders.some(o=>o.request.clientOrderId===exit.client_order_id)&&!s.fills.some(f=>f.clientOrderId===exit.client_order_id)&&
   h.positions.filter(q=>q.id!==p.id).every(q=>integer(q.quantity_hundredths)===0n&&integer(q.basis_micros)===0n),fail);
  const settlements=s.settlements.filter(x=>x.market===exit.market&&x.side===exit.side);
