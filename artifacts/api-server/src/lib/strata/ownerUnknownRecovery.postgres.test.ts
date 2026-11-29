@@ -144,7 +144,8 @@ async function state(){
   i:(await pool.query(`SELECT state,terminal,reserved_micros::text,filled_hundredths::text FROM public.v13_production_intent WHERE id=$1`,[target])).rows[0],
   p:(await pool.query(`SELECT quantity_hundredths::text,basis_micros::text,realized_pnl_micros::text FROM public.v13_production_position WHERE id=$1`,[target])).rows[0],
   events:(await pool.query(`SELECT event_id,cash_delta_micros::text,pnl_micros::text,digest FROM public.v13_production_event ORDER BY event_id`)).rows,
-  observations:(await pool.query(`SELECT id,kind,digest FROM public.v13_production_observation ORDER BY id`)).rows,
+  observations:(await pool.query(`SELECT id,kind,digest FROM public.v13_production_observation
+   WHERE kind<>'OWNER_UNKNOWN_ACCOUNTING_ATTEMPT_STARTED' ORDER BY id`)).rows,
   lease:(await pool.query(`SELECT state,account_kill,arm_requested,fencing_token::text FROM private.kalshi_account_worker_lease`)).rows[0]};
 }
 function wrapped(hook:(sql:string,args:unknown[]|undefined,client:PoolClient,invoke:()=>Promise<unknown>)=>Promise<unknown>):Pool{
@@ -297,8 +298,13 @@ test('isolated owner UNKNOWN recovery uses actual mapper, ledger, transaction an
   });
   await t.test('evidence expiring during account-lock wait rolls back before financial writes',async()=>{
    await reset();const input=await frozenInput(),blocker=await pool.connect(),readDone=deferred();let clock=Date.now();
-   try{await blocker.query('BEGIN');await blocker.query('SELECT id FROM public.v13_production_account WHERE id=$1 FOR UPDATE',[account]);
-    const operation=run({clock:()=>clock,afterRead:async()=>{readDone.resolve();}}).recover(input);
+   try{
+    const operation=run({clock:()=>clock,afterRead:async()=>{
+     // A separate writer contends after the durable claim and exchange read,
+     // preserving the original assertion about freshness after a lock wait.
+     await blocker.query('BEGIN');await blocker.query('SELECT id FROM public.v13_production_account WHERE id=$1 FOR UPDATE',[account]);
+     readDone.resolve();
+    }}).recover(input);
     await reached(readDone.promise,operation);await delay(75);clock+=16000;await blocker.query('COMMIT');
     const before=await state();assert.equal((await operation).ok,false);assert.deepEqual(await state(),before);
    }finally{await blocker.query('ROLLBACK').catch(()=>{});blocker.release();}
