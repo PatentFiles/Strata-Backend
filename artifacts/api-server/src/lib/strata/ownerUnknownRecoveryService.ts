@@ -85,8 +85,9 @@ export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependenc
        typeof p.observedAtMs === 'number' && Number.isSafeInteger(p.observedAtMs) && p.observedAtMs > 0 &&
        p.observedAtMs <= 8640000000000000 && p.riskFreezeCleared === false
      : fields(p,['ownerId','accountId','targetIntentId','priorToken','nextToken','priorRevision','nextRevision',
-        'financialStateChanged','tradingAuthorized',...(p.supersedesFenceReceiptId===undefined?[]:['supersedesFenceReceiptId'])]) &&
-       (p.supersedesFenceReceiptId===undefined||uuid(p.supersedesFenceReceiptId)) &&
+        'financialStateChanged','tradingAuthorized',...(p.attemptClaimRequired===undefined?[]:['attemptClaimRequired']),...(p.supersedesFenceReceiptId===undefined?[]:['supersedesFenceReceiptId'])]) &&
+       (p.attemptClaimRequired===undefined||p.attemptClaimRequired===true) &&
+       (p.supersedesFenceReceiptId===undefined||p.attemptClaimRequired===true&&uuid(p.supersedesFenceReceiptId)) &&
        uint(p.priorToken) && uint(p.nextToken) && BigInt(p.nextToken) === BigInt(p.priorToken)+1n &&
        uint(p.priorRevision) && uint(p.nextRevision) && BigInt(p.nextRevision) === BigInt(p.priorRevision)+1n &&
        p.financialStateChanged === false;
@@ -106,6 +107,10 @@ export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependenc
       'recovery_receipt_current_state_changed',receiptId,accountId:r.account_id,
      targetIntentId:r.target_intent_id,receiptKind:r.kind,observedAt:r.observed_at,
      receiptCommitted:true,accountingCommitted:accounting,outcomeUnknown:false,retryAuthorized:false,
+     ...(currentVerified&&!accounting?{
+      ...(p.attemptClaimRequired!==true?{successorRequired:true as const}:{}),
+      ...(uuid(p.supersedesFenceReceiptId)?{supersedesFenceReceiptId:p.supersedesFenceReceiptId}:{}),
+     }:{}),
      currentStateMatchesReceipt:unchanged,executionRemainsKilled:killed,
      localAccountingTerminalAndFlat:terminalFlat,ordersSubmitted:false,workerStarted:false,
      tradingAuthorized:false,riskFreezeCleared:false};

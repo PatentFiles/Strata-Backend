@@ -612,6 +612,22 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   const admin=await setup.connect();try{await installFullRecoverySchema(admin);}finally{admin.release();}
   await setup.query("CREATE TABLE vault.decrypted_secrets(id uuid PRIMARY KEY REFERENCES vault.secrets(id),decrypted_secret text NOT NULL)");
   await installCombinedPlatformShape(setup);
+  if(successorRecovery){
+   // Disposable Supabase-managed objects only. The runtime grants and RLS
+   // come unchanged from the real production migration immediately after.
+   await setup.query('ALTER TABLE auth.users ADD COLUMN banned_until timestamptz');
+   for(const file of ['lib/db/owner-self-release/001_explicit_owner_authority.sql','lib/db/owner-self-release/002_owner_standing_fee_v1.sql',
+    'docs/durable-fee/schema.sql','lib/db/owner-self-release/005_durable_fee_release_authorization.sql',
+    'lib/db/owner-self-release/006_capital_credit_repair.sql','lib/db/owner-self-release/007_platform_uploaded_fee_schedule.sql',
+    'lib/db/owner-self-release/008_terminal_lease_fee_renewal.sql','docs/member-read-budget/schema.sql'])
+    await setup.query(readFileSync('../../'+file,'utf8'));
+   await setup.query(`CREATE ROLE strata_paper_runtime NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE FUNCTION public.register_kalshi_credential(uuid,uuid,text,text,text) RETURNS uuid LANGUAGE plpgsql AS
+    $$ BEGIN RAISE EXCEPTION 'registration_outside_successor_fixture'; END $$;
+    CREATE FUNCTION vault.create_secret(text,text,text) RETURNS uuid LANGUAGE plpgsql AS
+    $$ BEGIN RAISE EXCEPTION 'credential_creation_outside_successor_fixture'; END $$;`);
+   await setup.query(readFileSync('../../supabase/migrations/20261125183143_audit_runtime_least_privilege.sql','utf8'));
+  }
   for(const migration of ['20261125205247_owner_arm_preparation','20261126004500_economic_settlement_receipt','20261126113609_economic_exit_obligation_discharge'])
    await setup.query(readFileSync('../../supabase/migrations/'+migration+'.sql','utf8'));
   if(priceRetry){
@@ -651,7 +667,24 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   }
   await seedCombinedStanding(setup,{owner,reviewer,grant,account,policyHash,sha});
   const retired=await recordEconomicRehearsalReceipt(setup,held);
-  if(walletAccounting){await runWalletAccountingAfterDischarge(setup,held,retired,successorRecovery);return;}
+  if(walletAccounting){
+   if(!successorRecovery)await runWalletAccountingAfterDischarge(setup,held,retired,false,setup);
+   else{
+    const login='strata_successor_fixture_login',dsn=new URL(url!);dsn.username=login;
+    await setup.query(`CREATE ROLE ${login} LOGIN INHERIT NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+       GRANT strata_api_runtime TO ${login}`);
+    const runtime=new NativePool({connectionString:dsn.toString(),max:4});
+    try{
+     const privileges=(await runtime.query(`SELECT session_user AS login,rolsuper,rolbypassrls,
+      pg_has_role(session_user,'strata_api_runtime','USAGE') AS runtime,
+      has_table_privilege(session_user,'public.v13_production_observation','DELETE') AS may_delete
+      FROM pg_roles WHERE rolname=session_user`)).rows[0];
+     assert.deepEqual(privileges,{login,rolsuper:false,rolbypassrls:false,runtime:true,may_delete:false});
+     await runWalletAccountingAfterDischarge(setup,held,retired,true,runtime);
+    }finally{await runtime.end();}
+   }
+   return;
+  }
   if(adverse==="yes_1523_lock")await setup.query("CREATE TABLE public.fixture_dispatch_gate_contention(id int PRIMARY KEY); INSERT INTO public.fixture_dispatch_gate_contention VALUES(1)");
   if(replay==="candidate"&&(adverse==="yes_1523_plan"||adverse==="yes_1523_work"||adverse==="yes_1523_lock")){
    const key=(await setup.query("SELECT client_order_id FROM private.strata_economic_exit_discharge WHERE execution_account_id=$1",[account])).rows[0].client_order_id;
@@ -834,7 +867,7 @@ async function recordEconomicRehearsalReceipt(setup:Pool,held:ReturnType<typeof 
 
 // Real settlement + canonical discharge + signed-GET-shaped owner accounting
 // in one pinned disposable database. No worker or exchange mutation is called.
-async function runWalletAccountingAfterDischarge(setup:Pool,held:ReturnType<typeof economicSettlementFixture>,oldExit:string,successorRecovery:boolean){
+async function runWalletAccountingAfterDischarge(setup:Pool,held:ReturnType<typeof economicSettlementFixture>,oldExit:string,successorRecovery:boolean,runtime:Pool){
  const oldMarker=held.history.markers[0]!,oldOrder=held.snapshot.orders[0]!,oldFill=held.snapshot.fills[0]!;
  const checkDischarge=async()=> (await setup.query('SELECT private.strata_has_economic_exit_discharge($1,$2) AS verified',
   [account,oldMarker.client_order_id])).rows[0]!.verified;
@@ -867,7 +900,7 @@ async function runWalletAccountingAfterDischarge(setup:Pool,held:ReturnType<type
   book_side:'ask',side:'no',action:'buy',yes_price_dollars:decimal(1-r.limitMicros/1000000),
   initial_count_fp:'3.00',fill_count_fp:'3.00'});
  let reads=0;
- const service=createOwnerUnknownRecoveryService({db:setup,now:Date.now,isScheduled:()=>false,material:async()=>material,
+ const service=createOwnerUnknownRecoveryService({db:runtime,now:Date.now,isScheduled:()=>false,material:async()=>material,
   readFeeds:async(_m,when)=>{reads++;return {ok:true,observedAtMs:when,cashMicros:cash,historicalCoverageComplete:true,
    orders:[order(oldOrder.orderId,oldOrder.request),order(orderId,request)],positions:[],
    fills:[{trade_id:oldFill.id,order_id:oldFill.orderId,ticker:oldFill.market,count_fp:'3.00',
@@ -881,11 +914,21 @@ async function runWalletAccountingAfterDischarge(setup:Pool,held:ReturnType<type
  assert.equal(fence.ok,true,JSON.stringify(fence));assert('attemptId' in fence&&typeof fence.attemptId==='string');
  let effectiveFence=fence.attemptId;
  if(successorRecovery){
+  const original=(await setup.query("SELECT payload FROM public.v13_production_observation WHERE id=$1",[effectiveFence])).rows[0]!.payload;
+  const {attemptClaimRequired:_,...legacy}=original;
+  await setup.query("UPDATE public.v13_production_observation SET payload=$2::jsonb,digest=$3 WHERE id=$1",
+   [effectiveFence,JSON.stringify(legacy),digest(legacy)]);
+  const initial=await service.receipt(owner,effectiveFence);
+  assert.equal(initial.ok,true);assert('successorRequired' in initial&&initial.successorRequired===true);
+  const legacyAttempt=await service.reconcile(owner,{targetIntentId:id,confirmation,fenceReceiptId:effectiveFence});
+  assert.equal(legacyAttempt.reason,'recovery_legacy_fence_requires_successor');assert.equal(reads,0);
   const request={targetIntentId:id,priorFenceReceiptId:effectiveFence,confirmation:OWNER_UNKNOWN_NEW_ATTEMPT_CONFIRMATION,
    protectiveAutomationAcknowledgment:OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT};
   const financial=async()=>(await setup.query("SELECT cash_micros,reserved_micros,blocked_reason FROM public.v13_production_account WHERE id=$1",[account])).rows;
   const originalFinancial=await financial();
   assert.equal((await service.successorFence(owner,{...request,targetIntentId:randomUUID()})).ok,false);
+  assert.equal((await service.fence(owner,{targetIntentId:id,confirmation,
+   protectiveAutomationAcknowledgment:OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT})).ok,false);
   const outcome=await Promise.all([service.successorFence(owner,request),service.successorFence(owner,request)]);
   const committed=outcome.filter(r=>r.ok);
   assert.equal(committed.length,1,JSON.stringify(outcome));assert('attemptId' in committed[0]!&&typeof committed[0].attemptId==='string');
@@ -895,6 +938,8 @@ async function runWalletAccountingAfterDischarge(setup:Pool,held:ReturnType<type
   assert.equal((await service.receipt(owner,request.priorFenceReceiptId)).ok,false);
   assert.equal((await service.reconcile(owner,{targetIntentId:id,confirmation,fenceReceiptId:request.priorFenceReceiptId})).ok,false);
   assert.equal((await service.successorFence(owner,{...request,priorFenceReceiptId:effectiveFence})).ok,false);
+  assert.equal((await service.fence(owner,{targetIntentId:id,confirmation,
+   protectiveAutomationAcknowledgment:OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT})).ok,false);
   assert.equal(reads,0);assert.deepEqual(await financial(),originalFinancial);
  }
  const input={targetIntentId:id,confirmation,fenceReceiptId:effectiveFence};

@@ -105,7 +105,7 @@ export async function lockIndependentActivity(tx:PoolClient,accountId:string){
   INDEPENDENT_TABLES.every(name=>constraints.rows.some(r=>r.relation===name)),
   'recovery_independent_activity_fencing_schema_unverified');
 }
-type Held={account:Row;hold:Row;intents:Row[];discharges:Row[];successor:boolean;readCompletedAtMs:number};
+type Held={account:Row;hold:Row;intents:Row[];discharges:Row[];claimRequired:boolean;readCompletedAtMs:number};
 
 async function captureHeld(db:Query,input:Input,deps:Dependencies,locked=false):Promise<Held>{
  const records=await db.query(ACCOUNT_SQL+(locked?' FOR SHARE OF p,c,fa,pc':''),[input.ownerId]);
@@ -161,7 +161,7 @@ async function captureHeld(db:Query,input:Input,deps:Dependencies,locked=false):
  const readCompletedAtMs=deps.now();requireProof(validClock(readCompletedAtMs),'recovery_clock_invalid');
  const recorded=millis(receipt.observed_at);
  requireProof(validClock(recorded)&&recorded<=readCompletedAtMs,'recovery_kill_receipt_time_unverified');
- return {account:a,intents,discharges,successor:uuid(p.supersedesFenceReceiptId),readCompletedAtMs,hold:{ownerId:input.ownerId,accountId:id,subaccount:1,exchangeIndex:2,
+ return {account:a,intents,discharges,claimRequired:p.attemptClaimRequired===true,readCompletedAtMs,hold:{ownerId:input.ownerId,accountId:id,subaccount:1,exchangeIndex:2,
   keyFingerprint:a.key_fingerprint,executionEnabled:a.execution_enabled,killSwitch:a.kill_switch,
   leaseState:a.state,armRequested:a.arm_requested,accountKill:a.account_kill,localWorkerRunning:false,
   accountRevision:a.revision,fencingToken:a.fencing_token,preKillFencingToken:p.priorToken,
@@ -278,14 +278,16 @@ export function createHeldUnknownAccountingRecovery(deps:Dependencies){
   if(typeof deps?.now!=='function'||typeof deps.isScheduled!=='function'||typeof deps.material!=='function'||
    typeof deps.readFeeds!=='function'||!deps.db||typeof deps.db.connect!=='function')
    return no('recovery_dependencies_unavailable',{accountingCommitted:false});
-  let ledger:HeldAccountingLedger|null=null;
+  let ledger:HeldAccountingLedger|null=null,claimResponseUnknown=false;
   try{
    const before=await captureHeld(deps.db,input,deps);
-   if(before.successor){
+   requireProof(before.claimRequired,'recovery_legacy_fence_requires_successor');
+   {
     // Claim once at the server before loading the signer or reading the
     // exchange. An uncertain claim is never treated as permission to retry.
     const claim={ownerId:input.ownerId,accountId:before.account.id,targetIntentId:input.targetIntentId,
      fenceReceiptId:input.fenceReceiptId,kind:'OWNER_UNKNOWN_ACCOUNTING_ATTEMPT_STARTED',tradingAuthorized:false};
+    claimResponseUnknown=true;
     const claimed=await deps.db.query(`WITH scoped AS MATERIALIZED(
      SELECT a.id FROM public.v13_production_account a
      JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
@@ -297,7 +299,8 @@ export function createHeldUnknownAccountingRecovery(deps:Dependencies){
      ON CONFLICT(id) DO NOTHING RETURNING id`,
      ['unknown-accounting-attempt:'+input.fenceReceiptId,before.account.id,JSON.stringify(claim),hash(claim),
       input.ownerId,before.account.revision,before.account.fencing_token]);
-    requireProof(claimed.rows.length===1,'recovery_successor_accounting_already_claimed_or_fence_changed');
+    claimResponseUnknown=false;
+    requireProof(claimed.rows.length===1,'recovery_accounting_already_claimed_or_fence_changed');
    }
    // Load the restricted signer only after the committed killed-context gate.
    let material=await deps.material(deps.db,{owner_id:input.ownerId,
@@ -332,6 +335,8 @@ export function createHeldUnknownAccountingRecovery(deps:Dependencies){
     tradingAuthorized:false as const,riskFreezeCleared:false as const,receiptId:ledger.receiptId,
     reconciliationObservationId:pointer.observationId,accountId:pointer.accountId};
   }catch(error){
+   if(claimResponseUnknown)return no('recovery_accounting_claim_outcome_unverified',{
+    accountingCommitted:false,outcomeUnknown:true,retryAuthorized:false});
    if(ledger?.commitMayHaveBeenAttempted)return no('recovery_accounting_commit_outcome_unverified',{
     accountingCommitted:null,outcomeUnknown:true,receiptId:ledger.receiptId});
    const code=error instanceof Error?error.message:'';

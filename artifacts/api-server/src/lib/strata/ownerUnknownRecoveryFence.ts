@@ -71,6 +71,15 @@ export async function fenceOwnerUnknownForAccounting(input:Input,deps:Dependenci
    intents.rows[0]!.state==='UNKNOWN'&&intents.rows[0]!.terminal===false&&
    uint(intents.rows[0]!.reserved_micros),'recovery_target_unknown_entry_required');
   requireProof(deps.isScheduled(input.ownerId,accountId)===false,'recovery_worker_not_proven_stopped');
+  // Under the account/lease/target locks even the original endpoint can issue
+  // only one initial fence for this incident. Changing browsers cannot rotate
+  // a settled or consumed attempt out of the durable journal.
+  const priorIncidents=await client.query(`SELECT id FROM public.v13_production_observation
+   WHERE account_id=$1 AND kind='OWNER_UNKNOWN_ACCOUNTING_KILL_FENCE'
+    AND payload->>'targetIntentId'=$2
+    AND ($3::text IS NULL OR payload ? 'supersedesFenceReceiptId') LIMIT 1`,
+   [accountId,input.targetIntentId,input.priorFenceReceiptId??null]);
+  requireProof(priorIncidents.rows.length===0,'recovery_fence_generation_already_recorded');
   if(input.priorFenceReceiptId!==undefined){
    // The old and new accounting writers serialize on this exact locked account.
    // If the old writer committed, revision/receipt evidence refuses here. If
@@ -112,7 +121,7 @@ export async function fenceOwnerUnknownForAccounting(input:Input,deps:Dependenci
   const event={ownerId:input.ownerId,accountId,targetIntentId:input.targetIntentId,
    priorToken:lease.fencing_token,nextToken:fenced.rows[0]!.fencing_token,
    priorRevision:account.revision,nextRevision:killed.rows[0]!.revision,
-   financialStateChanged:false,tradingAuthorized:false,
+   financialStateChanged:false,tradingAuthorized:false,attemptClaimRequired:true,
    ...(input.priorFenceReceiptId?{supersedesFenceReceiptId:input.priorFenceReceiptId}:{})};
   const payload=JSON.stringify(event),digest=ownerUnknownEvidenceDigest(event);
   await client.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)

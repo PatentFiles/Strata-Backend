@@ -131,6 +131,7 @@ async function fenceFixture(mode: 'ok' | 'foreign' | 'ambiguous' | 'unknown-comm
    owner_user_id: owner, state: 'owned', fencing_token: '7', credential_fingerprint: 'a'.repeat(64)}]};
   if (sql.startsWith('SELECT id,account_id,kind')) return {rows: mode === 'target-foreign' ? [] : [{id: target,
    account_id: accountId, kind: 'ENTRY', state: 'UNKNOWN', terminal: false, reserved_micros: '6000000'}]};
+  if (sql.startsWith('SELECT id FROM public.v13_production_observation')) return {rows: []};
   if (sql.startsWith('UPDATE public.v13_production_account')) return {rows: [{revision: '8'}]};
   if (sql.startsWith('UPDATE private.kalshi_account_worker_lease')) return {rows: [{fencing_token: '8'}]};
   if (sql.startsWith('INSERT') && mode === 'audit-failure') throw Error('synthetic_audit_failure');
