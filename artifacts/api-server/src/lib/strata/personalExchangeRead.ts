@@ -197,6 +197,7 @@ export function personalAccountSnapshot(
   identity: Identity,
   read: OwnedKalshiRead,
   requests: Request[],
+  mode?: "read-only-closed-round-trip-rehearsal",
 ): Snapshot | { ok: false; reason: string } {
   let stage:HistoryMappingStage='snapshot_shape';
   const refused=(at:HistoryMappingStage,reason='personal_exchange_history_unreconciled') =>
@@ -272,10 +273,17 @@ export function personalAccountSnapshot(
       // new record, emitting row data, or changing reconciliation authority.
       if (yes === null || no === null) return refused('settlement_quantity_format');
       if (yes === 0n && no === 0n) return refused('settlement_no_open_contracts');
-      if (yes > 0n && no > 0n) return refused('settlement_both_sides_open');
+      if (yes > 0n && no > 0n && mode!=="read-only-closed-round-trip-rehearsal") return refused('settlement_both_sides_open');
       if (result !== "yes" && result !== "no") return refused('settlement_result_missing_or_unsupported');
       if (!id) return refused('settlement_ticker_missing');
       if (!Number.isSafeInteger(occurredAtMs)) return refused('settlement_time_invalid');
+      if (yes > 0n && no > 0n) {
+        // Gross venue counts can include opposite-side equivalents of closes.
+        // Do not turn those into a settlement credit. Only the fully proved
+        // same-side round trip can be a zero-cash informational row.
+        if (closedSettlementNoOp(record,id,occurredAtMs,yes,no,[...orders.values()],fills,read)) continue;
+        return refused('settlement_both_sides_open');
+      }
       const side = yes > 0n ? "YES" : "NO";
       const payout = payoutMicros(record);
       if (payout === null) return refused('settlement_payout');
@@ -646,6 +654,36 @@ function fillOccurredAtMs(record: Record<string, unknown>): number {
   const milliseconds = seconds * 1_000;
   return Number.isSafeInteger(milliseconds) && Number.isFinite(new Date(milliseconds).getTime())
     ? milliseconds : NaN;
+}
+
+/** Narrow compatibility proof. This removes no financial obligation:
+ * no position, no outstanding order, zero payout, and exact linked own
+ * fills on equally sized buy/reduce-only sell legs, with exact venue fees.
+ * All mapped orders and fills still reach the ledger's cash and position checks.
+ */
+function closedSettlementNoOp(
+ row:Record<string,unknown>, market:string, settledAt:number, yes:bigint, no:bigint,
+ orders:Snapshot["orders"], fills:Snapshot["fills"], read:OwnedKalshiRead,
+):boolean{
+ if(yes!==no||yes<=0n||payoutMicros(row)!=="0"||settledAt>read.observedAtMs)return false;
+ if(Object.hasOwn(row,"revenue_dollars")&&dollarMicros(row.revenue_dollars)!==0)return false;
+ if(read.settlements.filter(r=>text(recordOf(r).ticker)===market).length!==1)return false;
+ if(read.positions.some(r=>{const p=recordOf(r);return text(p.ticker)===market&&
+   countHundredths(text(p.position_fp)??text(p.position))!==0n;}))return false;
+ const linked=orders.filter(o=>o.request.market===market);
+ const buy=linked.filter(o=>o.request.action==="BUY"&&!o.request.reduceOnly);
+ const sell=linked.filter(o=>o.request.action==="SELL"&&o.request.reduceOnly);
+ if(linked.length!==2||buy.length!==1||sell.length!==1||buy[0]!.request.side!==sell[0]!.request.side||
+    linked.some(o=>!o.terminal||BigInt(o.filledHundredths)!==yes))return false;
+ const lots=fills.filter(f=>f.market===market);
+ const bought=lots.filter(f=>f.orderId===buy[0]!.orderId),sold=lots.filter(f=>f.orderId===sell[0]!.orderId);
+ if(bought.length+sold.length!==lots.length||!bought.length||!sold.length)return false;
+ const size=(set:Snapshot["fills"])=>set.reduce((n,f)=>n+BigInt(f.quantityHundredths),0n);
+ if(size(bought)!==yes||size(sold)!==no||
+   Math.max(...bought.map(f=>f.occurredAtMs))>Math.min(...sold.map(f=>f.occurredAtMs))||
+   lots.some(f=>f.occurredAtMs>settledAt))return false;
+ const ofRecord=feeMicros(row.fee_cost);
+ return ofRecord!==null&&BigInt(ofRecord)===lots.reduce((n,f)=>n+BigInt(f.feeMicros),0n);
 }
 
 function payoutMicros(record: Record<string, unknown>): string | null {

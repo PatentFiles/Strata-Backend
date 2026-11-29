@@ -1,7 +1,7 @@
 import test from "node:test";
 import {rememberHistoryMappingFailure} from "./personalHistoryMappingDiagnostic";
 import assert from "node:assert/strict";
-import {inspectOwnerSignedExchangeReleaseProof,OWNER_SIGNED_PROOF_ACCOUNT_SQL,OWNER_SIGNED_PROOF_INTENTS_SQL} from "./ownerSignedExchangeReleaseProof";
+import {closedRoundTripRehearsalEnabled,inspectOwnerSignedExchangeReleaseProof,OWNER_SIGNED_PROOF_ACCOUNT_SQL,OWNER_SIGNED_PROOF_INTENTS_SQL} from "./ownerSignedExchangeReleaseProof";
 const owner="11111111-1111-4111-8111-111111111111";
 const at=Date.parse("2026-10-25T12:00:00Z");
 const account={
@@ -157,4 +157,14 @@ test('stopped signed proof exposes only the bounded settlement reason, not the r
  assert.equal(r.recordPersisted,false);assert.equal(r.tradingAuthorized,false);assert.equal(r.ordersSubmitted,false);
  assert.doesNotMatch(JSON.stringify(r),/must_not_leave_proof/);
  assert.deepEqual(m.stats(),{reads:1,feeCalls:0,signerCalls:1});
+});
+
+test('closed round-trip rehearsal is exact build, default-off and orders-off only',()=>{
+ const sha="a".repeat(40), env={NODE_ENV:"production",RAILWAY_GIT_COMMIT_SHA:sha,
+  STRATA_SIGNED_CLOSED_ROUND_TRIP_PREVIEW_SHA:sha,LIVE_EXECUTION_ENABLED:"false",V13_PRODUCTION_EXECUTION_ENABLED:"false"};
+ assert.equal(closedRoundTripRehearsalEnabled(env),true);
+ for(const patch of [{LIVE_EXECUTION_ENABLED:"true"},{V13_PRODUCTION_EXECUTION_ENABLED:"true"},
+  {LIVE_EXECUTION_ENABLED:undefined},{STRATA_SIGNED_CLOSED_ROUND_TRIP_PREVIEW_SHA:undefined},
+  {RAILWAY_GIT_COMMIT_SHA:"b".repeat(40)},{NODE_ENV:"development"}])
+  assert.equal(closedRoundTripRehearsalEnabled({...env,...patch}),false);
 });

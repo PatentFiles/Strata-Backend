@@ -1,3 +1,4 @@
+import {deployedGitSha,DEPLOYED_SHA_RUNTIME_UNAVAILABLE} from './deployedGitSha';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {readNeverPostedReleaseHistory} from "./neverPostedReleaseHistory";
 /**
@@ -20,6 +21,8 @@ type Db={query(sql:string,params?:unknown[]):Promise<{rows:Row[]}>};
 export type MatchingCommissioningEvidence={account:Row;snapshot:Snapshot;feeds:OwnedKalshiRead;historyDigest:string;verifiedEconomicHistory?:true;initialFundingCandidate:boolean};
 type ProofDeps={
  db?:Db;now?:()=>number;
+ /** Only the explicit read-only route can elect this pinned maintenance proof. */
+ previewClosedRoundTrip?:boolean;
  material?:typeof loadedMaterial;read?:typeof readOwnedKalshiFeeds;
  map?:typeof personalAccountSnapshot;flat?:typeof migrationFlatHistoryCheck;
  feeProbe?:typeof probeCurrentKalshiFeeApi;v4?:typeof inspectWalletV4Readiness;
@@ -29,6 +32,12 @@ type ProofDeps={
  /** Internal collector only. No mutation or client-supplied evidence. */
  captureCommissioningEvidence?:(evidence:MatchingCommissioningEvidence)=>void;
 };
+/** No catalogue, funding or execution path can inherit the rehearsal. */
+export function closedRoundTripRehearsalEnabled(env:NodeJS.ProcessEnv=process.env){
+ const sha=deployedGitSha(env);
+ return env.NODE_ENV==="production"&&env.LIVE_EXECUTION_ENABLED==="false"&&env.V13_PRODUCTION_EXECUTION_ENABLED==="false"&&
+  sha!==DEPLOYED_SHA_RUNTIME_UNAVAILABLE&&env.STRATA_SIGNED_CLOSED_ROUND_TRIP_PREVIEW_SHA===sha;
+}
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const digits=(x:unknown)=>typeof x==="string"&&/^(0|[1-9]\d*)$/.test(x);
 const no=(reason:string,signedExchangeReadAttempted=false,settlementRefusalStage?:HistoryMappingStage)=>({
@@ -148,7 +157,9 @@ export async function inspectOwnerSignedExchangeReleaseProof(
    clock()-started>45_000)return no("signed_exchange_read_stale",true);
  const identity:Identity={subaccount:1,exchangeIndex:2,
   keyFingerprint:String(account.key_fingerprint??"")};
- const mapped=(deps.map??personalAccountSnapshot)(identity,read,requests);
+ const rehearsal=deps.previewClosedRoundTrip===true&&!deps.captureCommissioningEvidence&&closedRoundTripRehearsalEnabled();
+ const mapped=(deps.map??personalAccountSnapshot)(identity,read,requests,
+  rehearsal?"read-only-closed-round-trip-rehearsal":undefined);
  if(!("identity" in mapped)){
   const stage=historyMappingDiagnostic(mapped)?.stage;
   return no(mapped.reason,true,stage?.startsWith("settlement_")?stage:undefined);

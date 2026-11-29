@@ -912,7 +912,7 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
     const owner=subject(res);
     if(!owner)return void res.status(401).json({error:"Unauthorized"});
     res.setHeader("Cache-Control","private, no-store");
-    const out=await inspectOwnerSignedExchangeReleaseProof(owner);
+    const out=await inspectOwnerSignedExchangeReleaseProof(owner,{previewClosedRoundTrip:true});
     res.status(out.ok?200:409).json(sanitizePublic(out));
   });
   // Isolated Kalshi PDF upstream capture/lease status only. NO issuer HTTP
