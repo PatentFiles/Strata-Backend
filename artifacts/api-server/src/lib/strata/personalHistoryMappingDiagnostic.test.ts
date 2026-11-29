@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {personalAccountSnapshot,emptySnapshot,type OwnedKalshiRead} from './personalExchangeRead';
 import {historyMappingDiagnostic} from './personalHistoryMappingDiagnostic';
-import type {Request} from '../v13-production/types';
+import {digest,type Request} from '../v13-production/types';
+import {verifyReconciledReleaseRenewalSnapshot,type ReconciledReleaseHistory} from './reconciledReleaseRenewalHistory';
 
 const request:Request={market:'KXBTC15M-DIAGNOSTIC-FIXTURE',side:'YES',action:'BUY',contracts:3,
  limitMicros:510000,timeInForce:'IOC',reduceOnly:false,clientOrderId:'synthetic-client'};
@@ -126,5 +127,57 @@ test('legacy mapping does not weaken order limit, quantity or identity gates',()
   const r=fixture(), rec=r.orders[0] as Record<string,unknown>;
   delete rec.book_side;rec[key!]=value;
   const result=map(r);assert.deepEqual(result,failed);assert.equal(historyMappingDiagnostic(result)?.stage,stage);
+ }
+});
+
+test('closed own round trip with matching gross counts and zero revenue is information only',()=>{
+ const close:Request={...request,clientOrderId:"synthetic-close",action:"SELL",reduceOnly:true,limitMicros:550000};
+ const roundTrip=()=>{
+  const read=fixture();
+  read.orders.push({order_id:"close-order",client_order_id:close.clientOrderId,ticker:request.market,
+    status:"executed",book_side:"ask",reduce_only:true,yes_price_dollars:"0.5500",initial_count_fp:"3.00",fill_count_fp:"3.00"});
+  read.fills.push({order_id:"close-order",trade_id:"close-fill",ticker:request.market,count_fp:"3.00",
+    yes_price_dollars:"0.5700",fee_cost:"0.050000",created_time:"2026-11-27T05:16:00Z"});
+  Object.assign(read.settlements[0] as object,{yes_count_fp:"3.00",no_count_fp:"3.00",revenue:0,fee_cost:"0.102200"});
+  return read;
+ };
+ const valid=personalAccountSnapshot(identity,roundTrip(),[request,close]);
+ assert.ok("identity" in valid);
+ assert.deepEqual(valid.settlements,[]);
+ assert.equal(valid.fills.length,2);
+ // Exercise the same two-way financial check used when renewing an exact
+ // release. The provider summary does not become a SETTLEMENT ledger event.
+ const [entryFill,exitFill]=valid.fills;
+ assert.ok(entryFill&&exitFill);
+ const debit=BigInt(entryFill.grossMicros)+BigInt(entryFill.feeMicros);
+ const credit=BigInt(exitFill.grossMicros)-BigInt(exitFill.feeMicros);
+ const pnl=credit-debit;
+ const rows=valid.orders.map((o,i)=>({id:i?'exit':'entry',kind:i?'EXIT':'ENTRY',state:'TERMINAL',
+  market:request.market,side:request.side,filled_hundredths:o.filledHundredths,request:o.request,
+  parent_id:i?'entry':null,client_order_id:o.request.clientOrderId,exchange_order_id:o.orderId}));
+ const events=valid.fills.map((fill,i)=>({event_id:'fill:'+fill.id,intent_id:i?'exit':'entry',kind:'FILL',
+  digest:digest(fill),payload:fill,cash_delta_micros:String(i?credit:-debit),pnl_micros:String(i?pnl:0n),
+  occurred_at:new Date(fill.occurredAtMs)}));
+ const history:ReconciledReleaseHistory={rows,events,historyDigest:'fixture',reconciliationDigest:'fixture',
+  expectedRequests:[request,close],requests:[request,close],neverPosted:[],receipts:[],markers:[],
+  accountingOnlyExitClients:[],positions:[{id:'entry',quantity_hundredths:'0',basis_micros:'0',realized_pnl_micros:String(pnl)}]};
+ verifyReconciledReleaseRenewalSnapshot(history,valid);
+ assert.equal(valid.cashMicros,roundTrip().cashMicros);
+ assert.throws(()=>verifyReconciledReleaseRenewalSnapshot({...history,events:[events[0]!]},valid));
+ assert.throws(()=>verifyReconciledReleaseRenewalSnapshot({...history,events:[events[0]!,{...events[1]!,cash_delta_micros:String(credit+1n)}]},valid));
+
+ for(const alter of [
+  (x:OwnedKalshiRead)=>Object.assign(x.settlements[0] as object,{revenue:1}),
+  (x:OwnedKalshiRead)=>Object.assign(x.settlements[0] as object,{revenue_dollars:"1.0000"}),
+  (x:OwnedKalshiRead)=>Object.assign(x.settlements[0] as object,{no_count_fp:"2.00"}),
+  (x:OwnedKalshiRead)=>Object.assign(x.settlements[0] as object,{fee_cost:"0.000000"}),
+  (x:OwnedKalshiRead)=>Object.assign(x.positions[0] as object,{position_fp:"1.00"}),
+  (x:OwnedKalshiRead)=>Object.assign(x.orders[1] as object,{status:"resting"}),
+  (x:OwnedKalshiRead)=>{x.fills.pop()},
+  (x:OwnedKalshiRead)=>{x.settlements.push(x.settlements[0])},
+ ]){
+   const read=roundTrip();alter(read);
+   const rejected=personalAccountSnapshot(identity,read,[request,close]);assert.deepEqual(rejected,failed);
+   assert.equal(historyMappingDiagnostic(rejected)?.stage,"settlement_both_sides_open");
  }
 });
