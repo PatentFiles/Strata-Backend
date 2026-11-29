@@ -33,6 +33,7 @@ function fixture(options:{fail?:string;commitThenFail?:boolean;running?:boolean;
   if(sql.startsWith('SELECT id,account_id,kind'))return {rows:[{...work.intent,
    ...(options.change==='terminal'?{state:'TERMINAL',terminal:true}:{}),
    ...(options.change==='foreignIntent'?{account_id:'other-account'}:{})}]};
+  if(sql.startsWith('SELECT id FROM public.v13_production_observation'))return {rows:work.events.length?[{id:'existing'}]:[]};
   if(sql.startsWith('UPDATE public.v13_production_account')){
    assert.deepEqual(args,['synthetic-account',owner,'7']);
    if(options.change==='accountCas')return {rows:[]};

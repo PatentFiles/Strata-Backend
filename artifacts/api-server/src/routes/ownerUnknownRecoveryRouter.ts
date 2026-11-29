@@ -14,14 +14,14 @@ export function createOwnerUnknownRecoveryRouter(requireUser:RequestHandler,port
   warning:'KILL halts protective automation. It does not cancel orders or liquidate positions. Incomplete history or open exposure keeps all holds in place.',
   confirmation:OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION,
   protectiveAutomationAcknowledgment:OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT,
-  executionMustRemainKilled:true,restartAuthorized:false,
+  executionMustRemainKilled:true,restartAuthorized:false,successorFenceAvailable:true,
   uncertainOutcomeInstruction:'Read the exact receipt and current state before considering a retry. A missing receipt does not prove rollback.',
  }));
  const owner=(res:{locals:Record<string,unknown>})=>{
   const s=res.locals.strata as {subject?:unknown}|undefined;
   return typeof s?.subject==='string'?s.subject:null;
  };
- for(const action of ['fence','reconcile'] as const)router.post('/'+action,async(req,res)=>{
+ for(const [path,action] of [['fence','fence'],['reconcile','reconcile'],['successor-fence','successorFence']] as const)router.post('/'+path,async(req,res)=>{
   const identity=owner(res);if(!identity)return void res.status(401).json({error:'Unauthorized'});
   if(!port)return void res.status(503).json({ok:false,reason:'recovery_service_unavailable'});
   try{

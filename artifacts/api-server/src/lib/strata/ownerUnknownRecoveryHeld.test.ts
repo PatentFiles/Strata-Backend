@@ -39,11 +39,12 @@ function fixture(change=''){
   settlement_digest:receiptPayload.settlementDigest,booking_request_id:'book',booking_digest:'book-digest',
   exit_request:oldExit.request,exit_capability_digest:'capability',row_revision:'31'};
  const payload={ownerId:owner,accountId:account.id,targetIntentId:target,priorToken:'7',nextToken:'8',
-  priorRevision:'7',nextRevision:'8',financialStateChanged:false,tradingAuthorized:false};
+  priorRevision:'7',nextRevision:'8',financialStateChanged:false,tradingAuthorized:false,attemptClaimRequired:true};
  let accountReads=0,signers=0,reads=0,connects=0,clock=now;
  const calls:string[]=[];
  const db={query:async(sql:string)=>{
   calls.push(sql);
+  if(sql.startsWith('WITH scoped AS MATERIALIZED')) return {rows:[{id:'synthetic-claim'}]};
   if(sql.startsWith('SELECT a.id')){
    accountReads++;const a=structuredClone(account);
    if(change==='notKilled')a.kill_switch=false;

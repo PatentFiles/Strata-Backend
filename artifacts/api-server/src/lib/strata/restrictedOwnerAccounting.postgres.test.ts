@@ -163,7 +163,9 @@ async function financialState(){
  const db=setup;
  const result={};for(const table of ['v13_production_account','v13_production_intent','v13_production_position',
   'v13_production_event','v13_production_observation']){
-  Object.assign(result,{[table]:(await db.query(`SELECT to_jsonb(t) AS row FROM public.${table} t ORDER BY to_jsonb(t)::text`)).rows});
+  Object.assign(result,{[table]:(await db.query(`SELECT to_jsonb(t) AS row FROM public.${table} t
+   ${table==='v13_production_observation'?"WHERE kind<>'OWNER_UNKNOWN_ACCOUNTING_ATTEMPT_STARTED'":''}
+   ORDER BY to_jsonb(t)::text`)).rows});
  }
  Object.assign(result,{lease:(await db.query('SELECT to_jsonb(t) AS row FROM private.kalshi_account_worker_lease t')).rows,
   trace:(await db.query('SELECT to_jsonb(t) AS row FROM private.strata_v13_execution_trace t ORDER BY trace_id')).rows});
