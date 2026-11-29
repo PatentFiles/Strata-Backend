@@ -10,6 +10,8 @@ export type HistoryMappingStage =
  | 'fill_record' | 'fill_order' | 'fill_identity' | 'fill_quantity'
  | 'fill_price' | 'fill_fee' | 'fill_time' | 'fill_market' | 'fill_gross'
  | 'settlement_record' | 'settlement_contract' | 'settlement_payout'
+ | 'settlement_quantity_format' | 'settlement_no_open_contracts' | 'settlement_both_sides_open'
+ | 'settlement_result_missing_or_unsupported' | 'settlement_ticker_missing' | 'settlement_time_invalid'
  | 'position_record' | 'snapshot_shape';
 export type HistoryMappingDiagnostic = Readonly<{
  version:1; stage:HistoryMappingStage;
