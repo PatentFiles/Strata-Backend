@@ -5,6 +5,8 @@ import {transactionConnectionFence} from '../v13-production/transactionConnectio
 import {requireProof,type Snapshot,type Request} from '../v13-production/types';
 import {personalAccountSnapshot,type OwnedKalshiRead} from './personalExchangeRead';
 import {dedicatedSignerFingerprint} from './commissioning';
+import {assertEconomicDischargeSettlements,assertNoEconomicExitContradiction,
+ readEconomicExitDischarges,unresolvedEconomicExposureSQL} from './economicExitDischargeScope';
 import {OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION,ownerUnknownEvidenceDigest as hash,
  planOwnerUnknownReconciliation} from './ownerUnknownRecoveryPlan';
 
@@ -28,6 +30,13 @@ const integer=(x:unknown):x is string=>typeof x==='string'&&/^(0|[1-9][0-9]*)$/.
 const millis=(x:unknown):number=>x instanceof Date?x.getTime():typeof x==='string'?Date.parse(x):NaN;
 const validClock=(x:number)=>Number.isSafeInteger(x)&&x>0&&x<=8640000000000000-15000;
 const identity=(x:Row)=>({subaccount:1,exchangeIndex:2,keyFingerprint:String(x.key_fingerprint)});
+const dischargeRefusals:Readonly<Record<string,string>>=Object.freeze({
+ economic_discharge_history_capacity:'recovery_prior_exit_receipt_capacity_exceeded',
+ economic_discharge_receipt_unverified:'recovery_prior_exit_receipt_invalid',
+ economic_discharge_financial_contradiction:'recovery_prior_exit_receipt_no_longer_matches',
+ economic_discharge_late_order_or_fill_requires_review:'recovery_prior_exit_late_exchange_evidence',
+ economic_discharge_final_settlement_unverified:'recovery_prior_exit_signed_settlement_unverified',
+});
 const no=(reason:string,extra:Record<string,unknown>={})=>({ok:false as const,reason,
  ordersSubmitted:false as const,workerStarted:false as const,tradingAuthorized:false as const,
  riskFreezeCleared:false as const,...extra});
@@ -54,9 +63,9 @@ const HISTORY_SQL=`SELECT id,account_id,kind,state,terminal,created_at,request,
  reserved_micros::text,filled_hundredths::text,exchange_order_id,client_order_id,
  decision,policy_hash,fee_fingerprint,capability_digest,xmin::text AS row_revision
  FROM public.v13_production_intent WHERE account_id=$1 ORDER BY created_at,id`;
-const COUNTS_SQL=`SELECT
- (SELECT count(*)::text FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1
-  AND state IN ('PREPARED','DISPATCHED','UNKNOWN')) AS exits,
+const countsSql=()=>`SELECT
+ (SELECT count(*)::text FROM private.strata_emergency_exit_reservations x WHERE x.execution_account_id=$1
+  AND x.state IN ('PREPARED','DISPATCHED','UNKNOWN')${unresolvedEconomicExposureSQL('x.execution_account_id','x.client_order_id')}) AS exits,
  ((SELECT count(*) FROM private.strata_manual_profit_withdrawals WHERE execution_account_id=$1
    AND state IN ('prepared','attempted','pending','uncertain'))+
   (SELECT count(*) FROM private.strata_auto_withdrawal_maintenance WHERE execution_account_id=$1 AND state<>'completed')+
@@ -96,7 +105,7 @@ export async function lockIndependentActivity(tx:PoolClient,accountId:string){
   INDEPENDENT_TABLES.every(name=>constraints.rows.some(r=>r.relation===name)),
   'recovery_independent_activity_fencing_schema_unverified');
 }
-type Held={account:Row;hold:Row;intents:Row[];readCompletedAtMs:number};
+type Held={account:Row;hold:Row;intents:Row[];discharges:Row[];readCompletedAtMs:number};
 
 async function captureHeld(db:Query,input:Input,deps:Dependencies,locked=false):Promise<Held>{
  const records=await db.query(ACCOUNT_SQL+(locked?' FOR SHARE OF p,c,fa,pc':''),[input.ownerId]);
@@ -118,7 +127,7 @@ async function captureHeld(db:Query,input:Input,deps:Dependencies,locked=false):
   p.nextRevision===a.revision&&p.financialStateChanged===false&&p.tradingAuthorized===false&&
   integer(p.priorToken)&&BigInt(a.fencing_token as string)===BigInt(p.priorToken)+1n,
   'recovery_kill_receipt_binding_changed');
- const count=await db.query(COUNTS_SQL,[id]);
+ const count=await db.query(countsSql(),[id]);
  requireProof(count.rows.length===1&&count.rows[0]!.exits==='0'&&count.rows[0]!.transfers==='0',
   'recovery_independent_exposure_or_transfer_pending');
  const history=await db.query(HISTORY_SQL+(locked?' FOR UPDATE':''),[id]);
@@ -133,13 +142,26 @@ async function captureHeld(db:Query,input:Input,deps:Dependencies,locked=false):
  const target=intents.find(i=>i.id===input.targetIntentId);
  requireProof(target&&target.kind==='ENTRY'&&target.state==='UNKNOWN'&&target.terminal===false&&
   integer(target.reservedMicros)&&BigInt(target.reservedMicros)>0n,'recovery_target_unknown_entry_required');
- // No prepared-exit recovery hook is silently skipped by the base ledger.
- requireProof(intents.every(i=>i.terminal===true||i.kind==='ENTRY'&&['UNKNOWN','DISPATCHED'].includes(String(i.state))),
+ const discharges=(await readEconomicExitDischarges(db,id,locked)).map(d=>{
+  // PostgreSQL supplies Date objects for receipt timestamps. The comparison
+  // digest is deliberately JSON-only: immutable payload digest plus its exact
+  // accounting bindings and row revision cover the evidence we consume.
+  const {exit_intent_id,client_order_id,settlement_event_id,settlement_digest,payload_digest,row_revision}=d;
+  const binding={exit_intent_id,client_order_id,settlement_event_id,settlement_digest,payload_digest,row_revision};
+  requireProof(Object.values(binding).every(value=>typeof value==='string'&&value.length>0),
+   'recovery_prior_exit_receipt_binding_invalid');
+  return binding;
+ });
+ const dischargedIds=new Set(discharges.map(d=>d.exit_intent_id));
+ // Preserve the exact history, including discharged UNKNOWN exits. Only a
+ // canonical, exact-scope receipt retires their independent exposure.
+ requireProof(intents.every(i=>i.terminal===true||i.kind==='ENTRY'&&['UNKNOWN','DISPATCHED'].includes(String(i.state))||
+  (i.kind==='EXIT'&&i.reservedMicros==='0'&&dischargedIds.has(i.id))),
   'recovery_prepared_or_protective_intent_requires_separate_workflow');
  const readCompletedAtMs=deps.now();requireProof(validClock(readCompletedAtMs),'recovery_clock_invalid');
  const recorded=millis(receipt.observed_at);
  requireProof(validClock(recorded)&&recorded<=readCompletedAtMs,'recovery_kill_receipt_time_unverified');
- return {account:a,intents,readCompletedAtMs,hold:{ownerId:input.ownerId,accountId:id,subaccount:1,exchangeIndex:2,
+ return {account:a,intents,discharges,readCompletedAtMs,hold:{ownerId:input.ownerId,accountId:id,subaccount:1,exchangeIndex:2,
   keyFingerprint:a.key_fingerprint,executionEnabled:a.execution_enabled,killSwitch:a.kill_switch,
   leaseState:a.state,armRequested:a.arm_requested,accountKill:a.account_kill,localWorkerRunning:false,
   accountRevision:a.revision,fencingToken:a.fencing_token,preKillFencingToken:p.priorToken,
@@ -168,7 +190,8 @@ class HeldAccountingLedger extends ProductionLedger{
     requireProof(leases.rows.length===1,'recovery_locked_lease_missing');
     await lockIndependentActivity(tx,this.accountId);
     const current=await captureHeld(tx,this.input,this.deps,true);
-    requireProof(hash(current.hold)===hash(this.held.hold)&&hash(current.intents)===hash(this.held.intents),
+    requireProof(hash(current.hold)===hash(this.held.hold)&&hash(current.intents)===hash(this.held.intents)&&
+     hash(current.discharges)===hash(this.held.discharges),
      'recovery_locked_context_changed');
     const at=this.deps.now();
     requireProof(validClock(at)&&at>=this.snapshot.observedAtMs&&at-this.snapshot.observedAtMs<=15000,
@@ -204,12 +227,13 @@ class HeldAccountingLedger extends ProductionLedger{
     // Existing ledger reconciles all events and independently checks exact
     // financial invariants. Require the narrow terminal/flat endpoint as well.
     const final=await tx.query(`SELECT
-     (SELECT count(*)::text FROM public.v13_production_intent WHERE account_id=$1
-      AND (NOT terminal OR state IN ('PREPARED','DISPATCHED','UNKNOWN') OR reserved_micros<>0)) AS unresolved,
+     (SELECT count(*)::text FROM public.v13_production_intent i WHERE i.account_id=$1
+      AND (i.reserved_micros<>0 OR ((NOT i.terminal OR i.state IN ('PREPARED','DISPATCHED','UNKNOWN'))
+       ${unresolvedEconomicExposureSQL('i.account_id','i.client_order_id','i.kind')}))) AS unresolved,
      (SELECT count(*)::text FROM public.v13_production_position WHERE account_id=$1 AND quantity_hundredths<>0) AS positions`,[this.accountId]);
     requireProof(final.rows.length===1&&final.rows[0]!.unresolved==='0'&&final.rows[0]!.positions==='0'&&a.reserved_micros==='0',
      'recovery_final_account_not_terminal_and_flat');
-    const independent=await tx.query(COUNTS_SQL,[this.accountId]);
+    const independent=await tx.query(countsSql(),[this.accountId]);
     requireProof(independent.rows.length===1&&independent.rows[0]!.exits==='0'&&independent.rows[0]!.transfers==='0',
      'recovery_independent_activity_changed');
     // Re-read final protection after all financial/audit writes, using the DB
@@ -271,9 +295,17 @@ export function createHeldUnknownAccountingRecovery(deps:Dependencies){
    requireProof('identity' in snapshot,'recovery_signed_history_mapping_failed');
    if(!('identity' in snapshot))throw Error('recovery_signed_history_mapping_failed');
    const after=await captureHeld(deps.db,input,deps);
+   requireProof(hash(before.intents)===hash(after.intents)&&hash(before.discharges)===hash(after.discharges),
+    'recovery_history_or_discharge_changed');
+   assertNoEconomicExitContradiction(before.discharges,snapshot);
+   assertEconomicDischargeSettlements(before.discharges,snapshot);
+   const dischargedIds=new Set(before.discharges.map(d=>d.exit_intent_id));
+   // The pure new-entry planner must not treat a discharged transport as
+   // terminal; it projects it out only after checking live signed evidence.
+   const planHistory=(intents:Row[])=>intents.filter(i=>i.kind!=='EXIT'||!dischargedIds.has(i.id));
    const plan=planOwnerUnknownReconciliation({ownerId:input.ownerId,targetIntentId:input.targetIntentId,
     confirmation:input.confirmation,nowMs:deps.now(),heldBefore:before.hold,heldAfter:after.hold,
-    intents:before.intents,finalIntents:after.intents,historicalCoverageComplete:feed.historicalCoverageComplete,snapshot});
+    intents:planHistory(before.intents),finalIntents:planHistory(after.intents),historicalCoverageComplete:feed.historicalCoverageComplete,snapshot});
    requireProof(plan.ok,'recovery_plan_'+plan.reason);
    ledger=new HeldAccountingLedger(deps.db,input,before,snapshot,deps);
    const pointer=await ledger.reconcile(snapshot,String(before.account.revision),deps.now());
@@ -284,8 +316,9 @@ export function createHeldUnknownAccountingRecovery(deps:Dependencies){
   }catch(error){
    if(ledger?.commitMayHaveBeenAttempted)return no('recovery_accounting_commit_outcome_unverified',{
     accountingCommitted:null,outcomeUnknown:true,receiptId:ledger.receiptId});
-   const reason=error instanceof Error&&/^(recovery|production)_[a-z_]+$/.test(error.message)?error.message:
-    'recovery_accounting_failed';
+   const code=error instanceof Error?error.message:'';
+   const reason=Object.hasOwn(dischargeRefusals,code)?dischargeRefusals[code]!:
+    /^(recovery|production)_[a-z_]+$/.test(code)?code:'recovery_accounting_failed';
    return no(reason,{accountingCommitted:false,outcomeUnknown:false});
   }
  };

@@ -206,9 +206,9 @@ async function receiptFixture(kind: 'fence' | 'accounting' = 'accounting') {
   intent_state: kind === 'fence' ? 'UNKNOWN' : 'TERMINAL', intent_terminal: kind !== 'fence',
   intent_reserved_micros: kind === 'fence' ? '6000000' : '0', local_positions_flat: true,
   local_history_terminal: kind !== 'fence'};
- let rows: Row[] = [row], scheduled = false, queries = 0;
+ let rows: Row[] = [row], scheduled = false, queries = 0, lastSql = '';
  const service = createOwnerUnknownRecoveryService({db: {query: async (sql: string, args: unknown[]) => {
-  queries++;
+  queries++;lastSql=sql;
   assert.match(sql, /a\.owner_user_id=\$1::uuid/);
   assert.match(sql, /o\.id=\$2/);
   assert.deepEqual(args, [owner, receiptId]);
@@ -217,7 +217,7 @@ async function receiptFixture(kind: 'fence' | 'accounting' = 'accounting') {
  isScheduled: () => scheduled, material: async () => {throw Error('receipt_must_not_load_signer');},
  readFeeds: async () => {throw Error('receipt_must_not_read_provider');}} as never);
  return {service, row, payload, hash, setRows: (r: Row[]) => {rows = r;}, setScheduled: () => {scheduled = true;},
-  queries: () => queries};
+  queries: () => queries, lastSql: () => lastSql};
 }
 
 test('committed accounting receipt reports exact owner, retained kill, terminal flatness and no retry authority', async () => {
@@ -344,4 +344,19 @@ test('committed fence receipt does not stay usable after target accounting chang
  assert.equal(r.accountingCommitted, false);
  assert.equal(r.outcomeUnknown, false);
  assert.equal(r.retryAuthorized, false);
+});
+
+test('receipt projection rechecks exact exit discharge while any nonzero reserve still blocks',async()=>{
+ const key='STRATA_ECONOMIC_EXIT_FINALITY_ENABLED',prior=process.env[key];const f=await receiptFixture();
+ try{
+  process.env[key]='true';
+  assert.equal((await f.service.receipt(owner,receiptId)).ok,true);
+  assert.match(f.lastSql(),/j\.reserved_micros<>0 OR/);
+  assert.match(f.lastSql(),/j\.kind IS DISTINCT FROM 'EXIT'/);
+  assert.match(f.lastSql(),/strata_has_economic_exit_discharge\(j\.account_id,j\.client_order_id\)/);
+  f.row.local_history_terminal=false;
+  assert.equal((await f.service.receipt(owner,receiptId)).ok,false);
+  process.env[key]='false';await f.service.receipt(owner,receiptId);
+  assert.doesNotMatch(f.lastSql(),/strata_has_economic_exit_discharge/);
+ }finally{if(prior===undefined)delete process.env[key];else process.env[key]=prior;}
 });
