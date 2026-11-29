@@ -1,3 +1,4 @@
+import { readKalshiV2OrderAcknowledgment } from "../v13-production/postAcknowledgment";
 import {getOwnedFeeFailureStage} from "./ownedFeeFailureDiagnostic";
 import {logger} from "../logger";
 import type {TimingObserver} from "../v13-production/stageTiming";
@@ -141,8 +142,9 @@ export class AccountScopedExchange implements Exchange {
       throw new Error("entries_stopped");
     }
     this.refuseBeforeWire();
-    await this.mutate("POST", ORDER_PATH, JSON.stringify(encodeProductionOrder(request)), finalCheck, !request.reduceOnly);
-    return {};
+    const response = await this.mutate("POST", ORDER_PATH, JSON.stringify(encodeProductionOrder(request)), finalCheck, !request.reduceOnly);
+    const orderId = await readKalshiV2OrderAcknowledgment(response, request.clientOrderId);
+    return orderId === undefined ? {} : { orderId };
   }
   async cancel(orderId: string, finalCheck: () => Promise<void>): Promise<void> {
     this.refuseBeforeWire();
@@ -159,7 +161,7 @@ export class AccountScopedExchange implements Exchange {
     const decision = accountDispatchDecision(this.state);
     if (!decision.allowed) throw new Error(decision.reason);
   }
-  private async mutate(method: "POST" | "DELETE", path: string, body: string | undefined, finalCheck: () => Promise<void>, entryAttempt = false): Promise<void> {
+  private async mutate(method: "POST" | "DELETE", path: string, body: string | undefined, finalCheck: () => Promise<void>, entryAttempt = false): Promise<Response> {
     if (!ProductionExecutor.isFinalFence(finalCheck) || this.#spent.has(finalCheck)) {
       throw new Error("production_opaque_fence_required");
     }
@@ -194,6 +196,7 @@ export class AccountScopedExchange implements Exchange {
       signal: AbortSignal.timeout(10_000),
     });
     requireProof(response.ok, "production_mutation_response_unproven");
+    return response;
   }
 }
 

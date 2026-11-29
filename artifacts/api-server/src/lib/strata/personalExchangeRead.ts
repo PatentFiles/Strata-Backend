@@ -563,9 +563,26 @@ function bookSide(request: Request): "bid" | "ask" {
   return (request.action === "BUY") === (request.side === "YES") ? "bid" : "ask";
 }
 
-function bookSideOf(record: Record<string, unknown>): string | null {
-  const side = text(record.book_side) ?? text(record.side);
-  return side === "bid" || side === "ask" ? side : null;
+function bookSideOf(record: Record<string, unknown>): "bid" | "ask" | null {
+  const legacySide = text(record.side);
+  const legacyAction = text(record.action);
+  const legacyBookSide = (legacySide === "yes" || legacySide === "no") &&
+    (legacyAction === "buy" || legacyAction === "sell")
+    ? ((legacyAction === "buy") === (legacySide === "yes") ? "bid" : "ask")
+    : null;
+  const outcome = text(record.outcome_side);
+  const directionalBook = outcome === "yes" ? "bid" : outcome === "no" ? "ask" : null;
+  if (Object.hasOwn(record, "outcome_side") && directionalBook === null) return null;
+  if (Object.hasOwn(record, "book_side")) {
+    const book = text(record.book_side);
+    if (book !== "bid" && book !== "ask") return null;
+    if (legacyBookSide !== null && legacyBookSide !== book) return null;
+    if (directionalBook !== null && directionalBook !== book) return null;
+    if ((legacySide === "bid" || legacySide === "ask") && legacySide !== book) return null;
+    return book;
+  }
+  const fallback = legacySide === "bid" || legacySide === "ask" ? legacySide : legacyBookSide;
+  return directionalBook !== null && directionalBook !== fallback ? null : fallback;
 }
 
 function yesLimit(request: Request): number {

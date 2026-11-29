@@ -410,6 +410,7 @@ async function tradingSession(
   fault?: (stage: string) => void,
   guardSnapshotUncertainty = false,
   maxQuoteAgeMs = 15_000,
+  acknowledgeOrder = false,
 ) {
   await reset();
   await pool.query(`UPDATE live_execution_config
@@ -473,6 +474,10 @@ async function tradingSession(
     },
     fetchImpl: async (_url, init) => {
       posts.push(String(init?.body ?? ""));
+      if (acknowledgeOrder) {
+        const client_order_id = JSON.parse(posts.at(-1)!).client_order_id;
+        return Response.json({ order_id: `ack-${client_order_id}`, client_order_id, fill_count: "0.00" }, { status: 201 });
+      }
       return new Response("{}", { status: 200 });
     },
   });
@@ -624,6 +629,38 @@ test("final signed account proof does not classify its own locked DISPATCHED ent
   assert.equal(session.exchange.state.entriesAuthorized, true, "reconciliation is not an owner STOP");
   assert.equal(session.entryGate.mayEnter(true,false), false, "UNKNOWN remains held");
   assert.equal(session.posts.length, 1);
+});
+
+test("owner POST retains advisory order ID while requiring signed GET to resolve a zero fill", async () => {
+  const s = await tradingSession(500, [], 60_000_000_000, undefined, true, 15_000, true);
+  const id = await s.executor.prepareEntry(await source(s.now));
+  const request = await requestOf(id);
+  await s.executor.dispatch(id);
+  const unresolved = async () => (await pool.query(
+    "SELECT state, exchange_order_id, terminal, filled_hundredths::text AS filled, reserved_micros::text AS reserve FROM v13_production_intent WHERE id=$1", [id],
+  )).rows[0];
+  const before = await unresolved();
+  assert.equal(before.state, "UNKNOWN");
+  assert.equal(before.exchange_order_id, null);
+  assert.equal(before.terminal, false);
+  assert.equal(before.filled, "0");
+  assert.ok(BigInt(before.reserve) > 0n);
+  const orderId = `ack-${request.clientOrderId}`;
+  const attempt = await pool.query(
+    "SELECT payload FROM v13_production_observation WHERE account_id=$1 AND kind='POST_ATTEMPT' AND payload->>'id'=$2", [ACCOUNT, id],
+  );
+  assert.deepEqual(attempt.rows.map(r => r.payload), [{
+    id, clientOrderId: request.clientOrderId, outcome: "GET_RECONCILIATION_REQUIRED", acknowledgedOrderId: orderId,
+  }]);
+  await s.executor.dispatch(id);
+  assert.equal(s.posts.length, 1);
+  await s.executor.reconcile(); // Signed GET still sees no matching order.
+  assert.deepEqual(await unresolved(), before);
+  s.evidence.orders.push({ orderId, request, filledHundredths: "0", terminal: true });
+  s.advance(1);
+  await s.executor.reconcile();
+  assert.deepEqual(await unresolved(), { state: "TERMINAL", exchange_order_id: orderId, terminal: true, filled: "0", reserve: "0" });
+  assert.equal(s.posts.length, 1);
 });
 
 test("terminal zero-fill signed reconciliation permits a later entry without resetting STOP", async()=>{
