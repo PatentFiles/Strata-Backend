@@ -5,6 +5,7 @@ import {createHeldUnknownAccountingRecovery} from './ownerUnknownRecoveryHeld';
 import {OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION,ownerUnknownEvidenceDigest as hash} from './ownerUnknownRecoveryPlan';
 import {dedicatedSignerFingerprint} from './commissioning';
 import {readOwnedKalshiFeeds} from './personalExchangeRead';
+import {digest} from '../v13-production/types';
 const owner='11111111-1111-4111-8111-111111111111',target='22222222-2222-4222-8222-222222222222';
 const receiptId='33333333-3333-4333-8333-333333333333',now=Date.parse('2026-11-08T23:30:00Z');
 const material={keyId:'synthetic-key',privateKey:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}).toString()};
@@ -23,6 +24,20 @@ function fixture(change=''){
   created_at:new Date(now-100000),request,reserved_micros:'6000000',filled_hundredths:'0',
   exchange_order_id:'synthetic-order',client_order_id:request.clientOrderId,
   decision:{},policy_hash:'policy',fee_fingerprint:'fee',capability_digest:'capability',row_revision:'30'};
+ const dischargeScenario=['dischargedExit','dischargeUnevidenced','dischargeContradiction','dischargeChanged','dischargeInvalid','dischargeForeign','dischargePlusLiveExit'].includes(change);
+ const oldExit={...intent,id:'old-exit',kind:'EXIT',created_at:new Date(now-90000),
+  request:{...request,action:'SELL',reduceOnly:true,clientOrderId:'old-exit-client'},
+  reserved_micros:'0',exchange_order_id:null,client_order_id:'old-exit-client'};
+ const settlement={id:request.market+':'+new Date(now-50000).toISOString(),market:request.market,side:'NO',result:'YES',quantityHundredths:'300',
+  payoutMicros:'0',feeMicros:'0',occurredAtMs:now-50000};
+ const receiptPayload={accountId:account.id,ownerId:owner,exitId:oldExit.id,parentId:'parent',reservationId:'reservation',
+  settlementEventId:'settlement:'+settlement.id,settlementDigest:digest(settlement),bookingRequestId:'book',
+  bookingDigest:'book-digest',transportOutcome:'UNKNOWN',tradingAuthorized:false,exitRequest:oldExit.request,exitCapabilityDigest:'capability'};
+ const discharge={execution_account_id:account.id,client_order_id:oldExit.client_order_id,payload:receiptPayload,
+  payload_digest:digest(receiptPayload),owner_user_id:owner,exit_intent_id:oldExit.id,entry_intent_id:'parent',
+  reservation_id:'reservation',settlement_event_id:receiptPayload.settlementEventId,
+  settlement_digest:receiptPayload.settlementDigest,booking_request_id:'book',booking_digest:'book-digest',
+  exit_request:oldExit.request,exit_capability_digest:'capability',row_revision:'31'};
  const payload={ownerId:owner,accountId:account.id,targetIntentId:target,priorToken:'7',nextToken:'8',
   priorRevision:'7',nextRevision:'8',financialStateChanged:false,tradingAuthorized:false};
  let accountReads=0,signers=0,reads=0,connects=0,clock=now;
@@ -39,10 +54,15 @@ function fixture(change=''){
   }
   if(sql.startsWith('SELECT payload,digest'))return {rows:change==='missingReceipt'?[]:[{payload,
    digest:change==='badReceipt'?'0'.repeat(64):hash(payload),observed_at:new Date(now-2000)}]};
-  if(sql.startsWith('SELECT\n (SELECT count'))return {rows:[{exits:change==='protective'?'1':'0',transfers:change==='transfer'?'1':'0'}]};
+  if(sql.startsWith('SELECT\n (SELECT count'))return {rows:[{exits:change==='protective'||change==='dischargePlusLiveExit'||
+   dischargeScenario&&!sql.includes('strata_has_economic_exit_discharge')?'1':'0',transfers:change==='transfer'?'1':'0'}]};
+  if(sql.startsWith('SELECT d.*,d.xmin'))return {rows:dischargeScenario?[{...discharge,
+   ...(change==='dischargeChanged'&&accountReads>1?{row_revision:'99'}:{}),
+   ...(change==='dischargeForeign'?{payload:{...receiptPayload,accountId:'other'}}:{})}]:[]};
+  if(sql.startsWith('SELECT private.strata_has_economic_exit_discharge'))return {rows:[{verified:change!=='dischargeInvalid'}]};
   if(sql.startsWith('SELECT id,account_id,kind'))return {rows:[{...intent,
    ...(change==='terminal'?{state:'TERMINAL',terminal:true}:{}),
-   ...(change==='historyRace'&&accountReads>1?{row_revision:'99'}:{})}]};
+   ...(change==='historyRace'&&accountReads>1?{row_revision:'99'}:{})},...(dischargeScenario?[oldExit]:[])]};
   throw Error('unexpected_query');
  },connect:async()=>{connects++;throw Error('offline_positive_collection_reached_ledger_boundary');}};
  const run=createHeldUnknownAccountingRecovery({db:db as never,now:()=>clock,
@@ -54,12 +74,15 @@ function fixture(change=''){
     if(path.includes('/historical/'))return {orders:[],fills:[],cursor:''};
     if(path.endsWith('/orders'))return {orders:change==='noOrder'?[]:[{order_id:'synthetic-order',client_order_id:request.clientOrderId,
      ticker:request.market,status:'executed',book_side:'ask',side:'no',action:'buy',yes_price_dollars:'0.5700',
-     initial_count_fp:'3.00',fill_count_fp:'3.00'}],cursor:''};
+     initial_count_fp:'3.00',fill_count_fp:'3.00'},
+     ...(change==='dischargeContradiction'?[{order_id:'old-order',client_order_id:oldExit.client_order_id,
+      ticker:request.market,status:'canceled',book_side:'bid',side:'no',action:'sell',yes_price_dollars:'0.5700',
+      initial_count_fp:'3.00',fill_count_fp:'0.00'}]:[])],cursor:''};
     if(path.endsWith('/fills'))return {fills:change==='noOrder'?[]:[{trade_id:'synthetic-fill',order_id:'synthetic-order',
      ticker:request.market,count_fp:'3.00',yes_price_dollars:'0.5900',no_price_dollars:'0.4100',fee_cost:'0.0500',
      ts:Math.floor((now-99000)/1000)}],cursor:''};
     if(path.endsWith('/positions'))return {market_positions:[],cursor:''};
-    if(path.endsWith('/settlements'))return {settlements:change==='noOrder'?[]:[{ticker:request.market,yes_count_fp:'0.00',
+    if(path.endsWith('/settlements'))return {settlements:change==='noOrder'||change==='dischargeUnevidenced'?[]:[{ticker:request.market,yes_count_fp:'0.00',
      no_count_fp:'3.00',market_result:'yes',revenue:0,settled_time:new Date(now-50000).toISOString()}],cursor:''};
     throw Error('unexpected_feed');
    });
@@ -88,3 +111,18 @@ for(const change of ['metadataAba','historyRace','noOrder','expired','archive'])
   const f=fixture(change),r=await f.run();assert.equal(r.ok,false,JSON.stringify(r));assert.equal(f.reads(),7);
   assert.equal(f.connects(),0);assert.equal(f.calls.some(x=>/^(UPDATE|INSERT|DELETE)/.test(x)),false);
  });
+
+test('discharged historical exit is projected without losing its signed contradiction and receipt checks',async()=>{
+ const key='STRATA_ECONOMIC_EXIT_FINALITY_ENABLED',prior=process.env[key];
+ try{
+  process.env[key]='true';
+  const eligible=fixture('dischargedExit');const result=await eligible.run();
+  assert.equal(eligible.connects(),1,JSON.stringify(result));assert.equal(eligible.reads(),7);
+  for(const change of ['dischargeUnevidenced','dischargeContradiction','dischargeChanged','dischargeInvalid','dischargeForeign','dischargePlusLiveExit']){
+   const f=fixture(change),r=await f.run();assert.equal(r.ok,false,change);assert.equal(f.connects(),0,change);
+  }
+  process.env[key]='false';const disabled=fixture('dischargedExit');
+  assert.equal((await disabled.run()).reason,'recovery_independent_exposure_or_transfer_pending');
+  assert.equal(disabled.signers(),0);
+ }finally{if(prior===undefined)delete process.env[key];else process.env[key]=prior;}
+});

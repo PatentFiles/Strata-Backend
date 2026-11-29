@@ -7,6 +7,8 @@ import {ProductionLedger} from '../v13-production/ledger';
 import {ProductionExecutor} from '../v13-production/executor';
 import {readFileSync} from 'node:fs';
 import {V13_ENTRY_POLICY_VERSION} from '@workspace/v13-strategy';
+import {createOwnerUnknownRecoveryService,OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT} from './ownerUnknownRecoveryService';
+import {OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION} from './ownerUnknownRecoveryPlan';
 import {economicSettlementFixture} from './ownerEconomicSettlementFixture';
 import {proveEconomicSettlement,economicSettlementPlan} from './ownerEconomicSettlementProof';
 import {commitEconomicSettlement} from './ownerEconomicSettlementCommit';
@@ -407,7 +409,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline", sameRestOverlap=false){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline", sameRestOverlap=false,walletAccounting=false){
  const stages:Record<string,number>={}, durations:Record<string,number>={};
  let transportReached=0, mockWireCalls=0, recordedFailure="";
  const originalTiming=ProductionExecutor.prototype.startTiming, originalGate=ProductionExecutor.prototype.gate;
@@ -649,6 +651,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   }
   await seedCombinedStanding(setup,{owner,reviewer,grant,account,policyHash,sha});
   const retired=await recordEconomicRehearsalReceipt(setup,held);
+  if(walletAccounting){await runWalletAccountingAfterDischarge(setup,held,retired);return;}
   if(adverse==="yes_1523_lock")await setup.query("CREATE TABLE public.fixture_dispatch_gate_contention(id int PRIMARY KEY); INSERT INTO public.fixture_dispatch_gate_contention VALUES(1)");
   if(replay==="candidate"&&(adverse==="yes_1523_plan"||adverse==="yes_1523_work"||adverse==="yes_1523_lock")){
    const key=(await setup.query("SELECT client_order_id FROM private.strata_economic_exit_discharge WHERE execution_account_id=$1",[account])).rows[0].client_order_id;
@@ -826,4 +829,69 @@ async function recordEconomicRehearsalReceipt(setup:Pool,held:ReturnType<typeof 
   // sender, STOP and restart after explicit synthetic owner authorization.
   await setup.query("UPDATE public.v13_production_account SET execution_enabled=true,kill_switch=false WHERE id=$1",[account]);
  return plan.exitId;
+}
+
+
+// Real settlement + canonical discharge + signed-GET-shaped owner accounting
+// in one pinned disposable database. No worker or exchange mutation is called.
+async function runWalletAccountingAfterDischarge(setup:Pool,held:ReturnType<typeof economicSettlementFixture>,oldExit:string){
+ const oldMarker=held.history.markers[0]!,oldOrder=held.snapshot.orders[0]!,oldFill=held.snapshot.fills[0]!;
+ const checkDischarge=async()=> (await setup.query('SELECT private.strata_has_economic_exit_discharge($1,$2) AS verified',
+  [account,oldMarker.client_order_id])).rows[0]!.verified;
+ assert.equal(await checkDischarge(),true);
+ const oldState=async()=> (await setup.query(`SELECT to_jsonb(i) AS intent,to_jsonb(m) AS marker
+  FROM public.v13_production_intent i JOIN private.strata_emergency_exit_reservations m
+  ON m.execution_account_id=i.account_id AND m.client_order_id=i.client_order_id
+  WHERE i.account_id=$1 AND i.id=$2`,[account,oldExit])).rows;
+ const original=await oldState();assert.equal(original.length,1);
+ const id=randomUUID(),market='KXBTC15M-REHEARSAL-WALLETS',orderId='synthetic-wallets-order';
+ const request:Request={clientOrderId:'v13p-'+id,market,side:'NO',action:'BUY',contracts:3,limitMicros:430000,timeInForce:'IOC',reduceOnly:false};
+ const decision={},capability=digest({id,request,decision,policyHash:policyHash,fee:hash});
+ const at=Date.now(),filledAt=at-8000,settledAt=at-4000;
+ await setup.query("UPDATE public.v13_production_account SET reserved_micros=6000000 WHERE id=$1",[account]);
+ await setup.query("UPDATE private.kalshi_account_worker_lease SET state='killed',account_kill=true,arm_requested=false WHERE execution_account_id=$1",[account]);
+ await setup.query(`INSERT INTO public.forward_test_evaluations(id,evaluated_at,market_ticker,btc_price,target,signed_buffer,
+  absolute_buffer,seconds_remaining,feed_freshness,previous_side,current_side,fresh_cross,crossing_consumed,
+  signal,direction,qualifying_trigger,reason,position_was_open)
+  VALUES('wallets-source',$1,$2,100,101,-1,1,100,'fresh','UP','DOWN',true,false,
+    'CONFIRM','DOWN',true,'offline-only',false)`,[new Date(at-10000),market]);
+ await setup.query(`INSERT INTO public.v13_production_intent(id,account_id,evaluation_id,crossing_key,kind,market,side,state,
+  request,decision,policy_hash,fee_fingerprint,capability_digest,client_order_id,exchange_order_id,
+  reserved_micros,exit_fee_micros,created_at,dispatch_at)
+  VALUES($1,$2,'wallets-source','wallets-crossing','ENTRY',$3,'NO','UNKNOWN',$4::jsonb,'{}',$5,$6,$7,$8,
+   $9,6000000,50000,$10,$10)`,[id,account,market,JSON.stringify(request),policyHash,hash,capability,request.clientOrderId,orderId,new Date(at-10000)]);
+ await setup.query("INSERT INTO public.v13_production_position(id,account_id,market,side) VALUES($1,$2,$3,'NO')",[id,account,market]);
+ const cash=String(BigInt(held.snapshot.cashMicros)-1280000n);
+ const decimal=(n:number)=>n.toFixed(6);
+ const order=(venue:string,r:Request)=>({order_id:venue,client_order_id:r.clientOrderId,ticker:r.market,status:'executed',
+  book_side:'ask',side:'no',action:'buy',yes_price_dollars:decimal(1-r.limitMicros/1000000),
+  initial_count_fp:'3.00',fill_count_fp:'3.00'});
+ let reads=0;
+ const service=createOwnerUnknownRecoveryService({db:setup,now:Date.now,isScheduled:()=>false,material:async()=>material,
+  readFeeds:async(_m,when)=>{reads++;return {ok:true,observedAtMs:when,cashMicros:cash,historicalCoverageComplete:true,
+   orders:[order(oldOrder.orderId,oldOrder.request),order(orderId,request)],positions:[],
+   fills:[{trade_id:oldFill.id,order_id:oldFill.orderId,ticker:oldFill.market,count_fp:'3.00',
+    yes_price_dollars:'0.5100',no_price_dollars:'0.4900',fee_cost:'0.052500',created_time:new Date(oldFill.occurredAtMs).toISOString()},
+    {trade_id:'synthetic-wallets-fill',order_id:orderId,ticker:market,count_fp:'3.00',yes_price_dollars:'0.5900',
+     no_price_dollars:'0.4100',fee_cost:'0.0500',created_time:new Date(filledAt).toISOString()}],
+   settlements:[held.rawSettlement,{ticker:market,yes_count_fp:'0.00',no_count_fp:'3.00',
+    market_result:'yes',revenue:0,settled_time:new Date(settledAt).toISOString()}]};}});
+ const confirmation=OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION;
+ const fence=await service.fence(owner,{targetIntentId:id,confirmation,protectiveAutomationAcknowledgment:OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT});
+ assert.equal(fence.ok,true,JSON.stringify(fence));assert('attemptId' in fence&&fence.attemptId);
+ const input={targetIntentId:id,confirmation,fenceReceiptId:fence.attemptId};
+ const recovered=await service.reconcile(owner,input);
+ assert.equal(recovered.ok,true,JSON.stringify(recovered));assert('receiptId' in recovered&&typeof recovered.receiptId==='string');
+ const receipt=await service.receipt(owner,recovered.receiptId);
+ assert.equal(receipt.ok,true,JSON.stringify(receipt));
+ assert('accountingCommitted' in receipt&&receipt.accountingCommitted===true);
+ assert('executionRemainsKilled' in receipt&&receipt.executionRemainsKilled===true);
+ assert('localAccountingTerminalAndFlat' in receipt&&receipt.localAccountingTerminalAndFlat===true);
+ assert.equal((await service.reconcile(owner,input)).ok,false);
+ assert.equal(reads,1);
+ assert.equal(await checkDischarge(),true);
+ assert.deepEqual(await oldState(),original);
+ assert.deepEqual((await setup.query("SELECT cash_micros,reserved_micros,kill_switch,execution_enabled FROM public.v13_production_account WHERE id=$1",[account])).rows[0],
+  {cash_micros:cash,reserved_micros:'0',kill_switch:true,execution_enabled:false});
+ assert.equal((await setup.query("SELECT count(*)::integer n FROM public.v13_production_event WHERE account_id=$1 AND kind='SETTLEMENT'",[account])).rows[0]!.n,2);
 }

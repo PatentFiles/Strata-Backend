@@ -1,5 +1,6 @@
 import {fenceOwnerUnknownForAccounting} from './ownerUnknownRecoveryFence';
 import {createHeldUnknownAccountingRecovery} from './ownerUnknownRecoveryHeld';
+import {unresolvedEconomicExposureSQL} from './economicExitDischargeScope';
 import {OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION,ownerUnknownEvidenceDigest} from './ownerUnknownRecoveryPlan';
 
 export const OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT =
@@ -50,7 +51,8 @@ export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependenc
      NOT EXISTS(SELECT 1 FROM public.v13_production_position p WHERE p.account_id=a.id
       AND p.quantity_hundredths<>0) AS local_positions_flat,
      NOT EXISTS(SELECT 1 FROM public.v13_production_intent j WHERE j.account_id=a.id
-      AND (NOT j.terminal OR j.state IN ('PREPARED','DISPATCHED','UNKNOWN') OR j.reserved_micros<>0)) AS local_history_terminal
+      AND (j.reserved_micros<>0 OR ((NOT j.terminal OR j.state IN ('PREPARED','DISPATCHED','UNKNOWN'))
+       ${unresolvedEconomicExposureSQL('j.account_id','j.client_order_id','j.kind')}))) AS local_history_terminal
      FROM public.v13_production_observation o
      JOIN public.v13_production_account a ON a.id=o.account_id AND a.owner_user_id=$1::uuid
      JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
