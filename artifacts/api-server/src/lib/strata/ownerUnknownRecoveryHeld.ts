@@ -105,7 +105,7 @@ export async function lockIndependentActivity(tx:PoolClient,accountId:string){
   INDEPENDENT_TABLES.every(name=>constraints.rows.some(r=>r.relation===name)),
   'recovery_independent_activity_fencing_schema_unverified');
 }
-type Held={account:Row;hold:Row;intents:Row[];discharges:Row[];readCompletedAtMs:number};
+type Held={account:Row;hold:Row;intents:Row[];discharges:Row[];successor:boolean;readCompletedAtMs:number};
 
 async function captureHeld(db:Query,input:Input,deps:Dependencies,locked=false):Promise<Held>{
  const records=await db.query(ACCOUNT_SQL+(locked?' FOR SHARE OF p,c,fa,pc':''),[input.ownerId]);
@@ -161,7 +161,7 @@ async function captureHeld(db:Query,input:Input,deps:Dependencies,locked=false):
  const readCompletedAtMs=deps.now();requireProof(validClock(readCompletedAtMs),'recovery_clock_invalid');
  const recorded=millis(receipt.observed_at);
  requireProof(validClock(recorded)&&recorded<=readCompletedAtMs,'recovery_kill_receipt_time_unverified');
- return {account:a,intents,discharges,readCompletedAtMs,hold:{ownerId:input.ownerId,accountId:id,subaccount:1,exchangeIndex:2,
+ return {account:a,intents,discharges,successor:uuid(p.supersedesFenceReceiptId),readCompletedAtMs,hold:{ownerId:input.ownerId,accountId:id,subaccount:1,exchangeIndex:2,
   keyFingerprint:a.key_fingerprint,executionEnabled:a.execution_enabled,killSwitch:a.kill_switch,
   leaseState:a.state,armRequested:a.arm_requested,accountKill:a.account_kill,localWorkerRunning:false,
   accountRevision:a.revision,fencingToken:a.fencing_token,preKillFencingToken:p.priorToken,
@@ -281,6 +281,24 @@ export function createHeldUnknownAccountingRecovery(deps:Dependencies){
   let ledger:HeldAccountingLedger|null=null;
   try{
    const before=await captureHeld(deps.db,input,deps);
+   if(before.successor){
+    // Claim once at the server before loading the signer or reading the
+    // exchange. An uncertain claim is never treated as permission to retry.
+    const claim={ownerId:input.ownerId,accountId:before.account.id,targetIntentId:input.targetIntentId,
+     fenceReceiptId:input.fenceReceiptId,kind:'OWNER_UNKNOWN_ACCOUNTING_ATTEMPT_STARTED',tradingAuthorized:false};
+    const claimed=await deps.db.query(`WITH scoped AS MATERIALIZED(
+     SELECT a.id FROM public.v13_production_account a
+     JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
+     WHERE a.id=$2 AND a.owner_user_id=$5::uuid AND a.revision=$6::bigint AND a.kill_switch=true
+      AND a.execution_enabled=false AND w.state='killed' AND w.account_kill=true AND NOT w.arm_requested
+      AND w.fencing_token=$7::bigint FOR UPDATE OF a,w)
+     INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
+     SELECT $1,id,'OWNER_UNKNOWN_ACCOUNTING_ATTEMPT_STARTED',$3::jsonb,$4 FROM scoped
+     ON CONFLICT(id) DO NOTHING RETURNING id`,
+     ['unknown-accounting-attempt:'+input.fenceReceiptId,before.account.id,JSON.stringify(claim),hash(claim),
+      input.ownerId,before.account.revision,before.account.fencing_token]);
+    requireProof(claimed.rows.length===1,'recovery_successor_accounting_already_claimed_or_fence_changed');
+   }
    // Load the restricted signer only after the committed killed-context gate.
    let material=await deps.material(deps.db,{owner_id:input.ownerId,
     kalshi_connection_id:String(before.account.kalshi_connection_id),key_fingerprint:String(before.account.key_fingerprint)});

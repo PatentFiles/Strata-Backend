@@ -10,7 +10,7 @@ type Row=Record<string,unknown>;
 type Query={query(sql:string,args?:unknown[]):Promise<{rows:Row[]}>};
 type Client=Query&{release(error?:Error):void};
 type Db=Query&{connect():Promise<Client>};
-type Input={ownerId:string;targetIntentId:string;confirmation:unknown};
+type Input={ownerId:string;targetIntentId:string;confirmation:unknown;priorFenceReceiptId?:string};
 type Dependencies={db:Db;isScheduled:(owner:string,account:string)=>boolean};
 const uuid=(x:unknown):x is string=>typeof x==='string'&&
  /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(x);
@@ -24,7 +24,8 @@ const no=(reason:string,attemptId:string|null=null,outcomeUnknown=false)=>({
 
 export async function fenceOwnerUnknownForAccounting(input:Input,deps:Dependencies){
  if(!uuid(input.ownerId)||!uuid(input.targetIntentId)||
-   input.confirmation!==OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION)
+   input.confirmation!==OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION||
+   (input.priorFenceReceiptId!==undefined&&!uuid(input.priorFenceReceiptId)))
   return no('explicit_authenticated_owner_confirmation_required');
  if(typeof deps?.isScheduled!=='function'||!deps.db||typeof deps.db.connect!=='function')
   return no('recovery_dependencies_unavailable');
@@ -45,7 +46,7 @@ export async function fenceOwnerUnknownForAccounting(input:Input,deps:Dependenci
   // Match the final dispatch lock order. Any already-running final wire section
   // completes before this lock can be acquired. Its outcome remains UNKNOWN.
   const accountsLocked=await client.query(`SELECT id,owner_user_id::text,revision::text,
-   key_fingerprint,subaccount,exchange_index FROM public.v13_production_account
+   key_fingerprint,subaccount,exchange_index,kill_switch,execution_enabled FROM public.v13_production_account
    WHERE id=$1 AND owner_user_id=$2::uuid FOR UPDATE`,[accountId,input.ownerId]);
   requireProof(accountsLocked.rows.length===1,'recovery_account_changed');
   const account=accountsLocked.rows[0]!;
@@ -54,7 +55,7 @@ export async function fenceOwnerUnknownForAccounting(input:Input,deps:Dependenci
    typeof account.key_fingerprint==='string'&&/^[a-f0-9]{64}$/.test(account.key_fingerprint),
    'recovery_account_scope_unverified');
   const leases=await client.query(`SELECT execution_account_id,owner_user_id::text,state,
-   fencing_token::text,credential_fingerprint FROM private.kalshi_account_worker_lease
+   fencing_token::text,credential_fingerprint,account_kill,arm_requested FROM private.kalshi_account_worker_lease
    WHERE execution_account_id=$1 AND owner_user_id=$2::uuid FOR UPDATE`,[accountId,input.ownerId]);
   requireProof(leases.rows.length===1,'recovery_worker_fence_missing');
   const lease=leases.rows[0]!;
@@ -70,6 +71,30 @@ export async function fenceOwnerUnknownForAccounting(input:Input,deps:Dependenci
    intents.rows[0]!.state==='UNKNOWN'&&intents.rows[0]!.terminal===false&&
    uint(intents.rows[0]!.reserved_micros),'recovery_target_unknown_entry_required');
   requireProof(deps.isScheduled(input.ownerId,accountId)===false,'recovery_worker_not_proven_stopped');
+  if(input.priorFenceReceiptId!==undefined){
+   // The old and new accounting writers serialize on this exact locked account.
+   // If the old writer committed, revision/receipt evidence refuses here. If
+   // it has not committed, rotating both values invalidates its previous fence.
+   // Never infer non-commit from a missing receipt alone.
+   requireProof(account.kill_switch===true&&account.execution_enabled===false&&
+    lease.state==='killed'&&lease.account_kill===true&&lease.arm_requested===false&&
+    BigInt(intents.rows[0]!.reserved_micros as string)>0n,'recovery_successor_requires_killed_account');
+   const prior=await client.query(`SELECT payload,digest FROM public.v13_production_observation
+    WHERE account_id=$1 AND id=$2 AND kind='OWNER_UNKNOWN_ACCOUNTING_KILL_FENCE'`,
+    [accountId,input.priorFenceReceiptId]);
+   const p=prior.rows[0]?.payload as Row|undefined;
+   requireProof(prior.rows.length===1&&p&&typeof p==='object'&&!Array.isArray(p)&&
+    ownerUnknownEvidenceDigest(p)===prior.rows[0]!.digest&&p.ownerId===input.ownerId&&
+    p.accountId===accountId&&p.targetIntentId===input.targetIntentId&&p.nextRevision===account.revision&&
+    p.nextToken===lease.fencing_token&&p.financialStateChanged===false&&p.tradingAuthorized===false&&
+    uint(p.priorRevision)&&uint(p.priorToken)&&typeof p.nextRevision==='string'&&typeof p.nextToken==='string'&&
+    BigInt(p.nextRevision)===BigInt(p.priorRevision)+1n&&BigInt(p.nextToken)===BigInt(p.priorToken)+1n&&
+    p.supersedesFenceReceiptId===undefined,'recovery_successor_original_fence_not_current');
+   const receipts=await client.query(`SELECT id FROM public.v13_production_observation
+    WHERE account_id=$1 AND kind='OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION'
+     AND payload->>'targetIntentId'=$2 LIMIT 1`,[accountId,input.targetIntentId]);
+   requireProof(receipts.rows.length===0,'recovery_successor_target_already_accounted');
+  }
   const killed=await client.query(`UPDATE public.v13_production_account SET kill_switch=true,
    execution_enabled=false,revision=revision+1 WHERE id=$1 AND owner_user_id=$2::uuid AND revision=$3
    RETURNING revision::text`,[accountId,input.ownerId,account.revision]);
@@ -87,7 +112,8 @@ export async function fenceOwnerUnknownForAccounting(input:Input,deps:Dependenci
   const event={ownerId:input.ownerId,accountId,targetIntentId:input.targetIntentId,
    priorToken:lease.fencing_token,nextToken:fenced.rows[0]!.fencing_token,
    priorRevision:account.revision,nextRevision:killed.rows[0]!.revision,
-   financialStateChanged:false,tradingAuthorized:false};
+   financialStateChanged:false,tradingAuthorized:false,
+   ...(input.priorFenceReceiptId?{supersedesFenceReceiptId:input.priorFenceReceiptId}:{})};
   const payload=JSON.stringify(event),digest=ownerUnknownEvidenceDigest(event);
   await client.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
    VALUES($1,$2,'OWNER_UNKNOWN_ACCOUNTING_KILL_FENCE',$3::jsonb,$4)`,[attemptId,accountId,payload,digest]);

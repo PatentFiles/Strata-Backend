@@ -5,6 +5,7 @@ import {OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION,ownerUnknownEvidenceDigest} from '
 
 export const OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT =
  'I_UNDERSTAND_KILL_HALTS_PROTECTIVE_AUTOMATION_AND_DOES_NOT_CANCEL_OR_LIQUIDATE';
+export const OWNER_UNKNOWN_NEW_ATTEMPT_CONFIRMATION = 'I_AUTHORIZE_ONE_NEW_ACCOUNTING_ATTEMPT_AND_KEEP_EXECUTION_KILLED';
 export type UnknownRecoveryDependencies = Parameters<typeof createHeldUnknownAccountingRecovery>[0];
 type Body = Record<string, unknown>;
 const uuid = (x: unknown): x is string => typeof x === 'string' &&
@@ -29,6 +30,15 @@ export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependenc
     return fail('recovery_exact_fence_confirmation_required');
    return fenceOwnerUnknownForAccounting({ownerId,targetIntentId:body.targetIntentId,
     confirmation:body.confirmation},deps);
+  },
+  async successorFence(ownerId: string, body: unknown) {
+   if (!uuid(ownerId)||!fields(body,['targetIntentId','priorFenceReceiptId','confirmation','protectiveAutomationAcknowledgment'])||
+    !uuid(body.targetIntentId)||!uuid(body.priorFenceReceiptId)||
+    body.confirmation!==OWNER_UNKNOWN_NEW_ATTEMPT_CONFIRMATION||
+    body.protectiveAutomationAcknowledgment!==OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT)
+    return fail('recovery_exact_successor_confirmation_required');
+   return fenceOwnerUnknownForAccounting({ownerId,targetIntentId:body.targetIntentId,
+    priorFenceReceiptId:body.priorFenceReceiptId,confirmation:OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION},deps);
   },
   async reconcile(ownerId: string, body: unknown) {
    if (!uuid(ownerId) || !fields(body, ['targetIntentId','fenceReceiptId','confirmation']) ||
@@ -75,7 +85,8 @@ export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependenc
        typeof p.observedAtMs === 'number' && Number.isSafeInteger(p.observedAtMs) && p.observedAtMs > 0 &&
        p.observedAtMs <= 8640000000000000 && p.riskFreezeCleared === false
      : fields(p,['ownerId','accountId','targetIntentId','priorToken','nextToken','priorRevision','nextRevision',
-        'financialStateChanged','tradingAuthorized']) &&
+        'financialStateChanged','tradingAuthorized',...(p.supersedesFenceReceiptId===undefined?[]:['supersedesFenceReceiptId'])]) &&
+       (p.supersedesFenceReceiptId===undefined||uuid(p.supersedesFenceReceiptId)) &&
        uint(p.priorToken) && uint(p.nextToken) && BigInt(p.nextToken) === BigInt(p.priorToken)+1n &&
        uint(p.priorRevision) && uint(p.nextRevision) && BigInt(p.nextRevision) === BigInt(p.priorRevision)+1n &&
        p.financialStateChanged === false;

@@ -289,3 +289,19 @@ test('production composition binds recovery only to the shared owner worker regi
  assert.match(source, /unknownAccountingRecovery:\s*createOwnerUnknownRecoveryService\(\{\s*db:\s*pool,\s*now:\s*Date\.now,\s*isScheduled:\s*\(owner,\s*account\)\s*=>\s*personalTradingSession\.isScheduled\(owner,\s*account\),\s*material:\s*loadedMaterial,\s*readFeeds:\s*readOwnedKalshiFeeds,?\s*\}\)/);
  assert.match(source, /return verifySupabaseAccessToken\(token,\s*\{\s*supabaseUrl:\s*url,\s*keys:\s*keysFor\(url\)\s*\}\)/);
 });
+
+test('successor fence requires AAL2, strict separate consent, and server-derived owner',async()=>{
+ const h=await harness({actualService:true});
+ const url=prefix+'/successor-fence';
+ const valid={targetIntentId:target,priorFenceReceiptId:receipt,
+  confirmation:(await imports)[3].OWNER_UNKNOWN_NEW_ATTEMPT_CONFIRMATION,
+  protectiveAutomationAcknowledgment:(await imports)[3].OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT};
+ const weak='Bearer '+await token({aal:'aal1'}),authenticated='Bearer '+await token();
+ assert.equal((await dispatch(h.router,url,'POST',weak,valid)).status,401);
+ assert.equal((await dispatch(h.router,url,'POST',authenticated,{...valid,ownerId:foreignOwner})).status,409);
+ assert.equal((await dispatch(h.router,url,'POST',authenticated,h.fence)).status,409);
+ assert.equal(h.calls.db.length,0);assert.equal(h.calls.connects,0);
+ assert.equal((await dispatch(h.router,url+'?ownerId='+foreignOwner,'POST',authenticated,valid)).status,409);
+ assert.deepEqual(h.calls.db.map(x=>x.args),[[owner]]);
+ assert.equal(h.calls.connects,0);assert.equal(h.calls.feeds,0);
+});
