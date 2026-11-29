@@ -110,6 +110,61 @@ test("commissioning readiness rejects stale pre-transfer zero-cash verification"
   assert.equal(fresh.readyForCommissioning, true); // commissioning still requires separate owner consent
 });
 
+test("commissioned owner can restart below the original $25 funding minimum after signed trading losses, with safety controls intact", async () => {
+  // Real incident shape: $25.0000 funded opening, cash $24.9275 after
+  // immutable FILL/SETTLEMENT ledger events; no outstanding reserve.
+  // A trade-induced reduction is NOT failed opening-capital evidence.
+  const row = {
+    id: "stopped-owner-account", subaccount: 1, exchange_index: 2,
+    key_fingerprint: "a".repeat(64), credential_fingerprint: "a".repeat(64),
+    policy_id: "approved-owner-policy", policy_state: "APPROVED",
+    configured_stake_cents: 500, cash_precision_verified: true,
+    cash_micros: "24927500", initial_cash_micros: "25000000",
+    reconciled_at: "2026-11-29T02:33:08.084Z",
+    verified_funding_at: "2026-10-15T17:52:26.418Z",
+    minimum_exit_micros: 10000, fee_artifact_digest: "b".repeat(64),
+    commissioned: true, execution_enabled: false, kill_switch: true,
+    blocked_reason: null, activation_requests: 0,
+  };
+  const now = Date.parse("2026-11-29T02:34:00Z");
+  const db = {query: async (sql: string) => ({rows: sql.includes("personal-activation:readiness")
+    ? [row] : [{live_execution_enabled: true, manual_kill_switch: false}]})};
+  const check = async () => reportOwnedActivation(db, USER, now);
+  const verified = await check();
+  assert.equal(verified.blockers.includes("cash_not_reconciled"), false,
+    "an existing commissioned account must not be blocked by ordinary post-trade losses");
+  assert.ok(verified.blockers.includes("account_kill_switch"),
+    "a valid opening balance is not authorization to bypass the owner's KILL switch");
+  assert.ok(verified.blockers.includes("execution_not_enabled"));
+  assert.equal(verified.readyForLive, false);
+
+  // Legitimate further losses do not retrospectively invalidate commissioning.
+  row.cash_micros = "0";
+  assert.equal((await check()).blockers.includes("cash_not_reconciled"), false);
+  row.cash_micros = "24927500";
+
+  // Missing signed funding timestamp, negative/unverified cash, and stale
+  // original commissioning evidence remain hard refusals.
+  row.verified_funding_at = "";
+  assert.equal((await check()).blockers.includes("cash_not_reconciled"), true);
+  row.verified_funding_at = "2026-10-15T17:52:26.418Z";
+  row.cash_micros = "-1";
+  assert.equal((await check()).blockers.includes("cash_not_reconciled"), true);
+  row.cash_micros = "24927500";
+  row.cash_precision_verified = false;
+  assert.equal((await check()).blockers.includes("cash_not_reconciled"), true);
+  row.cash_precision_verified = true;
+  row.reconciled_at = "2026-10-14T17:00:00.000Z";
+  assert.equal((await check()).blockers.includes("cash_not_reconciled"), true);
+  row.reconciled_at = "2026-11-29T02:33:08.084Z";
+
+  // Never relax the original new-customer $25 requirement.
+  row.commissioned = false;
+  assert.equal((await check()).blockers.includes("cash_not_reconciled"), true);
+  row.cash_micros = "25000000";
+  assert.equal((await check()).blockers.includes("cash_not_reconciled"), false);
+});
+
 test("order book evidence fails closed without a fee, depth, or a fresh clock", () => {
   const book = parseKalshiOrderBook({
     orderbook_fp: { yes_dollars: [["0.4500", "12.00"]], no_dollars: [["0.5000", "8.00"]] },

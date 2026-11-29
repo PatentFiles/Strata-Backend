@@ -890,16 +890,23 @@ function activationBlockers(
   // evidence (new transfer receipt OR separate signed historical receipt).
   // Historical evidence alone can NEVER satisfy cash freshness.
   const cashMicros = Number(row.cash_micros);
+  const commissioned = flag(row.commissioned);
   const reconciledAt = Date.parse(String(row.reconciled_at ?? ""));
   const fundedAt = Date.parse(String(row.verified_funding_at ?? ""));
+  // The $25 requirement is the INITIAL funding/commissioning minimum. An
+  // already commissioned bot can incur a legitimate signed loss and must
+  // still be eligible for verified restart below that original minimum.
+  // Keep existing funding proof, cash precision and timestamps. Actual
+  // current cash, ledger conservation, stake and risk are checked separately.
   if (!flag(row.cash_precision_verified) ||
-      !Number.isSafeInteger(cashMicros) || cashMicros < 25_000_000 ||
+      !Number.isSafeInteger(cashMicros) || cashMicros < 0 ||
+      (!commissioned && cashMicros < 25_000_000) ||
       !Number.isFinite(reconciledAt) || !Number.isFinite(fundedAt) ||
       reconciledAt < fundedAt ||
       // Freshness is required before the first irreversible commissioning
       // action. Existing commissioned accounts retain their independent
-      // per-order exchange reconciliation and pre-POST safety checks.
-      (!flag(row.commissioned) && (
+      // signed exchange, ledger, stake and pre-POST risk checks.
+      (!commissioned && (
         String(row.initial_cash_micros) !== String(row.cash_micros) ||
         !Number.isFinite(nowMs) ||
         reconciledAt > nowMs + 10_000 ||
