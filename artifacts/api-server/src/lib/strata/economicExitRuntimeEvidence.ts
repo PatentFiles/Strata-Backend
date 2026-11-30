@@ -9,14 +9,14 @@ type Scope={account:Account;ownerId:string;snapshot:Snapshot;nowMs:number;curren
  * UNKNOWN gate additionally needs a fresh, complete, same-key signed snapshot.
  * The caller still checks its own policy, fee, source, kill, lease and order gates.
  * This helper does not change cash, transport history, approvals or controls. */
-export function verifyEconomicRuntimeEvidence(rows:Row[],scope:Scope){
+function verifyEconomicRuntimeEvidenceInternal(rows:Row[],scope:Scope,allowExpiredForNoSend:boolean){
  const {account:a,ownerId,snapshot:s,nowMs,currentIntentId}=scope;
  const fail='economic_discharge_runtime_evidence_unverified';
  requireProof(rows.length>0&&rows.length<=1000&&a.owner_user_id===ownerId&&
   Number(a.subaccount)===1&&Number(a.exchange_index)===2&&
   canonical(s.identity)===canonical({subaccount:Number(a.subaccount),exchangeIndex:Number(a.exchange_index),keyFingerprint:a.key_fingerprint})&&s.authenticated&&s.complete&&s.cashExact&&
   !s.unexplainedCashActivity&&Number.isSafeInteger(nowMs)&&Number.isSafeInteger(s.observedAtMs)&&
-  s.observedAtMs<=nowMs&&nowMs-s.observedAtMs<=5000&&
+  s.observedAtMs<=nowMs&&(allowExpiredForNoSend||nowMs-s.observedAtMs<=5000)&&
   Number.isSafeInteger(s.historyFromMs)&&s.historyFromMs<=s.observedAtMs&&
   money(s.cashMicros)===money(a.cash_micros),fail);
  assertNoEconomicExitContradiction(rows,s);
@@ -38,6 +38,17 @@ export function verifyEconomicRuntimeEvidence(rows:Row[],scope:Scope){
   ids.push(d.exit_intent_id);
  }
  return Object.freeze({exitIds:Object.freeze(ids.sort()),receiptDigest:digest(rows.map(d=>({id:d.request_id,digest:d.payload_digest}))),observedAtMs:s.observedAtMs});
+}
+export function verifyEconomicRuntimeEvidence(rows:Row[],scope:Scope){
+ return verifyEconomicRuntimeEvidenceInternal(rows,scope,false);
+}
+/** An expired, otherwise intact proof can only block transmission and support
+ * local no-send reconciliation. It provides no permission to transmit. */
+export function inspectEconomicProtectiveProofAge(rows:Row[],scope:Scope){
+ const proof=verifyEconomicRuntimeEvidenceInternal(rows,scope,true);
+ return scope.nowMs-proof.observedAtMs>5000
+  ? {kind:"expired" as const}
+  : {kind:"fresh" as const,observedAtMs:proof.observedAtMs};
 }
 /** Caller holds the account lock. Immutable receipts need no UPDATE privilege. */
 export async function readEconomicRuntimeEvidence(db:Query,scope:Scope,prepareReads?:PrepareReadCapture){

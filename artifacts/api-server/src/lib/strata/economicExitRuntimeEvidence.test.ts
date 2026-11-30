@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {economicDischargeFixture} from './economicExitDischargeFixture';
 import {proveEconomicDischarge,economicDischargePlan} from './economicExitDischargeEvidence';
 import {verifyEconomicRuntimeEvidence,readEconomicRuntimeEvidence} from './economicExitRuntimeEvidence';
-import {captureEconomicProtectiveEvidence,recheckEconomicProtectiveEvidence} from './economicExitProtectiveEvidence';
+import {captureEconomicProtectiveEvidence,recheckEconomicProtectiveEvidence,inspectEconomicProtectiveEvidence} from './economicExitProtectiveEvidence';
 import {digest} from '../v13-production/types';
 import type {Account} from '../v13-production/ledger';
 function fixture(){
@@ -76,4 +76,24 @@ test('PostgreSQL numeric identity projection matches signed numeric scope withou
  const x=fixture();Object.assign(x.scope.account,{subaccount:'1',exchange_index:'2'});
  assert(verifyEconomicRuntimeEvidence([x.row],x.scope));
  Object.assign(x.scope.account,{exchange_index:'3'});assert.throws(()=>verifyEconomicRuntimeEvidence([x.row],x.scope));
+});
+
+test('verified protective proof classifies a 5,024 ms age as expiry without weakening strict verification',async()=>{
+ const previous=process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+ process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED='true';
+ try{
+  const x=fixture(),scope={ownerId:x.p.ownerId,accountId:x.p.accountId,clientId:'new-exit-client',intentId:'new-exit-id'};
+  const token=captureEconomicProtectiveEvidence(scope,x.scope.snapshot);
+  const t=x.scope.snapshot.observedAtMs;
+  assert.deepEqual(await inspectEconomicProtectiveEvidence(x.db,token,scope,t+4999),{kind:'fresh',observedAtMs:t});
+  assert.deepEqual(await inspectEconomicProtectiveEvidence(x.db,token,scope,t+5024),{kind:'expired'});
+  await assert.rejects(recheckEconomicProtectiveEvidence(x.db,token,scope,t+5024));
+  await assert.rejects(inspectEconomicProtectiveEvidence(x.db,token,scope,t-1));
+  await assert.rejects(inspectEconomicProtectiveEvidence(x.db,token,{...scope,clientId:'foreign'},t+5024));
+  x.row.payload_digest='f'.repeat(64);
+  await assert.rejects(inspectEconomicProtectiveEvidence(x.db,token,scope,t+5024));
+ }finally{
+  if(previous===undefined)delete process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+  else process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED=previous;
+ }
 });

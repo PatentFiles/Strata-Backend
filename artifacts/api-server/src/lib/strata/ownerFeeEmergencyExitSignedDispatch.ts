@@ -1,4 +1,4 @@
-import {recheckEconomicProtectiveEvidence} from './economicExitProtectiveEvidence';
+import {inspectEconomicProtectiveEvidence} from './economicExitProtectiveEvidence';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {verifyDurableFeeStage,verifyDurableProtectiveAuthority} from './durableFeeConsumers';
 import {protectiveExitSourceRemainingMs} from "./protectiveExitSourceFreshness";
@@ -44,6 +44,19 @@ type FinalFenceStage=
  |"evidence_clock"|"locked_fence_no_exact_row"|"reservation_or_heartbeat_age"
  |"held_source_scope"|"held_source_custody"|"release_or_source_invalid"
  |"db_or_reader_exception"|"commit_unacknowledged"|"send_not_entered";
+type FinalFenceOperation=
+ |"connect"|"begin"|"lock_timeout_setup"|"statement_timeout_setup"|"fee_authority"
+ |"signer_fingerprint"|"standing_history"|"standing_review"|"locked_intent_read"
+ |"economic_evidence_read"|"held_source_verification"|"commit";
+type FinalFenceFault={operation:FinalFenceOperation;sqlState?:string};
+const SAFE_FENCE_SQL_STATES=new Set(["55P03","57014","40P01","40001","42501","42P01","42703","42883","08P01","08006","57P01"]);
+function finalFenceFault(operation:FinalFenceOperation,error:unknown):FinalFenceFault{
+ try{
+  const code=(error as {code?:unknown}|null)?.code;
+  if(typeof code==="string"&&SAFE_FENCE_SQL_STATES.has(code))return {operation,sqlState:code};
+ }catch{/* Error diagnostics must never change dispatch outcome. */}
+ return {operation};
+}
 type Result={
  state:"BLOCKED"|"UNKNOWN"|"RECONCILED";
  reason:string;clientOrderId?:string;filledHundredths?:string;
@@ -51,6 +64,7 @@ type Result={
  /** Means exactly one signed POST was attempted; NOT proof of a fill. */
  postAttempted:boolean;
  diagnosticStage?:FinalFenceStage;
+ diagnosticFault?:FinalFenceFault;
  /** UNKNOWN is a verification result, not proof that COMMIT rolled back. */
  reconciliationCommitState?:"NOT_ATTEMPTED"|"UNKNOWN"|"COMMITTED";
  reconciliationFreshnessVerified?:boolean;
@@ -202,15 +216,19 @@ async function refuseNeverSent(input:Input,reason:NeverSentProof["reason"],db:DB
  * are rechecked synchronously after signing, without borrowing entry authority.
  */
 async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()=>void)=>Promise<Receipt>,db:DB,monotonicNow:()=>number,feeAuthority?:{fingerprint:string;verify:(ownerId:string,accountId:string,sha:string,db:DBClient)=>Promise<{ok:boolean;authorityFingerprint?:string;validForMs?:number}>;providerFresh:()=>boolean}):
- Promise<{attempted:boolean;receipt:Receipt;expiredBeforeSend?:true;noExactRowBeforeCommit?:true;diagnosticStage?:FinalFenceStage}>{
+ Promise<{attempted:boolean;receipt:Receipt;expiredBeforeSend?:true;noExactRowBeforeCommit?:true;diagnosticStage?:FinalFenceStage;diagnosticFault?:FinalFenceFault}>{
  let c:DBClient|null=null,committed=false,eligible=false,commitStarted=false;
+ let operation:FinalFenceOperation="connect";
   let economicObservedAt:number|null=null,economicDeadline=Infinity;
  const denied=(diagnosticStage:FinalFenceStage)=>({attempted:false,receipt:null,diagnosticStage});
  let evidenceStart=NaN,remainingMs=NaN,sourceRemainingMs=NaN,feeAuthorityStart=NaN,feeAuthorityRemainingMs=NaN;
  try{
   c=await db.connect();
+  operation="begin";
   await c.query("BEGIN");
+  operation="lock_timeout_setup";
   await c.query("SET LOCAL lock_timeout='750ms'");
+  operation="statement_timeout_setup";
   await c.query("SET LOCAL statement_timeout='12000ms'");
   if(feeAuthority){
    feeAuthorityStart=monotonicNow();
@@ -218,6 +236,7 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
    // Recheck and SHARE-lock the SAME monetary approval after provider GETs.
    // COMMIT releases these locks before signing/network; original DB expiry
    // remains bounded at the existing synchronous beforeSend boundary.
+   operation="fee_authority";
    const approved=await feeAuthority.verify(input.ownerId,input.accountId,sha,c);
    if(!approved.ok||approved.authorityFingerprint!==feeAuthority.fingerprint||
       typeof approved.validForMs!=="number"||!Number.isFinite(approved.validForMs)||approved.validForMs<=0)
@@ -229,10 +248,13 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
   const units=(BigInt(String(input.order.count).split(".")[0]!)*100n+
     BigInt(String(input.order.count).split(".")[1]!)).toString();
   const side=input.order.side==="ask"?"YES":"NO";
+  operation="signer_fingerprint";
   const fingerprint=dedicatedSignerFingerprint(input.material.keyId,input.material.privateKey);
   const digest=createHash("sha256").update(JSON.stringify(input.order)).digest("hex");
   if(!fingerprint||!/^[a-f0-9]{64}$/.test(fingerprint))return denied("signer_identity");
+  operation="standing_history";
   const standingMode=await hasStandingReviewHistory(c,input.ownerId,input.accountId,sha);
+  operation="standing_review";
   const standingAllowed=standingMode&&await checkStandingExitReview(c,input.ownerId,input.accountId,sha);
   if(standingMode&&!standingAllowed)return denied("standing_release_denied");
   const sql=`SELECT r.reservation_id,
@@ -303,6 +325,7 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
   // host/DB wall clocks; subtracting the full round trip is conservative.
   evidenceStart=monotonicNow();
   if(!Number.isFinite(evidenceStart)||evidenceStart<0)return denied("evidence_clock");
+  operation="locked_intent_read";
   const rows=await c.query(sql,[sha,input.reservationId,input.ownerId,
     input.accountId,input.order.client_order_id,input.order.ticker,side,units,
     input.lease.holderId,input.lease.fencingToken,proceeds,digest,fingerprint,standingAllowed]);
@@ -313,16 +336,6 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
   if(rows.rows.length!==1||rows.rows[0]?.reservation_id!==input.reservationId)
    return denied("locked_fence_no_exact_row");
    const row=rows.rows[0]!;
-   // Prepared/UNKNOWN marking does not grant permission to ignore an old
-   // transport UNKNOWN. Recheck the immutable discharge and fresh exact signed
-   // settlement proof on this real locked final sender, not just on ARM.
-   economicObservedAt=await recheckEconomicProtectiveEvidence(c,input.economicEvidence,
-     {ownerId:input.ownerId,accountId:input.accountId,clientId:String(input.order.client_order_id),intentId:String(row.economic_target_intent_id)},Date.now());
-   if(economicObservedAt!==null){
-     const left=5000-(Date.now()-economicObservedAt);
-     if(left<=0||left>5000)return denied("evidence_clock");
-     economicDeadline=monotonicNow()+left;
-   }
    const reservationAge=row.reservation_age_ms,heartbeatAge=row.heartbeat_age_ms;
   if(typeof reservationAge!=="number"||!Number.isFinite(reservationAge)||reservationAge<0||reservationAge>=8000||
      typeof heartbeatAge!=="number"||!Number.isFinite(heartbeatAge)||heartbeatAge<0||heartbeatAge>=5000)
@@ -336,6 +349,7 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
       !owned.source||owned.source.account_id!==input.accountId||owned.source.owner_user_id!==input.ownerId||
       typeof owned.source.evaluated_at!=="string"||typeof row.source_age_ms!=="number"||sourceLifetime===null)
      return denied("held_source_scope");
+   operation="held_source_verification";
    input.directHeldSource.assertExecutorBinding("LIVE",{accountId:input.accountId,ownerId:input.ownerId});
    // Read the sealed original receipt inside the actual locked final fence.
    // Valid expiry remains distinguishable from tampering or lost custody.
@@ -351,16 +365,33 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
   // Release read locks via ROLLBACK, then use the existing one-use, audited
   // no-send finalizer. Invalid evidence and uncertain outcomes stay UNKNOWN.
   if(sourceLifetime<0)return {attempted:false,receipt:null,expiredBeforeSend:true};
+   // Prepared/UNKNOWN marking does not grant permission to ignore an old
+   // transport UNKNOWN. Recheck the immutable discharge and fresh exact signed
+   // settlement proof on this real locked final sender, not just on ARM.
+   operation="economic_evidence_read";
+   const economicProof=await inspectEconomicProtectiveEvidence(c,input.economicEvidence,
+     {ownerId:input.ownerId,accountId:input.accountId,clientId:String(input.order.client_order_id),intentId:String(row.economic_target_intent_id)},Date.now());
+   // This read is after the exact locked intent/reservation match and before
+   // any final COMMIT or send. Only verified expiry gets audited no-send.
+   if(economicProof?.kind==="expired")return {attempted:false,receipt:null,expiredBeforeSend:true};
+   economicObservedAt=economicProof?.kind==="fresh"?economicProof.observedAtMs:null;
+   if(economicObservedAt!==null){
+     const left=5000-(Date.now()-economicObservedAt);
+     if(left>5000)return denied("evidence_clock");
+     if(left<=0)return {attempted:false,receipt:null,expiredBeforeSend:true};
+     economicDeadline=monotonicNow()+left;
+   }
   sourceRemainingMs=sourceLifetime;
   remainingMs=Math.min(8000-reservationAge,5000-heartbeatAge,releaseRemaining as number);
   // The PREPARED -> UNKNOWN marker is already committed. This final
   // authorization fence must COMMIT before any network request is attempted.
   // No row lock may be held across the external transport.
+  operation="commit";
   commitStarted=true;
   await c.query("COMMIT");committed=true;eligible=true;
- }catch{
+ }catch(error){
   // Ambiguous COMMIT: keep durable UNKNOWN, never transmit and never retry.
-  return denied(commitStarted?"commit_unacknowledged":"db_or_reader_exception");
+  return {...denied(commitStarted?"commit_unacknowledged":"db_or_reader_exception"),diagnosticFault:finalFenceFault(operation,error)};
  }finally{
   if(c){if(!committed){try{await c.query("ROLLBACK");}catch{}}
    c.release();}
@@ -482,7 +513,8 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
  if(outcome.noExactRowBeforeCommit)return refuseNeverSent(input,"final_fence_no_exact_row_before_commit",
   ports.db??(pool as unknown as DB),outcome.diagnosticStage);
  if(!outcome.attempted)return {...fail("protective_exit_final_fence_closed","UNKNOWN"),
-   ...(outcome.diagnosticStage?{diagnosticStage:outcome.diagnosticStage}:{})};
+   ...(outcome.diagnosticStage?{diagnosticStage:outcome.diagnosticStage}:{}),
+   ...(outcome.diagnosticFault?{diagnosticFault:outcome.diagnosticFault}:{})};
  if(!outcome.receipt)return fail("protective_exit_exchange_response_uncertain","UNKNOWN",true);
 
  let observed:IocRecoveryObservation;

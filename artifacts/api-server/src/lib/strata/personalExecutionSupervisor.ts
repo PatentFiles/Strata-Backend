@@ -547,14 +547,16 @@ export function createProductionPersonalSession(
     // Emit only on a closed fence, after the no-send/unknown decision. Bound
     // duplicate stage reports per worker; logging must never change the gate.
     const protectiveDiagnosticLastAt=new Map<string,number>();
-    const reportProtectiveDiagnostic=(phase:"final_fence"|"restart",stage:string)=>{
+    const reportProtectiveDiagnostic=(phase:"final_fence"|"restart",stage:string,fault?:{operation:string;sqlState?:string})=>{
       try{
-        const now=performance.now(),key=phase+":"+stage;
+        const now=performance.now(),key=phase+":"+stage+":"+(fault?.operation??"")+":"+(fault?.sqlState??"");
         if(!Number.isFinite(now))return;
         const last=protectiveDiagnosticLastAt.get(key);
         if(last!==undefined&&now-last<60_000)return;
         protectiveDiagnosticLastAt.set(key,now);
-        logger.warn({event:"protective_exit_diagnostic",phase,stage},"Protective exit remains unverified");
+        logger.warn({event:"protective_exit_diagnostic",phase,stage,
+          ...(fault?{fenceOperation:fault.operation,sqlState:fault.sqlState}:{}),
+        },"Protective exit remains unverified");
       }catch{/* reporting cannot give or revoke authority */}
     };
     let finalLedger:import("../v13-production/ledger").ProductionLedger|null=null;
@@ -657,7 +659,7 @@ export function createProductionPersonalSession(
             economicEvidence:session.executor.captureEconomicProtectiveEvidence(String(order.client_order_id)),
             ...(directSource?{directHeldSource:directSource}:{}),
           });
-          if(outcome.diagnosticStage)reportProtectiveDiagnostic("final_fence",outcome.diagnosticStage);
+          if(outcome.diagnosticStage)reportProtectiveDiagnostic("final_fence",outcome.diagnosticStage,outcome.diagnosticFault);
           // Preserve a known local no-send as a temporary reconciliation hold,
           // never as entry authority. Unproven integrity remains sticky.
           await reconcileOwnedProtectiveExitOutcome({
