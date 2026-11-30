@@ -60,7 +60,7 @@ export function entryCashProof(fee:V13VerifiedFeeEvidence,contracts:number,budge
   reservedEntryCashCents:cashCents,reservedExitFeeCents:exitCents,plannedAllInCents:cashCents+exitCents};
 }
 export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V13ExecutionDirection;referenceOffer:number;
- maxStakeCents:number;bestAskDollars:string|null;askLevels:V13DepthLevel[];fee:V13VerifiedFeeEvidence;budgetCents:number}):
+ maxStakeCents:number;bestAskDollars:string|null;askLevels:V13DepthLevel[];fee:V13VerifiedFeeEvidence;budgetCents:number;retainQualifiedReference?:boolean}):
  {ok:true;plan:V13IocEntryPlan;cashRisk:V13EntryCashProof;feeEvidence:V13VerifiedFeeEvidence}|{ok:false;reason:string}{
  const {fee,budgetCents}=input;
  const unit=entryCashProof(fee,1,Math.max(1,budgetCents));
@@ -87,11 +87,37 @@ export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V1
  if(!plan.ok)return plan;
  // Only the same freshly verified exact grid can mint different PREPARE
  // terms. Never borrow a lower-price fee proof or alter an existing intent.
- const selectedFee=selectedTerms?reprice!(plan.plan.contracts,plan.plan.limitPrice):fee;
+ let selectedFee=selectedTerms?reprice!(plan.plan.contracts,plan.plan.limitPrice):fee;
  if(!selectedFee||Math.abs(plan.plan.limitPrice-selectedFee.limitPrice)>1e-8)return {ok:false,reason:'fee_evidence_invalid_or_stale'};
- const proof=entryCashProof(selectedFee,plan.plan.contracts,budgetCents);
+ let proof=entryCashProof(selectedFee,plan.plan.contracts,budgetCents);
  if(!proof||proof.plannedAllInCents>budgetCents)return {ok:false,reason:'cash_risk_unaffordable'};
- return {ok:true,plan:{...plan.plan,worstCaseEntryCashDebitCents:proof.reservedEntryCashCents},cashRisk:proof,feeEvidence:selectedFee};
+ // For a direct live ENTRY only, keep at most one cent of movement room
+ // inside the original qualified reference. The quantity is settled by the
+ // normal planner first, and the raised maximum needs fresh exact fee, grid,
+ // visible depth, and worst-case funds. No existing request is ever repriced.
+ let selectedPlan=plan.plan;
+ const referenceTicks=Math.round(input.referenceOffer*10000);
+ const chosenTicks=Math.round(selectedPlan.limitPrice*10000);
+ if(input.retainQualifiedReference===true&&reprice&&
+    Math.abs(input.referenceOffer*10000-referenceTicks)<1e-8&&
+    referenceTicks>chosenTicks&&referenceTicks-chosenTicks<=100&&
+    referenceTicks/10000<=selectedPlan.maximumPrice&&
+    input.askLevels.some(level=>level.priceDollars===(referenceTicks/10000).toFixed(4))){
+  const limit=referenceTicks/10000,limitMicros=referenceTicks*100;
+  const grossCents=Math.ceil(selectedPlan.contracts*referenceTicks/100);
+  if(grossCents<=input.maxStakeCents&&input.bestAskDollars&&
+     pinnedEntryDepthAvailable(input.bestAskDollars,input.askLevels,selectedPlan.contracts,limitMicros)){
+   const bufferedFee=reprice(selectedPlan.contracts,limit);
+   const bufferedProof=bufferedFee&&entryCashProof(bufferedFee,selectedPlan.contracts,budgetCents);
+   if(bufferedFee&&bufferedProof&&bufferedProof.plannedAllInCents<=budgetCents&&samePinnedCashModel(bufferedFee,selectedFee)){
+    selectedFee=bufferedFee;proof=bufferedProof;
+    selectedPlan={...selectedPlan,limitPrice:limit,worstCaseGrossCents:grossCents,
+     visibleContractsAtLimit:Math.floor(input.askLevels.filter(level=>Number(level.priceDollars)<=limit)
+      .reduce((sum,level)=>sum+Math.round(Number(level.availableContracts)*100),0)/100)};
+   }
+  }
+ }
+ return {ok:true,plan:{...selectedPlan,worstCaseEntryCashDebitCents:proof.reservedEntryCashCents},cashRisk:proof,feeEvidence:selectedFee};
 }
 
 /** New-version final check: immutable model/grid identity, not reoptimization.

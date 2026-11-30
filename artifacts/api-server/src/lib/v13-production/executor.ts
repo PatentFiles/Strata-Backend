@@ -545,6 +545,7 @@ export class ProductionExecutor {
         realizedDailyLossCents: Math.ceil(Number(money(b.daily_loss)) / 10_000),
         realizedTotalLossCents: Math.ceil(Number(money(b.total_loss)) / 10_000),
         configuredStakeCents: stake.cents, requireCashRisk:this.exchange.mode==="LIVE",
+        retainQualifiedReference:direct?.environment==='LIVE_OBSERVATION'&&this.exchange.mode==='LIVE',
       };
       const pf=preflightV13LiveMoneyEntry(preflightInput);
       diagnostics.sizing=captureEntrySizingDiagnostics(preflightInput,pf);
@@ -968,7 +969,12 @@ export class ProductionExecutor {
                 now-book.fee.verifiedAtMs>=0&&now-book.fee.verifiedAtMs<=p.maxFeeEvidenceAgeMs&&
                 a.reconciled_at&&now-a.reconciled_at.getTime()>=0&&now-a.reconciled_at.getTime()<=15000,
                 "production_final_wire_evidence_expired");
-              wireAdmission("eligible",{sourceAgeMs:age,sourceToDecisionAgeMs:
+              const finalAsk=book.bestAskDollars;
+              wireAdmission("eligible",{sourceAgeMs:age,
+                originalEvidenceAgeMs:direct?now-(source as DirectEvaluation).original_oldest_ms:undefined,
+                finalBookAgeMs:now-book.observedAtMs,
+                finalAskMicros:typeof finalAsk==="string"&&/^0\.[0-9]{4}$/.test(finalAsk)?Math.round(Number(finalAsk)*1_000_000):undefined,
+                pinnedLimitMicros:i.request.limitMicros,sourceToDecisionAgeMs:
                 Math.max(...["btc_provider_age_ms","btc_receive_age_ms","market_age_ms"].map(k=>source[k]+age))});
               }catch(error){wireAdmission("rejected",{error,sourceAgeMs:age,sourceToDecisionAgeMs:
                 Math.max(...["btc_provider_age_ms","btc_receive_age_ms","market_age_ms"].map(k=>source[k]+age))});throw error;}

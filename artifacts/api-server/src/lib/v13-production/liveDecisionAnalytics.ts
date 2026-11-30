@@ -39,6 +39,13 @@ const positiveInt=(n:unknown)=>typeof n==="number"&&Number.isSafeInteger(n)&&n>0
 const text=(v:unknown,max:number)=>typeof v==="string"&&v.length>0&&v.length<=max?v:null;
 const LIVE_CHAMPION_BOT=V13_CHAMPION_PARAMETER_SET.id;
 const allowedBot=(v:unknown)=>v===LIVE_CHAMPION_BOT||v===WARREN_BOT;
+const failureFactEnums:Readonly<Record<string,readonly string[]>>=Object.freeze({
+ failureStage:["database_scope","feed_read","evidence_validation","order_book_read","order_book_validation","source_claim","source_readback"],
+ failureFeedSource:["btc","market","scope"],failureFeedCause:["none","timeout","shutdown","external_abort"],
+ failureFeedProvider:["coinbase","kalshi"],
+ failureFeedEndpoint:["btc_ticker","market_discovery","market_detail","market_event_metadata"],
+ failureFeedThrottlePhase:["provider_429","local_cooldown"],
+});
 const observedKeys=new Set(["btcPrice","target","distance","previousBuffer","velocity","separation","upOffer","downOffer","entryOffer","candidateOffer","marketOpenMs","marketCloseMs","btcProviderAgeMs","btcReceiveAgeMs","marketAgeMs","freshCross","qualifyingTrigger","continuous","needsEntryPrice","sourceObservationAtMs","targetReadiness"]);
 /** Fixed code-owned error categories only. Never persist arbitrary exception text. */
 export function liveAnalyticsFailure(error:unknown):string{
@@ -56,6 +63,20 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
     (input.botId!==undefined&&!allowedBot(input.botId)))return null;
  const facts:Record<string,unknown>={};
  for(const [k,v] of Object.entries(input.facts??{})){
+  if(input.stage==="OBSERVATION"&&input.outcome==="ERROR"){
+   if(Object.hasOwn(failureFactEnums,k)){
+    if(typeof v==="string"&&failureFactEnums[k]!.includes(v))facts[k]=v;
+    continue;
+   }
+   if(k==="failureFeedBtcPending"||k==="failureFeedMarketPending"){
+    if(typeof v==="boolean")facts[k]=v;
+    continue;
+   }
+   if(k==="failureFeedCooldownRemainingMs"){
+    if(typeof v==="number"&&Number.isSafeInteger(v)&&v>=0)facts[k]=v;
+    continue;
+   }
+  }
   if(!observedKeys.has(k))continue;
   if(k==='targetReadiness'){
    if(typeof v==='string'&&['ready','waiting','invalid','unavailable'].includes(v))facts[k]=v;

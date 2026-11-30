@@ -6,7 +6,7 @@ import {evaluateV13Strategy,needsV13EntryPrice,V13_CHAMPION_PARAMETER_HASH,V13_C
 import {createPublicForwardTestFeeds,type ForwardTestFeeds} from "../forwardTestFeeds";
 import {createPublicBookReader,type ReadonlyResearchBook} from "../forwardTestOrderbookDepth";
 import {emitDirectEntryRolloverGap,publishHeldRolloverDiagnostics} from "../rolloverStrikeDiagnostics";
-import {readForwardCycleFeeds} from "../forwardFeedReadScope";
+import {readForwardCycleFeeds,type ForwardReadFailure} from "../forwardFeedReadScope";
 import {assertAuthorizedEntrySourceReference} from "./sourceReference";
 import {WarrenBuffettResearch,type WarrenCandidate} from '../strategies/warrenBuffett';
 import {WARREN_BOT,WARREN_BOT_HASH} from '../strategies/warrenBotIdentity';
@@ -276,10 +276,14 @@ export class DirectEntrySource{
   };
   const facts=audit.facts!;
   let auditAt=Date.now();
+  let failureStage="database_scope";
+  let feedFailure:ForwardReadFailure|undefined;
   try{
    await this.#assertDatabase(db);
    const cycle=this.#now(),deadline=AbortSignal.timeout(AGE);
-   const {btc,market}=await readForwardCycleFeeds(this.feeds,undefined,signal,deadline);
+   failureStage="feed_read";
+   const {btc,market}=await readForwardCycleFeeds(this.feeds,undefined,signal,deadline,failure=>{feedFailure=failure;});
+   failureStage="evidence_validation";
    const now=this.#now(),provider=btc.providerAt.getTime(),received=btc.receivedAt.getTime(),
     fetched=market.fetchedAt.getTime(),open=market.startsAt?.getTime(),close=market.endsAt?.getTime();
    auditAt=now;
@@ -348,7 +352,9 @@ export class DirectEntrySource{
       audit.reasonCode==="velocity_unavailable"?"Directional velocity unavailable.":"Entry order-book reader unavailable.";
     return null;
    }
+   failureStage="order_book_read";
    const book=await this.feeds.book(market.ticker,signal?AbortSignal.any([signal,deadline]):deadline);
+   failureStage="order_book_validation";
    const observed=this.#now();deadline.throwIfAborted();signal?.throwIfAborted();
    const quote=top(book,market.ticker,cycle,observed);
    const oldest=Math.min(cycle,provider,received,fetched,quote.started);
@@ -372,6 +378,7 @@ export class DirectEntrySource{
    if(!decision.qualifyingTrigger||(!this.#warren&&!decision.freshCross)||decision.entrySideOffer===null||
     (decision.signal!=="SCOUT"&&decision.signal!=="CONFIRM")||(decision.direction!=="UP"&&decision.direction!=="DOWN"))return null;
    const id=randomUUID(),account=this.#scope.accountId,ticker=market.ticker,crossing=ticker+":first";
+   failureStage="source_claim";
    let priceRetryOf:string|undefined;
    if(this.priceRetryPermitted()){
     const previous=await db.query('SELECT s.id FROM public.strata_direct_entry_source s JOIN private.strata_direct_price_refusal r ON r.source_id=s.id AND r.account_id=s.account_id AND r.source_sha256=s.evidence_sha256 WHERE s.account_id=$1 AND s.crossing_key=$2 AND r.owner_user_id=$3::uuid AND r.release_sha=$4 LIMIT 2',
@@ -416,6 +423,7 @@ export class DirectEntrySource{
     this.#committedMetadata.add(hint);
     try{afterCommit(hint);}catch{/* optional scheduling cannot change the observation */}
    }
+   failureStage="source_readback";
    const exact=await this.readExact(db,id,committedAt);
    audit.outcome=exact?"QUALIFIED":"BLOCKED";
    audit.reasonCode=exact?"qualifying_live_trigger":"direct_source_readback_unverified";
@@ -423,6 +431,13 @@ export class DirectEntrySource{
    return exact?id:null;
   }catch(e){
    audit.outcome="ERROR";audit.reasonCode=liveAnalyticsFailure(e);audit.reasonDetail=null;
+   Object.assign(facts,{failureStage,...(feedFailure?{
+    failureFeedSource:feedFailure.source,failureFeedCause:feedFailure.cause,
+    failureFeedBtcPending:feedFailure.btcPending,failureFeedMarketPending:feedFailure.marketPending,
+    ...(feedFailure.throttle?{failureFeedProvider:feedFailure.throttle.provider,
+     failureFeedEndpoint:feedFailure.throttle.endpoint,failureFeedThrottlePhase:feedFailure.throttle.phase,
+     failureFeedCooldownRemainingMs:feedFailure.throttle.remainingMs}:{}),
+   }:{} )});
    this.#prior=null;this.#points=[];this.#warren?.invalidate();throw e;
   }finally{
    this.#running=false;

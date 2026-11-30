@@ -1,3 +1,4 @@
+import {normalizeLiveDecision,writeLiveDecisionBatch} from '../v13-production/liveDecisionAnalytics';
 import {economicExitNotDischarged} from "./economicExitDischargeScope";
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {FinalPublicMetadataPhases} from './finalPublicMetadataPhases';
@@ -410,7 +411,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop", sameRestOverlap=false,walletAccounting=false,successorRecovery=false){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse"){
  const stages:Record<string,number>={}, durations:Record<string,number>={};
  let transportReached=0, mockWireCalls=0, recordedFailure="";
  const originalTiming=ProductionExecutor.prototype.startTiming, originalGate=ProductionExecutor.prototype.gate;
@@ -519,7 +520,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   return originalDispatch.call(this,id);
  };
  const controls:PersonalSessionControl[]=[];let control:PersonalSessionControl|undefined;
- const at=Date.now();let btc=profiled&&!second?100010:99990,cash=0,qty=0,reads=0;
+ const at=Date.now();let btc=quoteSwing?100010:profiled&&!second?100010:99990,cash=0,qty=0,reads=0;
  let priceRefusal=priceRetry,entryBookReads=0;
  const ticker=request.market, orders:Record<string,unknown>[]=[],fills:Record<string,unknown>[]=[];
  const submitted:Array<{id:string;reduce:boolean;count:number}>=[],httpErrors:string[]=[];
@@ -528,6 +529,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   status:'active',floor_strike:100000,price_level_structure:'deci_cent',open_time:open,close_time:close,
   expiration_time:close,expected_expiration_time:close,latest_expiration_time:close,
   yes_bid_dollars:'0.5000',yes_ask_dollars:'0.5000',no_bid_dollars:'0.5000',no_ask_dollars:'0.5000'};
+ if(quoteSwing)Object.assign(market,{price_level_structure:'tapered_deci_cent',price_ranges:[{start:'0.0000',end:'0.1000',step:'0.0010'},{start:'0.1000',end:'0.9000',step:'0.0100'},{start:'0.9000',end:'1.0000',step:'0.0010'}]});
  const held=economicSettlementFixture(at);
  // Keep the new live market distinct from the historical already-settled market.
  const successor='KXBTC15M-REHEARSAL-SUCCESSOR';market.ticker=successor;market.event_ticker=successor+'-EVENT';
@@ -553,6 +555,26 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(b.time_in_force,'immediate_or_cancel');assert(!submitted.some(x=>x.id===b.client_order_id));
     assert(Number.isSafeInteger(count)&&count>0);assert.equal(b.reduce_only,submitted.length===1);
     const reducing=b.reduce_only===true,orderTime=new Date().toISOString();
+    if(quoteSwing){
+     assert.equal(b.side,reducing?'bid':'ask');
+     if(reducing)assert.equal(count,qty);
+     else{assert.equal(b.price,'0.5100');assert.equal(b.count,'3.00');}
+     const executions=reducing?[[count,Math.round((1-Number(b.price))*100)]]:quoteSwing==='partial'?[[100,48]]:[[100,48],[200,49]];
+     const filled=executions.reduce((n,[size])=>n+size!,0),filledFp=(filled/100).toFixed(2);
+     qty+=reducing?-filled:filled;
+     submitted.push({id:b.client_order_id,reduce:reducing,count});
+     orders.push({order_id:id,client_order_id:b.client_order_id,ticker:successor,book_side:b.side,
+      subaccount_number:1,exchange_index:2,created_time:orderTime,status:filled<count?'canceled':'executed',yes_price_dollars:b.price,
+      initial_count_fp:b.count,fill_count_fp:filledFp,remaining_count_fp:'0.00',reduce_only:reducing});
+     for(const [idx,[size,noCents]] of executions.entries()){
+      const paid=size!*noCents!*100,fee=Math.round(.07*(noCents!/100)*(1-noCents!/100)*(size!/100)*1e6);
+      cash+=reducing?paid-fee:-paid-fee;
+      fills.push({trade_id:'fill-'+id+'-'+idx,order_id:id,ticker:successor,count_fp:(size!/100).toFixed(2),
+       yes_price_dollars:((100-noCents!)/100).toFixed(4),no_price_dollars:(noCents!/100).toFixed(4),fee_cost:(fee/1e6).toFixed(6),
+       subaccount_number:1,exchange_index:2,created_time:orderTime});
+     }
+     return respond({order_id:id,client_order_id:b.client_order_id,fill_count:filledFp,remaining_count:'0.00',ts_ms:Date.now()},201);
+    }
     assert.equal(b.side,reducing?'ask':'bid');if(reducing)assert.equal(count,qty);
     const cents=Math.round(Number(b.price)*100),gross=count*cents*100,fee=10000;
     qty+=reducing?-count:count;cash+=reducing?gross-fee:-gross-fee;
@@ -598,8 +620,13 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     trade_id:f.id,order_id:f.orderId,ticker:f.market,count_fp:'3.00',yes_price_dollars:'0.51',no_price_dollars:'0.49',
     fee_cost:'0.052500',created_time:new Date(f.occurredAtMs).toISOString(),subaccount_number:1,exchange_index:2},...fills],cursor:''});
    if(path==='/trade-api/v2/portfolio/positions')return respond({market_positions:submitted.length?[{ticker:successor,
-    position_fp:(qty/100).toFixed(2),subaccount_number:1,exchange_index:2}]:[],cursor:''});
+    position_fp:((quoteSwing?-qty:qty)/100).toFixed(2),subaccount_number:1,exchange_index:2}]:[],cursor:''});
    if(path==='/trade-api/v2/portfolio/settlements')return respond({settlements:[held.rawSettlement],cursor:''});
+   if(path.endsWith('/orderbook')&&quoteSwing){entryBookReads++;
+    const yes=entryBookReads===2?[['0.5200','5800.94'],['0.5100','2198.67']]:
+      [[quoteSwing==='worse'&&entryBookReads>=3?'0.5000':'0.5100','100.00']];
+    const resp=respond({orderbook_fp:{yes_dollars:yes,no_dollars:[['0.4700','100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;
+   }
    if(path.endsWith('/orderbook')){entryBookReads++;const noBid=priceRefusal&&entryBookReads>1?'0.4800':'0.5000';const resp=respond({orderbook_fp:{yes_dollars:[['0.5000','100.00']],no_dollars:[[noBid,'100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;}
    if(path==='/trade-api/v2/markets')return respond({markets:[market],cursor:''});
    if(path==='/trade-api/v2/markets/'+successor)return respond({market:adverse==='mismatch'&&durations.prepare_entry?{...market,ticker:successor+'-OTHER'}:market});
@@ -649,8 +676,21 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   const probe=await probeCurrentKalshiFeeApi(globalThis.fetch,Date.now,successor);
   const fee=preparePdfFreeApiFeePolicyReview(probe);assert(fee.ok,JSON.stringify(fee));
   await reset(fee.reviewCandidateDigest,setup);
+  if(quoteSwing==='mixed'){
+   const sample=normalizeLiveDecision({accountId:account,ownerId:owner,releaseSha:sha,observedAtMs:Date.now()-3000,
+    stage:'OBSERVATION',outcome:'ERROR',reasonCode:'live_evaluation_or_execution_failed',facts:{
+     failureStage:'feed_read',failureFeedSource:'btc',failureFeedProvider:'coinbase',failureFeedEndpoint:'btc_ticker',
+     failureFeedThrottlePhase:'provider_429',failureFeedCooldownRemainingMs:30000,
+     failureFeedBtcPending:true,failureFeedMarketPending:false,failureFeedCause:'untrusted response secret',
+    }});
+   assert.ok(sample);assert.equal(await writeLiveDecisionBatch(setup,[sample]),1);
+   const stored=(await setup.query("SELECT facts FROM private.strata_live_decision_log_v1 WHERE id=$1",[sample.id])).rows[0].facts;
+   assert.equal(stored.failureFeedProvider,'coinbase');assert.equal(stored.failureFeedThrottlePhase,'provider_429');
+   assert.equal(stored.failureFeedCooldownRemainingMs,30000);assert.equal(stored.failureFeedCause,undefined);
+  }
   await setup.query("UPDATE public.strata_configured_stake SET configured_stake_cents=500,risk_capital_cents=2500 WHERE execution_account_id=$1",[account]);
   await setup.query("UPDATE public.v13_live_money_policy SET entry_policy_version=$2 WHERE id=$1",[policy,V13_ENTRY_POLICY_VERSION]);
+  if(quoteSwing)await setup.query("UPDATE public.v13_live_money_policy SET max_entry_all_in_cents=625,max_daily_loss_cents=625,max_total_loss_cents=625 WHERE id=$1",[policy]);
   const modelId='99999999-9999-4999-8999-999999999999';
   if(durable){
    process.env.STRATA_DURABLE_OWNER_FEE_ENABLED='true';process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED='true';
@@ -714,7 +754,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    account:(await setup.query("SELECT blocked_reason,cash_micros,reserved_micros FROM public.v13_production_account WHERE id=$1",[account])).rows,
    decisions:(await setup.query("SELECT stage,outcome,reason_code FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at DESC LIMIT 8",[account])).rows,
    intents:(await setup.query('SELECT state,kind FROM public.v13_production_intent WHERE account_id=$1',[account])).rows});
-  await until(async()=>reads>=1,describe);await pause(250);entryBookReads=0;btc=profiled&&!second?99980:100020;
+  await until(async()=>reads>=1,describe);await pause(250);entryBookReads=0;btc=quoteSwing?99990:profiled&&!second?99980:100020;
   if(profiled){
    await until(async()=>Boolean(transportReached)||Boolean(recordedFailure)||(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND state='BLOCKED'",[account,successor])).rowCount===1,describe);
    const row=(await setup.query("SELECT oldest_source_at FROM strata_direct_entry_source WHERE account_id=$1 AND market_ticker=$2",[account,successor])).rows[0];
@@ -769,6 +809,10 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    process.env.STRATA_DIRECT_PRICE_RETRY_V1_SHA=sha;
    btc=99990;before=reads;await until(async()=>reads>=before+2,describe);btc=100020;
   }
+  if(quoteSwing==='worse'){
+   await until(async()=>(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND state='BLOCKED'",[account,successor])).rowCount===1,describe);
+   assert.equal(submitted.length,0);assert.equal(httpErrors.length,0,JSON.stringify(httpErrors));return;
+  }
   await until(async()=>submitted.length===1&&Number((await setup.query("SELECT coalesce(sum(quantity_hundredths),0) AS qty FROM public.v13_production_position WHERE account_id=$1",[account])).rows[0].qty)>0,describe);
   if(priceRetry){
    const sources=(await setup.query('SELECT id,entry_generation,evidence_bytes::jsonb AS evidence FROM public.strata_direct_entry_source WHERE account_id=$1 AND market_ticker=$2 ORDER BY observed_at',[account,successor])).rows;
@@ -785,7 +829,17 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal(index.length,1);assert.match(index[0].indexdef,/UNIQUE/);
    assert.equal((await setup.query("SELECT count(*)::int n FROM public.v13_production_intent WHERE account_id=$1 AND market=$2 AND kind='ENTRY'",[account,successor])).rows[0].n,1);
   }
-  btc=99980;
+  if(quoteSwing){
+   const entry=(await setup.query("SELECT request,filled_hundredths,terminal FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND kind='ENTRY'",[account,successor])).rows;
+   const expected=quoteSwing==='partial'?100:300;
+   assert.equal(entry.length,1);assert.equal(entry[0].request.limitMicros,490000);
+   assert.equal(Number(entry[0].filled_hundredths),expected);assert.equal(entry[0].terminal,true);
+   assert.equal(qty,expected);
+   const gross=fills.reduce((total,x)=>total+Math.round(Number(x.count_fp)*Number(x.no_price_dollars)*1e6),0);
+   assert.equal(gross,quoteSwing==='partial'?480000:1460000);
+   assert.equal((await setup.query("SELECT cash_micros FROM v13_production_account WHERE id=$1",[account])).rows[0].cash_micros,String(cash));
+  }
+  btc=quoteSwing?100020:99980;
   if(postExit){
    await until(async()=>blockedExitReads>=2,describe);
    const unknown=(await setup.query("SELECT count(*)::int AS n FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1 AND state='UNKNOWN'"+economicExitNotDischarged("execution_account_id","client_order_id"),[account])).rows[0].n;
@@ -811,7 +865,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    return;
   }
   await until(async()=>submitted.length===2&&Number((await setup.query("SELECT coalesce(sum(quantity_hundredths),0) AS qty FROM public.v13_production_position WHERE account_id=$1",[account])).rows[0].qty)===0,describe);
-  assert.deepEqual(submitted.map(x=>x.reduce),[false,true]);assert.equal(submitted[0]!.count,submitted[1]!.count);
+  assert.deepEqual(submitted.map(x=>x.reduce),[false,true]);assert.equal(quoteSwing==='partial'?100:submitted[0]!.count,submitted[1]!.count);
   const stopped=await control.stop({userId:owner,accountId:account,action:'STOP'});assert.deepEqual(stopped,{workerStopped:true,managingExposure:false});
   control=createProductionPersonalSession(db);controls.push(control);
   const restarted=await control.start({userId:owner,accountId:account,action:'START'});
