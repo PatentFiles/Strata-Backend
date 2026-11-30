@@ -34,14 +34,22 @@ export async function inspectOwnedEmergencyExitRead(
   const now=deps.now??Date.now,started=now();
   if(!Number.isSafeInteger(started)||started<=0)return deny("emergency_exit_clock_invalid");
   try{
-    const account=await db.query(
-      "SELECT owner_user_id,subaccount,exchange_index,execution_enabled,kill_switch,key_fingerprint,minimum_exit_micros FROM public.v13_production_account WHERE id=$1::text AND owner_user_id=$2::uuid LIMIT 2",
+    // One read-only MVCC snapshot; retain both original cardinality checks.
+    // The locked reserve, marker and final dispatch checks still run separately.
+    const gate=await db.query(`SELECT
+      (SELECT COALESCE(jsonb_agg(to_jsonb(a)),'[]'::jsonb) FROM
+       (SELECT owner_user_id,subaccount,exchange_index,execution_enabled,kill_switch,key_fingerprint,minimum_exit_micros::text AS minimum_exit_micros
+        FROM public.v13_production_account WHERE id=$1::text AND owner_user_id=$2::uuid LIMIT 2) a) AS accounts,
+      (SELECT COALESCE(jsonb_agg(to_jsonb(g)),'[]'::jsonb) FROM
+       (SELECT live_execution_enabled,manual_kill_switch FROM public.live_execution_config WHERE id='singleton' LIMIT 2) g) AS globals`,
       [accountId,ownerId]);
-    const global=await db.query(
-      "SELECT live_execution_enabled,manual_kill_switch FROM public.live_execution_config WHERE id='singleton'");
-    if(account.rows.length!==1||global.rows.length!==1)
+    const accounts=gate.rows[0]?.accounts,globals=gate.rows[0]?.globals;
+    if(gate.rows.length!==1||!Array.isArray(accounts)||accounts.length!==1||!Array.isArray(globals)||globals.length!==1)
       return deny("emergency_exit_authenticated_pair_unverified");
-    const a=account.rows[0]!,g=global.rows[0]!;
+    // JSONB numeric data must not be used for precise bigint values.
+    // minimum_exit_micros is checked against the narrow valid floor range by inspectEmergencyExitCandidate.
+    const a=obj(accounts[0]),g=obj(globals[0]);
+    if(!a||!g)return deny("emergency_exit_authenticated_pair_unverified");
     const signer=(deps.signerFingerprint??dedicatedSignerFingerprint)(material.keyId,material.privateKey);
     if(String(a.owner_user_id)!==ownerId||Number(a.subaccount)!==1||
        Number(a.exchange_index)!==2||!signer||signer!==a.key_fingerprint)

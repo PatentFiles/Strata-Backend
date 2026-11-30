@@ -5,6 +5,12 @@ const OPEN="?series_ticker=KXBTC15M&status=open&limit=100";
 const DISPLAY_CACHE_MS=8_000;
 const MAX_CACHE_KEYS=32;
 const DISPLAY_MIN_REQUEST_INTERVAL_MS=500;
+type DisplayThrottlePhase="provider_429"|"local_cooldown"|"local_budget";
+type DisplayEndpoint="open_list"|"market_detail";
+type DisplayThrottleEvent={
+ event:"kalshi_display_throttle";provider:"kalshi";endpoint:DisplayEndpoint;phase:DisplayThrottlePhase;
+};
+const LOCAL_DIAGNOSTIC_SAMPLE_MS=30_000;
 type Result={status:number;payload:unknown;observedAtMs?:number;retryAfterSeconds?:number};
 
 /** Public chart/paper dashboard proxy only. Never feed its cache or local
@@ -12,6 +18,7 @@ type Result={status:number;payload:unknown;observedAtMs?:number;retryAfterSecond
 export function createKalshiDisplayProxy(
  fetchImpl:typeof fetch=(...args)=>fetch(...args),
  mono:()=>number=()=>performance.now(), wall:()=>number=Date.now,
+ observe:(event:DisplayThrottleEvent)=>void=event=>console.info(JSON.stringify(event)),
 ){
  const cached=new Map<string,{expires:number;response:Result}>();
  const inFlight=new Map<string,Promise<Result>>();
@@ -21,12 +28,23 @@ export function createKalshiDisplayProxy(
   if(!Number.isFinite(n)||n<0)throw Error("display_clock_invalid");
   return lastMono=Math.max(n,lastMono);
  }
- const limited=(delay:number):Result=>({status:429,payload:{error:"Kalshi display data is temporarily rate-limited"},retryAfterSeconds:Math.max(1,Math.ceil(delay/1000))});
+ const lastLocalDiagnostic=new Map<string,number>();
+ const limited=(delay:number,phase:DisplayThrottlePhase,endpoint:DisplayEndpoint,at:number):Result=>{
+  // Keep provider events countable. Sample local refusals per phase and
+  // endpoint, with an at-most-four-key diagnostic map for this singleton.
+  const key=`${phase}:${endpoint}`;
+  if(phase==="provider_429"||at-(lastLocalDiagnostic.get(key)??-Infinity)>=LOCAL_DIAGNOSTIC_SAMPLE_MS){
+   if(phase!=="provider_429")lastLocalDiagnostic.set(key,at);
+   queueMicrotask(()=>{try{observe({event:"kalshi_display_throttle",provider:"kalshi",endpoint,phase});}catch{/* Diagnostics never change display responses. */}});
+  }
+  return {status:429,payload:{error:"Kalshi display data is temporarily rate-limited"},retryAfterSeconds:Math.max(1,Math.ceil(delay/1000))};
+ };
  return async(ticker?:string):Promise<Result>=>{
   if(ticker!==undefined&&!/^[A-Za-z0-9-]{1,128}$/.test(ticker))return {status:400,payload:{error:"Invalid market ticker"}};
   const path=ticker===undefined?OPEN:"/"+encodeURIComponent(ticker);
+  const endpoint=ticker===undefined?"open_list":"market_detail";
   const n=now();
-  if(n<holdUntil)return limited(holdUntil-n);
+  if(n<holdUntil)return limited(holdUntil-n,"local_cooldown",endpoint,n);
   const hit=cached.get(path);
   if(hit&&n<hit.expires)return hit.response;
   if(hit)cached.delete(path);
@@ -35,7 +53,7 @@ export function createKalshiDisplayProxy(
   // Permit the normal cold-start open-list plus exact-detail pair, not an unbounded burst.
   credits=Math.min(2,credits+(n-creditAt)/DISPLAY_MIN_REQUEST_INTERVAL_MS);
   creditAt=n;
-  if(credits<1||inFlight.size>=2)return limited(DISPLAY_MIN_REQUEST_INTERVAL_MS);
+  if(credits<1||inFlight.size>=2)return limited(DISPLAY_MIN_REQUEST_INTERVAL_MS,"local_budget",endpoint,n);
   credits--;
   const generation=throttleGeneration;
   const task=(async():Promise<Result>=>{
@@ -47,7 +65,7 @@ export function createKalshiDisplayProxy(
      holdUntil=Math.max(holdUntil,Math.min(Number.MAX_SAFE_INTEGER,receipt+delay));
      throttleGeneration++;
      cached.clear();
-     return limited(holdUntil-receipt);
+     return limited(holdUntil-receipt,"provider_429",endpoint,receipt);
     }
     const payload:unknown=await response.json();
     if(!response.ok)return {status:response.status,payload};
@@ -57,7 +75,7 @@ export function createKalshiDisplayProxy(
     const result:Result={status:response.status,payload:ticker!==undefined&&envelope.market?{markets:[envelope.market]}:payload,observedAtMs:wall()};
     const received=now();
     // An older concurrent success cannot refill the cache during a newer hold.
-    if(generation!==throttleGeneration||received<holdUntil)return limited(holdUntil-received);
+    if(generation!==throttleGeneration||received<holdUntil)return limited(holdUntil-received,"local_cooldown",endpoint,received);
     while(cached.size>=MAX_CACHE_KEYS)cached.delete(cached.keys().next().value!);
     cached.set(path,{expires:received+DISPLAY_CACHE_MS,response:result});
     return result;

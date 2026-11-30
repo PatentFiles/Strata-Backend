@@ -97,3 +97,23 @@ test('verified protective proof classifies a 5,024 ms age as expiry without weak
   else process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED=previous;
  }
 });
+
+test('batched prepare evidence retains the same digest and fails closed on every invalid result',async()=>{
+ const before=process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+ process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED='true';
+ try{
+  const x=fixture();let queries=0;
+  const db={query:async(sql:string,params?:unknown[])=>{
+   queries++;assert(sql.includes('AS canonical_verified'));assert.deepEqual(params,[x.scope.account.id]);
+   return {rows:[{...x.row,canonical_verified:true}]};
+  }};
+  assert.deepEqual(await readEconomicRuntimeEvidence(db,x.scope,undefined,true),await readEconomicRuntimeEvidence(x.db,x.scope));
+  assert.equal(queries,1);
+  for(const canonical_verified of [false,null,undefined,'true'])
+   await assert.rejects(readEconomicRuntimeEvidence({query:async()=>({rows:[{...x.row,canonical_verified}]})},x.scope,undefined,true),/financial_contradiction/);
+  const corrupt={...x.row,canonical_verified:true,payload_digest:'x'};
+  await assert.rejects(readEconomicRuntimeEvidence({query:async()=>({rows:[corrupt]})},x.scope,undefined,true),/receipt_unverified/);
+  assert.equal(await readEconomicRuntimeEvidence({query:async()=>({rows:[]})},x.scope,undefined,true),null);
+  await assert.rejects(readEconomicRuntimeEvidence(db,{...x.scope,nowMs:x.scope.snapshot.observedAtMs+5001},undefined,true),/runtime_evidence_unverified/);
+ }finally{if(before===undefined)delete process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;else process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED=before;}
+});

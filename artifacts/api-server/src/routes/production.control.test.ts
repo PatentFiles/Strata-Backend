@@ -275,7 +275,7 @@ test("entry loss recheck and kill switch stay in front of submit without a new o
   const dispatch = executor.slice(executor.indexOf("async dispatch"), executor.indexOf("async cancel"));
   const final = dispatch.slice(dispatch.indexOf("const final = async"));
   const entryRecheck = final.slice(final.indexOf("if (i.kind === \"ENTRY\")"));
-  const entryGate = /await observePrepareRead\(diagnostics\.prepareReads,'authority_gate',\(\)=>this\.gate\(tx,a,false,null,false,true,diagnostics\.prepareReads\)\)/;
+  const entryGate = /await observePrepareRead\(diagnostics\.prepareReads,'authority_gate',\(\)=>this\.gate\(tx,a,false,null,false,true,diagnostics\.prepareReads,direct\?\.environment==="LIVE_OBSERVATION"\)\)/;
   assert.match(prepareEntry, entryGate);
   const gateIndex = prepareEntry.search(entryGate);
   assert.ok(gateIndex < prepareEntry.indexOf("production_evaluation_stale"));

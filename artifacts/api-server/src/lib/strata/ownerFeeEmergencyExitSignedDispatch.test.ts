@@ -437,6 +437,7 @@ test("pinned EXIT source expiry is checked before and after COMMIT, with inclusi
  for(const [age,delay,posted] of [[4999,0,true],[5000,0,true],[5001,0,false],[6001,0,false],[4999,2,false],[4000,2001,false]] as const){
   const h=harness({sourceAgeMs:age,commitDelayMs:delay,finalize:true}),r=await h.run();
   assert.equal(h.calls.post,posted?1:0);assert.equal(r.postAttempted,posted);
+  assert.equal(r.diagnosticStage,posted?undefined:age>5000?'held_source_expired_before_commit':'wire_held_source_expired');
   if(!posted)assert.equal(r.state,'BLOCKED');
   assert.equal(r.mayRetry,false);
  }
@@ -479,6 +480,7 @@ test("finite technical release expires at the final send boundary without borrow
  for(const delay of [99,100,184]){
   const h=harness({releaseRemainingMs:100,commitDelayMs:delay,finalize:true}),r=await h.run();
   assert.equal(h.calls.post,delay<100?1:0);assert.equal(r.state,delay<100?'RECONCILED':'BLOCKED');
+  assert.equal(r.diagnosticStage,delay<100?undefined:'wire_reservation_heartbeat_or_release_expired');
   assert.equal(r.mayRetry,false);
  }
 });

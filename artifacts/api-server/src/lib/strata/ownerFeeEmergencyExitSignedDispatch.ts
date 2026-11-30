@@ -43,7 +43,10 @@ type FinalFenceStage=
  |"fee_authority_clock"|"fee_authority_denied"|"signer_identity"|"standing_release_denied"
  |"evidence_clock"|"locked_fence_no_exact_row"|"reservation_or_heartbeat_age"
  |"held_source_scope"|"held_source_custody"|"release_or_source_invalid"
- |"db_or_reader_exception"|"commit_unacknowledged"|"send_not_entered";
+ |"db_or_reader_exception"|"commit_unacknowledged"|"send_not_entered"
+ |"held_source_expired_before_commit"|"economic_evidence_expired_before_commit"
+ |"wire_clock_invalid"|"wire_economic_evidence_expired"|"wire_reservation_heartbeat_or_release_expired"
+ |"wire_held_source_expired"|"wire_fee_evidence_expired";
 type FinalFenceOperation=
  |"connect"|"begin"|"lock_timeout_setup"|"statement_timeout_setup"|"fee_authority"
  |"signer_fingerprint"|"standing_history"|"standing_review"|"locked_intent_read"
@@ -364,7 +367,7 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
   // callback has not been entered and no COMMIT was attempted in this fence.
   // Release read locks via ROLLBACK, then use the existing one-use, audited
   // no-send finalizer. Invalid evidence and uncertain outcomes stay UNKNOWN.
-  if(sourceLifetime<0)return {attempted:false,receipt:null,expiredBeforeSend:true};
+  if(sourceLifetime<0)return {attempted:false,receipt:null,expiredBeforeSend:true,diagnosticStage:"held_source_expired_before_commit"};
    // Prepared/UNKNOWN marking does not grant permission to ignore an old
    // transport UNKNOWN. Recheck the immutable discharge and fresh exact signed
    // settlement proof on this real locked final sender, not just on ARM.
@@ -373,12 +376,12 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
      {ownerId:input.ownerId,accountId:input.accountId,clientId:String(input.order.client_order_id),intentId:String(row.economic_target_intent_id)},Date.now());
    // This read is after the exact locked intent/reservation match and before
    // any final COMMIT or send. Only verified expiry gets audited no-send.
-   if(economicProof?.kind==="expired")return {attempted:false,receipt:null,expiredBeforeSend:true};
+   if(economicProof?.kind==="expired")return {attempted:false,receipt:null,expiredBeforeSend:true,diagnosticStage:"economic_evidence_expired_before_commit"};
    economicObservedAt=economicProof?.kind==="fresh"?economicProof.observedAtMs:null;
    if(economicObservedAt!==null){
      const left=5000-(Date.now()-economicObservedAt);
      if(left>5000)return denied("evidence_clock");
-     if(left<=0)return {attempted:false,receipt:null,expiredBeforeSend:true};
+     if(left<=0)return {attempted:false,receipt:null,expiredBeforeSend:true,diagnosticStage:"economic_evidence_expired_before_commit"};
      economicDeadline=monotonicNow()+left;
    }
   sourceRemainingMs=sourceLifetime;
@@ -399,22 +402,26 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
  if(!eligible)return denied("send_not_entered");
  // At this point a kill can update immediately. An in-flight POST cannot be
  // unsent; the one-use marker ensures recovery-only behavior after a crash.
- let attempted=false,expired=false;
+ let attempted=false;
+ let expiryStage:FinalFenceStage|undefined;
  try{
   const receipt=await send(()=>{
    const current=monotonicNow();
-   if(!Number.isFinite(current)||current<evidenceStart||current>=economicDeadline||
-       (economicObservedAt!==null&&(Date.now()<economicObservedAt||Date.now()-economicObservedAt>5000))||
-       current-evidenceStart>=remainingMs||current-evidenceStart>sourceRemainingMs||
-      (feeAuthority&&(current<feeAuthorityStart||current-feeAuthorityStart>=feeAuthorityRemainingMs||!feeAuthority.providerFresh()))){
-    expired=true;throw Error("protective_exit_final_evidence_expired");
-   }
+   // Name the first failing guard without an extra clock read, query, network
+   // call, or change to the checks' short-circuit order. Advisory only.
+   expiryStage=!Number.isFinite(current)||current<evidenceStart?"wire_clock_invalid":
+    current>=economicDeadline||
+      (economicObservedAt!==null&&(Date.now()<economicObservedAt||Date.now()-economicObservedAt>5000))?"wire_economic_evidence_expired":
+    current-evidenceStart>=remainingMs?"wire_reservation_heartbeat_or_release_expired":
+    current-evidenceStart>sourceRemainingMs?"wire_held_source_expired":
+    (feeAuthority&&(current<feeAuthorityStart||current-feeAuthorityStart>=feeAuthorityRemainingMs||!feeAuthority.providerFresh()))?"wire_fee_evidence_expired":undefined;
+   if(expiryStage)throw Error("protective_exit_final_evidence_expired");
    attempted=true;
   });
   return attempted?{attempted,receipt}:denied("send_not_entered");
  }catch{
-  return !attempted&&!expired?denied("send_not_entered"):
-    {attempted,receipt:null,...(!attempted&&expired?{expiredBeforeSend:true as const}:{})};
+  return !attempted&&!expiryStage?denied("send_not_entered"):
+    {attempted,receipt:null,...(!attempted&&expiryStage?{expiredBeforeSend:true as const,diagnosticStage:expiryStage}:{})};
  }
 }
 export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports={}):Promise<Result>{
@@ -509,7 +516,7 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
     enforceFeeAuthority?{fingerprint:initialAuthority as string,
       verify:(ownerDurable?verifyDurableProtectiveAuthority:ownerV3?verifyOwnerV3ProtectiveFeeAuthority:ports.verifyFeeAuthority??verifyReviewedProtectiveExitFeeAuthority),
       providerFresh:isCurrentProviderFee}:undefined);
- if(outcome.expiredBeforeSend)return refuseNeverSent(input,"final_evidence_expired",ports.db??(pool as unknown as DB));
+ if(outcome.expiredBeforeSend)return refuseNeverSent(input,"final_evidence_expired",ports.db??(pool as unknown as DB),outcome.diagnosticStage);
  if(outcome.noExactRowBeforeCommit)return refuseNeverSent(input,"final_fence_no_exact_row_before_commit",
   ports.db??(pool as unknown as DB),outcome.diagnosticStage);
  if(!outcome.attempted)return {...fail("protective_exit_final_fence_closed","UNKNOWN"),

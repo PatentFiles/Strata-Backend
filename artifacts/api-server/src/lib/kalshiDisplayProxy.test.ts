@@ -49,3 +49,38 @@ test("a late pre-throttle success cannot serve or repopulate a chart cache",asyn
  release();assert.equal((await old).status,429);
  now=30500;assert.equal((await proxy()).status,200);assert.equal(calls,3);
 });
+
+test("display 429 logs a fixed upstream or sampled local phase without changing Retry-After or requests",async()=>{
+ let now=0,calls=0;
+ const events:unknown[]=[];
+ const proxy=createKalshiDisplayProxy(async(input)=>{
+  calls++;
+  if(calls===1)return new Response("sensitive-body",{status:429,headers:{"Retry-After":"4","x-private":"sensitive-header"}});
+  assert.equal(new URL(String(input)).origin,"https://api.elections.kalshi.com");
+  return Response.json({markets:[]});
+ },()=>now,()=>now,event=>events.push(event));
+ const expected={status:429,payload:{error:"Kalshi display data is temporarily rate-limited"}};
+ assert.deepEqual(await proxy("sensitive-ticker"),{...expected,retryAfterSeconds:4});
+ now=1;assert.deepEqual(await proxy(),{...expected,retryAfterSeconds:4});
+ for(let i=0;i<20;i++)assert.equal((await proxy()).status,429);
+ assert.equal(calls,1);
+ now=4000;
+ assert.equal((await proxy()).status,200);
+ assert.equal((await proxy("SECOND")).status,200);
+ for(let i=0;i<20;i++)assert.deepEqual(await proxy("THIRD"),{...expected,retryAfterSeconds:1});
+ assert.equal(calls,3);
+ assert.deepEqual(events,[
+  {event:"kalshi_display_throttle",provider:"kalshi",endpoint:"market_detail",phase:"provider_429"},
+  {event:"kalshi_display_throttle",provider:"kalshi",endpoint:"open_list",phase:"local_cooldown"},
+  {event:"kalshi_display_throttle",provider:"kalshi",endpoint:"market_detail",phase:"local_budget"},
+ ]);
+});
+test("a throwing display diagnostic sink cannot change upstream 429 or local cooldown responses",async()=>{
+ let calls=0;
+ const proxy=createKalshiDisplayProxy(async()=>{
+  calls++;return new Response("",{status:429,headers:{"Retry-After":"7"}});
+ },()=>0,()=>0,()=>{throw Error("broken sink");});
+ assert.equal((await proxy()).retryAfterSeconds,7);
+ assert.equal((await proxy()).retryAfterSeconds,7);
+ assert.equal(calls,1);
+});

@@ -1658,6 +1658,18 @@ test('diagnostic final38-to40 refusal under44 source stays noPOST; terminal retr
 });
 
 
+test('NO crossing sealed at51 records52 refusal without posting',async()=>{
+ const f=await cashBoundFixture(.51,'100','DOWN');
+ const id=await f.executor.prepareEntry(f.id);
+ f.updateBook(.52);
+ await assert.rejects(f.executor.dispatch(id),/production_final_fee_or_quote_changed/);
+ const result=(await pool.query("SELECT i.request, i.terminal, i.reserved_micros, o.payload FROM v13_production_intent i JOIN v13_production_observation o ON o.account_id=i.account_id AND o.payload->>'id'=i.id::text AND o.kind='PROVEN_NOT_POSTED' WHERE i.id=$1",[id])).rows[0];
+ assert.equal(result.request.limitMicros,510000);
+ assert.equal(result.terminal,true);assert.equal(result.reserved_micros,'0');
+ assert.deepEqual(result.payload.diagnostic,{code:'final_ask_above_sealed_limit',finalAskMicros:520000,pinnedLimitMicros:510000});
+ assert.equal(f.exchange.posts.length,0);
+});
+
 test('stale final quote or fee keeps existing refusal and diagnostic sample separate from guard',async()=>{
  for(const stale of ['quote','fee'] as const){
   const f=await cashBoundFixture(.44),id=await f.executor.prepareEntry(f.id);
@@ -1667,6 +1679,8 @@ test('stale final quote or fee keeps existing refusal and diagnostic sample sepa
   const d=events.find(e=>e.stage==='final_preparation'&&e.outcome==='rejected')!.finalComparison!;
   assert.equal(d.flags.samePinnedCashModel,true);assert.ok(d.categories.includes(stale==='quote'?'quote_age_outside_limit_at_sample':'fee_age_outside_limit_at_sample'));
   assert.equal(d.semantics,'post_failure_diagnostic_sample_not_guard_clock');assert.equal(f.exchange.posts.length,0);
+  const row=(await pool.query("SELECT payload FROM v13_production_observation WHERE kind='PROVEN_NOT_POSTED' AND payload->>'id'=$1",[id])).rows[0];
+  assert.equal(row.payload.diagnostic,undefined);
  }
 });
 
