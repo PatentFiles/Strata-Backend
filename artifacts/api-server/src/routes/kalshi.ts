@@ -1,45 +1,16 @@
 import { Router, type IRouter, type Response } from "express";
+import { createKalshiDisplayProxy } from "../lib/kalshiDisplayProxy";
 
 const router: IRouter = Router();
-const KALSHI_API_BASE =
-  "https://api.elections.kalshi.com/trade-api/v2/markets";
+const readDisplay=createKalshiDisplayProxy();
 
-async function forwardKalshi(path: string, res: Response) {
-  const response = await fetch(`${KALSHI_API_BASE}${path}`, {
-    headers: { Accept: "application/json" },
-  });
-  const payload: unknown = await response.json();
-  res.status(response.status).json(payload);
+async function serve(res:Response,ticker?:string){
+ const result=await readDisplay(ticker);
+ res.set("Cache-Control","no-store");
+ if(result.observedAtMs!==undefined)res.set("X-Strata-Market-Observed-At",new Date(result.observedAtMs).toISOString());
+ if(result.retryAfterSeconds!==undefined)res.set("Retry-After",String(result.retryAfterSeconds));
+ res.status(result.status).json(result.payload);
 }
-
-router.get("/kalshi/markets/open", async (_req, res) => {
-  try {
-    await forwardKalshi(
-      "?series_ticker=KXBTC15M&status=open&limit=100",
-      res,
-    );
-  } catch {
-    res.status(502).json({ error: "Unable to reach Kalshi market data" });
-  }
-});
-
-router.get("/kalshi/markets/:ticker", async (req, res) => {
-  try {
-    const response = await fetch(
-      `${KALSHI_API_BASE}/${encodeURIComponent(req.params.ticker)}`,
-      { headers: { Accept: "application/json" } },
-    );
-    const payload = (await response.json()) as {
-      market?: unknown;
-      markets?: unknown[];
-    };
-    const normalized = payload.market
-      ? { markets: [payload.market] }
-      : payload;
-    res.status(response.status).json(normalized);
-  } catch {
-    res.status(502).json({ error: "Unable to reach Kalshi market data" });
-  }
-});
-
+router.get("/kalshi/markets/open",async(_req,res)=>{await serve(res);});
+router.get("/kalshi/markets/:ticker",async(req,res)=>{await serve(res,req.params.ticker);});
 export default router;
