@@ -20,9 +20,10 @@ test("display traffic has a bounded request cadence independent of ticker",async
  const proxy=createKalshiDisplayProxy(async()=>{calls++;return Response.json({markets:[]});},()=>now,()=>now);
  assert.equal((await proxy("bad/ticker")).status,400);
  assert.equal((await proxy()).status,200);
- assert.equal((await proxy("BTC-B")).status,429);
- now=500;assert.equal((await proxy("BTC-B")).status,200);
- assert.equal(calls,2);
+ assert.equal((await proxy("BTC-B")).status,200); // normal cold discovery → detail pair
+ assert.equal((await proxy("BTC-C")).status,429);
+ now=500;assert.equal((await proxy("BTC-C")).status,200);
+ assert.equal(calls,3);
 });
 test("429 retains Retry-After, clears the display cache and permits only fresh recovery",async()=>{
  let now=0,calls=0;

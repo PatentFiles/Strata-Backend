@@ -15,7 +15,7 @@ export function createKalshiDisplayProxy(
 ){
  const cached=new Map<string,{expires:number;response:Result}>();
  const inFlight=new Map<string,Promise<Result>>();
- let nextRequestAt=0,holdUntil=0,lastMono=0,throttleGeneration=0;
+ let credits=2,creditAt=0,holdUntil=0,lastMono=0,throttleGeneration=0;
  function now(){
   const n=mono();
   if(!Number.isFinite(n)||n<0)throw Error("display_clock_invalid");
@@ -32,8 +32,11 @@ export function createKalshiDisplayProxy(
   if(hit)cached.delete(path);
   const existing=inFlight.get(path);
   if(existing)return existing;
-  if(n<nextRequestAt||inFlight.size>=2)return limited(Math.max(500,nextRequestAt-n));
-  nextRequestAt=n+DISPLAY_MIN_REQUEST_INTERVAL_MS;
+  // Permit the normal cold-start open-list plus exact-detail pair, not an unbounded burst.
+  credits=Math.min(2,credits+(n-creditAt)/DISPLAY_MIN_REQUEST_INTERVAL_MS);
+  creditAt=n;
+  if(credits<1||inFlight.size>=2)return limited(DISPLAY_MIN_REQUEST_INTERVAL_MS);
+  credits--;
   const generation=throttleGeneration;
   const task=(async():Promise<Result>=>{
    try{
