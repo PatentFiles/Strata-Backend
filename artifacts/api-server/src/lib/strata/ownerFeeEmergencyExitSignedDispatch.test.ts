@@ -558,6 +558,11 @@ test("final fence diagnostics cannot mint proof for wrong rows, lock errors, or 
   const h=harness({...options,finalize:true}),r=await h.run();
   assert.equal(r.state,"UNKNOWN");assert.equal(r.reason,"protective_exit_final_fence_closed");
   assert.equal(r.diagnosticStage,diagnosticStage);assert.equal(r.mayRetry,false);assert.equal(r.postAttempted,false);
+  if(diagnosticStage==="db_or_reader_exception")
+   assert.deepEqual(r.diagnosticFault,{operation:"locked_intent_read",sqlState:"55P03"});
+  else if(diagnosticStage==="commit_unacknowledged")
+   assert.deepEqual(r.diagnosticFault,{operation:"commit"});
+  else assert.equal(r.diagnosticFault,undefined);
   assert.equal(isDurableProtectiveExitNoSend(r,{ownerId:OWNER,accountId:identity.accountId,reservationId:RES}),false);
   assert.equal(h.calls.post,0);assert.equal(h.calls.read,0);
   assert.ok(!h.calls.sql.some(q=>q.startsWith("INSERT INTO private.strata_protective_exit_local_no_send")));
