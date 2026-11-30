@@ -4,6 +4,7 @@ import {createHash,createHmac,randomBytes,randomUUID,timingSafeEqual} from "node
 import type {Pool,PoolClient} from "@workspace/db";
 import {evaluateV13Strategy,needsV13EntryPrice,V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
 import {createPublicForwardTestFeeds,type ForwardTestFeeds} from "../forwardTestFeeds";
+import {createCurrentMarketSingleFlight} from "../currentMarketSingleFlight";
 import {createPublicBookReader,type ReadonlyResearchBook} from "../forwardTestOrderbookDepth";
 import {emitDirectEntryRolloverGap,publishHeldRolloverDiagnostics} from "../rolloverStrikeDiagnostics";
 import {readForwardCycleFeeds,type ForwardReadFailure} from "../forwardFeedReadScope";
@@ -136,6 +137,14 @@ export type DirectCommittedMetadataSource=CommittedForwardSourceHint & Readonly<
  * only after a committed pre-intent price refusal; uncertain orders never retry.
  * The live factory pins the actual owner-worker lease. It never restores custody after restart.
  */
+// Only the direct-live current-market lane shares this public GET and
+// provider cooldown within a process. Paper and order transport are separate.
+const directCurrentMarketFeeds=createPublicForwardTestFeeds((...args)=>fetch(...args),()=>new Date(),()=>performance.now(),event=>{
+ emitDirectEntryRolloverGap(event);
+ queueMicrotask(()=>publishHeldRolloverDiagnostics(event));
+});
+const readSharedDirectCurrentMarket=createCurrentMarketSingleFlight(signal=>directCurrentMarketFeeds.market(undefined,signal));
+
 export class DirectEntrySource{
  readonly #committedMetadata=new WeakSet<DirectCommittedMetadataSource>();
  ownsCommittedMetadata(hint:DirectCommittedMetadataSource):boolean{return this.#committedMetadata.has(hint);}
@@ -167,13 +176,14 @@ export class DirectEntrySource{
    /^[1-9]\d*$/.test(scope.worker.fencingToken)&&HASH.test(scope.worker.credentialFingerprint)&&
    /^[a-f0-9]{40}$/.test(scope.worker.releaseSha)&&scope.worker.releaseSha===process.env.RAILWAY_GIT_COMMIT_SHA,
    "direct_live_worker_scope_invalid");
-  // The direct-entry lane owns its own public-feed diagnostics when paper is separate.
-  const feeds=createPublicForwardTestFeeds(fetch,()=>new Date(),()=>performance.now(),event=>{
-   emitDirectEntryRolloverGap(event);
-   queueMicrotask(()=>publishHeldRolloverDiagnostics(event));
-  },undefined,process.env.STRATA_DIRECT_BTC_READ_TIMING_ENABLED==="true"
+  // Keep BTC and explicitly pinned held/settling reads out of the shared
+  // current-market observation. They still have each worker's own deadline.
+  const feeds=createPublicForwardTestFeeds(fetch,()=>new Date(),()=>performance.now(),undefined,undefined,
+   process.env.STRATA_DIRECT_BTC_READ_TIMING_ENABLED==="true"
     ?{observeDirectBtcTiming:event=>console.info(JSON.stringify(event))}:undefined);
-  const source=new DirectEntrySource(scope,"LIVE_OBSERVATION",{...feeds,book:createPublicBookReader()},Date.now,auditPolicy);
+  const source=new DirectEntrySource(scope,"LIVE_OBSERVATION",{...feeds,
+   market:(ticker,signal)=>ticker===undefined?readSharedDirectCurrentMarket(signal):feeds.market(ticker,signal),
+   book:createPublicBookReader()},Date.now,auditPolicy);
   source.#selectedBot=botId;source.#warren=botId===WARREN_BOT?new WarrenBuffettResearch():null;
   source.#priceRetryStorage=process.env.STRATA_DIRECT_PRICE_RETRY_V1_SHA===scope.worker.releaseSha;
   return source;
