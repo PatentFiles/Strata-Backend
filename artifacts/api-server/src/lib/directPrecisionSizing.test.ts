@@ -66,3 +66,14 @@ test('direct planner matches independent maximal-count search across prices, dep
  const actual=plan(fee,budget,levels);assert.equal(actual.ok?actual.plan.contracts:0,expected);
  }
 });
+
+test('qualified NO reference uses exact direct-precision bound or falls back to the affordable 48-cent plan',()=>{
+ const input={signal:'SCOUT' as const,direction:'DOWN' as const,referenceOffer:.49,maxStakeCents:500,bestAskDollars:'0.4800',
+  askLevels:[{priceDollars:'0.4800',availableContracts:'3.00'},{priceDollars:'0.4900',availableContracts:'0.01'}],
+  fee:fixture(.48,'NO',3),budgetCents:625};
+ const baseline=planCashBoundEntry(input),wide=planCashBoundEntry({...input,retainQualifiedReference:true});
+ assert.ok(baseline.ok&&wide.ok);assert.equal(baseline.plan.limitPrice,.48);assert.equal(wide.plan.limitPrice,.49);
+ assert.equal(wide.plan.contracts,3);assert.ok(wide.cashRisk.plannedAllInCents>baseline.cashRisk.plannedAllInCents);
+ const narrow=planCashBoundEntry({...input,retainQualifiedReference:true,budgetCents:baseline.cashRisk.plannedAllInCents});
+ assert.ok(narrow.ok);assert.equal(narrow.plan.contracts,3);assert.equal(narrow.plan.limitPrice,.48);
+});

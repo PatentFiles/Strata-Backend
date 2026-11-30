@@ -1,3 +1,4 @@
+import {createPublicFeedJsonReader} from "./publicFeedJson";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readForwardCycleFeeds,feedAbortCause,FORWARD_FEED_DEADLINE_MS} from "./forwardFeedReadScope";
@@ -171,4 +172,42 @@ test("BTC timing samples attempts sparsely and emits nothing for malformed or fa
   }
   assert.equal(messages[0],messages[1]);
  }
+});
+
+test("diagnostics identify the first failing reader, keep the original error private, and await sibling cleanup",async()=>{
+ for(const source of ["btc","market"] as const){
+  const secret=Error("private provider response");
+  const events:unknown[]=[];let settled=false;
+  const wait=(signal:AbortSignal)=>pending(signal,()=>{settled=true;});
+  const fail=()=>{throw secret;};
+  const feeds=source==="btc"?make(fail,(_:unknown,s:AbortSignal)=>wait(s)):make(wait,fail);
+  await assert.rejects(readForwardCycleFeeds(feeds,undefined,undefined,undefined,e=>{events.push(e);throw Error("sink failed");}),err=>err===secret);
+  assert.equal(settled,true);
+  assert.deepEqual(events,[{source,cause:"none",btcPending:true,marketPending:true}]);
+ }
+});
+test("deadline diagnoses the outstanding reader; next cycle uses fresh inputs without extending the deadline",async()=>{
+ const deadline=new AbortController(),events:unknown[]=[];
+ const read=readForwardCycleFeeds(make(()=>btc,(_:unknown,s:AbortSignal)=>pending(s)),undefined,undefined,deadline.signal,e=>events.push(e));
+ await flush();deadline.abort(new DOMException("expired","TimeoutError"));
+ await assert.rejects(read,{name:"TimeoutError"});
+ assert.deepEqual(events,[{source:"scope",cause:"timeout",btcPending:false,marketPending:true}]);
+ const freshBtc={...btc,price:100012};
+ assert.equal((await readForwardCycleFeeds(make(()=>freshBtc,()=>market),undefined)).btc,freshBtc);
+});
+
+test("provider 429 and local cooldown remain distinct, are provider-scoped, and never release stale data",async()=>{
+ let now=0,calls=0;const events:unknown[]=[];
+ const reader=createPublicFeedJsonReader(async()=>new Response(++calls===1?"":JSON.stringify({ok:true}),{status:calls===1?429:200}),()=>now,()=>now);
+ const feeds=make(()=>reader("coinbase","btc_ticker","https://example.invalid"),()=>market);
+ const run=()=>readForwardCycleFeeds(feeds,undefined,undefined,undefined,e=>events.push(e));
+ await assert.rejects(run(),/HTTP 429/);
+ now=2500;await assert.rejects(run(),/cooldown remainingMs=27500/);
+ assert.equal(calls,1);
+ assert.deepEqual(await reader("kalshi","market_detail","https://example.invalid"),{ok:true});
+ now=30000;await run();assert.equal(calls,3);
+ assert.deepEqual(events.map(e=>(e as {throttle:unknown}).throttle),[
+  {provider:"coinbase",endpoint:"btc_ticker",phase:"provider_429",remainingMs:30000},
+  {provider:"coinbase",endpoint:"btc_ticker",phase:"local_cooldown",remainingMs:27500},
+ ]);
 });

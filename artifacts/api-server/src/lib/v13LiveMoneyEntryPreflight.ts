@@ -50,6 +50,8 @@ export type V13LiveMoneyEntryPreflightInput = {
   /** Configured gross ceiling, not a minimum fill or fee-inclusive cash budget. */
   configuredStakeCents?: number;
   requireCashRisk?: boolean;
+  /** Only server-owned direct live entry may pin an already qualified reference. */
+  retainQualifiedReference?: boolean;
 };
 
 export type V13LiveMoneyEntryPreflightResult =
@@ -116,6 +118,7 @@ export function preflightV13LiveMoneyEntry(
     maxStakeCents: configured ?? input.policy.maxEntryStakeCents,
     bestAskDollars: input.bestAskDollars,
     askLevels: input.askLevels,
+    retainQualifiedReference: input.retainQualifiedReference,
   };
   const plan=input.feeEvidence.cashRisk?planCashBoundEntry({...planInput,fee:input.feeEvidence,budgetCents}):planV13IocEntry(planInput);
   const cashRisk:V13EntryCashProof|undefined=plan.ok&&"cashRisk" in plan?plan.cashRisk as V13EntryCashProof:undefined;

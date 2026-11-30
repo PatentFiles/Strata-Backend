@@ -1,4 +1,4 @@
-import {feedAbortCause,type FeedAbortCause} from "./forwardFeedReadScope";
+import {feedAbortCause,PublicFeedThrottleError,type FeedAbortCause} from "./forwardFeedReadScope";
 /** Public GETs only. Cooldowns reject without returning cached observations;
  * neither source timestamps nor the live five-second freshness rule change. */
 type Provider='coinbase'|'kalshi';
@@ -61,7 +61,7 @@ export function createPublicFeedJsonReader(fetchImpl:typeof fetch=fetch,
   };
   if(held&&before<held.until){
    report('cooldown',undefined,Math.ceil(held.until-before));
-   throw Error(`${label} cooldown remainingMs=${Math.ceil(held.until-before)}`);
+   throw new PublicFeedThrottleError(`${label} cooldown remainingMs=${Math.ceil(held.until-before)}`,provider,endpoint,'local_cooldown',Math.ceil(held.until-before));
   }
   let response:Response;
   if(observeStart){try{observeStart(wallNow());}catch{/* Optional timing cannot interrupt the GET. */}}
@@ -74,7 +74,7 @@ export function createPublicFeedJsonReader(fetchImpl:typeof fetch=fetch,
     const retryAfter=publicFeedRetryAfterMs(response.headers.get('retry-after'),wallNow());
     const delay=retryAfter===null?Math.min(MAX_FALLBACK_MS,FALLBACK_MS*2**(failures-1)):Math.max(1000,retryAfter);
     state.set(provider,{until:Math.max(current?.until??0,Math.min(Number.MAX_SAFE_INTEGER,received+delay)),failures});
-    throw Error(`${label} HTTP 429 retryAfterMs=${retryAfter===null?'unavailable':retryAfter} cooldownMs=${delay}`);
+    throw new PublicFeedThrottleError(`${label} HTTP 429 retryAfterMs=${retryAfter===null?'unavailable':retryAfter} cooldownMs=${delay}`,provider,endpoint,'provider_429',delay);
    }
    throw Error(`${label} HTTP ${response.status}`);
   }
