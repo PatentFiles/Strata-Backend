@@ -283,11 +283,11 @@ export class ProductionExecutor {
     if(!economicExitFinalityEnabled()||!this.#economicReconciledSnapshot||!this.accountOwnerUserId||this.exchange.mode!=="LIVE")return undefined;
     return captureEconomicProtectiveEvidence({ownerId:this.accountOwnerUserId,accountId:this.ledger.accountId,clientId},this.#economicReconciledSnapshot);
   }
-  private async economicUnknownProof(tx:PoolClient,a:Account,currentIntentId:string|null,snapshot=this.#economicReconciledSnapshot,prepareReads?:PrepareReadCapture){
+  private async economicUnknownProof(tx:PoolClient,a:Account,currentIntentId:string|null,snapshot=this.#economicReconciledSnapshot,prepareReads?:PrepareReadCapture,batchCanonical=false){
     if(!economicExitFinalityEnabled()||!snapshot||!this.accountOwnerUserId||this.exchange.mode!=="LIVE")return null;
-    return readEconomicRuntimeEvidence(tx,{account:a,ownerId:this.accountOwnerUserId,snapshot,nowMs:this.now(),currentIntentId},prepareReads);
+    return readEconomicRuntimeEvidence(tx,{account:a,ownerId:this.accountOwnerUserId,snapshot,nowMs:this.now(),currentIntentId},prepareReads,batchCanonical);
   }
-  async gate(tx: PoolClient, a: Account, allowBlockedExit = false, ignoreIntentId: string | null = null, lifecycle = false, allowEconomicProof=true,prepareReads?:PrepareReadCapture): Promise<void> {
+  async gate(tx: PoolClient, a: Account, allowBlockedExit = false, ignoreIntentId: string | null = null, lifecycle = false, allowEconomicProof=true,prepareReads?:PrepareReadCapture,batchCanonical=false): Promise<void> {
     requireProof(a.commissioned && !a.kill_switch && a.execution_enabled &&
       /^[0-9a-f]{64}$/.test(a.commissioning_digest ?? "") &&
       Number(a.subaccount) === 1 && Number(a.exchange_index) === 2, "production_authority_disabled_or_uncommissioned");
@@ -301,7 +301,7 @@ export class ProductionExecutor {
     let ownedGate = this.accountOwnerUserId ? (await observePrepareRead(prepareReads,'initial_authority',()=>tx.query(OWNED_GATE_READ_SQL,
       [a.id,ignoreIntentId,lifecycle,this.accountOwnerUserId]))).rows[0] : null;
     if(ownedGate?.has_uncertain_order===true&&!lifecycle&&allowEconomicProof){
-      const proof=await this.economicUnknownProof(tx,a,ignoreIntentId,undefined,prepareReads);
+      const proof=await this.economicUnknownProof(tx,a,ignoreIntentId,undefined,prepareReads,batchCanonical);
       if(proof){
         const remaining=(await observePrepareRead(prepareReads,'remaining_ids',()=>tx.query("SELECT id FROM v13_production_intent WHERE account_id=$1 AND state IN ('DISPATCHED','UNKNOWN') AND ($2::text IS NULL OR id<>$2)",[a.id,ignoreIntentId]))).rows;
         if(remaining.length>0&&remaining.every(r=>proof.exitIds.includes(r.id))){
@@ -484,7 +484,7 @@ export class ProductionExecutor {
         if(readPending){if(!finished)return null;collectReadyBook();}
         this.assertIntentSourceKind(prior.rows[0]!);return prior.rows[0]!.id;
       }
-      await observePrepareRead(diagnostics.prepareReads,'authority_gate',()=>this.gate(tx,a,false,null,false,true,diagnostics.prepareReads));
+      await observePrepareRead(diagnostics.prepareReads,'authority_gate',()=>this.gate(tx,a,false,null,false,true,diagnostics.prepareReads,direct?.environment==="LIVE_OBSERVATION"));
       subtimings.mark("policy_and_window");
       const p = await this.ledger.policy(tx, a);
       if(direct&&direct.environment==='LIVE_OBSERVATION'&&this.accountOwnerUserId&&this.exchange.mode==='LIVE')
@@ -724,6 +724,8 @@ export class ProductionExecutor {
     let preFinalOriginalSourceAgeMs:number|undefined;
     const feeAuthorityTiming={capture:null as FeeAuthorityTimingCapture|null};
     let invoked = false;
+    let finalComparison:FinalComparisonDiagnostics|undefined;
+    let wireEvidenceTiming:{originalEvidenceAgeMs:number;finalBookAgeMs:number}|undefined;
     let wireScope:Readonly<object>|null=null;
     try {
       await this.ledger.transaction(async (tx, a) => {
@@ -752,7 +754,6 @@ export class ProductionExecutor {
           await this.authorizeFinalEntry(tx);
         const final = async () => {
           const finalTiming=this.startTiming("final_preparation",{intentId:id,evaluationId:i.direct_source_id??i.evaluation_id});
-          let finalComparison:FinalComparisonDiagnostics|undefined;
           let finalMarketReads:MarketEvidenceReadTiming|undefined;
           let pendingSnapshot:Promise<{ok:true;snapshot:Snapshot}|{ok:false;error:unknown}>|undefined;
           let snapshotHistoryFloor:Date|null|undefined;
@@ -969,6 +970,10 @@ export class ProductionExecutor {
                 now-book.fee.verifiedAtMs>=0&&now-book.fee.verifiedAtMs<=p.maxFeeEvidenceAgeMs&&
                 a.reconciled_at&&now-a.reconciled_at.getTime()>=0&&now-a.reconciled_at.getTime()<=15000,
                 "production_final_wire_evidence_expired");
+              if(direct&&this.exchange.mode==="LIVE")wireEvidenceTiming={
+                originalEvidenceAgeMs:now-(source as DirectEvaluation).original_oldest_ms,
+                finalBookAgeMs:now-book.observedAtMs,
+              };
               const finalAsk=book.bestAskDollars;
               wireAdmission("eligible",{sourceAgeMs:age,
                 originalEvidenceAgeMs:direct?now-(source as DirectEvaluation).original_oldest_ms:undefined,
@@ -1015,6 +1020,7 @@ export class ProductionExecutor {
         const acknowledgedOrderId = response?.orderId;
         await this.ledger.observe(tx, "POST_ATTEMPT", { id, clientOrderId: i.client_order_id,
           outcome: "GET_RECONCILIATION_REQUIRED",
+          ...(wireEvidenceTiming?{wireEvidenceTiming}:{}),
           ...(this.exchange.mode === "LIVE" && this.accountOwnerUserId &&
             typeof acknowledgedOrderId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(acknowledgedOrderId)
             ? { acknowledgedOrderId } : {}),
@@ -1033,7 +1039,22 @@ export class ProductionExecutor {
           requireProof(i.state === "DISPATCHED" && money(i.filled_hundredths) === 0n, "production_local_abort_identity_changed");
           a.reserved_micros = String(money(a.reserved_micros) - money(i.reserved_micros));
           await tx.query("UPDATE v13_production_intent SET state='BLOCKED',terminal=true,reserved_micros=0 WHERE id=$1", [id]);
-          await this.ledger.observe(tx, "PROVEN_NOT_POSTED", { id, reason: (error as Error).message });
+          const reason=(error as Error).message;
+          const comparison=finalComparison;
+          // Preserve the existing rejection reason for control and analytics consumers.
+          // Store only numeric telemetry, and classify the sole observed price mismatch.
+          const priceOnly=reason==="production_final_fee_or_quote_changed"&&i.kind==="ENTRY"&&
+            comparison?.categories.length===1&&comparison.categories[0]==="fresh_fee_limit_above_pinned"&&
+            comparison.flags.feeMetadataDigestEqual===true&&comparison.flags.seriesDigestEqual===true&&
+            comparison.flags.policyHashEqual===true&&comparison.flags.artifactDigestEqual===true&&
+            comparison.freshBestAsk!==null&&comparison.pinnedLimitMicros!==null&&
+            Math.round(comparison.freshBestAsk*1_000_000)>comparison.pinnedLimitMicros;
+          await this.ledger.observe(tx, "PROVEN_NOT_POSTED", { id, reason,
+            ...(priceOnly&&comparison&&comparison.freshBestAsk!==null?{diagnostic:{
+              code:"final_ask_above_sealed_limit", finalAskMicros:Math.round(comparison.freshBestAsk*1_000_000),
+              pinnedLimitMicros:comparison.pinnedLimitMicros,
+            }}:{}),
+          });
         } else {
           dispatchTiming("post_uncertain",{error,feeAuthorityReads:feeAuthorityTiming.capture?.snapshot()});
           await tx.query("UPDATE v13_production_intent SET state='UNKNOWN' WHERE id=$1 AND state='DISPATCHED'", [id]);

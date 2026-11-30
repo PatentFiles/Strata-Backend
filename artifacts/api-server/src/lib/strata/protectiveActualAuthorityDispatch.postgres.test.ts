@@ -242,6 +242,12 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
   assert.equal(feeCalls,2,scenario+' actual public verifier twice '+diagnostic);assert.equal(providerCalls,2);
   if(scenario==='expire-after-commit'||scenario==='stale-provider-commit-delay'||scenario==='stale-source-after-commit'||scenario==='no-send-audit-rollback'||scenario==='legacy-release-expiry')assert.equal(commitDelayed,true,'intended expiry must occur after the real final COMMIT '+diagnostic);
   if(scenario==='stale-provider-signing-delay')assert.equal(signCalls,1,'intended expiry must occur inside real signing '+diagnostic);
+  if(scenario==='stale-source-final'||scenario==='stale-source-final-no-send-rollback')
+   assert.equal(result.diagnosticStage,'held_source_expired_before_commit',diagnostic);
+  if(scenario==='stale-source-after-commit'||scenario==='no-send-audit-rollback')
+   assert.equal(result.diagnosticStage,'wire_held_source_expired',diagnostic);
+  if(scenario==='stale-source-final'||scenario==='stale-source-after-commit')
+   assert.equal((await db.query('SELECT reason FROM private.strata_protective_exit_local_no_send')).rows[0].reason,'final_evidence_expired');
   if(scenario==='stale-source-final')assert.equal(auditInsertAttempts,1,'intact already-expired evidence must receive audited no-send cleanup');
   if(scenario==='future-source-final')assert.equal(auditInsertAttempts,0,'future timestamps are invalid, never authenticated expiry');
   if(scenario==='malformed-source-final'){

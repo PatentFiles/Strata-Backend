@@ -668,7 +668,11 @@ function closedSettlementNoOp(
  if(read.settlements.filter(r=>text(recordOf(r).ticker)===market).length!==1)return false;
  if(read.positions.some(r=>{const p=recordOf(r);return text(p.ticker)===market&&
    countHundredths(text(p.position_fp)??text(p.position))!==0n;}))return false;
- const linked=orders.filter(o=>o.request.market===market);
+ const marketOrders=orders.filter(o=>o.request.market===market);
+ // A terminal zero-fill order cannot contribute to gross settlement totals.
+ // Keep it in the snapshot for independent order reconciliation.
+ if(marketOrders.some(o=>!o.terminal))return false;
+ const linked=marketOrders.filter(o=>o.filledHundredths!=="0");
  const buy=linked.filter(o=>o.request.action==="BUY"&&!o.request.reduceOnly);
  const sell=linked.filter(o=>o.request.action==="SELL"&&o.request.reduceOnly);
  if(linked.length!==2||buy.length!==1||sell.length!==1||buy[0]!.request.side!==sell[0]!.request.side||

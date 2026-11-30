@@ -51,8 +51,8 @@ export function inspectEconomicProtectiveProofAge(rows:Row[],scope:Scope){
   : {kind:"fresh" as const,observedAtMs:proof.observedAtMs};
 }
 /** Caller holds the account lock. Immutable receipts need no UPDATE privilege. */
-export async function readEconomicRuntimeEvidence(db:Query,scope:Scope,prepareReads?:PrepareReadCapture){
+export async function readEconomicRuntimeEvidence(db:Query,scope:Scope,prepareReads?:PrepareReadCapture,batchCanonical=false){
  if(!economicExitFinalityEnabled())return null;
- const rows=await readEconomicExitDischarges(db,scope.account.id,true,false,prepareReads);
+ const rows=await readEconomicExitDischarges(db,scope.account.id,true,batchCanonical?"bounded-prepare":false,prepareReads);
  return rows.length?verifyEconomicRuntimeEvidence(rows,scope):null;
 }

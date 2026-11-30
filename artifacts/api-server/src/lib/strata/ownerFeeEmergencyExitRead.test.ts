@@ -18,22 +18,19 @@ const order:EmergencyExitOrder={
 };
 function harness(opt:{owner?:string;kill?:boolean;globalKill?:boolean;
   positions?:unknown[];orders?:unknown[];pending?:number|null;badFee?:boolean;
-  incomplete?:boolean;floor?:number|null}={}){
+  incomplete?:boolean;floor?:number|null;accountRows?:number;globalRows?:number}={}){
   let dbReads=0,feedReads=0,feeReads=0;
   const db={query:async(sql:string)=>{
     dbReads++;
     if(sql.includes("v13_production_account")){
       assert.match(sql,/id=\$1::text/);
-      return {rows:[{
-      owner_user_id:opt.owner??OWNER,subaccount:1,exchange_index:2,
-      key_fingerprint:"validated_fingerprint",execution_enabled:true,
-      kill_switch:opt.kill??false,
-      minimum_exit_micros:opt.floor===undefined?10000:opt.floor,
-    }]};
+      assert.match(sql,/public.live_execution_config/);
+      const a={owner_user_id:opt.owner??OWNER,subaccount:1,exchange_index:2,
+        key_fingerprint:"validated_fingerprint",execution_enabled:true,kill_switch:opt.kill??false,
+        minimum_exit_micros:opt.floor===undefined?"10000":String(opt.floor)};
+      const g={manual_kill_switch:opt.globalKill??false,live_execution_enabled:true};
+      return {rows:[{accounts:Array(opt.accountRows??1).fill(a),globals:Array(opt.globalRows??1).fill(g)}]};
     }
-    if(sql.includes("live_execution_config"))return {rows:[{
-      manual_kill_switch:opt.globalKill??false,live_execution_enabled:true,
-    }]};
     if(sql.includes("v13_production_intent")){
       assert.match(sql,/account_id=\$1::text/);
       return {rows:[{n:opt.pending===undefined?0:opt.pending}]};
@@ -61,15 +58,16 @@ test("verified scoped reads produce only non-authoritative candidate",async()=>{
   assert.equal(r.tradingAuthorized,false);
   assert.equal(r.ok,false);
   assert.equal(r.reason,"emergency_exit_candidate_verified_requires_fenced_dispatch");
-  assert.deepEqual(h.stats(),{dbReads:3,feedReads:1,feeReads:1});
+  assert.deepEqual(h.stats(),{dbReads:2,feedReads:1,feeReads:1});
 });
 test("foreign account or kill switches deny before Kalshi reads",async()=>{
   for(const opt of [
     {owner:"99999999-9999-4999-8999-999999999999"},
-    {kill:true},{globalKill:true},
+    {kill:true},{globalKill:true},{accountRows:0},{accountRows:2},{globalRows:0},{globalRows:2},
   ]){
     const h=harness(opt),r=await h.run();
     assert.equal(r.diagnosticEligible,false);
+    assert.equal(h.stats().dbReads,1);
     assert.equal(h.stats().feedReads,0);
     assert.equal(h.stats().feeReads,0);
   }

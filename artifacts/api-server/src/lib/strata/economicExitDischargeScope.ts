@@ -42,14 +42,24 @@ export function unresolvedEconomicExposureSQL(account:string,client:string,kind?
  // A discharge can only retire an EXIT. ENTRY and NULL kinds still block.
  return ` AND (${kind} IS DISTINCT FROM 'EXIT' OR (${guarded.slice(5)}))`;
 }
-export async function readEconomicExitDischarges(db:Query,account:string,_lock=false,projectCanonical=false,prepareReads?:PrepareReadCapture){
+export async function readEconomicExitDischarges(db:Query,account:string,_lock=false,projectCanonical:boolean|"bounded-prepare"=false,prepareReads?:PrepareReadCapture){
  if(!economicExitFinalityEnabled())return [] as Row[];
  // Immutable rows need SELECT only; the owning account lock fences new receipt
  // insertion. Never grant UPDATE merely to issue a redundant FOR SHARE.
 
- const result=await observePrepareRead(prepareReads,'receipt_rows',()=>db.query(`SELECT d.*,d.xmin::text AS row_revision${projectCanonical?',private.strata_has_economic_exit_discharge($1,d.client_order_id) AS canonical_verified':''}
+ // PREPARE alone batches the per-receipt canonical checks. Count only the
+ // bounded set first, so histories beyond the existing cap still skip the
+ // canonical function entirely. The same account lock fences the writers.
+ const sql=projectCanonical==="bounded-prepare"?`WITH selected AS MATERIALIZED (
+   SELECT d.*,d.xmin::text AS row_revision FROM private.strata_economic_exit_discharge d
+    WHERE execution_account_id=$1 ORDER BY request_id LIMIT 1001
+  ) SELECT d.*,CASE WHEN (SELECT count(*) FROM selected)<=1000
+    THEN private.strata_has_economic_exit_discharge($1,d.client_order_id)
+    ELSE false END AS canonical_verified FROM selected d ORDER BY request_id`:
+  `SELECT d.*,d.xmin::text AS row_revision${projectCanonical?',private.strata_has_economic_exit_discharge($1,d.client_order_id) AS canonical_verified':''}
   FROM private.strata_economic_exit_discharge d
-  WHERE execution_account_id=$1 ORDER BY request_id LIMIT 1001`,[account]));
+  WHERE execution_account_id=$1 ORDER BY request_id LIMIT 1001`;
+ const result=await observePrepareRead(prepareReads,'receipt_rows',()=>db.query(sql,[account]));
  if(!projectCanonical)return verifyEconomicExitDischargeRows(db,account,result.rows,prepareReads);
  requireProof(result.rows.length<=1000,'economic_discharge_history_capacity');
  // One statement re-evaluates every immutable receipt using the canonical

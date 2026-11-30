@@ -141,6 +141,22 @@ test('closed own round trip with matching gross counts and zero revenue is infor
   Object.assign(read.settlements[0] as object,{yes_count_fp:"3.00",no_count_fp:"3.00",revenue:0,fee_cost:"0.102200"});
   return read;
  };
+ const zero:Request={...close,clientOrderId:"synthetic-close-zero"};
+ const withExtra=(status:string,fill="0.00")=>{
+   const read=roundTrip();
+   read.orders.push({order_id:"zero-order",client_order_id:zero.clientOrderId,ticker:request.market,
+     status,book_side:"ask",reduce_only:true,yes_price_dollars:"0.5500",initial_count_fp:"3.00",fill_count_fp:fill});
+   return read;
+ };
+ const zeroMatch=personalAccountSnapshot(identity,withExtra("canceled"),[request,close,zero]);
+ assert.ok("identity" in zeroMatch,"known terminal zero-fill must not count as a filled leg");
+ assert.equal(zeroMatch.orders.length,3);
+ assert.equal(zeroMatch.fills.length,2);
+ assert.deepEqual(zeroMatch.settlements,[]);
+ for(const read of [withExtra("resting"),withExtra("executed","1.00")]){
+   const bad=personalAccountSnapshot(identity,read,[request,close,zero]);
+   assert.equal(historyMappingDiagnostic(bad)?.stage,"settlement_both_sides_open");
+ }
  const valid=personalAccountSnapshot(identity,roundTrip(),[request,close]);
  assert.ok("identity" in valid);
  assert.deepEqual(valid.settlements,[]);
