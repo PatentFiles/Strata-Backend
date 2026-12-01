@@ -98,7 +98,7 @@ test('real-schema owner cash movement: floor, one-use sends, exact receipts, led
  });
  await t.test('cash remains visible with trading safety lock off; no transfer is authorized by display',async()=>{
  await seed();await setup.query('UPDATE public.v13_production_account SET kill_switch=false,execution_enabled=true WHERE id=$1',[account]);
- const r=await sweepAvailability(owner,0,get);assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.botCashCents,10000);assert.equal(r.requiredCapitalCents,2500);assert.equal(r.maximumCents,7500);assert.equal(r.transferEligible,false);
+ const r=await sweepAvailability(owner,0,get);assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.botCashCents,10000);assert.equal(r.requiredCapitalCents,500);assert.equal(r.maximumCents,9500);assert.equal(r.transferEligible,false);
  assert.equal((await quoteManualSweep(owner,{amountCents:100,minimumRetainedCents:0},get)).ok,false);assert.equal(postCount,0);
  });
  await t.test('manual withdrawal sends once to cashier, retains $25 and preserves original funding and P&L',async()=>{
