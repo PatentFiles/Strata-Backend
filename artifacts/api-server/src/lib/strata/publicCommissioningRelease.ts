@@ -57,48 +57,73 @@ async function current(owner:string,sha:string){
 }
 type Current=NonNullable<Awaited<ReturnType<typeof current>>>;
 const riskColumns=["capital_limit_cents","max_entry_stake_cents","max_entry_all_in_cents","max_daily_loss_cents","max_total_loss_cents","max_open_positions","max_quote_age_ms","max_fee_evidence_age_ms"] as const;
+const reviewBlocked=(reason:string)=>({ok:false as const,reason});
+
+function feeReviewRefusal(reason:string){
+ switch(reason){
+  case "market_target_ambiguous":
+  case "market_listing_incomplete":
+  case "exact_market_detail_not_current":
+  case "official_api_metadata_unavailable":
+  case "market_fee_evidence_stale":
+  case "durable_fee_current_market_unverified":
+  case "durable_fee_market_observation_deadline_exceeded":
+  case "durable_fee_unique_locked_model_required":
+  case "durable_fee_feature_disabled":
+  case "historical_fee_baseline_provenance_unverified":
+  case "durable_fee_genuine_approved_terms_required":
+  case "durable_fee_new_terms_require_review":
+  case "durable_fee_entry_consent_revoked":
+  case "durable_fee_startup_proof_unavailable":
+  case "approved_fee_policy_changed_during_verification":
+  case "production_entry_policy_revision_not_approved":
+   return reason;
+  default:return "public_release_runtime_fee_evidence_unavailable";
+ }
+}
 async function review(owner:string,sha:string){
- const scope=await current(owner,sha);if(!scope)return null;
+ const scope=await current(owner,sha);if(!scope)return reviewBlocked("public_release_account_scope_unavailable");
  const {a,p}=scope;
  let mode:"existing"|"durable_migration"|"uploaded_durable_migration"="existing",feeDigest=txt(p.fee_artifact_digest),captureId:string|null=null,baselineId:string|null=null,feeEffectiveDate:string|null=null;
  if(!isDurableFeeVersion(p.fee_policy_version)&&!parseV3FeeSource(txt(p.fee_source_url))){
-  if(!a.killSwitchOn||a.executionEnabled)return null;
+  if(!a.killSwitchOn||a.executionEnabled)return reviewBlocked("public_release_fee_migration_requires_stopped_hold");
   if(platformFeeUploadEnabled()){
    const monetary=await verifyMonetaryFeeContract("STEP_11");
    const migration=await previewDurableFeeMigration(owner,UPLOADED_FEE_PROVENANCE);
    if(!monetary.ok||monetary.sourceKind!==UPLOADED_FEE_PROVENANCE||!migration.ok||!migration.candidateBaseline||
-      migration.expectedPolicyHash!==a.policyHash||migration.candidateBaseline.digest!==monetary.sourceDigest)return null;
+      migration.expectedPolicyHash!==a.policyHash||migration.candidateBaseline.digest!==monetary.sourceDigest)return reviewBlocked("public_release_uploaded_fee_migration_evidence_unavailable");
    mode="uploaded_durable_migration";feeDigest=migration.candidateBaseline.digest;
    baselineId=migration.candidateBaseline.baselineId;feeEffectiveDate=migration.candidateBaseline.effectiveDate;
   }else{
   // Publisher evidence preparation does not create a fee authority.
   await capturePlatformOfficialFeeV5();
   const binding=await bindPlatformFeeV5ToOwner(owner);
-  if(!binding.ok)return null;
+  if(!binding.ok)return reviewBlocked("public_release_fee_source_binding_unavailable");
   const monetary=await verifyMonetaryFeeContract("STEP_11");
-  if(!monetary.ok||!monetary.monetaryFeeAuthorized||monetary.sourceDigest!==binding.digest)return null;
+  if(!monetary.ok||!monetary.monetaryFeeAuthorized||monetary.sourceDigest!==binding.digest)return reviewBlocked("public_release_monetary_terms_unverified");
   const migration=await previewDurableFeeMigration(owner);
   if(!migration.ok||!migration.candidateCapture||migration.expectedPolicyHash!==a.policyHash||
-    migration.candidateCapture.digest!==binding.digest||String(migration.candidateCapture.captureId)!==binding.captureId)return null;
+    migration.candidateCapture.digest!==binding.digest||String(migration.candidateCapture.captureId)!==binding.captureId)return reviewBlocked("public_release_fee_migration_evidence_unavailable");
   mode="durable_migration";feeDigest=binding.digest;captureId=binding.captureId;
   }
  }else{
   const fee=await readOwnedRuntimeFeeEvidence(pool,owner);
-  if(!fee.ok||fee.feeArtifactDigest!==feeDigest)return null;
+  if(!fee.ok)return reviewBlocked(feeReviewRefusal(fee.reason));
+  if(fee.feeArtifactDigest!==feeDigest)return reviewBlocked("public_release_fee_digest_mismatch");
  }
- if(!HASH.test(feeDigest))return null;
+ if(!HASH.test(feeDigest))return reviewBlocked("public_release_fee_digest_invalid");
  const limits={capitalLimitCents:Number(p.capital_limit_cents),maxEntryStakeCents:Number(p.max_entry_stake_cents),
   maxEntryAllInCents:Number(p.max_entry_all_in_cents),maxDailyLossCents:Number(p.max_daily_loss_cents),
   maxTotalLossCents:Number(p.max_total_loss_cents),maxOpenPositions:Number(p.max_open_positions),
   maxQuoteAgeMs:Number(p.max_quote_age_ms),maxFeeEvidenceAgeMs:Number(p.max_fee_evidence_age_ms)};
- if(!Object.values(limits).every(n=>Number.isSafeInteger(n)&&n>0))return null;
+ if(!Object.values(limits).every(n=>Number.isSafeInteger(n)&&n>0))return reviewBlocked("public_release_limits_invalid");
  const latest=await current(owner,sha);
- if(!latest||digest(latest)!==digest(scope))return null;
+ if(!latest||digest(latest)!==digest(scope))return reviewBlocked("public_release_scope_changed_during_verification");
  const core={ownerId:owner,accountId:a.accountId,releaseSha:sha,policyHash:a.policyHash,
   policyVersion:Number(p.version),stakeCents:a.stakeCents,cashMicros:a.cashMicros,minimumExitMicros:10000,
   feeDigest,feeMode:mode,limits,
   ...(mode==="uploaded_durable_migration"?{feeSourceKind:UPLOADED_FEE_PROVENANCE,feeEffectiveDate,feeSourceAuthenticityVerified:false,baselineId}: {})};
- return {scope,captureId,baselineId,review:{...core,scopeDigest:digest({core,keyFingerprint:a.keyFingerprint,policyId:p.id})}};
+ return {ok:true as const,scope,captureId,baselineId,review:{...core,scopeDigest:digest({core,keyFingerprint:a.keyFingerprint,policyId:p.id})}};
 }
 async function finishRelease(owner:string,sha:string,scope:Current){
  const a=scope.a,account=a.accountId,policyHash=a.policyHash;
@@ -174,7 +199,7 @@ export async function publicReleaseAction(owner:string,raw:unknown){
   return no("public_release_platform_execution_not_qualified");
  try{
   const verified=await review(owner,sha);
-  if(!verified)return no("public_release_verified_account_or_fee_scope_unavailable");
+  if(!verified.ok)return no(verified.reason);
   if(consent.preview)return {...no("public_release_review_ready"),ok:true as const,review:verified.review};
   if(verified.review.scopeDigest!==consent.scopeDigest)return no("public_release_review_scope_changed");
   if(verified.review.feeMode==="durable_migration"||verified.review.feeMode==="uploaded_durable_migration"){
