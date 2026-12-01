@@ -154,8 +154,10 @@ export async function ownerTopupStatus(db:Pool,uid:string):Promise<TopupStatus>{
  catch { return block("topup_status_read_failed"); }
  if(!p)return {...block("topup_not_prepared"),ok:true};
  if(p.plan_state==="cancelled")return block("topup_cancelled");
- return output(p,p.plan_state==="completed"?"topup_completed":"topup_requires_next_action",
-  p.plan_state==="completed");
+ // Reading an existing prepared/claimed/uncertain plan is a successful
+ // STATUS GET, not a declined transfer. The state remains nonterminal and
+ // conveys NO exchange receipt, ledger credit, ARM, START or retry authority.
+ return output(p,p.plan_state==="completed"?"topup_completed":"topup_requires_next_action",true);
 }
 async function exchangeClear(creds:Creds,expectedBot:bigint,now:number,get:Get):Promise<boolean>{
  try{
@@ -358,15 +360,24 @@ export async function executeOwnerTopup(db:Pool,uid:string,input:unknown,deps:De
    if(typeof id==="string"&&/^[a-zA-Z0-9_-]{8,128}$/.test(id))exchangeId=id;
   }
  }catch{/* claimed; no retry even if server did not respond */}
+ let providerIdDurable=false;
  try{
-  await db.query(`UPDATE private.kalshi_owner_topup_legs
+  const recorded=await db.query(`UPDATE private.kalshi_owner_topup_legs
     SET state='uncertain',exchange_transfer_id=$3,updated_at=now()
     WHERE id=$1::uuid AND topup_id IN (
       SELECT id FROM private.kalshi_owner_topups WHERE owner_user_id=$2::uuid
     ) AND state='claimed' RETURNING id`,[args.attemptId,uid,exchangeId]);
+  providerIdDurable=recorded.rows.length===1;
  }catch{/* unknown COMMIT remains claimed: recovery will read it */}
- return {...output(p,"topup_post_attempted_exchange_receipt_required"),state:"uncertain",
-  transferAttempted:true};
+ // A Kalshi 200 with a valid provider-issued transfer ID proves ACCEPTANCE,
+ // not completed settlement. It must NOT be shown as a declined money move.
+ // Only exact signed after-balances + venue receipt may mark the ledger paid.
+ // A missing/undurable provider ID remains genuinely uncertain; never retry
+ // the POST even if it timed out or the response was unreadable.
+ const accepted=exchangeId!==null&&providerIdDurable;
+ return {...output(p,accepted?"topup_exchange_accepted_receipt_verification_pending":
+    "topup_post_outcome_uncertain_receipt_required",accepted),
+  state:"uncertain",transferAttempted:true};
 }
 /**
  * Public Kalshi subaccount-transfer history exposes transfer_id but does NOT
@@ -428,7 +439,11 @@ export async function reconcileOwnerTopup(db:Pool,uid:string,deps:Deps={}):Promi
   const root=data&&typeof data==="object"?data as Row:{};
   const rec=root.transfer&&typeof root.transfer==="object"?root.transfer as Row:{};
   if(rec.transfer_id!==p.exchange_transfer_id||
-     rec.client_transfer_id!==p.attempt_id||
+     // Kalshi explicitly makes client_transfer_id optional on receipt GET.
+     // The immutable server-issued transfer_id, owner-bound request claim,
+     // exact source/destination/shards, centicents and signed cash still
+     // independently authenticate the attempted transfer.
+     (rec.client_transfer_id!==undefined&&rec.client_transfer_id!==p.attempt_id)||
      rec.status!=="complete"||
      Number(rec.source_exchange_shard)!==0||Number(rec.destination_exchange_shard)!==2||
      rec.source!=="event_contract"||rec.destination!=="event_contract"||
