@@ -33,6 +33,7 @@ import {
 } from "./userExecutionScope";
 import type { UserScopePort } from "../../routes/userExecutionRouter";
 import { readOwnerFundingMaintenanceReadiness } from "./ownerFundingMaintenanceReadiness";
+import {readOwnerTopupPrepareReadiness} from './ownerTopupPrepareReadiness';
 import {ownerTopupStatus,prepareOwnerTopup,executeOwnerTopup,reconcileOwnerTopup,cancelPreparedOwnerTopup} from "./ownerVariableTopup";
 import { accountCredentialControls } from "./accountCredentialControls";
 import type { PersonalSessionControl } from "./personalExecutionSupervisor";
@@ -517,6 +518,7 @@ export function createDatabaseUserScopePort(
       }
       return view;
     },
+    async ownerTopupPrepareReadiness(userId){return readOwnerTopupPrepareReadiness(db,userId);},
     async ownerTopupStatus(userId){return ownerTopupStatus(db as never,userId);},
     async prepareOwnerTopup(userId,amountCents){return prepareOwnerTopup(db as never,userId,amountCents);},
     async executeOwnerTopup(userId,body){return executeOwnerTopup(db as never,userId,body);},

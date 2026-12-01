@@ -653,14 +653,17 @@ export class ProductionExecutor {
       const p = await this.ledger.policy(tx, a);
       requireProof(a.minimum_exit_micros === Math.round(minimumExitPrice * 1_000_000), "production_exit_floor_not_approved");
       requireProof(parent.terminal, "production_entry_not_terminal");
-      const liveDirect=direct?.environment==="LIVE_OBSERVATION";
-      const active=liveDirect?await tx.query<Intent&{marker_exists:boolean}>(
-        "SELECT i.*,EXISTS(SELECT 1 FROM private.strata_emergency_exit_reservations r WHERE r.client_order_id=i.client_order_id) AS marker_exists "+
-        "FROM v13_production_intent i WHERE i.parent_id=$1 AND i.state NOT IN ('TERMINAL','BLOCKED') ORDER BY i.id LIMIT 2 FOR SHARE OF i",[parentId]):
-        await tx.query("SELECT id FROM v13_production_intent WHERE parent_id=$1 AND state NOT IN ('TERMINAL','BLOCKED')",[parentId]);
-      if(liveDirect&&active.rows.length===1&&
-         isLockedExactPreparedExit(active.rows[0] as Intent&{marker_exists:boolean},{accountId:a.id,parentId,market:parent.market,side:parent.side}))
-        throw new ExactPreparedExitPending();
+      // Keep the hot no-child path unchanged. Only an actual singleton
+      // pending child needs the more expensive locked custody inspection.
+      const active=await tx.query("SELECT id FROM v13_production_intent WHERE parent_id=$1 AND state NOT IN ('TERMINAL','BLOCKED')",[parentId]);
+      if(direct?.environment==="LIVE_OBSERVATION"&&active.rows.length===1){
+        const verified=await tx.query<Intent&{marker_exists:boolean}>(
+          "SELECT i.*,EXISTS(SELECT 1 FROM private.strata_emergency_exit_reservations r WHERE r.client_order_id=i.client_order_id) AS marker_exists "+
+          "FROM v13_production_intent i WHERE i.id=$1 AND i.parent_id=$2 AND i.account_id=$3 FOR SHARE OF i",
+          [active.rows[0].id,parentId,a.id]);
+        if(verified.rows.length===1&&isLockedExactPreparedExit(verified.rows[0]!,{accountId:a.id,parentId,market:parent.market,side:parent.side}))
+          throw new ExactPreparedExitPending();
+      }
       requireProof(active.rows.length===0,"production_exit_already_pending");
       const pos = (await tx.query("SELECT * FROM v13_production_position WHERE id=$1 FOR UPDATE", [parentId])).rows[0];
       requireProof(pos && money(pos.quantity_hundredths) > 0n, "production_exit_not_owned");
