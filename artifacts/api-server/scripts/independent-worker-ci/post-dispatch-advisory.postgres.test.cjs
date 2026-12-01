@@ -13,7 +13,7 @@ const identity={accountId:'isolated-account',ownerId:'10000000-0000-4000-8000-00
 const observedAtMs=Date.parse('2026-01-01T00:00:00.000Z');
 const current=observedAtMs+1000;
 
-function fixture({dispatchFailure=false,analyticsFailure=false}={}){
+function fixture({dispatchFailure=false,analyticsFailure=false,refusalCode}={}){
  const modules=new Map(),seen=[],events=[];
  const forbidden=()=>{throw Error('real database, timers or network are forbidden in this fixture');};
  class FixtureDate extends Date{
@@ -32,7 +32,7 @@ function fixture({dispatchFailure=false,analyticsFailure=false}={}){
     V13_CHAMPION_PARAMETER_SET:{parameters:{fixture:true}}};
    if(p==='../strata/deployedGitSha')return {deployedGitSha:()=>sha,requireIndependentPaperCutover:()=>true};
    if(p==='../strata/ownedFeeFailureDiagnostic')return {getOwnedFeeFailureStage:()=>undefined};
-   if(p==='./boundedAnalyticsQueue')return load(p);
+   if(p==='./boundedAnalyticsQueue'||p==='./entryRefusalAudit')return load(p);
    if(name==='./worker'&&p==='./liveDecisionAnalytics'){
     const actual=load(p);
     return {...actual,enqueueLiveDecision(input){
@@ -45,7 +45,7 @@ function fixture({dispatchFailure=false,analyticsFailure=false}={}){
    return new Proxy(Object.create(null),{get:forbidden});
   }
   runInNewContext(code,{module:mod,exports:mod.exports,require:loadPort,
-   process:Object.freeze({env:Object.freeze({NODE_ENV:'test'})}),Date:FixtureDate,Buffer,
+   process:Object.freeze({env:Object.freeze({NODE_ENV:'test'})}),Date:FixtureDate,Buffer,Error,
    fetch:forbidden,setTimeout:forbidden,clearTimeout:forbidden},{filename:file});
   return mod.exports;
  }
@@ -60,7 +60,14 @@ function fixture({dispatchFailure=false,analyticsFailure=false}={}){
   async reconcile(){events.push('reconcile');},
   async captureIndependentEntry(){events.push('observe');return identity.sourceId;},
   async prepareEntry(id){assert.equal(id,identity.sourceId);events.push('prepare');return 'fixture-intent';},
-  async dispatch(id){assert.equal(id,'fixture-intent');events.push('dispatch');if(dispatchFailure)throw Error('production_fixture_dispatch_refused');}
+  async dispatch(id){
+   assert.equal(id,'fixture-intent');events.push('dispatch');
+   if(dispatchFailure){
+    const error=Error('production_fixture_dispatch_refused');
+    if(refusalCode)load('./entryRefusalAudit').recordEntryRefusalAudit(error,refusalCode);
+    throw error;
+   }
+  }
  };
  return {worker:new ProductionWorker(exec,2500,()=>{},()=>true,async()=>{},undefined,null,true),normalize,seen,events};
 }
@@ -100,4 +107,13 @@ test('a failed dispatch is BLOCKED and an advisory write failure cannot replay a
  try{await advisoryDown.worker.tick();}finally{advisoryDown.worker.stop();}
  assert.equal(advisoryDown.events.filter(v=>v==='dispatch').length,1);
  assert.equal(advisoryDown.events.filter(v=>v==='analytics').length,1);
+});
+
+test('the offline worker retains a typed dispatch refusal without masking the original error',async()=>{
+ const {worker,seen,events}=fixture({dispatchFailure:true,refusalCode:'final_ask_above_sealed_limit'});
+ try{await assert.rejects(worker.tick(),{message:'production_fixture_dispatch_refused'});}finally{worker.stop();}
+ assert.equal(events.filter(v=>v==='dispatch').length,1);
+ assert.equal(seen.length,1);
+ assert.equal(seen[0].outcome,'BLOCKED');
+ assert.equal(seen[0].facts.entryRefusalAudit,'final_ask_above_sealed_limit');
 });
