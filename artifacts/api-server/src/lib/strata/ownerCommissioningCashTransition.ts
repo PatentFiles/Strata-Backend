@@ -73,11 +73,31 @@ export async function commitCommissioningCashEvidence(owner:string,evidence:Matc
   await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE; SET LOCAL lock_timeout='1500ms'; SET LOCAL statement_timeout='12000ms'");
   const discharge=evidence.verifiedEconomicHistory===true;
   await assertOwnerArmFence(tx,owner,discharge);
+  // Signed opening funding must precede selection of a funded risk policy.
+  // The previous APPROVED-policy JOIN deadlocked every never-funded account.
+  // A policy-less signer pin is allowed only on the exact original funding
+  // transition, under the unchanged transaction, exchange and receipt proof.
+  const openingSignerPinSql=evidence.initialFundingCandidate
+    ? `SELECT c.id FROM public.v13_production_account a
+       JOIN public.financial_accounts f ON f.id=a.kalshi_connection_id
+         AND f.user_id=a.owner_user_id AND f.provider='kalshi'
+       JOIN private.provider_connections pc ON pc.financial_account_id=f.id
+       JOIN private.kalshi_connection_credentials c ON c.financial_account_id=f.id
+         AND c.provider_connection_id=pc.id AND c.owner_user_id=a.owner_user_id
+       WHERE a.id=$1 AND a.owner_user_id=$2::uuid
+         AND a.policy_id IS NULL AND a.commissioned=false
+         AND a.execution_enabled=false AND a.kill_switch=true
+         AND a.cash_micros=0 AND a.initial_cash_micros=0
+         AND c.role='restricted_execution' AND c.key_fingerprint=a.key_fingerprint
+         AND c.revoked_at IS NULL AND c.verified_at IS NOT NULL
+         AND c.verification_reason='credential_verified'
+       FOR SHARE OF f,pc,c`
+    : null;
   // Preserve account → signing chain → lease → revision lock order and all
   // per-result checks. The verified discharge hint selects transport only.
   const held=await orderedOwnerReads(tx,discharge,[
    ["SELECT * FROM public.v13_production_account WHERE id=$1 AND owner_user_id=$2::uuid AND subaccount=1 AND exchange_index=2 FOR UPDATE",[id,owner]],
-   [`SELECT p.id FROM public.v13_production_account a
+   [openingSignerPinSql??`SELECT p.id FROM public.v13_production_account a
    JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id AND p.created_by=a.owner_user_id::text
    JOIN public.financial_accounts f ON f.id=a.kalshi_connection_id AND f.user_id=a.owner_user_id AND f.provider='kalshi'
    JOIN private.provider_connections pc ON pc.financial_account_id=f.id
@@ -93,8 +113,8 @@ export async function commitCommissioningCashEvidence(owner:string,evidence:Matc
   const a=locked.rows[0] as Account;
   ensure(a.kill_switch===true&&a.execution_enabled===false&&(a.blocked_reason===null||a.blocked_reason==="awaiting_account_commissioning")&&String(a.reserved_micros)==="0",
    "commissioning_cash_account_not_stopped");
-  // Lock the real account-scoped policy and signing chain; account ownership is
-  // never inferred from an email, a client identifier or a global key.
+  // Pin the owned restricted signer. Only a genuinely uncommissioned
+  // initial-funding transition can use a policy-less binding.
   const pins=await held(1);
   ensure(pins.rows.length===1,"commissioning_cash_signer_or_policy_changed");
   await held(2);

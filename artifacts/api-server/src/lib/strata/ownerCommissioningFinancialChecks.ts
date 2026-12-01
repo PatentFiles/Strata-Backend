@@ -255,6 +255,25 @@ export async function advanceOwnerFinancialCommissioning(owner:string,raw:unknow
    fundingRecordPersisted=true;before=await ports.status(owner);
    if(!eligibleForCash(before)||!before.funding.historicalOrCompletedTransferRecorded)return blocked("financial_funding_readback_unverified");
   }
+  // The signed original funding must become durable initial cash before an
+  // initial policy can be approved. The previous path returned POLICY_REQUIRED
+  // when persisted cash was zero, while cash persistence itself demanded an
+  // approved policy, permanently deadlocking new customer commissioning.
+  // Read-only V1, owner commission confirmation and commissioned accounts do
+  // not get this exception.
+  if(consent.mode==="advance"&&!before.account.commissioned&&
+     before.funding.historicalOrCompletedTransferRecorded&&!before.policy.approvedRecord&&
+     before.openingBasis?.cashMicros==="0"){
+   const cash=await retrySignedDiagnosticRace(()=>ports.refreshCash(owner));
+   if(!cash.ok)return wrap(result("CASH_RECONCILIATION_REQUIRED",cash.reason,empty()));
+   cashRecordPersisted=true;
+   const current=await ports.status(owner);
+   if(!eligibleForCash(current)||!current.funding.historicalOrCompletedTransferRecorded||
+      !current.openingBasis||current.openingBasis.cashMicros==="0"||
+      current.policy.approvedRecord)
+    return blocked("initial_cash_policy_preparation_readback_unverified");
+   return wrap(await verifyCommissioningFinancialChecks(owner,v1,ports));
+  }
   if(!before.funding.historicalOrCompletedTransferRecorded||!before.policy.approvedRecord||
     !Number.isSafeInteger(before.policy.configuredStakeCents)||Number(before.policy.configuredStakeCents)<=0)
    return wrap(await verifyCommissioningFinancialChecks(owner,v1,ports));
