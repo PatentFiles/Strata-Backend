@@ -1,3 +1,4 @@
+import {ownerUnknownRecoveryCandidateCache} from "./middlewares/ownerUnknownRecoveryCandidateCache";
 import express, { type Express } from "express";
 import cors from "cors";
 import pinoHttp from "pino-http";
@@ -119,6 +120,7 @@ app.use(cors({
     callback(null, strataOriginAllowed(origin));
   },
 }));
+app.use(ownerUnknownRecoveryCandidateCache);
 app.use(express.json({ limit: "5mb" }));
 app.use(express.urlencoded({ extended: true }));
 
