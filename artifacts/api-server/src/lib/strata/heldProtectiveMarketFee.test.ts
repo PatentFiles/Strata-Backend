@@ -71,11 +71,12 @@ test('owner V3 held risk-reducing exit accepts only fresh actual issuer-backed e
  }),/policy_identity_invalid/);
 });
 
-test('owned exit preparation and sealed depth recheck both explicitly bind EXIT, not the default ENTRY',()=>{
+test('owned exit preparation binds EXIT and sealed depth recheck is an exact signed orderbook GET, not ENTRY',()=>{
  const source=readFileSync('src/lib/strata/personalExecutionSupervisor.ts','utf8');
  const executor=readFileSync('src/lib/v13-production/executor.ts','utf8');
  assert.match(executor,/this\.exchange\.market\(parent\.market, parent\.side, undefined, "EXIT"\)/);
- assert.match(source,/session\.executor\.exchange\.market\(selection\.market, selection\.side, undefined, "EXIT"\)/);
+ assert.match(source,/refreshSealedExitDepth\(selection\.side,now,\s*\(\)=>get\(material,`\/trade-api\/v2\/markets\/\$\{encodeURIComponent\(selection\.market\)\}\/orderbook`,"\?depth=100"\)\)/);
+ assert.doesNotMatch(source,/session\.executor\.exchange\.market\(selection\.market\s*,\s*selection\.side/);
  assert.match(source,/if\(heldRecoveryScope\|\|\(purpose==="EXIT"&&\(apiSource\|\|durableSource\)\)\)\{\s*feeVerifiedAt=await readHeldProtectiveMarketFee[\s\S]*?\}else if\(apiSource\)\{\s*const checked=await verifyReviewedApiFeeSourceStage/);
 });
 

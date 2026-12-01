@@ -657,13 +657,13 @@ export class ProductionExecutor {
     let book:MarketEvidence;
     if(options?.refreshHeldBeforeIntent){
       const settled=await Promise.allSettled([
-        this.exchange.market(parent.market,parent.side,undefined,"EXIT"),
+        this.exchange.market(parent.market, parent.side, undefined, "EXIT"),
         this.reconcile(),
       ]);
       if(settled[1].status==="rejected")throw settled[1].reason;
       if(settled[0].status==="rejected")throw settled[0].reason;
       book=settled[0].value;
-    }else book=await this.exchange.market(parent.market,parent.side,undefined,"EXIT");
+    }else book=await this.exchange.market(parent.market, parent.side, undefined, "EXIT");
     let intentHeldId=directHeldId;
     if(options?.refreshHeldBeforeIntent){
       requireProof(direct,"direct_held_intent_source_mismatch");
