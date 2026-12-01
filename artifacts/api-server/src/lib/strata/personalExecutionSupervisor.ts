@@ -76,6 +76,7 @@ import {
   readOwnedKalshiFeeds,
 } from "./personalExchangeRead";
 import type { Identity, Request } from "../v13-production/types";
+import { ExactPreparedExitPending } from "../v13-production/executor";
 
 type LeaseAction = "STOP" | "KILL";
 
@@ -565,7 +566,7 @@ export function createProductionPersonalSession(
     // Emit only on a closed fence, after the no-send/unknown decision. Bound
     // duplicate stage reports per worker; logging must never change the gate.
     const protectiveDiagnosticLastAt=new Map<string,number>();
-    const reportProtectiveDiagnostic=(phase:"final_fence"|"restart",stage:string,fault?:{operation:string;sqlState?:string})=>{
+    const reportProtectiveDiagnostic=(phase:"final_fence"|"restart"|"post_read",stage:string,fault?:{operation:string;sqlState?:string})=>{
       try{
         const now=performance.now(),key=phase+":"+stage+":"+(fault?.operation??"")+":"+(fault?.sqlState??"");
         if(!Number.isFinite(now))return;
@@ -663,7 +664,7 @@ export function createProductionPersonalSession(
           if(financialRows.rows.length!==1||!request||
              typeof request!=="object"||Array.isArray(request))
             throw Error("protective_exit_v13_intent_unverified");
-          const market = await session.executor.exchange.market(selection.market, selection.side);
+          const market = await session.executor.exchange.market(selection.market, selection.side, undefined, "EXIT");
           const order = sealedFinancialProtectiveExitOrder(selection,request,market);
           const lease = { holderId, fencingToken: claimed.fencingToken };
           const reservation = await reserveOwnedEmergencyExitProof(
@@ -681,6 +682,7 @@ export function createProductionPersonalSession(
             ...(directSource?{directHeldSource:directSource}:{}),
           });
           if(outcome.diagnosticStage)reportProtectiveDiagnostic("final_fence",outcome.diagnosticStage,outcome.diagnosticFault);
+          if(outcome.postReadDiagnosticStage)reportProtectiveDiagnostic("post_read",outcome.postReadDiagnosticStage);
           // Preserve a known local no-send as a temporary reconciliation hold,
           // never as entry authority. Unproven integrity remains sticky.
           await reconcileOwnedProtectiveExitOutcome({
@@ -692,7 +694,7 @@ export function createProductionPersonalSession(
           // Keep a recoverable same-session hold separate from operator STOP
           // or integrity failures. Only the later scoped signed flat pass can clear it.
           technicalRelease.beginReconciliation();
-          if(error instanceof ProtectiveExitBookMoved||error instanceof ProtectiveExitOutcomeReadPending)
+          if(error instanceof ProtectiveExitBookMoved||error instanceof ProtectiveExitOutcomeReadPending||error instanceof ExactPreparedExitPending)
             protectiveExitPending=true;
           else {
             if(state.entriesAuthorized===true)protectiveExitFailureLatched=true;
@@ -820,12 +822,14 @@ export function createProductionPersonalSession(
       },
       readMarket: (market,side,context,purpose)=>readOwnedEntryMarket({
         ...(directRounding&&purpose!=="EXIT"&&!heldRecoveryScope?{readDirectRounding:()=>directRounding.read(finalLedger?.currentWireScopeToken()??undefined)}:{}),
-        market,side,context,now,apiSource:!!apiSource,durableSource:!!durableSource,activeMetadata,metadataScope,finalPublicMetadata:()=>finalPublicMetadata?.consumeFinalMarket(market),finalDurableMetadata:()=>finalPublicMetadata?.consumeDurableFinalMarket(market),
+        market,side,context,purpose:heldRecoveryScope?"EXIT":purpose,now,apiSource:!!apiSource,durableSource:!!durableSource,activeMetadata,metadataScope,finalPublicMetadata:()=>finalPublicMetadata?.consumeFinalMarket(market),finalDurableMetadata:()=>finalPublicMetadata?.consumeDurableFinalMarket(market),
         verifyFee:async(clock,readMetadata,captureMetadata,prepareMetadata,finalMetadata)=>{
               const feeTiming=beginExecutionStage(timingObserver,"fee_verification",timingContext);
               const feeReads=createFeeVerificationTiming();
               try {
-              if(heldRecoveryScope){
+              // Normal owned EXITs use the same established read-only fee
+              // proof as recovery, never the reviewed/durable ENTRY scope.
+              if(heldRecoveryScope||(purpose==="EXIT"&&(apiSource||durableSource))){
                 feeVerifiedAt=await readHeldProtectiveMarketFee({ownerId:input.userId,accountId:input.accountId,
                   market,sourceUrl,policyVersion,formulaVersion,digest},{},finalLedger?.currentTransaction()??undefined);
                 feeCheckedAt=clock;

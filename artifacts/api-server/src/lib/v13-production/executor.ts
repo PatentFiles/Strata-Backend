@@ -78,6 +78,25 @@ export type FirstReadReceiptWriter = Readonly<{
  database:Pick<ProductionLedger["pool"],"query">;
 }>;
 type PreparedPublicHandoff=Readonly<{invocation?:symbol;id:string;capability:string;policyHash:string;source:FinalPublicMetadataContext["source"]}>;
+export class ExactPreparedExitPending extends Error {
+ constructor(){super("production_exit_already_pending");}
+}
+/** Classification for a temporary hold only. Never clears or sends this intent. */
+export function isLockedExactPreparedExit(row:Intent&{marker_exists:boolean},
+ scope:{accountId:string;parentId:string;market:string;side:string}):boolean{
+ try{
+  const request=row.request;
+  return row.account_id===scope.accountId&&row.parent_id===scope.parentId&&row.kind==="EXIT"&&
+    row.market===scope.market&&row.side===scope.side&&row.state==="PREPARED"&&row.terminal===false&&
+    row.dispatch_at===null&&row.exchange_order_id===null&&row.marker_exists===false&&
+    money(row.filled_hundredths)===0n&&money(row.reserved_micros)===0n&&money(row.exit_fee_micros)===0n&&
+    request.market===scope.market&&request.side===scope.side&&request.action==="SELL"&&request.reduceOnly===true&&
+    request.timeInForce==="IOC"&&request.clientOrderId===row.client_order_id&&
+    row.client_order_id===`v13p-${row.id}`&&/^v13p-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.client_order_id)&&
+    row.capability_digest===digest({id:row.id,request,decision:row.decision,policyHash:row.policy_hash,fee:row.fee_fingerprint});
+ }catch{return false;}
+}
+
 export class ProductionExecutor {
   static #fences = new WeakSet<() => Promise<void>>();
   static readonly #seenFirstReadErrors = new WeakSet<object>();
@@ -634,8 +653,15 @@ export class ProductionExecutor {
       const p = await this.ledger.policy(tx, a);
       requireProof(a.minimum_exit_micros === Math.round(minimumExitPrice * 1_000_000), "production_exit_floor_not_approved");
       requireProof(parent.terminal, "production_entry_not_terminal");
-      const active = await tx.query("SELECT id FROM v13_production_intent WHERE parent_id=$1 AND state NOT IN ('TERMINAL','BLOCKED')", [parentId]);
-      requireProof(active.rows.length === 0, "production_exit_already_pending");
+      const liveDirect=direct?.environment==="LIVE_OBSERVATION";
+      const active=liveDirect?await tx.query<Intent&{marker_exists:boolean}>(
+        "SELECT i.*,EXISTS(SELECT 1 FROM private.strata_emergency_exit_reservations r WHERE r.client_order_id=i.client_order_id) AS marker_exists "+
+        "FROM v13_production_intent i WHERE i.parent_id=$1 AND i.state NOT IN ('TERMINAL','BLOCKED') ORDER BY i.id LIMIT 2 FOR SHARE OF i",[parentId]):
+        await tx.query("SELECT id FROM v13_production_intent WHERE parent_id=$1 AND state NOT IN ('TERMINAL','BLOCKED')",[parentId]);
+      if(liveDirect&&active.rows.length===1&&
+         isLockedExactPreparedExit(active.rows[0] as Intent&{marker_exists:boolean},{accountId:a.id,parentId,market:parent.market,side:parent.side}))
+        throw new ExactPreparedExitPending();
+      requireProof(active.rows.length===0,"production_exit_already_pending");
       const pos = (await tx.query("SELECT * FROM v13_production_position WHERE id=$1 FOR UPDATE", [parentId])).rows[0];
       requireProof(pos && money(pos.quantity_hundredths) > 0n, "production_exit_not_owned");
       const source = direct?await direct.readHeldExact(tx,directHeldId!,parentId,this.now()):(await tx.query(`SELECT * FROM forward_test_evaluations WHERE evaluation_source='paper'

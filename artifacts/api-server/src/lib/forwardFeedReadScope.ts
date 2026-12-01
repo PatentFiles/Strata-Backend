@@ -4,6 +4,9 @@ export type FeedAbortCause="none"|"timeout"|"shutdown"|"sibling_failure"|"extern
 export class PublicFeedThrottleError extends Error {
  constructor(message:string,readonly provider:"coinbase"|"kalshi",readonly endpoint:"btc_ticker"|"market_discovery"|"market_detail"|"market_event_metadata",readonly phase:"provider_429"|"local_cooldown",readonly remainingMs:number){super(message);}
 }
+export class ExactMarketExpiredDuringRead extends Error {
+ constructor(){super("Kalshi returned no current market");this.name="ExactMarketExpiredDuringRead";}
+}
 export type ForwardReadFailure = Readonly<{
  source:"btc"|"market"|"scope";
  cause:Exclude<FeedAbortCause,"sibling_failure">;

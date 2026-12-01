@@ -147,8 +147,11 @@ const output=(p:Row,reason:string,ok=false):TopupStatus=>({
  amountCents:num(p.amount_cents),transferAttempted:p.state!=="prepared",
 });
 export async function ownerTopupStatus(db:Pool,uid:string):Promise<TopupStatus>{
- const p=await readPlan(db,uid);
- if(!p)return block("topup_not_prepared");
+ // A missing plan is a successful read-only status, not a rejected transfer.
+ let p:Row|null;
+ try { const r=await db.query(READ_SQL,[uid]); p=r.rows.length===1?r.rows[0]!:null; }
+ catch { return block("topup_status_read_failed"); }
+ if(!p)return {...block("topup_not_prepared"),ok:true};
  if(p.plan_state==="cancelled")return block("topup_cancelled");
  return output(p,p.plan_state==="completed"?"topup_completed":"topup_requires_next_action",
   p.plan_state==="completed");

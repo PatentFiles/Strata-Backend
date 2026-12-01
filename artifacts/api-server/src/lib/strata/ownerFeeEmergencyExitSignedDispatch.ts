@@ -12,7 +12,7 @@ import {readOwnerV3ProtectiveSource,verifyOwnerV3ProtectiveFee,
   verifyOwnerV3ProtectiveFeeAuthority} from "./ownerStandingFeeAuthorization";
 import {markOwnedEmergencyExitUnknownForReview} from "./ownerFeeEmergencyExitUnknownCommit";
 import {reconcileIocEmergencyExit,type IocRecoveryObservation} from "./ownerFeeEmergencyExitReconcile";
-import {readAuthenticatedProtectiveExitOutcome} from "./ownerFeeEmergencyExitAuthenticatedRecovery";
+import {readAuthenticatedProtectiveExitOutcome,protectiveHistoryReadDiagnostic,type ProtectiveHistoryDiagnosticStage} from "./ownerFeeEmergencyExitAuthenticatedRecovery";
 import {persistAuthenticatedExitReconciliation} from "./ownerFeeEmergencyExitReconciliationCommit";
 import type {EmergencyExitOrder} from "./ownerFeeEmergencyExit";
 import type {ExitWorkerLease} from "./ownerFeeEmergencyExitReserve";
@@ -68,6 +68,8 @@ type Result={
  /** Means exactly one signed POST was attempted; NOT proof of a fill. */
  postAttempted:boolean;
  diagnosticStage?:FinalFenceStage;
+ /** Bounded, code-owned read diagnostic. It cannot authorize a retry. */
+ postReadDiagnosticStage?:ProtectiveHistoryDiagnosticStage;
  diagnosticFault?:FinalFenceFault;
  /** UNKNOWN is a verification result, not proof that COMMIT rolled back. */
  reconciliationCommitState?:"NOT_ATTEMPTED"|"UNKNOWN"|"COMMITTED";
@@ -534,7 +536,11 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
 
  let observed:IocRecoveryObservation;
  try{observed=await (ports.readAuthenticatedOutcome??readAuthenticatedProtectiveExitOutcome)(input,outcome.receipt);}
- catch{return fail("protective_exit_exchange_reconciliation_unavailable","UNKNOWN",true);}
+ catch(error){
+  const stage=protectiveHistoryReadDiagnostic(error);
+  return {...fail("protective_exit_exchange_reconciliation_unavailable","UNKNOWN",true),
+   ...(stage?{postReadDiagnosticStage:stage}:{})};
+ }
  if(observed.clientOrderId!==order.client_order_id||observed.marketTicker!==order.ticker||
     observed.requestedCountFp!==order.count||
     observed.reducingBookSide!==order.side||

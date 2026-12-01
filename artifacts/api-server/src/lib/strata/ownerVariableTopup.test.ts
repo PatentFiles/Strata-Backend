@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {exactSignedCash,exactOwnedBotTransferReceipt,OWNER_TOPUP_CONFIRM,executeOwnerTopup,prepareOwnerTopup} from "./ownerVariableTopup";
+import {exactSignedCash,exactOwnedBotTransferReceipt,OWNER_TOPUP_CONFIRM,executeOwnerTopup,prepareOwnerTopup,ownerTopupStatus} from "./ownerVariableTopup";
 import {postScopedOwnerVariableTopup} from "../kalshiAccountClient";
 import {generateKeyPairSync} from "node:crypto";
 test("exact provider USD microdollars, reject wrong identity and fractional monetary precision",()=>{
@@ -84,4 +84,18 @@ test("bot and shard POST bodies use Kalshi's documented intra-account schema and
    if(priorFlag===undefined)delete process.env.STRATA_OWNER_VARIABLE_TOPUP_POST_ENABLED;
    else process.env.STRATA_OWNER_VARIABLE_TOPUP_POST_ENABLED=priorFlag;
  }
+});
+
+test("funding status without a prepared plan is an idle read, not a declined transfer",async()=>{
+ const db={query:async()=>({rows:[]})};
+ const state=await ownerTopupStatus(db as never,"00000000-0000-4000-8000-000000000001");
+ assert.deepEqual(state,{ok:true,reason:"topup_not_prepared",planId:null,
+  attemptId:null,state:"unavailable",kind:null,amountCents:null,transferAttempted:false});
+});
+test("funding status database failure cannot masquerade as no prepared plan",async()=>{
+ const db={query:async()=>{throw Error("database offline")}};
+ const state=await ownerTopupStatus(db as never,"00000000-0000-4000-8000-000000000001");
+ assert.equal(state.ok,false);
+ assert.equal(state.reason,"topup_status_read_failed");
+ assert.equal(state.transferAttempted,false);
 });

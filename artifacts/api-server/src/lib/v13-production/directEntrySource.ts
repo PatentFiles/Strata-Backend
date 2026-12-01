@@ -8,7 +8,7 @@ import {createPublicForwardTestFeeds,type ForwardTestFeeds} from "../forwardTest
 import {createCurrentMarketSingleFlight} from "../currentMarketSingleFlight";
 import {createPublicBookReader,type ReadonlyResearchBook} from "../forwardTestOrderbookDepth";
 import {emitDirectEntryRolloverGap,publishHeldRolloverDiagnostics} from "../rolloverStrikeDiagnostics";
-import {readForwardCycleFeeds,type ForwardReadFailure} from "../forwardFeedReadScope";
+import {ExactMarketExpiredDuringRead,readForwardCycleFeeds,type ForwardReadFailure} from "../forwardFeedReadScope";
 import {assertAuthorizedEntrySourceReference} from "./sourceReference";
 import {WarrenBuffettResearch,type WarrenCandidate} from '../strategies/warrenBuffett';
 import {WARREN_BOT,WARREN_BOT_HASH} from '../strategies/warrenBotIdentity';
@@ -450,7 +450,8 @@ export class DirectEntrySource{
    if(!exact)audit.reasonDetail="The source did not pass exact readback.";
    return exact?id:null;
   }catch(e){
-   audit.outcome="ERROR";audit.reasonCode=liveAnalyticsFailure(e);audit.reasonDetail=null;
+   audit.outcome="ERROR";audit.reasonCode=e instanceof ExactMarketExpiredDuringRead
+    ?"direct_entry_exact_market_expired_during_read":liveAnalyticsFailure(e);audit.reasonDetail=null;
    Object.assign(facts,{failureStage,...(feedFailure?{
     failureFeedSource:feedFailure.source,failureFeedCause:feedFailure.cause,
     failureFeedBtcPending:feedFailure.btcPending,failureFeedMarketPending:feedFailure.marketPending,
