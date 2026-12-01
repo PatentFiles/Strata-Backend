@@ -2,7 +2,7 @@ import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {createHash,randomUUID} from "node:crypto";
 import {pool} from "@workspace/db";
 import {dedicatedSignerFingerprint} from "./commissioning";
-import {inspectOwnedEmergencyExitRead} from "./ownerFeeEmergencyExitRead";
+import {inspectOwnedEmergencyExitRead,inspectProtectiveAdvisoryAttempt} from "./ownerFeeEmergencyExitRead";
 import type {EmergencyExitOrder,EmergencyExitDecision} from "./ownerFeeEmergencyExit";
 
 /**
@@ -42,14 +42,16 @@ export async function reserveOwnedEmergencyExitProof(
     db?:DB;
     now?:()=>number;
   }={},
+  advisoryAttempt?:object,
 ):Promise<ExitReservationResult>{
   if(!UUID.test(ownerId)||!ACCOUNT.test(accountId)||
      !lease||typeof lease.holderId!=="string"||
      !/^[A-Za-z0-9._:-]{1,128}$/.test(lease.holderId)||
      !Number.isSafeInteger(lease.fencingToken)||lease.fencingToken<1)
     return deny("emergency_exit_lease_unverified");
-  const inspected:EmergencyExitDecision=await
-    (deps.inspect??inspectOwnedEmergencyExitRead)(ownerId,accountId,material,order);
+  const inspected:EmergencyExitDecision=advisoryAttempt
+    ?await inspectProtectiveAdvisoryAttempt(advisoryAttempt,"RESERVE",ownerId,accountId,material,order,lease)
+    :await (deps.inspect??inspectOwnedEmergencyExitRead)(ownerId,accountId,material,order);
   if(inspected.diagnosticEligible!==true||inspected.tradingAuthorized!==false)
     return deny(inspected.reason);
   if(typeof order.client_order_id!=="string"||!CLIENT.test(order.client_order_id)||

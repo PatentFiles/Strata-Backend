@@ -1,3 +1,4 @@
+import {ExactMarketExpiredDuringRead} from "./forwardFeedReadScope";
 import {rolloverEventScope,verifiedRolloverEventStrike} from "./rolloverEventStrike";
 import {rolloverReadShapeEvidence} from './rolloverReadShapeEvidence';
 import {beginSourceQuoteRead} from "./sourceQuoteProvenance";
@@ -228,6 +229,14 @@ return {
     if(!Number.isFinite(detailMs)||detailMs<startedMs){
       route=null;
       throw new Error('Kalshi current market clock invalid');
+    }
+    // A prior-window exact response cannot become new-window evidence.
+    // Do not evict a newer route already discovered by a concurrent reader.
+    if(detail.startsAt?.getTime()===currentWindow&&
+       detail.endsAt?.getTime()===currentWindow+900_000&&
+       detailMs>=currentWindow+900_000&&detailMs<currentWindow+1_800_000){
+      if(route?.window===currentWindow)route=null;
+      throw new ExactMarketExpiredDuringRead();
     }
     if(!detail.startsAt||detail.startsAt.getTime()>detailAt.getTime()||
        !detail.endsAt||detail.endsAt.getTime()<=detailAt.getTime()||

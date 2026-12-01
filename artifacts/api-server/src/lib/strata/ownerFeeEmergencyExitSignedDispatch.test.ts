@@ -4,6 +4,7 @@ import test from "node:test";
 import {generateKeyPairSync,createPublicKey,verify,constants,Sign} from "node:crypto";
 import assert from "node:assert/strict";
 import {dispatchReviewedProtectiveExitOnce,isDurableProtectiveExitNoSend} from "./ownerFeeEmergencyExitSignedDispatch";
+import {readAuthenticatedProtectiveExitOutcome} from "./ownerFeeEmergencyExitAuthenticatedRecovery";
 import type {IocRecoveryObservation} from "./ownerFeeEmergencyExitReconcile";
 
 const OWNER="11111111-1111-4111-8111-111111111111";
@@ -20,7 +21,7 @@ const identity={ownerId:OWNER,accountId:"owner-execution-2",
  reservationId:RES,material:{keyId:"ephemeral-regression-only",privateKey:signingKey},
  order:o,lease:{holderId:"worker-1",fencingToken:8}};
 function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boolean;
- marker?:boolean;reject?:boolean;badHistory?:boolean;rawSigned?:boolean;
+ marker?:boolean;reject?:boolean;badHistory?:boolean;rawSigned?:boolean;postReadRefusal?:"typed"|"raw";
  finalRows?: "wrong_identity"|"duplicate"|"query_error";
  failPersist?:boolean;missingPersistenceProof?:boolean;failCommit?:boolean;commitDelayMs?:number;reservationAgeMs?:number;heartbeatAgeMs?:number;finalize?:boolean;leaseChanged?:boolean;finalizeFail?:string;secondFeeRejected?:boolean;secondFeeThrows?:boolean;clientOrderId?:string;reservationId?:string;initialPosition?:string;sourceAgeMs?:number;sourceProviderAgeMs?:number;directCustody?:"valid"|"invalid";directCustodyDelayMs?:number;releaseRemainingMs?:unknown;standing?:boolean;revokedStanding?:boolean;realFee?:boolean;count?:string;side?:"ask"|"bid"}={}){
  const clientId=input.clientOrderId??CID,reservationId=input.reservationId??RES,count=input.count??"2.00",side=input.side??"ask";
@@ -108,8 +109,11 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
      return input.receipt===false?null:receipt;
    },
    persistReconciled:async()=>({committed:input.failPersist!==true,commitState:input.missingPersistenceProof?undefined as never:input.failPersist?"UNKNOWN":"COMMITTED",freshnessVerified:input.missingPersistenceProof?undefined as never:input.failPersist!==true,mayRetry:false,tradingAuthorized:false,reason:"test"}),
-   readAuthenticatedOutcome:async(_input,observed)=>{
+   readAuthenticatedOutcome:async(selected,observed)=>{
     calls.read++;
+    if(input.postReadRefusal==="raw")throw new Error("private upstream response");
+    if(input.postReadRefusal==="typed")return readAuthenticatedProtectiveExitOutcome(selected,observed,
+      {db:{query:async()=>({rows:[]})}});
     const filled=input.fill??"1.00";
     const initial=input.initialPosition??(side==="ask"?"3.00":"-3.00"),position=(Number(initial)+(side==="ask"?-1:1)*Number(filled)).toFixed(2);
     return {clientOrderId:clientId,marketTicker:MARKET,requestedCountFp:count,
@@ -160,6 +164,17 @@ test("uncertain network responses and unproven history remain UNKNOWN, never ret
    assert.equal(r.mayRetry,false);
    assert.equal(h.calls.post,1);
    await h.run(); assert.equal(h.calls.post,1);
+ }
+});
+test("post-IOC read diagnostics preserve UNKNOWN and redact arbitrary failures",async()=>{
+ for(const [postReadRefusal,stage] of [["typed","exit_recovery_baseline_not_unique"],["raw",undefined]] as const){
+  const h=harness({postReadRefusal}),r=await h.run();
+  assert.equal(r.postReadDiagnosticStage,stage);
+  assert.equal(r.state,"UNKNOWN");assert.equal(r.postAttempted,true);
+  assert.equal(r.mayRetry,false);assert.equal(r.tradingAuthorized,false);
+  assert.equal(r.reason,"protective_exit_exchange_reconciliation_unavailable");
+  assert(!JSON.stringify(r).includes("private upstream response"));
+  await h.run();assert.equal(h.calls.post,1);
  }
 });
 test("unverified monetary fees deny before consuming an emergency reservation",async()=>{

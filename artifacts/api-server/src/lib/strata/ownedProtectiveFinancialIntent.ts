@@ -2,6 +2,7 @@ import {requestQuantityHundredths,formatContractHundredths} from "../v13-product
 import {planFractionalIocExit} from "../v13-production/fractionalExitPlanner";
 import type {Request,MarketEvidence} from "../v13-production/types";
 import type {ProtectiveExitDispatch} from "../v13-production/consumer";
+import {parseKalshiOrderBook} from "./personalMarketAdapter";
 import type {EmergencyExitOrder} from "./ownerFeeEmergencyExit";
 
 export class ProtectiveExitBookMoved extends Error {
@@ -10,13 +11,33 @@ export class ProtectiveExitBookMoved extends Error {
 type Selection=Parameters<ProtectiveExitDispatch>[0];
 const CLIENT=/^v13p-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /**
+ * This is only the second, independently retrieved depth observation. It
+ * cannot create fee evidence. The executor has already committed the financial
+ * request with its fees, and the signed dispatcher still verifies both stages.
+ */
+export async function refreshSealedExitDepth(
+ side:"YES"|"NO", now:()=>number, read:()=>Promise<unknown>,
+):Promise<Pick<MarketEvidence,"bestBidDollars"|"bids">>{
+ const started=now();
+ const raw=await read();
+ const age=now()-started;
+ if(!Number.isSafeInteger(started)||!Number.isSafeInteger(age)||age<0||age>5000)
+  throw new ProtectiveExitBookMoved();
+ const {yesBids,noBids}=parseKalshiOrderBook(raw);
+ // Retain the old two-sided book validation, including positive depth.
+ if(![yesBids,noBids].every(levels=>levels.length>0&&levels.every(x=>Number(x.availableContracts)>0)))
+  throw new ProtectiveExitBookMoved();
+ const bids=side==="YES"?yesBids:noBids;
+ return {bestBidDollars:bids[0]!.priceDollars,bids};
+}
+/**
  * The V13 ledger and signed exit ledger MUST have the SAME client ID,
  * contracts, side and price. prepareExit commits the authenticated intent.
  * A separately refreshed order book must support the unchanged sealed IOC.
  * Better bids may execute it; never reprice or resize the sealed request.
  */
 export function sealedFinancialProtectiveExitOrder(
- selection:Selection,financial:Request,book:MarketEvidence,
+ selection:Selection,financial:Request,book:Pick<MarketEvidence,"bestBidDollars"|"bids">,
 ):EmergencyExitOrder {
  if(!selection||!/^KXBTC15M-[A-Za-z0-9-]+$/.test(selection.market)||
     !/^[0-9a-f-]{36}$/i.test(selection.positionId)||

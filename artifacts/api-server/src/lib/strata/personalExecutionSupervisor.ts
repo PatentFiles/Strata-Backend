@@ -8,6 +8,7 @@ import {createGuardedDurableFeeFetch} from './guardedDurableFeeWire';
 import {createDirectRoundingRuntime} from './directRoundingRuntime';
 import {createDirectRoundingOwnedAdapters} from './directRoundingOwnedAdapters';
 import {releaseFailedStartLease} from "./failedStartLeaseCleanup";
+import {createProtectiveFeeAdvisoryAttempt,beginProtectiveAdvisoryPublicRead} from "./ownerFeeEmergencyExitRead";
 import {readHeldProtectiveMarketFee} from "./heldProtectiveMarketFee";
 import {holdUnknownEntryRecovery,type RecoveryHoldScope} from "./unknownEntryRecoveryHold";
 import {createUnknownEntryHeldFence} from "./unknownEntryHeldFence";
@@ -45,9 +46,9 @@ import { verifyMonetaryFeeContract } from "./monetaryFeeContract";
 import { createGuardedMonetaryFeeFetch } from "./guardedMonetaryFeeWire";
 import { readUnresolvedIntentMode } from "./workerUncertainOrderGate";
 import {reconcileOwnedProtectiveExits} from "./ownerFeeEmergencyExitWorkerRecovery";
-import { sealedFinancialProtectiveExitOrder, ProtectiveExitBookMoved } from "./ownedProtectiveFinancialIntent";
+import { sealedFinancialProtectiveExitOrder, ProtectiveExitBookMoved, refreshSealedExitDepth } from "./ownedProtectiveFinancialIntent";
 import { reserveOwnedEmergencyExitProof } from "./ownerFeeEmergencyExitReserve";
-import { dispatchReviewedProtectiveExitOnce } from "./ownerFeeEmergencyExitSignedDispatch";
+import { dispatchReviewedProtectiveExitOnce, beginIndependentProtectiveInitialFee } from "./ownerFeeEmergencyExitSignedDispatch";
 import { verifyProtectiveExitStartupRelease } from "./protectiveExitStartupRelease";
 import { verifyPersonalStartupAuthority } from "./personalStartupAuthority";
 import {checkContinuousEligibility,renewContinuousTechnicalLease,hasContinuousGrantHistory} from "./continuousExecutionAuthorization";
@@ -76,6 +77,7 @@ import {
   readOwnedKalshiFeeds,
 } from "./personalExchangeRead";
 import type { Identity, Request } from "../v13-production/types";
+import { ExactPreparedExitPending, FreshHeldExitNoLongerQualifies } from "../v13-production/executor";
 
 type LeaseAction = "STOP" | "KILL";
 
@@ -565,7 +567,7 @@ export function createProductionPersonalSession(
     // Emit only on a closed fence, after the no-send/unknown decision. Bound
     // duplicate stage reports per worker; logging must never change the gate.
     const protectiveDiagnosticLastAt=new Map<string,number>();
-    const reportProtectiveDiagnostic=(phase:"final_fence"|"restart",stage:string,fault?:{operation:string;sqlState?:string})=>{
+    const reportProtectiveDiagnostic=(phase:"final_fence"|"restart"|"post_read",stage:string,fault?:{operation:string;sqlState?:string})=>{
       try{
         const now=performance.now(),key=phase+":"+stage+":"+(fault?.operation??"")+":"+(fault?.sqlState??"");
         if(!Number.isFinite(now))return;
@@ -649,25 +651,44 @@ export function createProductionPersonalSession(
           // Financial preparation commits an accountable V13 SELL intent but
           // DOES NOT send an order. It independently rechecks position,
           // strategy, approved policy/fees, book, stake and exit floor.
+          const advisoryPublicRead=directSource&&(apiSource||durableSource)?beginProtectiveAdvisoryPublicRead({
+            ownerId:input.userId,accountId:input.accountId,market:selection.market,
+            holderId,fence:claimed.fencingToken,
+          }):undefined;
+          const initialFeeRead=directSource&&(apiSource||durableSource)?beginIndependentProtectiveInitialFee({
+            ownerId:input.userId,accountId:input.accountId,market:selection.market,
+            holderId,fencingToken:claimed.fencingToken,
+          }):undefined;
           const financialId = await session.executor.prepareExit(
             selection.positionId,selection.minimumExitMicros/1_000_000,selection.directHeldId,
+            directSource&&(apiSource||durableSource)?{refreshHeldBeforeIntent:true}:undefined,
           );
-          const financialRows = await db.query(
+          const financialLookup = db.query(
             "SELECT request FROM public.v13_production_intent "+
             "WHERE id=$1 AND account_id=$2 AND parent_id=$3 "+
             "AND kind='EXIT' AND state='PREPARED' AND terminal=false",
             [financialId,input.accountId,selection.positionId],
           );
+          // A second signed GET starts only after the preparation committed.
+          // It checks depth only; signed dispatch still performs current fee,
+          // authority, lease and original strategy-evidence checks.
+          const marketLookup=refreshSealedExitDepth(selection.side,now,
+            ()=>get(material,`/trade-api/v2/markets/${encodeURIComponent(selection.market)}/orderbook`,"?depth=100"));
+          const [financialResult,marketResult]=await Promise.allSettled([financialLookup,marketLookup]);
+          if(financialResult.status==="rejected")throw financialResult.reason;
+          const financialRows=financialResult.value;
           const value=financialRows.rows[0]?.request;
           const request=(typeof value==="string"?JSON.parse(value):value) as Request;
           if(financialRows.rows.length!==1||!request||
              typeof request!=="object"||Array.isArray(request))
             throw Error("protective_exit_v13_intent_unverified");
-          const market = await session.executor.exchange.market(selection.market, selection.side);
-          const order = sealedFinancialProtectiveExitOrder(selection,request,market);
+          if(marketResult.status==="rejected")throw marketResult.reason;
+          const order=sealedFinancialProtectiveExitOrder(selection,request,marketResult.value);
           const lease = { holderId, fencingToken: claimed.fencingToken };
+          const advisoryAttempt=directSource&&(apiSource||durableSource)
+            ?createProtectiveFeeAdvisoryAttempt(input.userId,input.accountId,material,order,lease,advisoryPublicRead):undefined;
           const reservation = await reserveOwnedEmergencyExitProof(
-            input.userId, input.accountId, material, order, lease,
+            input.userId, input.accountId, material, order, lease, undefined, advisoryAttempt,
           );
           if (!reservation.reservationPrepared || !reservation.reservationId) {
             throw new Error(reservation.reason);
@@ -677,10 +698,13 @@ export function createProductionPersonalSession(
           const outcome = await dispatchReviewedProtectiveExitOnce({
             ownerId: input.userId, accountId: input.accountId,
             reservationId: reservation.reservationId, material, order, lease,
+            ...(initialFeeRead?{initialFeeRead}:{}),
+            ...(advisoryAttempt?{advisoryAttempt}:{}),
             economicEvidence:session.executor.captureEconomicProtectiveEvidence(String(order.client_order_id)),
             ...(directSource?{directHeldSource:directSource}:{}),
           });
           if(outcome.diagnosticStage)reportProtectiveDiagnostic("final_fence",outcome.diagnosticStage,outcome.diagnosticFault);
+          if(outcome.postReadDiagnosticStage)reportProtectiveDiagnostic("post_read",outcome.postReadDiagnosticStage);
           // Preserve a known local no-send as a temporary reconciliation hold,
           // never as entry authority. Unproven integrity remains sticky.
           await reconcileOwnedProtectiveExitOutcome({
@@ -692,7 +716,11 @@ export function createProductionPersonalSession(
           // Keep a recoverable same-session hold separate from operator STOP
           // or integrity failures. Only the later scoped signed flat pass can clear it.
           technicalRelease.beginReconciliation();
-          if(error instanceof ProtectiveExitBookMoved||error instanceof ProtectiveExitOutcomeReadPending)
+          if(error instanceof FreshHeldExitNoLongerQualifies){
+            // No exit order or reservation was created; next reconciliation
+            // owns the hold and may not reopen over a conflict.
+            protectiveExitPending=true;
+          }else if(error instanceof ProtectiveExitBookMoved||error instanceof ProtectiveExitOutcomeReadPending||error instanceof ExactPreparedExitPending)
             protectiveExitPending=true;
           else {
             if(state.entriesAuthorized===true)protectiveExitFailureLatched=true;
@@ -820,12 +848,14 @@ export function createProductionPersonalSession(
       },
       readMarket: (market,side,context,purpose)=>readOwnedEntryMarket({
         ...(directRounding&&purpose!=="EXIT"&&!heldRecoveryScope?{readDirectRounding:()=>directRounding.read(finalLedger?.currentWireScopeToken()??undefined)}:{}),
-        market,side,context,now,apiSource:!!apiSource,durableSource:!!durableSource,activeMetadata,metadataScope,finalPublicMetadata:()=>finalPublicMetadata?.consumeFinalMarket(market),finalDurableMetadata:()=>finalPublicMetadata?.consumeDurableFinalMarket(market),
+        market,side,context,purpose:heldRecoveryScope?"EXIT":purpose,now,apiSource:!!apiSource,durableSource:!!durableSource,activeMetadata,metadataScope,finalPublicMetadata:()=>finalPublicMetadata?.consumeFinalMarket(market),finalDurableMetadata:()=>finalPublicMetadata?.consumeDurableFinalMarket(market),
         verifyFee:async(clock,readMetadata,captureMetadata,prepareMetadata,finalMetadata)=>{
               const feeTiming=beginExecutionStage(timingObserver,"fee_verification",timingContext);
               const feeReads=createFeeVerificationTiming();
               try {
-              if(heldRecoveryScope){
+              // Normal owned EXITs use the same established read-only fee
+              // proof as recovery, never the reviewed/durable ENTRY scope.
+              if(heldRecoveryScope||(purpose==="EXIT"&&(apiSource||durableSource))){
                 feeVerifiedAt=await readHeldProtectiveMarketFee({ownerId:input.userId,accountId:input.accountId,
                   market,sourceUrl,policyVersion,formulaVersion,digest},{},finalLedger?.currentTransaction()??undefined);
                 feeCheckedAt=clock;

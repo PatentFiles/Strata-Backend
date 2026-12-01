@@ -162,9 +162,35 @@ test('response crossing expiry rejects old contract then rediscovers next window
   const row=count<=2?market():market({ticker:'KXBTC15M-NEXT',open_time:'2026-10-29T01:00:00Z',close_time:'2026-10-29T01:15:00Z'});
   return new Response(JSON.stringify(url.includes('?')?{markets:[row]}:{market:row}));
  },()=>new Date(now));
- await assert.rejects(api.market(),/no current market/);
+ await assert.rejects(api.market(),{name:'ExactMarketExpiredDuringRead',message:'Kalshi returned no current market'});
+ assert.equal(calls.length,2);
  assert.equal((await api.market()).ticker,'KXBTC15M-NEXT');
  assert.equal(calls.filter(x=>x.includes('?')).length,2);
+});
+test('late old read does not evict the already discovered new-window route',async()=>{
+ const boundary=Date.parse('2026-10-29T01:00:00Z');
+ let now=boundary-1,startedOld!:()=>void,respondOld!:(v:Response)=>void;
+ const oldStarted=new Promise<void>(resolve=>{startedOld=resolve;});
+ const oldResponse=new Promise<Response>(resolve=>{respondOld=resolve;});
+ const next=market({ticker:'KXBTC15M-NEXT',open_time:'2026-10-29T01:00:00Z',close_time:'2026-10-29T01:15:00Z'});
+ const calls:string[]=[];
+ const api=createPublicForwardTestFeeds(async input=>{
+  const url=String(input);calls.push(url);
+  if(url.endsWith('/'+TICKER)){startedOld();return oldResponse;}
+  if(url.includes('?'))return Response.json({markets:[now<boundary?market():next]});
+  return Response.json({market:next});
+ },()=>new Date(now));
+ const oldRead=api.market();
+ const rejected=assert.rejects(oldRead,{name:'ExactMarketExpiredDuringRead'});
+ await oldStarted;
+ now=boundary;
+ assert.equal((await api.market()).ticker,next.ticker);
+ respondOld(Response.json({market:market()}));
+ await rejected;
+ now+=2500;
+ assert.equal((await api.market()).ticker,next.ticker);
+ assert.equal(calls.filter(url=>url.includes('?')).length,2);
+ assert.equal(calls.length,5);
 });
 test('aborted cached detail never returns previously successful quote',async()=>{
  let calls=0;

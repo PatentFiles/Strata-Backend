@@ -27,11 +27,6 @@ test('held market rejects stale proof and unsupported fee model before provider 
  await assert.rejects(readHeldProtectiveMarketFee({...input,...changed},{verify:async()=>{throw Error('must_not_read');}}),/source_unsupported/);
  }
 });
-test('supervisor held fee branch precedes ordinary entry verifier without fallback',()=>{
- const source=readFileSync('src/lib/strata/personalExecutionSupervisor.ts','utf8');
- assert.match(source,/if\(heldRecoveryScope\)\{\s*feeVerifiedAt=await readHeldProtectiveMarketFee[\s\S]*?\}else if\(apiSource\)\{\s*const checked=await verifyReviewedApiFeeSourceStage/);
-});
-
 test('actual protective verifier accepts fresh protective model without reading or renewing expired entry observation',async()=>{
  const {verifyReviewedProtectiveExitFee}=await import('./reviewedProtectiveExitFee');
  const at=Date.now(),queries:string[]=[];
@@ -74,4 +69,87 @@ test('owner V3 held risk-reducing exit accepts only fresh actual issuer-backed e
  await assert.rejects(readHeldProtectiveMarketFee({...v3,policyVersion:'wrong'},{
   verifyV3:async()=>{throw Error('should_not_call')},clock:()=>at
  }),/policy_identity_invalid/);
+});
+
+test('owned exit preparation binds EXIT and sealed depth recheck is an exact signed orderbook GET, not ENTRY',()=>{
+ const source=readFileSync('src/lib/strata/personalExecutionSupervisor.ts','utf8');
+ const executor=readFileSync('src/lib/v13-production/executor.ts','utf8');
+ assert.match(executor,/this\.exchange\.market\(parent\.market, parent\.side, undefined, "EXIT"\)/);
+ assert.match(source,/refreshSealedExitDepth\(selection\.side,now,\s*\(\)=>get\(material,`\/trade-api\/v2\/markets\/\$\{encodeURIComponent\(selection\.market\)\}\/orderbook`,"\?depth=100"\)\)/);
+ assert.doesNotMatch(source,/session\.executor\.exchange\.market\(selection\.market\s*,\s*selection\.side/);
+ assert.match(source,/if\(heldRecoveryScope\|\|\(purpose==="EXIT"&&\(apiSource\|\|durableSource\)\)\)\{\s*feeVerifiedAt=await readHeldProtectiveMarketFee[\s\S]*?\}else if\(apiSource\)\{\s*const checked=await verifyReviewedApiFeeSourceStage/);
+});
+
+// Run the exact bound supervisor callback, but all authority, book and
+// transport effects are spies. In particular there is no signer and no POST.
+const callbackSource=readFileSync('src/lib/strata/personalExecutionSupervisor.ts','utf8');
+const callbackStart=callbackSource.indexOf('readMarket: (market,side,context,purpose)=>');
+const callbackEnd=callbackSource.indexOf('      fetchImpl: measuredFetch,',callbackStart);
+assert.ok(callbackStart>=0&&callbackEnd>callbackStart);
+const actualMarketCallback=new Function('deps','const {directRounding,heldRecoveryScope,apiSource,durableSource,alternate,ownerV3Source,activeMetadata,metadataScope,finalPublicMetadata,timingObserver,timingContext,beginExecutionStage,createFeeVerificationTiming,readOwnedEntryMarket,readHeldProtectiveMarketFee,verifyReviewedApiFeeSourceStage,verifyDurableFeeStage,finalLedger,input,sourceUrl,policyVersion,formulaVersion,digest,now,configuredStake,policyHash,get,material,publicKalshiObject}=deps;let feeVerifiedAt=0,feeCheckedAt=0;return '+
+ callbackSource.slice(callbackStart+'readMarket: '.length,callbackEnd).trim().replace(/,$/,''));
+
+for(const mode of ['reviewed_api','durable'] as const)test('exact owned market reader routes '+mode+' normal EXIT and revocation refusal without ENTRY fallback',async()=>{
+ const txn={name:'fixture-transaction'},calls:string[]=[];
+ const at=Date.now(),refusal=Error('protective_mode_revoked');
+ let reject=false;
+ const ownInput={userId:input.ownerId,accountId:input.accountId};
+ const sourceUrl=mode==='reviewed_api'?input.sourceUrl:'strata-durable-owner-fee://12345678-1234-4123-8123-123456789abc';
+ const deps={
+  directRounding:null,heldRecoveryScope:null,apiSource:mode==='reviewed_api',durableSource:mode==='durable',
+  activeMetadata:null,metadataScope:()=>assert.fail('unexpected metadata reuse'),now:()=>at,
+  input:ownInput,sourceUrl,policyVersion:input.policyVersion,formulaVersion:input.formulaVersion,digest:input.digest,
+  finalLedger:{currentTransaction:()=>txn},beginExecutionStage:()=>()=>{},
+  createFeeVerificationTiming:()=>({snapshot:()=>[],probe:()=>assert.fail('fixture does not ask provider')}),
+  readOwnedEntryMarket:async (opt:{purpose:string;verifyFee:(clock:number)=>Promise<number>})=>{
+   assert.equal(opt.purpose,'EXIT');return opt.verifyFee(at);
+  },
+  readHeldProtectiveMarketFee:async (scope:unknown,_options:unknown,bound:unknown)=>{
+   calls.push('PROTECTIVE_EXIT');
+   assert.deepEqual(scope,{ownerId:input.ownerId,accountId:input.accountId,market:input.market,sourceUrl,
+    policyVersion:input.policyVersion,formulaVersion:input.formulaVersion,digest:input.digest});
+   assert.equal(bound,txn);if(reject)throw refusal;return at;
+  },
+  verifyReviewedApiFeeSourceStage:()=>assert.fail('normal EXIT must not renew reviewed ORDER_ENTRY'),
+  verifyDurableFeeStage:()=>assert.fail('normal EXIT must not invoke durable ENTRY'),
+ };
+ const market=actualMarketCallback(deps);
+ assert.equal(await market(input.market,'YES',undefined,'EXIT'),at);
+ assert.equal(await market(input.market,'YES',undefined,'EXIT'),at);
+ reject=true;
+ await assert.rejects(market(input.market,'YES',undefined,'EXIT'),e=>e===refusal);
+ assert.deepEqual(calls,['PROTECTIVE_EXIT','PROTECTIVE_EXIT','PROTECTIVE_EXIT']);
+});
+
+import {readOwnedEntryMarket} from './ownedEntryMarketRead';
+test('EXIT purpose cannot acquire any entry metadata phase or direct rounding even with stale context',async()=>{
+ const at=Date.now(),market=input.market,event=market+'-EVENT';
+ const publicReads:string[]=[];
+ const unexpected=()=>assert.fail('exit must not acquire/discard entry-owned evidence');
+ const payloads:Record<string,unknown>={
+  '/series/KXBTC15M':{series:{ticker:'KXBTC15M',exchange_index:2,fee_type:'quadratic',fee_multiplier:'1'}},
+  ['/markets/'+market]:{market:{ticker:market,event_ticker:event,exchange_index:2,status:'active',price_level_structure:'deci_cent',
+   price_ranges:[{start:'0.0000',end:'1.0000',step:'0.0010'}],
+   close_time:new Date(at+900000).toISOString(),latest_expiration_time:new Date(at+960000).toISOString()}},
+  ['/events/'+event]:{event:{event_ticker:event,series_ticker:'KXBTC15M',exchange_index:2,fee_type_override:null,fee_multiplier_override:null}},
+  '/series/fee_changes?series_ticker=KXBTC15M&show_historical=false':{series_fee_change_arr:[],cursor:''},
+  ['/events/fee_changes?event_ticker='+event+'&limit=100']:{event_fee_changes:[],cursor:''},
+ };
+ for(const apiSource of [true,false])for(const withContext of [false,true]){
+  let feeCalls=0,bookCalls=0;publicReads.length=0;
+  const got=await readOwnedEntryMarket({market,side:'YES',purpose:'EXIT',now:()=>at,
+   ...(withContext?{context:{stage:'prepare' as const,evaluationId:'stale',marketTicker:market,evaluatedAtMs:at,btcProviderAgeMs:0,btcReceiveAgeMs:0,marketAgeMs:0}}:{}),
+   apiSource,durableSource:!apiSource,activeMetadata:{source:{evaluationId:'stale'},consume:unexpected,discard:unexpected} as never,
+   metadataScope:unexpected,finalPublicMetadata:unexpected,finalDurableMetadata:unexpected,publicFetch:unexpected,
+   readDirectRounding:unexpected,
+   verifyFee:async (...args)=>{feeCalls++;assert.deepEqual(args,[at,undefined,undefined,undefined,undefined]);return at;},
+   readBook:async()=>{bookCalls++;return {orderbook_fp:{yes_dollars:[['0.4500','100']],no_dollars:[['0.4800','100']]}};},
+   readPublic:async path=>{publicReads.push(path);assert.ok(path in payloads);return payloads[path];},
+   configuredStakeCents:500,policyVersion:input.policyVersion,sourceUrl:input.sourceUrl,formulaVersion:input.formulaVersion,
+   artifactDigest:input.digest,policyHash:'c'.repeat(64),
+  });
+  assert.equal(bookCalls,1);assert.equal(feeCalls,1);assert.equal(got.observedAtMs,at);assert.equal(got.fee.verifiedAtMs,at);
+  assert.equal(got.bestBidDollars,'0.4500');assert.equal(got.publicMetadataCapture,undefined);
+  assert.deepEqual(publicReads.sort(),Object.keys(payloads).sort());
+ }
 });

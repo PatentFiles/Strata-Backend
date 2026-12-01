@@ -5,7 +5,7 @@ import {PDF_FREE_API_RATE_REVIEW_DECISION_SHA256} from './apiFeeRateReference';
 import {verifyReviewedProtectiveExitFee,isReviewedProtectiveExitFeeFresh} from './reviewedProtectiveExitFee';
 import {parseV3FeeSource,V3_FEE_POLICY_VERSION,V3_FEE_FORMULA_VERSION} from './ownerFeeV3Authority';
 import {verifyOwnerV3ProtectiveFee} from './ownerStandingFeeAuthorization';
-/** Held-session market preparation is read-only protective fee evidence. It must
+/** Owned protective exit market preparation is read-only fee evidence. It must
  * never call the ordinary ORDER_ENTRY verifier or renew an entry observation.
  * Final protective authority, freshness and dispatch remain independently checked.
  */

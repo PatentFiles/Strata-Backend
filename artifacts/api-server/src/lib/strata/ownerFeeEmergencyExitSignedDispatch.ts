@@ -1,5 +1,7 @@
 import {inspectEconomicProtectiveEvidence} from './economicExitProtectiveEvidence';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
+import {captureDurableProtectiveFinalMetadata} from "./durableOwnerFeePolicy";
+import {readExactEmergencyFeeEvidence} from "./ownerFeeEmergencyExitMarket";
 import {verifyDurableFeeStage,verifyDurableProtectiveAuthority} from './durableFeeConsumers';
 import {protectiveExitSourceRemainingMs} from "./protectiveExitSourceFreshness";
 import {hasStandingReviewHistory,checkStandingExitReview} from './standingExecutionReview';
@@ -12,7 +14,7 @@ import {readOwnerV3ProtectiveSource,verifyOwnerV3ProtectiveFee,
   verifyOwnerV3ProtectiveFeeAuthority} from "./ownerStandingFeeAuthorization";
 import {markOwnedEmergencyExitUnknownForReview} from "./ownerFeeEmergencyExitUnknownCommit";
 import {reconcileIocEmergencyExit,type IocRecoveryObservation} from "./ownerFeeEmergencyExitReconcile";
-import {readAuthenticatedProtectiveExitOutcome} from "./ownerFeeEmergencyExitAuthenticatedRecovery";
+import {readAuthenticatedProtectiveExitOutcome,protectiveHistoryReadDiagnostic,type ProtectiveHistoryDiagnosticStage} from "./ownerFeeEmergencyExitAuthenticatedRecovery";
 import {persistAuthenticatedExitReconciliation} from "./ownerFeeEmergencyExitReconciliationCommit";
 import type {EmergencyExitOrder} from "./ownerFeeEmergencyExit";
 import type {ExitWorkerLease} from "./ownerFeeEmergencyExitReserve";
@@ -68,6 +70,8 @@ type Result={
  /** Means exactly one signed POST was attempted; NOT proof of a fill. */
  postAttempted:boolean;
  diagnosticStage?:FinalFenceStage;
+ /** Bounded, code-owned read diagnostic. It cannot authorize a retry. */
+ postReadDiagnosticStage?:ProtectiveHistoryDiagnosticStage;
  diagnosticFault?:FinalFenceFault;
  /** UNKNOWN is a verification result, not proof that COMMIT rolled back. */
  reconciliationCommitState?:"NOT_ATTEMPTED"|"UNKNOWN"|"COMMITTED";
@@ -78,7 +82,7 @@ const fail=(reason:string,state:Result["state"]="BLOCKED",postAttempted=false):R
 type Receipt=IocRecoveryObservation["response"];
 type Material={keyId:string;privateKey:string};
 type Input={ownerId:string;accountId:string;reservationId:string;
-  material:Material;order:Readonly<EmergencyExitOrder>;lease:ExitWorkerLease;directHeldSource?:DirectEntrySource;economicEvidence?:object};
+  material:Material;order:Readonly<EmergencyExitOrder>;lease:ExitWorkerLease;directHeldSource?:DirectEntrySource;economicEvidence?:object;initialFeeRead?:object;advisoryAttempt?:object};
 /** Narrow seams are for isolated tests; not injectable by public controllers. */
 type Ports={
  db?:DB;now?:()=>number;monotonicNow?:()=>number;
@@ -394,6 +398,33 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
    diagnosticStage:reservationAge>=8000?"reservation_expired_before_commit":"heartbeat_expired_before_commit"};
   sourceRemainingMs=sourceLifetime;
   remainingMs=Math.min(8000-reservationAge,5000-heartbeatAge,releaseRemaining as number);
+  // If real locked proof is still current but the first query took most
+  // of the conservative transport budget, sample its ages ONCE more under
+  // the locks already acquired. Never replace the strategy observation or
+  // re-anchor a stale proof. Every post-sample millisecond is still debited.
+  const beforeSample=monotonicNow();
+  if(input.advisoryAttempt&&Number.isFinite(beforeSample)&&beforeSample>=evidenceStart&&
+     beforeSample-evidenceStart>=Math.min(sourceRemainingMs,remainingMs)){
+   operation="locked_intent_read";
+   const again=await c.query("/* protective_final_clock_resample */ "+sql,[sha,input.reservationId,input.ownerId,
+     input.accountId,input.order.client_order_id,input.order.ticker,side,units,
+     input.lease.holderId,input.lease.fencingToken,proceeds,digest,fingerprint,standingAllowed]);
+   const pin=again.rows[0];
+   if(again.rows.length!==1||pin?.reservation_id!==row.reservation_id||pin.parent_id!==row.parent_id||
+     JSON.stringify(pin.owned_evaluation)!==JSON.stringify(row.owned_evaluation)||
+     pin.max_quote_age_ms!==row.max_quote_age_ms)return denied("locked_fence_no_exact_row");
+   const sa=pin.source_age_ms,ha=pin.heartbeat_age_ms,ra=pin.reservation_age_ms;
+   const rr=standingAllowed?Infinity:pin.release_remaining_ms;
+   if(typeof sa!=="number"||!Number.isFinite(sa)||typeof row.source_age_ms!=="number"||sa<row.source_age_ms||typeof ha!=="number"||!Number.isFinite(ha)||ha<heartbeatAge||
+      typeof ra!=="number"||!Number.isFinite(ra)||ra<reservationAge||(!standingAllowed&&(typeof rr!=="number"||rr<=0||rr>Number(releaseRemaining))))
+    return denied("release_or_source_invalid");
+   const life=protectiveExitSourceRemainingMs(pin.owned_evaluation,pin.max_quote_age_ms,sa,String(input.order.ticker));
+   if(life===null)return denied("release_or_source_invalid");
+   if(life<0||ha>=5000||ra>=8000)return {attempted:false,receipt:null,expiredBeforeSend:true,
+      diagnosticStage:life<0?"held_source_expired_before_commit":ha>=5000?"heartbeat_expired_before_commit":"reservation_expired_before_commit"};
+   sourceRemainingMs=life;remainingMs=Math.min(8000-ra,5000-ha,rr as number);
+   evidenceStart=beforeSample;
+  }
   // The PREPARED -> UNKNOWN marker is already committed. This final
   // authorization fence must COMMIT before any network request is attempted.
   // No row lock may be held across the external transport.
@@ -432,6 +463,52 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
     {attempted,receipt:null,...(!attempted&&expiryStage?{expiredBeforeSend:true as const,diagnosticStage:expiryStage}:{})};
  }
 }
+type ProtectivePolicy=Awaited<ReturnType<typeof readOwnerV3ProtectiveSource>>;
+type FinalProviderCapture={durable?:object;reviewed?:ReturnType<typeof readExactEmergencyFeeEvidence>;fresh:()=>boolean};
+function protectiveFeeReader(policy:ProtectivePolicy,ownerId:string,accountId:string,releaseSha:string,final?:FinalProviderCapture){
+ const ownerDurable=policy.mode==='OWNER_DURABLE';
+ const ownerV3=policy.mode==='OWNER_V3'||ownerDurable;
+ const ownerV3Source=ownerV3?policy.sourceUrl:null;
+ const checkFee=(ownerV3
+   ?async(_stage:"ORDER_ENTRY",market:string)=>{
+     const evidence=await (ownerDurable?verifyDurableFeeStage(ownerId,accountId,ownerV3Source!,'PROTECTIVE_EXIT',market,undefined,undefined,undefined,final?.durable):verifyOwnerV3ProtectiveFee(ownerId,accountId,ownerV3Source!,market));
+     if(!evidence.ok)return {ok:false,monetaryFeeAuthorized:false,
+       marketTicker:market,verifiedAt:undefined,authorityFingerprint:undefined};
+     const auth=await (ownerDurable?verifyDurableProtectiveAuthority:verifyOwnerV3ProtectiveFeeAuthority)(ownerId,accountId,releaseSha);
+     return {ok:auth.ok,monetaryFeeAuthorized:auth.ok,
+       marketTicker:market,verifiedAt:new Date(evidence.verifiedAtMs).toISOString(),
+       sourceFresh:ownerDurable&&'sourceFresh' in evidence?evidence.sourceFresh:undefined,
+       authorityFingerprint:auth.ok?auth.authorityFingerprint:undefined};
+    }
+   :(_stage:"ORDER_ENTRY",market:string)=>verifyReviewedProtectiveExitFee(ownerId,accountId,market,final?.reviewed?{readFee:()=>final.reviewed!}:undefined));
+ return {checkFee,ownerDurable,ownerV3};
+}
+type InitialFeeScope=Readonly<{ownerId:string;accountId:string;market:string;holderId:string;fencingToken:number}>;
+type InitialRead={scope:InitialFeeScope;releaseSha:string;policy:ProtectivePolicy;result:Awaited<ReturnType<ReturnType<typeof protectiveFeeReader>["checkFee"]>>};
+const initialReads=new WeakMap<object,Promise<InitialRead>>();
+function protectiveDispatchSha():string|null{
+ const hosted=Boolean(process.env.RAILWAY_ENVIRONMENT_ID||process.env.RAILWAY_SERVICE_ID||process.env.RAILWAY_PROJECT_ID);
+ if(process.env.NODE_ENV==="test"&&!hosted)return "a".repeat(40);
+ const sha=process.env.RAILWAY_GIT_COMMIT_SHA;
+ return process.env.NODE_ENV==="production"&&process.env.STRATA_PROTECTIVE_EXIT_SIGNED_RELEASE==="true"&&sha&&SHA.test(sha)?sha:null;
+}
+/** Pre-observe only the initial provider/authority read. The one-use, server
+ * minted token has no reservation, marker, sign, order or retry capability. */
+export function beginIndependentProtectiveInitialFee(scope:InitialFeeScope):object{
+ scope=Object.freeze({...scope});
+ const token=Object.freeze({});
+ const releaseSha=protectiveDispatchSha();
+ if(!releaseSha)return token;
+ const pending=(async()=>{
+  const policy=await readOwnerV3ProtectiveSource(scope.ownerId,scope.accountId);
+  if(policy.mode==="UNAVAILABLE")throw Error("protective_exit_owner_policy_not_verified");
+  const {checkFee}=protectiveFeeReader(policy,scope.ownerId,scope.accountId,releaseSha);
+  return {scope,releaseSha,policy,result:await checkFee("ORDER_ENTRY",scope.market)};
+ })();
+ initialReads.set(token,pending);
+ void pending.catch(()=>undefined);
+ return token;
+}
 export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports={}):Promise<Result>{
  // Test seams must NEVER be reachable from a Railway process, even if
  // NODE_ENV is accidentally or maliciously set to "test" in deployment.
@@ -463,39 +540,63 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
  const policy=await (testMode&&ports.verifyFee?Promise.resolve({mode:'OTHER' as const}):
    readOwnerV3ProtectiveSource(ownerId,accountId));
  if(policy.mode==='UNAVAILABLE')return fail('protective_exit_owner_policy_not_verified');
- const ownerDurable=policy.mode==='OWNER_DURABLE';
- const ownerV3=policy.mode==='OWNER_V3'||ownerDurable;
- const ownerV3Source=ownerV3?policy.sourceUrl:null;
- const checkFee=ports.verifyFee??(ownerV3
-   ?async(_stage:"ORDER_ENTRY",market:string)=>{
-     const evidence=await (ownerDurable?verifyDurableFeeStage(ownerId,accountId,ownerV3Source!,'PROTECTIVE_EXIT',market):verifyOwnerV3ProtectiveFee(ownerId,accountId,ownerV3Source!,market));
-     if(!evidence.ok)return {ok:false,monetaryFeeAuthorized:false,
-       marketTicker:market,verifiedAt:undefined,authorityFingerprint:undefined};
-     const auth=await (ownerDurable?verifyDurableProtectiveAuthority:verifyOwnerV3ProtectiveFeeAuthority)(ownerId,accountId,releaseSha);
-     return {ok:auth.ok,monetaryFeeAuthorized:auth.ok,
-       marketTicker:market,verifiedAt:new Date(evidence.verifiedAtMs).toISOString(),
-       sourceFresh:ownerDurable&&'sourceFresh' in evidence?evidence.sourceFresh:undefined,
-       authorityFingerprint:auth.ok?auth.authorityFingerprint:undefined};
-    }
-   :(_stage:"ORDER_ENTRY",market:string)=>verifyReviewedProtectiveExitFee(ownerId,accountId,market));
+ const {checkFee:normalCheckFee,ownerDurable,ownerV3}=protectiveFeeReader(policy,ownerId,accountId,releaseSha);
+ const checkFee=ports.verifyFee??normalCheckFee;
  // Only explicit local test fee doubles may omit the new private proof.
  // Hosted processes reject all injected ports above, even under NODE_ENV=test.
  const enforceFeeAuthority=!(testMode&&ports.verifyFee&&!ports.verifyFeeAuthority);
- const fee=await checkFee("ORDER_ENTRY",String(order.ticker));
+ const initialToken=input.initialFeeRead;
+ let fee:Awaited<ReturnType<typeof checkFee>>;
+ if(initialToken&&!ports.verifyFee){
+  const pending=initialReads.get(initialToken);
+  initialReads.delete(initialToken);
+  if(!pending)return fail("protective_exit_initial_fee_scope_unverified");
+  try{
+   const initial=await pending,{scope}=initial;
+   if(initial.releaseSha!==releaseSha||scope.ownerId!==ownerId||scope.accountId!==accountId||
+      scope.market!==order.ticker||scope.holderId!==lease.holderId||scope.fencingToken!==lease.fencingToken||
+      initial.policy.mode!==policy.mode||
+      (("sourceUrl" in initial.policy?initial.policy.sourceUrl:null)!==("sourceUrl" in policy?policy.sourceUrl:null)))
+    return fail("protective_exit_initial_fee_scope_unverified");
+   const observed=Date.parse(String(initial.result.verifiedAt??"")),age=Date.now()-observed;
+   if(!Number.isFinite(age)||age<0||age>=5000)return fail("protective_exit_initial_fee_stale");
+   fee=initial.result;
+  }catch{return fail("protective_exit_initial_fee_unavailable");}
+ }else fee=await checkFee("ORDER_ENTRY",String(order.ticker));
  const initialAuthority=(fee as {authorityFingerprint?:unknown}).authorityFingerprint;
  if(!fee.ok||!fee.monetaryFeeAuthorized||fee.marketTicker!==order.ticker||
     (enforceFeeAuthority&&(typeof initialAuthority!=="string"||!SHA256.test(initialAuthority))))
   return fail("protective_exit_monetary_fees_unverified");
+ // Start a third, independent public GET only. Consumption, the approved
+ // monetary identity read and locked wire freshness still follow committed
+ // marking. Neither advisory stage can adopt this capture and no result
+ // from either advisory stage is accepted as this independent final sample.
+ let final:FinalProviderCapture|undefined;
+ if(input.advisoryAttempt&&!ports.verifyFee&&(ownerDurable||!ownerV3)){
+  const start=performance.now(),wall=Date.now(),ticker=String(order.ticker);
+  const fresh=()=>{
+   const elapsed=performance.now()-start,age=Date.now()-wall;
+   return Number.isFinite(elapsed)&&elapsed>=0&&elapsed<=(ownerDurable?5000:3000)&&
+      Number.isFinite(age)&&age>=0&&age<=(ownerDurable?5000:3000);
+  };
+  if(ownerDurable&&(!("sourceUrl" in policy)||typeof policy.sourceUrl!=="string"))return fail("protective_exit_owner_policy_not_verified");
+  final=ownerDurable&&"sourceUrl" in policy&&typeof policy.sourceUrl==="string"?{fresh,durable:captureDurableProtectiveFinalMetadata(
+   {owner:ownerId,account:accountId,sha:releaseSha,source:policy.sourceUrl,ticker})}:
+   {fresh,reviewed:readExactEmergencyFeeEvidence(ticker)};
+  void final.reviewed?.catch(()=>undefined);
+ }
  let marker:Awaited<ReturnType<typeof markOwnedEmergencyExitUnknownForReview>>;
  try{marker=await (ports.mark??markOwnedEmergencyExitUnknownForReview)(
-  ownerId,accountId,reservationId,material,order as EmergencyExitOrder,lease);}
+  ownerId,accountId,reservationId,material,order as EmergencyExitOrder,lease,
+  undefined,input.advisoryAttempt);}
  catch{return fail("protective_exit_unknown_marker_unverified");}
  if(marker.unknownRecorded!==true||marker.clientOrderId!==order.client_order_id||
-    marker.mayRetry!==false||marker.transportAuthorized!==false)
+    marker.mayRetry!==false||marker.transportAuthorized!==false){
   return fail("protective_exit_unknown_marker_unverified");
+ }
  // Before final fence refresh provider fees again; never transmit with stale terms.
  let current:Awaited<ReturnType<typeof checkFee>>;
- try{current=await checkFee("ORDER_ENTRY",String(order.ticker));}
+ try{current=await (final?protectiveFeeReader(policy,ownerId,accountId,releaseSha,final).checkFee:checkFee)("ORDER_ENTRY",String(order.ticker));}
  catch{
   // Production checkFee is exclusively the read-only reviewed-fee verifier;
   // hosted processes reject injected ports before any marker. This catch is
@@ -503,10 +604,11 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
   return refuseNeverSent(input,"final_fee_unavailable",ports.db??(pool as unknown as DB));
  }
  const currentAuthority=(current as {authorityFingerprint?:unknown}).authorityFingerprint;
- if(!current.ok||!current.monetaryFeeAuthorized||current.marketTicker!==order.ticker||
+ if((final&&!final.fresh())||!current.ok||!current.monetaryFeeAuthorized||current.marketTicker!==order.ticker||
     (enforceFeeAuthority&&currentAuthority!==initialAuthority))
   return refuseNeverSent(input,"final_fee_rejected",ports.db??(pool as unknown as DB));
  const isCurrentProviderFee=()=>{
+   if(final&&!final.fresh())return false;
    if(ownerV3){
      if(ownerDurable&&(!('sourceFresh' in current)||typeof current.sourceFresh!=='function'||!current.sourceFresh()))return false;
      const observedAt=Date.parse(String(current.verifiedAt??''));
@@ -534,7 +636,11 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
 
  let observed:IocRecoveryObservation;
  try{observed=await (ports.readAuthenticatedOutcome??readAuthenticatedProtectiveExitOutcome)(input,outcome.receipt);}
- catch{return fail("protective_exit_exchange_reconciliation_unavailable","UNKNOWN",true);}
+ catch(error){
+  const stage=protectiveHistoryReadDiagnostic(error);
+  return {...fail("protective_exit_exchange_reconciliation_unavailable","UNKNOWN",true),
+   ...(stage?{postReadDiagnosticStage:stage}:{})};
+ }
  if(observed.clientOrderId!==order.client_order_id||observed.marketTicker!==order.ticker||
     observed.requestedCountFp!==order.count||
     observed.reducingBookSide!==order.side||

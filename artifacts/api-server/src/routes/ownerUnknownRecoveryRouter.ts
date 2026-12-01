@@ -7,6 +7,31 @@ import {OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT,type OwnerUnknownRecoveryPort} f
  * account selector, evidence, credentials, cash override or order is accepted. */
 export function createOwnerUnknownRecoveryRouter(requireUser:RequestHandler,port?:OwnerUnknownRecoveryPort):IRouter {
  const router=Router();
+ const owner=(res:{locals:Record<string,unknown>})=>{
+  const s=res.locals.strata as {subject?:unknown}|undefined;
+  return typeof s?.subject==='string'?s.subject:null;
+ };
+ // Exact AAL2 owner from verified middleware; never a query/body-selected
+ // user or account. A GET cannot write, sign, cancel or resume execution.
+ router.head('/candidates',(_req,res)=>{
+  res.setHeader('Cache-Control','private, no-store');
+  res.setHeader('Allow','GET');
+  res.status(405).json({error:'Method Not Allowed'});
+ });
+ router.get('/candidates',(_req,res,next)=>{res.setHeader('Cache-Control','private, no-store');next();},requireUser,async(req,res)=>{
+  const identity=owner(res);
+  if(!identity)return void res.status(401).json({error:'Unauthorized'});
+  if(Object.keys(req.query??{}).length||req.body&&Object.keys(req.body).length)
+   return void res.status(400).json({reason:'recovery_candidate_query_forbidden'});
+  if(!port)return void res.status(503).json({ok:false,reason:'recovery_service_unavailable'});
+  try{
+   const out=await port.candidates(identity);
+   res.status(out.ok?200:409).json(sanitizePublic(out));
+  }catch{
+   res.status(503).json({ok:false,reason:'unknown_accounting_candidates_unavailable',
+    ordersSubmitted:false,workerStarted:false,tradingAuthorized:false});
+  }
+ });
  router.use(requireUser);
  router.use((_req,res,next)=>{res.setHeader('Cache-Control','no-store');next();});
  router.get('/',(_req,res)=>res.json({
@@ -17,10 +42,6 @@ export function createOwnerUnknownRecoveryRouter(requireUser:RequestHandler,port
   executionMustRemainKilled:true,restartAuthorized:false,successorFenceAvailable:true,
   uncertainOutcomeInstruction:'Read the exact receipt and current state before considering a retry. A missing receipt does not prove rollback.',
  }));
- const owner=(res:{locals:Record<string,unknown>})=>{
-  const s=res.locals.strata as {subject?:unknown}|undefined;
-  return typeof s?.subject==='string'?s.subject:null;
- };
  for(const [path,action] of [['fence','fence'],['reconcile','reconcile'],['successor-fence','successorFence']] as const)router.post('/'+path,async(req,res)=>{
   const identity=owner(res);if(!identity)return void res.status(401).json({error:'Unauthorized'});
   if(!port)return void res.status(503).json({ok:false,reason:'recovery_service_unavailable'});

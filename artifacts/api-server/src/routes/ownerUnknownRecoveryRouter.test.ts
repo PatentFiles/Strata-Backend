@@ -43,7 +43,7 @@ function dispatch(router: IRouter, path: string, method = 'GET', authorization?:
  return new Promise((resolve, reject) => {
   const timer = setTimeout(() => reject(Error('in_process_dispatch_timed_out')), 4000);
   const headers: Record<string, string> = {};
-  const req = {method, url: path, originalUrl: path, baseUrl: '', body, headers: authorization ? {authorization} : {},
+  const req = {method, url: path, originalUrl: path, baseUrl: '', body, query: Object.fromEntries(new URL(path,'https://local.invalid').searchParams), headers: authorization ? {authorization} : {},
    header(name: string) {return (this.headers as Record<string, string>)[name.toLowerCase()];}};
   const res = {locals: {}, statusCode: 200, headersSent: false,
    setHeader(name: string, value: string) {headers[name.toLowerCase()] = value; return this;},
@@ -304,4 +304,40 @@ test('successor fence requires AAL2, strict separate consent, and server-derived
  assert.equal((await dispatch(h.router,url+'?ownerId='+foreignOwner,'POST',authenticated,valid)).status,409);
  assert.deepEqual(h.calls.db.map(x=>x.args),[[owner]]);
  assert.equal(h.calls.connects,0);assert.equal(h.calls.feeds,0);
+});
+
+test('owner-only candidate lookup is AAL2 scoped, read-only and never calls the exchange',async()=>{
+ const h=await harness({actualService:true});
+ const a=await dispatch(h.router,prefix+'/candidates','GET',`Bearer ${await token()}`);
+ assert.equal(a.status,200,JSON.stringify(a));
+ assert.equal(a.body.ok,true);
+ assert.equal(a.body.version,'OWNER_UNKNOWN_ENTRY_CANDIDATES_V1');
+ assert.equal(a.headers['cache-control'],'private, no-store');
+ assert.deepEqual(a.body.candidates,[]);
+ assert.equal(a.body.readOnly,true);
+ assert.equal(a.body.ordersSubmitted,false);
+ assert.equal(a.body.tradingAuthorized,false);
+ assert.equal(h.calls.db.length,1);
+ assert.deepEqual(h.calls.db[0]!.args,[owner]);
+ assert.match(h.calls.db[0]!.sql,/a\.owner_user_id=\$1::uuid/);
+ assert.match(h.calls.db[0]!.sql,/a\.subaccount=1 AND a\.exchange_index=2/);
+ const foreign=await dispatch(h.router,prefix+'/candidates','GET',`Bearer ${await token({sub:foreignOwner})}`);
+ assert.equal(foreign.status,200);
+ assert.deepEqual(h.calls.db[1]!.args,[foreignOwner]);
+ assert.equal(h.calls.material,0);assert.equal(h.calls.feeds,0);assert.equal(h.calls.connects,0);
+ const anon=await dispatch(h.router,prefix+'/candidates','GET');
+ assert.equal(anon.status,401);
+ assert.equal(h.calls.db.length,2);
+});
+
+test('candidate lookup refuses AAL1 and owner selectors before querying',async()=>{
+ const h=await harness({actualService:true});
+ const weak='Bearer '+await token({aal:'aal1'}), auth='Bearer '+await token();
+ const denied=await dispatch(h.router,prefix+'/candidates','GET',weak);
+ assert.equal(denied.status,401);assert.equal(denied.headers['cache-control'],'private, no-store');
+ const head=await dispatch(h.router,prefix+'/candidates','HEAD',auth);
+ assert.equal(head.status,405);assert.equal(head.headers.allow,'GET');assert.equal(head.headers['cache-control'],'private, no-store');
+ assert.equal((await dispatch(h.router,prefix+'/candidates?ownerId='+foreignOwner,'GET',auth)).status,400);
+ assert.equal((await dispatch(h.router,prefix+'/candidates','GET',auth,{ownerId:foreignOwner})).status,400);
+ assert.equal(h.calls.db.length,0);
 });

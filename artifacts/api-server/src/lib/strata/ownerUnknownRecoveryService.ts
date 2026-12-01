@@ -23,6 +23,45 @@ function fields(body: unknown, allowed: string[]): body is Body {
 export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependencies) {
  const recover = createHeldUnknownAccountingRecovery(deps);
  return {
+  /**
+   * Read-only owner-scoped discovery. A customer must not need an internal
+   * database UUID to locate their own held UNKNOWN entry. Discovery alone is
+   * never proof of no fill, no-send, terminal settlement or release authority.
+   * This method does not access a signer, provider or any financial writer.
+   */
+  async candidates(ownerId: string) {
+   const empty = {version:'OWNER_UNKNOWN_ENTRY_CANDIDATES_V1' as const,
+    readOnly:true as const,ordersSubmitted:false as const,workerStarted:false as const,
+    tradingAuthorized:false as const,riskFreezeCleared:false as const};
+   if (!uuid(ownerId)) return {...empty,ok:false as const,
+    reason:'unknown_accounting_owner_unverified',candidates:[]};
+   try {
+    const rows=await deps.db.query(`SELECT i.id::text AS intent_id,i.market,i.side,
+      i.reserved_micros::text AS reserved_micros,i.created_at
+      FROM public.v13_production_intent i
+      JOIN public.v13_production_account a ON a.id=i.account_id
+      WHERE a.owner_user_id=$1::uuid AND a.subaccount=1 AND a.exchange_index=2
+        AND i.kind='ENTRY' AND i.state='UNKNOWN' AND i.terminal IS NOT TRUE
+        AND i.reserved_micros>0
+      ORDER BY i.created_at DESC,i.id LIMIT 6`,[ownerId]);
+    // More than five candidates is an ambiguous review, not a reason to
+    // guess an old entry or silently skip a live obligation.
+    if (rows.rows.length>5) return {...empty,ok:false as const,
+      reason:'unknown_accounting_candidates_ambiguous',candidates:[]};
+    const candidates=rows.rows.map((r)=>{
+      const id=String(r.intent_id),market=String(r.market),side=String(r.side);
+      const reserve=String(r.reserved_micros);
+      const when=r.created_at instanceof Date?r.created_at.toISOString():String(r.created_at);
+      if(!uuid(id)||!/^[A-Z0-9-]{8,100}$/.test(market)||
+         !['YES','NO'].includes(side)||!/^[1-9][0-9]{0,17}$/.test(reserve)||
+         typeof when!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(when)||!Number.isFinite(Date.parse(when))||new Date(when).toISOString()!==when) throw Error('invalid_recovery_candidate');
+      return {intentId:id,market,side,reservedMicros:reserve,createdAt:when};
+    });
+    return {...empty,ok:true as const,candidates};
+   } catch {
+    return {...empty,ok:false as const,reason:'unknown_accounting_candidates_unavailable',candidates:[]};
+   }
+  },
   async fence(ownerId: string, body: unknown) {
    if (!uuid(ownerId) || !fields(body, ['targetIntentId','confirmation','protectiveAutomationAcknowledgment']) ||
     !uuid(body.targetIntentId) || body.confirmation !== OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION ||
