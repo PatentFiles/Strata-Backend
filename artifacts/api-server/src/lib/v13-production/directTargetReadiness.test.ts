@@ -23,3 +23,17 @@ test('only fixed target readiness enums survive analytics normalization',()=>{
  assert.equal(normalizeLiveDecision({...input,facts:{targetReadiness:'waiting'}})?.facts.targetReadiness,'waiting');
  assert.equal(normalizeLiveDecision({...input,facts:{targetReadiness:'arbitrary secret'}})?.facts.targetReadiness,undefined);
 });
+
+test('bounded dispatch audit retains exact no-send codes only, never raw exceptions or observation facts',()=>{
+ const input={accountId:'audit-test',ownerId:'11111111-1111-4111-8111-111111111111',releaseSha:'a'.repeat(40),
+  observedAtMs:Date.now(),stage:'DISPATCH' as const,outcome:'BLOCKED' as const,reasonCode:'production_final_fee_or_quote_changed'};
+ for(const code of ['final_ask_above_sealed_limit','fee_comparison_refused','quote_stale_or_invalid','fee_evidence_stale_or_invalid','source_changed','source_stale_or_invalid']){
+  const saved=normalizeLiveDecision({...input,facts:{entryRefusalAudit:code}});
+  assert.equal(saved?.facts.entryRefusalAudit,code);
+  assert.equal(saved?.reason_code,input.reasonCode);
+ }
+ for(const code of ['private exception text','future_or_wrong_code',42]){
+  assert.equal(normalizeLiveDecision({...input,facts:{entryRefusalAudit:code}})?.facts.entryRefusalAudit,undefined);
+ }
+ assert.equal(normalizeLiveDecision({...input,stage:'OBSERVATION',facts:{entryRefusalAudit:'quote_stale_or_invalid'}})?.facts.entryRefusalAudit,undefined);
+});

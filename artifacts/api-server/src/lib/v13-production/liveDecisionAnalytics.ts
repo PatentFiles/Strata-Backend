@@ -1,3 +1,4 @@
+import {isEntryRefusalAuditCode} from "./entryRefusalAudit";
 import {BoundedAnalyticsQueue} from './boundedAnalyticsQueue';
 import {randomUUID} from "node:crypto";
 import {type Pool,type PoolClient} from "@workspace/db";
@@ -63,6 +64,10 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
     (input.botId!==undefined&&!allowedBot(input.botId)))return null;
  const facts:Record<string,unknown>={};
  for(const [k,v] of Object.entries(input.facts??{})){
+  if(k==="entryRefusalAudit"){
+   if(input.stage==="DISPATCH"&&input.outcome==="BLOCKED"&&isEntryRefusalAuditCode(v))facts[k]=v;
+   continue;
+  }
   if(input.stage==="OBSERVATION"&&input.outcome==="ERROR"){
    if(Object.hasOwn(failureFactEnums,k)){
     if(typeof v==="string"&&failureFactEnums[k]!.includes(v))facts[k]=v;

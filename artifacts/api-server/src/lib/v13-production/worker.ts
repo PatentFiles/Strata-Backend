@@ -2,6 +2,7 @@ import {IndependentWorkerReplay,type IndependentReplayPorts,type IndependentRepl
 import {signalTraceSourceAgeMs} from "./signalTraceSourceAge";
 import {onCommittedForwardSignal,type CommittedForwardSourceHint} from "../forwardTestSignalWake";
 import { ProductionExecutor } from "./executor";
+import {getEntryRefusalAudit} from "./entryRefusalAudit";
 import {enqueueLiveDecision,liveAnalyticsFailure} from "./liveDecisionAnalytics";
 import {deployedGitSha,requireIndependentPaperCutover} from "../strata/deployedGitSha";
 import {getOwnedFeeFailureStage} from "../strata/ownedFeeFailureDiagnostic";
@@ -147,10 +148,12 @@ export class ProductionWorker {
         }
         const audit=(stage:"ENTRY_GATE"|"PREPARE"|"DISPATCH",reasonCode:string,sourceId?:string,error?:unknown)=>{
           const feeStage=getOwnedFeeFailureStage(error);
+          const entryRefusalAudit=stage==="DISPATCH"?getEntryRefusalAudit(error):undefined;
           if(this.executor.exchange.mode==="LIVE"&&this.executor.accountOwnerUserId)
             enqueueLiveDecision({accountId:this.executor.ledger.accountId,ownerId:this.executor.accountOwnerUserId,
               botId:this.executor.observedBotId??undefined,releaseSha:deployedGitSha(),observedAtMs:Date.now(),stage,outcome:"BLOCKED",reasonCode,sourceId,
-              ...(feeStage?{reasonDetail:feeStage}:{})});
+              ...(feeStage?{reasonDetail:feeStage}:{}),
+              ...(entryRefusalAudit?{facts:{entryRefusalAudit}}:{})});
         };
         if(!this.entriesOpen()||this.lifecycle!==tickLifecycle){
           if(!this.entryHoldReported){this.entryHoldReported=true;audit("ENTRY_GATE","production_entries_not_authorized");}

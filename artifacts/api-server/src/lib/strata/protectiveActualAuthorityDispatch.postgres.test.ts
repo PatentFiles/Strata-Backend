@@ -70,7 +70,7 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
  await insert('private.kalshi_account_worker_lease',{execution_account_id:account,owner_user_id:owner,holder_id:'worker',fencing_token:8,state:'owned',credential_fingerprint:fingerprint,account_kill:false,heartbeat_at:new Date()});
  await insert('public.v13_production_observation',{account_id:account,kind:'OWNER_ACTIVATION_REQUEST'});
  const results=[];
- for(const scenario of ['valid-unknown','revoke-after-provider','change-proof-after-provider','expire-during-query','expire-after-commit','stale-provider-delay','stale-provider-pool-wait','stale-provider-commit-delay','first-proof-only-stale','stale-provider-signing-delay','stale-source-final','stale-source-final-no-send-rollback','future-source-final','stale-source-after-commit','malformed-source-final','no-send-audit-rollback','final-lock-probe','legacy-release-expiry','legacy-revoke-after-marker','legacy-final-lock-timeout','legacy-cleanup-ack-loss'] as const){
+ for(const scenario of ['valid-unknown','revoke-after-provider','change-proof-after-provider','expire-during-query','expire-after-commit','stale-provider-delay','stale-provider-pool-wait','stale-provider-commit-delay','first-proof-only-stale','stale-provider-signing-delay','stale-source-final','stale-source-final-no-send-rollback','future-source-final','stale-source-after-commit','malformed-source-final','no-send-audit-rollback','incident-heartbeat-final','final-lock-probe','legacy-release-expiry','legacy-revoke-after-marker','legacy-final-lock-timeout','legacy-cleanup-ack-loss'] as const){
   await db.query(`TRUNCATE public.v13_production_position,public.v13_production_intent,private.strata_emergency_exit_reservations,private.strata_protective_exit_local_no_send`);
   await db.query(`UPDATE private.strata_api_fee_standing_models SET valid_until=clock_timestamp()+interval '1 hour',revoked_at=NULL`);
   await db.query(`UPDATE private.strata_api_fee_standing_delegations SET valid_until=clock_timestamp()+interval '50 minutes',revoked_at=NULL`);
@@ -85,7 +85,7 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
    await db.query("UPDATE private.strata_api_fee_rate_reviews SET expires_at=clock_timestamp()+interval '1 hour'");
    await insert('private.strata_protective_exit_release',{release_commit_sha:sha,state:'approved',created_at:before,expires_at:future,independent_reviewer_id:admin,operator_approver_id:owner});
   }
-  const noSend=scenario==='expire-after-commit'||scenario.startsWith('stale-provider-')||scenario==='stale-source-after-commit'||scenario==='stale-source-final'||scenario==='legacy-release-expiry'||scenario==='legacy-revoke-after-marker';
+  const noSend=scenario==='incident-heartbeat-final'||scenario==='expire-after-commit'||scenario.startsWith('stale-provider-')||scenario==='stale-source-after-commit'||scenario==='stale-source-final'||scenario==='legacy-release-expiry'||scenario==='legacy-revoke-after-marker';
   const reservationId=randomUUID(),clientId='v13p-'+randomUUID(),market='KXBTC15M-26NOV031945-45';
   const order={ticker:market,client_order_id:clientId,side:'ask',count:'2.00',price:'0.5500',time_in_force:'immediate_or_cancel',self_trade_prevention_type:'taker_at_cross',post_only:false,reduce_only:true,subaccount:1,exchange_index:2};
   const request={action:'SELL',reduceOnly:true,timeInForce:'IOC',market,side:'YES',clientOrderId:clientId,contracts:2,limitMicros:550000};
@@ -138,7 +138,13 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
      // Separate autocommit fixture writes release their locks before the native
      // final fence, preserving the intent/policy SHARE-lock contention probes.
      // The real UNKNOWN reservation.updated_at is never refreshed here.
-     await db.query('UPDATE private.kalshi_account_worker_lease SET heartbeat_at=clock_timestamp() WHERE execution_account_id=$1',[account]);
+     if(scenario==='incident-heartbeat-final'){
+      const started=(await c.query('SELECT transaction_timestamp() AS started')).rows[0].started;
+      // Keep SQL now() admission just inside the five-second fence, then
+      // cross it on the real wall clock before projecting native DB ages.
+      await db.query("UPDATE private.kalshi_account_worker_lease SET heartbeat_at=$2::timestamptz-interval '4.9 seconds' WHERE execution_account_id=$1",[account,started]);
+      await c.query("SELECT pg_sleep(0.20)");
+     }else await db.query('UPDATE private.kalshi_account_worker_lease SET heartbeat_at=clock_timestamp() WHERE execution_account_id=$1',[account]);
      if(scenario!=='malformed-source-final'){
       const sourceAge=scenario.startsWith('stale-source-final')?6001:scenario==='future-source-final'?-3600000:(scenario==='stale-source-after-commit'||scenario==='no-send-audit-rollback')?4000:0;
       await db.query(`UPDATE public.v13_production_intent SET decision=jsonb_set(decision,'{ownedEvaluation,source,evaluated_at}',to_jsonb(clock_timestamp()-($1::double precision * interval '1 millisecond'))) WHERE kind='EXIT'`,[sourceAge]);
@@ -168,6 +174,10 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
      releaseBudgetMs=Number(out.rows[0].release_remaining_ms);
      heartbeatBudgetMs=5000-Number(out.rows[0].heartbeat_age_ms);
      reservationBudgetMs=8000-Number(out.rows[0].reservation_age_ms);
+     if(scenario==='incident-heartbeat-final'){
+      assert.ok(heartbeatBudgetMs<=0&&sourceBudgetMs>0&&reservationBudgetMs>0,
+       'native exact row is valid except that wall-clock heartbeat aged out');
+     }
      if(scenario.startsWith('stale-provider-')){
       const required=scenario==='stale-provider-signing-delay'||scenario==='stale-provider-commit-delay'?3100:0;
       assert.ok([sourceBudgetMs,heartbeatBudgetMs,reservationBudgetMs].every(b=>Number.isFinite(b)&&b>required),'provider expiry must not be masked by native source/heartbeat/reservation expiry');
@@ -246,7 +256,11 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
    assert.equal(result.diagnosticStage,'held_source_expired_before_commit',diagnostic);
   if(scenario==='stale-source-after-commit'||scenario==='no-send-audit-rollback')
    assert.equal(result.diagnosticStage,'wire_held_source_expired',diagnostic);
-  if(scenario==='stale-source-final'||scenario==='stale-source-after-commit')
+  if(scenario==='incident-heartbeat-final'){
+   assert.equal(result.diagnosticStage,'heartbeat_expired_before_commit',diagnostic);
+   assert.equal(auditInsertAttempts,1,'wall-clock expiry must be audited without final COMMIT');
+  }
+  if(scenario==='incident-heartbeat-final'||scenario==='stale-source-final'||scenario==='stale-source-after-commit')
    assert.equal((await db.query('SELECT reason FROM private.strata_protective_exit_local_no_send')).rows[0].reason,'final_evidence_expired');
   if(scenario==='stale-source-final')assert.equal(auditInsertAttempts,1,'intact already-expired evidence must receive audited no-send cleanup');
   if(scenario==='future-source-final')assert.equal(auditInsertAttempts,0,'future timestamps are invalid, never authenticated expiry');
