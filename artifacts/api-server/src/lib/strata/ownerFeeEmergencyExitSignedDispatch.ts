@@ -45,6 +45,7 @@ type FinalFenceStage=
  |"held_source_scope"|"held_source_custody"|"release_or_source_invalid"
  |"db_or_reader_exception"|"commit_unacknowledged"|"send_not_entered"
  |"held_source_expired_before_commit"|"economic_evidence_expired_before_commit"
+ |"reservation_expired_before_commit"|"heartbeat_expired_before_commit"
  |"wire_clock_invalid"|"wire_economic_evidence_expired"|"wire_reservation_heartbeat_or_release_expired"
  |"wire_held_source_expired"|"wire_fee_evidence_expired";
 type FinalFenceOperation=
@@ -340,8 +341,8 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
    return denied("locked_fence_no_exact_row");
    const row=rows.rows[0]!;
    const reservationAge=row.reservation_age_ms,heartbeatAge=row.heartbeat_age_ms;
-  if(typeof reservationAge!=="number"||!Number.isFinite(reservationAge)||reservationAge<0||reservationAge>=8000||
-     typeof heartbeatAge!=="number"||!Number.isFinite(heartbeatAge)||heartbeatAge<0||heartbeatAge>=5000)
+  if(typeof reservationAge!=="number"||!Number.isFinite(reservationAge)||reservationAge<0||
+     typeof heartbeatAge!=="number"||!Number.isFinite(heartbeatAge)||heartbeatAge<0)
    return denied("reservation_or_heartbeat_age");
   // The prepared strategy source is pinned to this exact financial EXIT.
   // A newly fetched book or fee response cannot refresh that source.
@@ -384,6 +385,13 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
      if(left<=0)return {attempted:false,receipt:null,expiredBeforeSend:true,diagnosticStage:"economic_evidence_expired_before_commit"};
      economicDeadline=monotonicNow()+left;
    }
+  // A single, exact, still-locked row can cross its DB clock deadline during
+  // the fence read. The clocks above are valid and the held-source and
+  // economic evidence checks have succeeded; no final COMMIT or send was
+  // attempted. Allow only the existing account/lease-fenced no-send audit
+  // to close this client ID. This is not a heartbeat refresh or TTL extension.
+  if(reservationAge>=8000||heartbeatAge>=5000)return {attempted:false,receipt:null,expiredBeforeSend:true,
+   diagnosticStage:reservationAge>=8000?"reservation_expired_before_commit":"heartbeat_expired_before_commit"};
   sourceRemainingMs=sourceLifetime;
   remainingMs=Math.min(8000-reservationAge,5000-heartbeatAge,releaseRemaining as number);
   // The PREPARED -> UNKNOWN marker is already committed. This final

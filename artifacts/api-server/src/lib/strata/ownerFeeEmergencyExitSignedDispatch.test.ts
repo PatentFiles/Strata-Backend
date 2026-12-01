@@ -22,7 +22,7 @@ const identity={ownerId:OWNER,accountId:"owner-execution-2",
 function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boolean;
  marker?:boolean;reject?:boolean;badHistory?:boolean;rawSigned?:boolean;
  finalRows?: "wrong_identity"|"duplicate"|"query_error";
- failPersist?:boolean;missingPersistenceProof?:boolean;failCommit?:boolean;commitDelayMs?:number;reservationAgeMs?:number;heartbeatAgeMs?:number;finalize?:boolean;leaseChanged?:boolean;finalizeFail?:string;secondFeeRejected?:boolean;secondFeeThrows?:boolean;clientOrderId?:string;reservationId?:string;initialPosition?:string;sourceAgeMs?:number;releaseRemainingMs?:unknown;standing?:boolean;revokedStanding?:boolean;realFee?:boolean;count?:string;side?:"ask"|"bid"}={}){
+ failPersist?:boolean;missingPersistenceProof?:boolean;failCommit?:boolean;commitDelayMs?:number;reservationAgeMs?:number;heartbeatAgeMs?:number;finalize?:boolean;leaseChanged?:boolean;finalizeFail?:string;secondFeeRejected?:boolean;secondFeeThrows?:boolean;clientOrderId?:string;reservationId?:string;initialPosition?:string;sourceAgeMs?:number;sourceProviderAgeMs?:number;directCustody?:"valid"|"invalid";releaseRemainingMs?:unknown;standing?:boolean;revokedStanding?:boolean;realFee?:boolean;count?:string;side?:"ask"|"bid"}={}){
  const clientId=input.clientOrderId??CID,reservationId=input.reservationId??RES,count=input.count??"2.00",side=input.side??"ask";
  const calls:{fee:number;mark:number;post:number;read:number;releases:number;sql:string[]}={
    fee:0,mark:0,post:0,read:0,releases:0,sql:[],
@@ -71,15 +71,19 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
    const row={reservation_id:input.finalRows==="wrong_identity"?"different-reservation":reservationId,reservation_age_ms:input.reservationAgeMs??0,heartbeat_age_ms:input.heartbeatAgeMs??0,
     max_quote_age_ms:5000,source_age_ms:input.sourceAgeMs??0,
     release_remaining_ms:'releaseRemainingMs' in input?input.releaseRemainingMs:60000,
-    owned_evaluation:{sourcePaperEvaluationId:'source',source:{id:'source',market_ticker:MARKET,
+    parent_id:'held-parent',owned_evaluation:{...(input.directCustody?{sourceDirectHeldId:'direct-source'}:{sourcePaperEvaluationId:'source'}),source:{id:input.directCustody?'direct-source':'source',market_ticker:MARKET,account_id:identity.accountId,owner_user_id:OWNER,
+     ...(input.directCustody?{evaluation_source:"direct_held_live_v1",execution_environment:"LIVE_OBSERVATION",
+      original_oldest_ms:Date.parse('2026-11-03T00:00:00.000Z')-(input.sourceProviderAgeMs??0),
+      market_close_ms:Date.parse('2026-11-03T00:15:00.000Z')}:{}),
      strategy_parameter_set_id:V13_CHAMPION_PARAMETER_SET.id,strategy_parameter_hash:V13_CHAMPION_PARAMETER_HASH,
-     evaluated_at:'2026-11-03T00:00:00.000Z',feed_freshness:'current',btc_provider_age_ms:0,btc_receive_age_ms:0,market_age_ms:0}}};
+     evaluated_at:'2026-11-03T00:00:00.000Z',feed_freshness:'current',btc_provider_age_ms:input.sourceProviderAgeMs??0,btc_receive_age_ms:0,market_age_ms:0}}};
    return {rows:input.finalRows==="duplicate"?[row,row]:[row]};
   }
   return {rows:[]};
  },release:()=>{calls.releases++}})};
  const authorityDb={query:async(sql:string)=>({rows:sql.includes('AS standing_history')?[{standing_history:false}]:[{grant_id:RES,legacy_valid:true,valid_for_ms:60000}]})};
- const run=()=>dispatchReviewedProtectiveExitOnce({...identity,reservationId,order:{...o,count,side,client_order_id:clientId}},{
+ const run=()=>dispatchReviewedProtectiveExitOnce({...identity,reservationId,order:{...o,count,side,client_order_id:clientId},
+   ...(input.directCustody?{directHeldSource:{assertExecutorBinding:()=>{},verifyHeldForFinalFence:async()=>input.directCustody==='valid'} as never}:{})},{
    db,monotonicNow:()=>monotonic,verifyFee:(async()=>{
      calls.fee++;
      if(input.realFee)return verifyReviewedProtectiveExitFee(OWNER,identity.accountId,MARKET,{
@@ -396,7 +400,9 @@ test("composed main-owned flow retains reconciliation hold, exits with fresh ID 
  const accept=(r:Awaited<ReturnType<typeof dispatchReviewedProtectiveExitOnce>>,rid:string,read:()=>Promise<void>)=>
   reconcileOwnedProtectiveExitOutcome({outcome:r,ownerId:OWNER,accountId:identity.accountId,reservationId:rid,
    technicalRelease:technical,state,reconcile:read});
- technical.beginReconciliation();const expired=harness({commitDelayMs:5000,finalize:true}),blocked=await expired.run();
+ technical.beginReconciliation();
+ const expired=harness({heartbeatAgeMs:5716,reservationAgeMs:1145,sourceAgeMs:4519,sourceProviderAgeMs:1414,
+  directCustody:"valid",finalize:true,side:"ask"}),blocked=await expired.run();
  await accept(blocked,RES,()=>reconcile(false));assert.equal(expired.calls.post,0);assert.equal(state.entriesAuthorized,true);
  assert.equal(technical.mayEnter(state.entriesAuthorized,false),false,"owned exposure keeps entry held");
  // Next worker iteration creates a distinct identity, never replays the old one.
@@ -568,5 +574,39 @@ test("final fence diagnostics cannot mint proof for wrong rows, lock errors, or 
   assert.equal(isDurableProtectiveExitNoSend(r,{ownerId:OWNER,accountId:identity.accountId,reservationId:RES}),false);
   assert.equal(h.calls.post,0);assert.equal(h.calls.read,0);
   assert.ok(!h.calls.sql.some(q=>q.startsWith("INSERT INTO private.strata_protective_exit_local_no_send")));
+ }
+});
+
+
+test("incident-shaped YES exit with heartbeat and provider-aged original held proof records pre-COMMIT no-send",async()=>{
+ const h=harness({heartbeatAgeMs:5716,reservationAgeMs:1145,sourceAgeMs:4519,sourceProviderAgeMs:1414,
+  directCustody:"valid",finalize:true,side:"ask"}),r=await h.run();
+ assert.equal(r.state,"BLOCKED");assert.equal(r.reason,"protective_exit_proven_not_posted_refresh_required");
+ assert.equal(r.diagnosticStage,"held_source_expired_before_commit");
+ assert.equal(isDurableProtectiveExitNoSend(r,{ownerId:OWNER,accountId:identity.accountId,reservationId:RES}),true);
+ assert.equal(r.postAttempted,false);assert.equal(r.mayRetry,false);assert.equal(h.calls.post,0);assert.equal(h.calls.read,0);
+ const rollback=h.calls.sql.indexOf("ROLLBACK"),audit=h.calls.sql.findIndex(q=>q.startsWith("INSERT INTO private.strata_protective_exit_local_no_send"));
+ assert.ok(rollback>=0 && audit>rollback);assert.equal(h.calls.sql.filter(q=>q==="COMMIT").length,1,"only cleanup commits");
+ await h.run();assert.equal(h.calls.post,0,"the expired client id is never replayed");
+});
+
+test("exact expired reservation or heartbeat may only close via the fenced durable no-send finalizer",async()=>{
+ for(const [options,stage] of [
+  [{heartbeatAgeMs:5000},"heartbeat_expired_before_commit"],
+  [{reservationAgeMs:8000},"reservation_expired_before_commit"]
+ ] as const){
+  const h=harness({...options,finalize:true,directCustody:"valid"}),r=await h.run();
+  assert.equal(r.state,"BLOCKED");assert.equal(r.diagnosticStage,stage);assert.equal(h.calls.post,0);assert.equal(r.mayRetry,false);
+  assert.equal(isDurableProtectiveExitNoSend(r,{ownerId:OWNER,accountId:identity.accountId,reservationId:RES}),true);
+ }
+});
+
+test("expired DB ages do not clear uncertain custody, malformed ages, changed leases or ambiguous cleanup",async()=>{
+ for(const options of [{directCustody:"invalid" as const},{reservationAgeMs:NaN},{reservationAgeMs:Infinity},
+  {reservationAgeMs:-1},{leaseChanged:true},{finalizeFail:"commit"}]){
+  const h=harness({heartbeatAgeMs:5716,reservationAgeMs:1145,sourceAgeMs:4519,sourceProviderAgeMs:1414,
+   finalize:true,directCustody:"valid",...options}),r=await h.run();
+  assert.equal(r.state,"UNKNOWN");assert.equal(h.calls.post,0);assert.equal(r.mayRetry,false);
+  assert.equal(isDurableProtectiveExitNoSend(r,{ownerId:OWNER,accountId:identity.accountId,reservationId:RES}),false);
  }
 });

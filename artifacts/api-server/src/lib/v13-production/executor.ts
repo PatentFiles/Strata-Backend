@@ -14,6 +14,7 @@ import {getOwnedFeeFailureStage,type OwnedFeeFailureStage} from "../strata/owned
 import {OwnedFeedTimingCapture} from "../strata/ownedFeedReadTiming";
 import type {CommittedForwardSourceHint} from "../forwardTestSignalWake";
 import {ExecutionSubtimings} from "./executionSubtimings";
+import {recordEntryRefusalAudit,type EntryRefusalAuditCode} from "./entryRefusalAudit";
 import {captureFinalComparison,type FinalComparisonDiagnostics} from "./finalComparisonDiagnostics";
 import {entryCashProof,validEntryCashRisk,samePinnedCashModel,pinnedEntryDepthAvailable,type V13EntryCashProof} from "../v13EntryCashRisk";
 import {conservativeExitFeeMicros} from "./fractionalExitFee";
@@ -725,6 +726,11 @@ export class ProductionExecutor {
     const feeAuthorityTiming={capture:null as FeeAuthorityTimingCapture|null};
     let invoked = false;
     let finalComparison:FinalComparisonDiagnostics|undefined;
+    let finalBlockGate:EntryRefusalAuditCode|undefined;
+    const auditGate=(accepted:boolean,failed:EntryRefusalAuditCode):boolean=>{
+      if(!accepted)finalBlockGate=failed;
+      return accepted;
+    };
     let wireEvidenceTiming:{originalEvidenceAgeMs:number;finalBookAgeMs:number}|undefined;
     let wireScope:Readonly<object>|null=null;
     try {
@@ -828,10 +834,10 @@ export class ProductionExecutor {
               BigInt(pinnedCash.plannedAllInCents)*10000n===money(i.reserved_micros),"production_pinned_cash_bound_changed");
           }
           try {
-          requireProof((cashEntry?samePinnedCashModel(stored.fee,book.fee):book.fee.fingerprint === i.fee_fingerprint &&
-            canonical({ ...book.fee, verifiedAtMs: 0 }) === canonical({ ...stored.fee, verifiedAtMs: 0 })) &&
-            this.now() - book.observedAtMs >= 0 && this.now() - book.observedAtMs <= p.maxQuoteAgeMs &&
-            this.now() - book.fee.verifiedAtMs >= 0 && this.now() - book.fee.verifiedAtMs <= p.maxFeeEvidenceAgeMs,
+          requireProof(auditGate(cashEntry?samePinnedCashModel(stored.fee,book.fee):book.fee.fingerprint === i.fee_fingerprint &&
+            canonical({ ...book.fee, verifiedAtMs: 0 }) === canonical({ ...stored.fee, verifiedAtMs: 0 }),"fee_comparison_refused") &&
+            auditGate(this.now() - book.observedAtMs >= 0 && this.now() - book.observedAtMs <= p.maxQuoteAgeMs,"quote_stale_or_invalid") &&
+            auditGate(this.now() - book.fee.verifiedAtMs >= 0 && this.now() - book.fee.verifiedAtMs <= p.maxFeeEvidenceAgeMs,"fee_evidence_stale_or_invalid"),
           "production_final_fee_or_quote_changed");
           }catch(error){
             // Diagnostics follow the unchanged short-circuit guard. No extra
@@ -893,17 +899,17 @@ export class ProductionExecutor {
           }
           // Network reads above can consume the evidence lifetime. Recheck all
           // clocks immediately before returning to the synchronous signer.
-          requireProof(this.now() - book.observedAtMs <= p.maxQuoteAgeMs &&
-            this.now() - book.fee.verifiedAtMs <= p.maxFeeEvidenceAgeMs &&
-            this.now() - a.reconciled_at!.getTime() <= 15_000, "production_final_evidence_expired");
+          requireProof(auditGate(this.now() - book.observedAtMs <= p.maxQuoteAgeMs,"quote_stale_or_invalid") &&
+            auditGate(this.now() - book.fee.verifiedAtMs <= p.maxFeeEvidenceAgeMs,"fee_evidence_stale_or_invalid") &&
+            auditGate(this.now() - a.reconciled_at!.getTime() <= 15_000,"reconciliation_stale_or_invalid"), "production_final_evidence_expired");
           if (i.kind === "ENTRY") {
             this.assertIntentSourceKind(i);
             const direct=this.#directSource;
             const source = direct?await direct.readExact(tx,i.direct_source_id!,this.now()):(await tx.query("SELECT * FROM forward_test_evaluations WHERE id=$1 FOR SHARE", [i.evaluation_id])).rows[0];
-            requireProof(canonical(source) === canonical(i.decision.source) &&
-              this.now() - new Date(source.evaluated_at).getTime() <= p.maxQuoteAgeMs &&
+            requireProof(auditGate(canonical(source) === canonical(i.decision.source),"source_changed") &&
+              auditGate(this.now() - new Date(source.evaluated_at).getTime() <= p.maxQuoteAgeMs &&
               ["btc_provider_age_ms", "btc_receive_age_ms", "market_age_ms"].every(k =>
-                source[k] + this.now() - new Date(source.evaluated_at).getTime() <= p.maxQuoteAgeMs),
+                source[k] + this.now() - new Date(source.evaluated_at).getTime() <= p.maxQuoteAgeMs),"source_stale_or_invalid"),
             "production_final_source_changed_or_expired");
             assertChampionSourceReference(source);
             this.assertLiveSourceQuote(source);
@@ -966,9 +972,9 @@ export class ProductionExecutor {
                 ["btc_provider_age_ms","btc_receive_age_ms","market_age_ms"].every(k=>
                   typeof source[k]==="number"&&source[k]>=0&&source[k]+age<=p.maxQuoteAgeMs),
                 "production_final_wire_source_expired");
-              requireProof(now-book.observedAtMs>=0&&now-book.observedAtMs<=p.maxQuoteAgeMs&&
-                now-book.fee.verifiedAtMs>=0&&now-book.fee.verifiedAtMs<=p.maxFeeEvidenceAgeMs&&
-                a.reconciled_at&&now-a.reconciled_at.getTime()>=0&&now-a.reconciled_at.getTime()<=15000,
+              requireProof(auditGate(now-book.observedAtMs>=0&&now-book.observedAtMs<=p.maxQuoteAgeMs,"quote_stale_or_invalid")&&
+                auditGate(now-book.fee.verifiedAtMs>=0&&now-book.fee.verifiedAtMs<=p.maxFeeEvidenceAgeMs,"fee_evidence_stale_or_invalid")&&
+                auditGate(!!a.reconciled_at&&now-a.reconciled_at.getTime()>=0&&now-a.reconciled_at.getTime()<=15000,"reconciliation_stale_or_invalid"),
                 "production_final_wire_evidence_expired");
               if(direct&&this.exchange.mode==="LIVE")wireEvidenceTiming={
                 originalEvidenceAgeMs:now-(source as DirectEvaluation).original_oldest_ms,
@@ -1029,6 +1035,7 @@ export class ProductionExecutor {
       });
       dispatchTiming("reconciliation_required",{feeAuthorityReads:feeAuthorityTiming.capture?.snapshot()});
     } catch (error) {
+      let refusalAudit:EntryRefusalAuditCode|undefined;
       // Even a rejected/timeout response is not terminal account evidence.
       await this.ledger.transaction(async (tx, a) => {
         const failed = (await tx.query<Intent>("SELECT * FROM v13_production_intent WHERE id=$1 FOR UPDATE", [id])).rows[0]!;
@@ -1049,7 +1056,11 @@ export class ProductionExecutor {
             comparison.flags.policyHashEqual===true&&comparison.flags.artifactDigestEqual===true&&
             comparison.freshBestAsk!==null&&comparison.pinnedLimitMicros!==null&&
             Math.round(comparison.freshBestAsk*1_000_000)>comparison.pinnedLimitMicros;
+          if(i.kind==="ENTRY")refusalAudit=priceOnly?"final_ask_above_sealed_limit":finalBlockGate??
+            (reason==="production_final_wire_source_expired"||reason==="direct_entry_original_source_expired"
+              ?"source_stale_or_invalid":undefined);
           await this.ledger.observe(tx, "PROVEN_NOT_POSTED", { id, reason,
+            ...(refusalAudit?{entryRefusalAudit:refusalAudit}:{}),
             ...(priceOnly&&comparison&&comparison.freshBestAsk!==null?{diagnostic:{
               code:"final_ask_above_sealed_limit", finalAskMicros:Math.round(comparison.freshBestAsk*1_000_000),
               pinnedLimitMicros:comparison.pinnedLimitMicros,
@@ -1063,6 +1074,7 @@ export class ProductionExecutor {
         await this.ledger.persist(tx, a);
         await this.ledger.assertConservation(tx, a);
       });
+      if(refusalAudit)recordEntryRefusalAudit(error,refusalAudit);
       throw error;
     }
   }

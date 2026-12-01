@@ -22,6 +22,7 @@ import {ownedFeeFailure} from "../strata/ownedFeeFailureDiagnostic";
 import {API_SOURCE_POLICY_VERSION,API_SOURCE_FORMULA_VERSION} from "../strata/apiFeeSourceStage";
 import assert from "node:assert/strict";
 import {setTimeout as wait} from "node:timers/promises";
+import {enqueueLiveDecision,flushLiveDecisionAnalytics} from "./liveDecisionAnalytics";
 import test, { after } from "node:test";
 import { pool } from "@workspace/db";
 import { randomUUID, generateKeyPairSync, createHash, createVerify, constants } from "node:crypto";
@@ -1344,9 +1345,10 @@ test("LIVE book receipts bind both sides and both champion signals through real 
 // Real owner-scoped signer and exact final-wire capability. Only provider
 // observations, release approval and the final network transport are isolated.
 // The source label remains SIMULATION, and all financial SQL is real PG.
-for(const variant of ["fresh","changed-body","expired-after-signing"] as const)
+for(const variant of ["fresh","changed-body","expired-after-signing","repricing-paired-audit"] as const)
 test("independent owner signed entry: "+variant,async()=>{
  const f=await liveReceiptFixture(),owner=f.executor.accountOwnerUserId!;
+ const originalFeeMetadataAt=f.exchange.now;
  const ticker="KXBTC15M-TEST-000",pair=generateKeyPairSync("rsa",{modulusLength:2048});
  const material={keyId:"disposable-signing-key",privateKey:pair.privateKey.export({type:"pkcs8",format:"pem"}).toString()};
  const fingerprint=dedicatedSignerFingerprint(material.keyId,material.privateKey)!;
@@ -1401,12 +1403,74 @@ test("independent owner signed entry: "+variant,async()=>{
  const worker=new ProductionWorker(executor);
  await worker.tick();assert.equal(posts,0);
  btc=100010;clock(f.exchange.now+1000);
- if(variant==="fresh")await worker.tick();
+ if(variant==="repricing-paired-audit"){
+  const journal=(await pool.query("SELECT to_regclass('private.strata_live_decision_log_v1') AS relation")).rows[0]?.relation;
+  if(!journal)await pool.query(readFileSync("../../lib/db/drizzle/0050_strata_live_decision_history.sql","utf8"));
+  const original=executor.dispatch.bind(executor),sha="a".repeat(40);
+  const keys=["NODE_ENV","STRATA_LIVE_DECISION_ANALYTICS_ENABLED","RAILWAY_GIT_COMMIT_SHA"] as const;
+  const saved=keys.map(k=>process.env[k]);
+  let attemptedIntent:string|null=null;
+  executor.dispatch=async id=>{
+   attemptedIntent=id;
+   const pinned=f.exchange.book.fee.cashRisk;
+   assert.ok(pinned);
+   f.exchange.book.bestAskDollars="0.5100";
+   f.exchange.book.asks=[{priceDollars:"0.5100",availableContracts:"10"}];
+   f.exchange.book.fee=entryCashRiskFeeFixture({now:originalFeeMetadataAt,market:ticker,side:"YES",price:.51,
+     contracts:10,policyHash:pinned.policyHash});
+   f.exchange.book.fee.verifiedAtMs=f.exchange.now;
+   // The surrounding signed-entry fixture uses a virtual market clock in
+   // the next window. Align only this refusal's post-failure diagnostic
+   // wall sample with that clock to classify a pure price move.
+   const wall=Date.now;
+   try{
+    Date.now=()=>f.exchange.now;
+    try{await original(id);}finally{Date.now=wall;}
+   }catch(error){
+    // Enable only the real analytics sink, after the credential-free financial
+    // transaction has terminated. No production gates run under these flags.
+    const intent=(await pool.query("SELECT direct_source_id,decision FROM v13_production_intent WHERE id=$1",[id])).rows[0]!;
+    const actual=intent.decision.source;
+    assert.equal(actual.execution_environment,"SIMULATION");
+    Object.assign(process.env,{NODE_ENV:"production",STRATA_LIVE_DECISION_ANALYTICS_ENABLED:"true",RAILWAY_GIT_COMMIT_SHA:sha});
+    // Direct simulation deliberately doesn't emit production OBSERVATION rows.
+    // Seed its exact observed source context; the worker emits DISPATCH itself.
+    enqueueLiveDecision({accountId:"test-account",ownerId:owner,releaseSha:sha,observedAtMs:Date.now(),
+     stage:"OBSERVATION",outcome:"QUALIFIED",reasonCode:"qualifying_live_trigger",
+     sourceId:intent.direct_source_id,market:actual.market_ticker,direction:actual.direction,signal:actual.signal});
+    throw error;
+   }
+  };
+  try{
+   await assert.rejects(worker.tick(),/production_final_fee_or_quote_changed/);
+   assert.ok(attemptedIntent);
+   assert.equal(await flushLiveDecisionAnalytics(),true);
+  }finally{
+   for(const [j,k] of keys.entries()){const value=saved[j];if(value===undefined)delete process.env[k];else process.env[k]=value;}
+   executor.dispatch=original;
+  }
+  const pair=(await pool.query(
+   `SELECT i.state,i.terminal,i.exchange_order_id,i.reserved_micros::text,o.payload,d.reason_code,d.facts,
+      d.market_ticker,d.direction,d.outcome,d.direct_source_id
+    FROM public.v13_production_intent i
+    JOIN public.v13_production_observation o ON o.account_id=i.account_id AND o.kind='PROVEN_NOT_POSTED' AND o.payload->>'id'=i.id
+    JOIN private.strata_live_decision_log_v1 d ON d.execution_account_id=i.account_id AND d.direct_source_id=i.direct_source_id
+      AND d.owner_user_id=$2 AND d.release_commit_sha=$3 AND d.stage='DISPATCH'
+    WHERE i.id=$1`,[attemptedIntent,owner,sha])).rows;
+  assert.equal(pair.length,1);
+  const event=pair[0]!;
+  assert.deepEqual([event.state,event.terminal,event.exchange_order_id,event.reserved_micros],["BLOCKED",true,null,"0"]);
+  assert.deepEqual([event.market_ticker,event.direction,event.outcome],[ticker,"UP","BLOCKED"]);
+  assert.equal(event.reason_code,event.payload.reason);
+  assert.equal(event.payload.entryRefusalAudit,"final_ask_above_sealed_limit");
+  assert.equal(event.facts.entryRefusalAudit,event.payload.entryRefusalAudit);
+  assert.deepEqual(event.payload.diagnostic,{code:"final_ask_above_sealed_limit",finalAskMicros:510000,pinnedLimitMicros:500000});
+ }else if(variant==="fresh")await worker.tick();
  else await assert.rejects(worker.tick(),/direct_entry_wire_authority_missing_or_spent|direct_entry_original_source_expired/);
  assert.equal(posts,variant==="fresh"?1:0);
  const rows=(await pool.query("SELECT id,evaluation_id,direct_source_id,state,request,decision FROM v13_production_intent")).rows;
  assert.equal(rows.length,1);assert.equal(rows[0].evaluation_id,null);assert.ok(rows[0].direct_source_id);
- assert.equal(rows[0].decision.source.execution_environment,"SIMULATION");assert.ok(releaseChecks>=2);
+ assert.equal(rows[0].decision.source.execution_environment,"SIMULATION");assert.ok(releaseChecks>=(variant==="repricing-paired-audit"?1:2));
  await executor.dispatch(rows[0].id);assert.equal(posts,variant==="fresh"?1:0);
  assert.equal((await pool.query("SELECT count(*)::int AS n FROM forward_test_evaluations")).rows[0].n,0);
  await invariant(f.ledger);
@@ -1525,6 +1589,10 @@ test('worse price, lost depth, changed semantic model and forged same-fingerprin
   }
   if(mode==='forged')f.exchange.book.fee.cashRisk!.entryCashDebitPerContractMicros=500000;
   await assert.rejects(f.executor.dispatch(id),/production_final_fee_or_quote_changed|production_final_depth_changed/);
+  if(mode==='model'){
+   const row=(await pool.query("SELECT payload FROM v13_production_observation WHERE kind='PROVEN_NOT_POSTED' AND payload->>'id'=$1",[id])).rows[0];
+   assert.equal(row.payload.entryRefusalAudit,'fee_comparison_refused');
+  }
   assert.equal(f.exchange.posts.length,0);
  }
 });
@@ -1667,6 +1735,7 @@ test('NO crossing sealed at51 records52 refusal without posting',async()=>{
  assert.equal(result.request.limitMicros,510000);
  assert.equal(result.terminal,true);assert.equal(result.reserved_micros,'0');
  assert.deepEqual(result.payload.diagnostic,{code:'final_ask_above_sealed_limit',finalAskMicros:520000,pinnedLimitMicros:510000});
+ assert.equal(result.payload.entryRefusalAudit,'final_ask_above_sealed_limit');
  assert.equal(f.exchange.posts.length,0);
 });
 
@@ -1681,6 +1750,7 @@ test('stale final quote or fee keeps existing refusal and diagnostic sample sepa
   assert.equal(d.semantics,'post_failure_diagnostic_sample_not_guard_clock');assert.equal(f.exchange.posts.length,0);
   const row=(await pool.query("SELECT payload FROM v13_production_observation WHERE kind='PROVEN_NOT_POSTED' AND payload->>'id'=$1",[id])).rows[0];
   assert.equal(row.payload.diagnostic,undefined);
+  assert.equal(row.payload.entryRefusalAudit,stale==='quote'?'quote_stale_or_invalid':'fee_evidence_stale_or_invalid');
  }
 });
 

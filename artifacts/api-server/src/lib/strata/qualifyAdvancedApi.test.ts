@@ -439,7 +439,9 @@ test("user A cannot qualify user B", async () => {
         return v2Cancel("ord-a", null);
       },
       async listOpenMarkets() {
-        return [market("SAFE-MKT", "0.4500")];
+        // This port uses the real clock, unlike the fixed-NOW unit harness.
+        const close = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+        return [market("SAFE-MKT", "0.4500", close)];
       },
     },
   });
