@@ -54,7 +54,7 @@ export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependenc
       const when=r.created_at instanceof Date?r.created_at.toISOString():String(r.created_at);
       if(!uuid(id)||!/^[A-Z0-9-]{8,100}$/.test(market)||
          !['YES','NO'].includes(side)||!/^[1-9][0-9]{0,17}$/.test(reserve)||
-         !Number.isFinite(Date.parse(when))) throw Error('invalid_recovery_candidate');
+         typeof when!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(when)||!Number.isFinite(Date.parse(when))||new Date(when).toISOString()!==when) throw Error('invalid_recovery_candidate');
       return {intentId:id,market,side,reservedMicros:reserve,createdAt:when};
     });
     return {...empty,ok:true as const,candidates};

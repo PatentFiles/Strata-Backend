@@ -54,7 +54,7 @@ test('multiple UNKNOWN entries require explicit selection and six or more refuse
  assert.deepEqual(six.candidates,[]);
 });
 test('malformed/negative candidate or DB error never exposes provider or permits recovery',async()=>{
- for(const rows of [[{...candidate,reserved_micros:'0'}],[{...candidate,intent_id:'unknown'}]]){
+ for(const rows of [[{...candidate,reserved_micros:'0'}],[{...candidate,intent_id:'unknown'}],[{...candidate,created_at:'1'}],[{...candidate,created_at:'2026-02-30T00:00:00.000Z'}],[{...candidate,created_at:'2026-11-28T22:16:00Z'}]]){
   const r=await make(rows).service.candidates(OWNER);
   assert.equal(r.ok,false);assert.deepEqual(r.candidates,[]);
  }

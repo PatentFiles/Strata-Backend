@@ -333,7 +333,10 @@ test('owner-only candidate lookup is AAL2 scoped, read-only and never calls the 
 test('candidate lookup refuses AAL1 and owner selectors before querying',async()=>{
  const h=await harness({actualService:true});
  const weak='Bearer '+await token({aal:'aal1'}), auth='Bearer '+await token();
- assert.equal((await dispatch(h.router,prefix+'/candidates','GET',weak)).status,401);
+ const denied=await dispatch(h.router,prefix+'/candidates','GET',weak);
+ assert.equal(denied.status,401);assert.equal(denied.headers['cache-control'],'private, no-store');
+ const head=await dispatch(h.router,prefix+'/candidates','HEAD',auth);
+ assert.equal(head.status,405);assert.equal(head.headers.allow,'GET');assert.equal(head.headers['cache-control'],'private, no-store');
  assert.equal((await dispatch(h.router,prefix+'/candidates?ownerId='+foreignOwner,'GET',auth)).status,400);
  assert.equal((await dispatch(h.router,prefix+'/candidates','GET',auth,{ownerId:foreignOwner})).status,400);
  assert.equal(h.calls.db.length,0);

@@ -7,24 +7,18 @@ import {OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT,type OwnerUnknownRecoveryPort} f
  * account selector, evidence, credentials, cash override or order is accepted. */
 export function createOwnerUnknownRecoveryRouter(requireUser:RequestHandler,port?:OwnerUnknownRecoveryPort):IRouter {
  const router=Router();
- router.use(requireUser);
- router.use((_req,res,next)=>{res.setHeader('Cache-Control','no-store');next();});
- router.get('/',(_req,res)=>res.json({
-  purpose:'UNKNOWN entry accounting only',
-  warning:'KILL halts protective automation. It does not cancel orders or liquidate positions. Incomplete history or open exposure keeps all holds in place.',
-  confirmation:OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION,
-  protectiveAutomationAcknowledgment:OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT,
-  executionMustRemainKilled:true,restartAuthorized:false,successorFenceAvailable:true,
-  uncertainOutcomeInstruction:'Read the exact receipt and current state before considering a retry. A missing receipt does not prove rollback.',
- }));
  const owner=(res:{locals:Record<string,unknown>})=>{
   const s=res.locals.strata as {subject?:unknown}|undefined;
   return typeof s?.subject==='string'?s.subject:null;
  };
  // Exact AAL2 owner from verified middleware; never a query/body-selected
  // user or account. A GET cannot write, sign, cancel or resume execution.
- router.get('/candidates',async(req,res)=>{
+ router.head('/candidates',(_req,res)=>{
   res.setHeader('Cache-Control','private, no-store');
+  res.setHeader('Allow','GET');
+  res.status(405).json({error:'Method Not Allowed'});
+ });
+ router.get('/candidates',(_req,res,next)=>{res.setHeader('Cache-Control','private, no-store');next();},requireUser,async(req,res)=>{
   const identity=owner(res);
   if(!identity)return void res.status(401).json({error:'Unauthorized'});
   if(Object.keys(req.query??{}).length||req.body&&Object.keys(req.body).length)
@@ -38,6 +32,16 @@ export function createOwnerUnknownRecoveryRouter(requireUser:RequestHandler,port
     ordersSubmitted:false,workerStarted:false,tradingAuthorized:false});
   }
  });
+ router.use(requireUser);
+ router.use((_req,res,next)=>{res.setHeader('Cache-Control','no-store');next();});
+ router.get('/',(_req,res)=>res.json({
+  purpose:'UNKNOWN entry accounting only',
+  warning:'KILL halts protective automation. It does not cancel orders or liquidate positions. Incomplete history or open exposure keeps all holds in place.',
+  confirmation:OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION,
+  protectiveAutomationAcknowledgment:OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT,
+  executionMustRemainKilled:true,restartAuthorized:false,successorFenceAvailable:true,
+  uncertainOutcomeInstruction:'Read the exact receipt and current state before considering a retry. A missing receipt does not prove rollback.',
+ }));
  for(const [path,action] of [['fence','fence'],['reconcile','reconcile'],['successor-fence','successorFence']] as const)router.post('/'+path,async(req,res)=>{
   const identity=owner(res);if(!identity)return void res.status(401).json({error:'Unauthorized'});
   if(!port)return void res.status(503).json({ok:false,reason:'recovery_service_unavailable'});
