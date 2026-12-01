@@ -5,7 +5,7 @@ import {pool,type Pool,type PoolClient} from "@workspace/db";
 import {ProductionLedger,type Account} from "../v13-production/ledger";
 import {digest} from "../v13-production/types";
 import {getScopedKalshiJson} from "../kalshiAccountClient";
-import {collectCommissioningCashEvidence,OWNER_SIGNED_PROOF_ACCOUNT_SQL,type MatchingCommissioningEvidence} from "./ownerSignedExchangeReleaseProof";
+import {collectCommissioningCashEvidence,OWNER_SIGNED_PROOF_ACCOUNT_SQL,OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL,type MatchingCommissioningEvidence} from "./ownerSignedExchangeReleaseProof";
 import {persistVerifiedOwnedCashMicros,RECORD_OWNED_CASH_CONFIRMATION} from "./personalCashReconciliation";
 import {readNeverPostedReleaseHistory} from "./neverPostedReleaseHistory";
 import {registeredReceipt,proveRegisteredOpeningEvidence,type RegisteredReceipt} from "./registeredOpeningCapitalProof";
@@ -106,7 +106,7 @@ export async function commitCommissioningCashEvidence(owner:string,evidence:Matc
    AND c.role='restricted_execution' AND c.key_fingerprint=a.key_fingerprint AND c.revoked_at IS NULL
    AND c.verified_at IS NOT NULL AND c.verification_reason='credential_verified' FOR SHARE OF p,f,pc,c`,[id,owner]],
    ["SELECT execution_account_id FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1 FOR UPDATE",[id]],
-   [OWNER_SIGNED_PROOF_ACCOUNT_SQL,[owner]]
+   [evidence.initialFundingCandidate?OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL:OWNER_SIGNED_PROOF_ACCOUNT_SQL,[owner]]
   ]);
   const locked=await held(0);
   ensure(locked.rows.length===1,"commissioning_cash_owner_scope_changed");

@@ -1,7 +1,7 @@
 import test from "node:test";
 import {rememberHistoryMappingFailure} from "./personalHistoryMappingDiagnostic";
 import assert from "node:assert/strict";
-import {inspectOwnerSignedExchangeReleaseProof,OWNER_SIGNED_PROOF_ACCOUNT_SQL,OWNER_SIGNED_PROOF_INTENTS_SQL} from "./ownerSignedExchangeReleaseProof";
+import {inspectOwnerSignedExchangeReleaseProof,OWNER_SIGNED_PROOF_ACCOUNT_SQL,OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL,OWNER_SIGNED_PROOF_INTENTS_SQL} from "./ownerSignedExchangeReleaseProof";
 const owner="11111111-1111-4111-8111-111111111111";
 const at=Date.parse("2026-10-25T12:00:00Z");
 const account={
@@ -88,6 +88,13 @@ test("owner SQL strictly scoped and no authority writes",()=>{
  assert.match(OWNER_SIGNED_PROOF_ACCOUNT_SQL,/a.owner_user_id=\$1::uuid/);
  assert.match(OWNER_SIGNED_PROOF_ACCOUNT_SQL,/subaccount=1 AND a.exchange_index=2/);
  assert.match(OWNER_SIGNED_PROOF_INTENTS_SQL,/WHERE account_id=\$1/);
+ assert.match(OWNER_SIGNED_PROOF_ACCOUNT_SQL,/JOIN public\.v13_live_money_policy p/);
+ assert.doesNotMatch(OWNER_SIGNED_PROOF_ACCOUNT_SQL,/LEFT JOIN public\.v13_live_money_policy p/);
+ // Policy-less proof is an internal, owner-scoped initial-funding read only.
+ assert.match(OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL,/LEFT JOIN public\.v13_live_money_policy p/);
+ assert.match(OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL,/a\.owner_user_id=\$1::uuid/);
+ assert.match(OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL,/c\.role='restricted_execution'/);
+ assert.doesNotMatch(OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL,/\b(UPDATE|DELETE|INSERT)\b/);
  assert.doesNotMatch(OWNER_SIGNED_PROOF_ACCOUNT_SQL+" "+OWNER_SIGNED_PROOF_INTENTS_SQL,/\b(UPDATE|DELETE|INSERT)\b/);
 });
 

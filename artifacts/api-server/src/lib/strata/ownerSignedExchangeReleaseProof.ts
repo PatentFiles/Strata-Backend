@@ -83,6 +83,14 @@ export const OWNER_SIGNED_PROOF_ACCOUNT_SQL=`
   AND c.role='restricted_execution' AND c.revoked_at IS NULL
   AND c.verified_at IS NOT NULL AND c.verification_reason='credential_verified'
  WHERE a.owner_user_id=$1::uuid AND a.subaccount=1 AND a.exchange_index=2 LIMIT 2`;
+/** Internal initial-funding evidence only. Keep the normal approved-policy
+ * signed proof unchanged. The exact same owner/credential/lease/position/intent
+ * scope is read, but the policy join may be null BEFORE the first $25 has been
+ * signed and recorded. No external request can select this SQL query. */
+export const OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL=OWNER_SIGNED_PROOF_ACCOUNT_SQL.replace(
+ " JOIN public.v13_live_money_policy p ON p.id=a.policy_id",
+ " LEFT JOIN public.v13_live_money_policy p ON p.id=a.policy_id",
+);
 function sameRevision(a:unknown,b:unknown):boolean{
  if(!a||!b||typeof a!=='object'||typeof b!=='object'||Array.isArray(a)||Array.isArray(b))return false;
  const left=a as Row,right=b as Row,keys=Object.keys(left).sort();
@@ -102,15 +110,25 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  if(!UUID.test(ownerId))return no("authenticated_execution_owner_required");
  const db=deps.db??pool as unknown as Db;
  const clock=deps.now??Date.now;
+ const originalCashProof=deps.allowStoppedUncommissioned===true&&
+  typeof deps.captureCommissioningEvidence==="function";
+ const accountSql=originalCashProof?OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL:OWNER_SIGNED_PROOF_ACCOUNT_SQL;
  let account:Row;const requests:Request[]=[];
  let history:Awaited<ReturnType<typeof readNeverPostedReleaseHistory>>;
  try{
-  const a=await db.query(OWNER_SIGNED_PROOF_ACCOUNT_SQL,[ownerId]);
+  const a=await db.query(accountSql,[ownerId]);
   if(a.rows.length!==1)return no("owned_execution_account_missing_or_ambiguous");
   account=a.rows[0]!;
   const eligible=account.commissioned===true||(deps.allowStoppedUncommissioned===true&&
     account.commissioned===false&&account.execution_enabled===false&&account.kill_switch===true);
-  if(!eligible||account.policy_state!=="APPROVED")
+  // No policy-less signed diagnostic is ever eligible for a routine release.
+  // The internal collector can prove only a never-funded, never-traded
+  // account; the cash writer still demands the exact registered transfer.
+  const initialPolicyLess=originalCashProof&&account.policy_id===null&&
+    account.commissioned===false&&account.execution_enabled===false&&account.kill_switch===true&&
+    String(account.cash_micros)==="0"&&String(account.initial_cash_micros)==="0"&&
+    String(account.reserved_micros)==="0";
+  if(!eligible&& !initialPolicyLess || account.policy_state!=="APPROVED"&&!initialPolicyLess)
    return no("approved_commissioned_account_required");
   if(account.diagnostic_held!==true||!account.hold_revision)
    return no("account_must_be_killed_or_stopped_and_flat_for_diagnostic");
@@ -188,7 +206,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
     batchDischargeEvidence:Boolean(deps.captureCommissioningEvidence&&history!.economicDischarges?.length)});
    if(finalHistory.historyDigest!==history!.historyDigest)return no("financial_history_changed_during_signed_diagnostic",true);
   }
-  const final=await db.query(OWNER_SIGNED_PROOF_ACCOUNT_SQL,[ownerId]);
+  const final=await db.query(accountSql,[ownerId]);
   if(final.rows.length!==1||final.rows[0]!.id!==account.id||
     final.rows[0]!.diagnostic_held!==true||!sameRevision(account.hold_revision,final.rows[0]!.hold_revision))
    return no("account_changed_during_signed_diagnostic",true);
