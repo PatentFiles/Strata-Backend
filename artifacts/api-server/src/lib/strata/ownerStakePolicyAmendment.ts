@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { computeV13LiveMoneyPolicyHash, V13_MAX_ENTRY_STAKE_CENTS, type V13ApprovedLiveMoneyPolicy } from "../v13LiveMoneyRisk";
 import { digest as v13Digest } from "../v13-production/types";
 import { STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, type SharedPreset } from "./sharedPresets";
@@ -250,6 +250,7 @@ export async function amendOwnedStakePolicy(
        accountFeeDigest:asText(a.fee_artifact_digest),
       });
       if(!checked.ok)return reject(checked.reason);
+      if(!/^[a-f0-9]{64}$/.test(asText(a.key_fingerprint))) return reject('historical_fee_signer_fingerprint_invalid');
       durable=checked.model;
     }else if(old.feePolicyVersion==="owner_approved_canonical_terms_v1"||
       old.feeSourceUrl?.startsWith("strata-durable-owner-fee://")){
@@ -339,8 +340,19 @@ export async function amendOwnedStakePolicy(
     await tx.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
       VALUES($1,$2,'OWNER_STAKE_POLICY_AMENDMENT',$3::jsonb,$4)`,
       [randomUUID(),accountId,JSON.stringify(amendment),v13Digest(amendment)]);
-    const linked=await tx.query(`UPDATE public.v13_production_account SET policy_id=$1,revision=revision+1
-      WHERE id=$2 AND owner_user_id=$3::uuid AND policy_id=$4 RETURNING id`,[next.id,accountId,ownerId,old.id]);
+    // An immutable historical fee model is attached to this account via
+    // the commissioning digest. An updated policy ID requires an updated
+    // digest using that same signed source, signer, and approved policy ID.
+    // This only changes account metadata in the SAME stopped, serializable
+    // owner-authorized stake transaction; it never commissions or starts.
+    const nextCommissioningDigest=durable?createHash("sha256").update(JSON.stringify({
+      accountId,fingerprint:asText(a.key_fingerprint),fee:durable.digest,policyId:next.id
+    })).digest("hex"):null;
+    const linked=await tx.query(`UPDATE public.v13_production_account SET policy_id=$1,
+          commissioning_digest=COALESCE($5::text,commissioning_digest),
+          revision=revision+1
+      WHERE id=$2 AND owner_user_id=$3::uuid AND policy_id=$4 RETURNING id`,
+      [next.id,accountId,ownerId,old.id,nextCommissioningDigest]);
     if(linked.rows.length!==1)return reject("policy_revision_link_failed");
     } // Existing smaller stake: retain the approved policy while refreshing owner activation proof.
     // Persist the selected versioned preset beside stake, so refreshes and
