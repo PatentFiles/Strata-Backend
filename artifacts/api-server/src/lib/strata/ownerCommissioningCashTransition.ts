@@ -77,7 +77,7 @@ export async function commitCommissioningCashEvidence(owner:string,evidence:Matc
   // The previous APPROVED-policy JOIN deadlocked every never-funded account.
   // A policy-less signer pin is allowed only on the exact original funding
   // transition, under the unchanged transaction, exchange and receipt proof.
-  const openingSignerPinSql=evidence.initialFundingCandidate
+  const openingSignerPinSql=evidence.initialFundingCandidate&&evidence.account.policy_id===null
     ? `SELECT c.id FROM public.v13_production_account a
        JOIN public.financial_accounts f ON f.id=a.kalshi_connection_id
          AND f.user_id=a.owner_user_id AND f.provider='kalshi'
