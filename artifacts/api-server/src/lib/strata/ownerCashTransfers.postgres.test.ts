@@ -7,6 +7,7 @@ import {dedicatedSignerFingerprint} from './commissioning';
 import {ProductionLedger,type Account} from '../v13-production/ledger';
 import {sweepAvailability,quoteManualSweep,confirmManualSweep,reconcileManualSweep,CASHIER_SWEEP_CONFIRMATION} from './manualProfitWithdrawals';
 import {prepareOwnerTopup,executeOwnerTopup,reconcileOwnerTopup,OWNER_TOPUP_CONFIRM} from './ownerVariableTopup';
+import {readOwnerTopupPrepareReadiness} from './ownerTopupPrepareReadiness';
 import {saveAutoRule,readAutoRule,processAutoRule,AUTO_CONFIRMATION} from './autoProfitWithdrawals';
 import {getScopedKalshiJson} from '../kalshiAccountClient';
 const url=process.env.V13_DISPOSABLE_DATABASE_URL;
@@ -79,6 +80,22 @@ test('real-schema owner cash movement: floor, one-use sends, exact receipts, led
  assert.equal((await pool.query('SELECT current_user AS name')).rows[0].name,'cash_runtime_test');
  Object.assign(process.env,{STRATA_OWNER_CASH_TRANSFERS_V1_ENABLED:'true',STRATA_MANUAL_WITHDRAWALS_ENABLED:'true',STRATA_WITHDRAWAL_ROUTING_VERIFIED:'true',STRATA_OWNER_VARIABLE_TOPUP_POST_ENABLED:'true',STRATA_AUTOMATIC_WITHDRAWALS_ENABLED:'true',KALSHI_API_ENVIRONMENT:'production'});
  installTransport();
+ await t.test('owner-scoped funding preflight explains stops and preserves a zero-transfer boundary',async()=>{
+ await seed();
+ const ready=await readOwnerTopupPrepareReadiness(pool as never,owner);
+ assert.equal(ready.locallyEligible,true,JSON.stringify(ready));
+ assert.equal(ready.providerCashVerified,false);
+ assert.equal(ready.transferAttempted,false);
+ await setup.query('UPDATE public.v13_production_account SET execution_enabled=true,kill_switch=false WHERE id=$1',[account]);
+ const running=await readOwnerTopupPrepareReadiness(pool as never,owner);
+ assert.deepEqual(running.blockers,['topup_execution_must_be_disabled','topup_kill_switch_required']);
+ await setup.query('UPDATE public.v13_production_account SET execution_enabled=false,kill_switch=true WHERE id=$1',[account]);
+ await setup.query('UPDATE public.v13_production_account SET commissioned=false WHERE id=$1',[foreign]);
+ const otherState=await readOwnerTopupPrepareReadiness(pool as never,other);
+ assert.deepEqual(otherState.blockers,['topup_account_not_commissioned']);
+ assert.equal((await readOwnerTopupPrepareReadiness(pool as never,owner)).locallyEligible,true);
+ assert.equal(postCount,0);
+ });
  await t.test('cash remains visible with trading safety lock off; no transfer is authorized by display',async()=>{
  await seed();await setup.query('UPDATE public.v13_production_account SET kill_switch=false,execution_enabled=true WHERE id=$1',[account]);
  const r=await sweepAvailability(owner,0,get);assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.botCashCents,10000);assert.equal(r.requiredCapitalCents,2500);assert.equal(r.maximumCents,7500);assert.equal(r.transferEligible,false);
