@@ -1,5 +1,6 @@
-/** Explicit owner-only economic recovery. This module NEVER submits an order,
- * changes a worker, clears a hold, or manufactures a terminal transport result. */
+/** Explicit owner-only economic recovery. Never submits an order, clears a
+ * hold, or manufactures a terminal transport result. Only the separate
+ * owner-confirmed retirement action may retire the stopped local timer. */
 import {pool,type Pool,type PoolClient} from '@workspace/db';
 import {readEconomicHistoryBatch,readLockedDischargeHistoryAndMoney,readLockedDischargeFullHistory} from './economicRecoveryReadBatch';
 import {canonical,digest,requireProof,type Request} from '../v13-production/types';
@@ -14,13 +15,14 @@ import type {ReconciledReleaseHistory} from './reconciledReleaseRenewalHistory';
 import {proveEconomicSettlement,economicSettlementPlan,type EconomicSettlementAccount,type EconomicSettlementPlan} from './ownerEconomicSettlementProof';
 import {commitEconomicSettlement,economicSettlementOutcome,cancelEconomicSettlement} from './ownerEconomicSettlementCommit';
 
+export const RETIRE_SETTLED_TASK_CONFIRM='RETIRE_ONLY_MY_STOPPED_TASK_AFTER_SIGNED_SETTLEMENT';
 export const ECONOMIC_SETTLEMENT_CONFIRM='I_AUTHORIZE_EXACT_SIGNED_SETTLEMENT_ACCOUNTING_ONLY_KEEP_UNKNOWN_EXIT_RESERVE_AND_WORKER_HOLD';
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const SHA=/^[a-f0-9]{40}$/;const HASH=/^[a-f0-9]{64}$/;
 type Row=Record<string,unknown>;
 const record=(v:unknown):v is Row=>!!v&&typeof v==='object'&&!Array.isArray(v);
 type Query=Pick<PoolClient,'query'>;
-type Deps={db?:Pool;now?:()=>number;sha?:()=>string;enabled?:()=>boolean;isScheduled:(owner:string,account:string)=>boolean};
+type Deps={db?:Pool;now?:()=>number;sha?:()=>string;enabled?:()=>boolean;isScheduled:(owner:string,account:string)=>boolean;retireStoppedTask?:(owner:string,account:string,fence:number)=>boolean};
 const no=(reason:string)=>({ok:false as const,reason,accountingPosted:false,ordersSubmitted:false,workerStarted:false,tradingAuthorized:false,
  transportOutcome:'UNKNOWN' as const,reserveReleased:false,leaseReleased:false});
 const safe=(e:unknown)=>no(e instanceof Error&&/^economic_settlement_[a-z_]+$/.test(e.message)?e.message:'economic_settlement_verification_refused');
@@ -123,6 +125,11 @@ async function capture(db:Query,owner:string,sha:string,now:number,scheduled:Dep
  return {pin,account,history,worker,workerScheduled,credentialRows,pendingMoney,finalPinRequiredWithBooking:combined,exitId:String(exit.id),scopeDigest,controlEpoch:String(a.owner_control_epoch),blockedReason:a.blocked_reason};
 }
 
+export async function releaseRetirementReadLocks(tx:Pick<PoolClient,'query'|'release'>):Promise<void>{
+ try{await tx.query('ROLLBACK');}catch{tx.release(true);return;}
+ tx.release();
+}
+
 export function createEconomicSettlementService(deps:Deps){
  const db=deps.db??pool,now=deps.now??Date.now,sha=deps.sha??deployedGitSha,enabled=deps.enabled??economicSettlementEnabled;
  const check=()=>{const build=sha();requireProof(enabled()&&SHA.test(build),'economic_settlement_release_not_qualified');return build;};
@@ -137,7 +144,7 @@ export function createEconomicSettlementService(deps:Deps){
    return {...result,verification,restricted};
   }finally{try{await tx.query('ROLLBACK');}finally{tx.release();}}
  };
- const collect=async(owner:string,build:string,expectedScope?:string,diagnosticOnly=false)=>{
+ const collect=async(owner:string,build:string,expectedScope?:string,diagnosticOnly=false,retirement=false)=>{
   const first=await readCapture(owner,build,diagnosticOnly);
   requireProof(expectedScope===undefined||expectedScope===first.scopeDigest,'economic_settlement_preview_scope_changed');
   const observed=now(),signal=AbortSignal.timeout(5000);
@@ -145,9 +152,16 @@ export function createEconomicSettlementService(deps:Deps){
    getOwnedProductionKalshiJson(c,path,query,fetchImpl,undefined,owner,inner?AbortSignal.any([signal,inner]):signal);
   // Verified management authority attests the CURRENT restricted-key binding;
   // balance or an empty order list alone cannot establish account identity.
-  const metadata=await inspectRestrictedKeyMetadata(first.restricted.authority.material.keyId,first.verification.authority,get);
+  const checkMetadata=()=>inspectRestrictedKeyMetadata(first.restricted.authority.material.keyId,first.verification.authority,get);
+  const checkInventory=()=>inspectSubaccount1(first.verification.authority,get);
+  // Independent management reads have the same original timeout. Existing
+  // preview and writer retain their original sequence and authority.
+  const [metadata,inventory]=retirement?await Promise.all([checkMetadata(),checkInventory()]):await (async()=>{
+   const key=await checkMetadata();
+   requireProof(key.ok,'economic_settlement_current_key_metadata_unverified');
+   return [key,await checkInventory()] as const;
+  })();
   requireProof(metadata.ok,'economic_settlement_current_key_metadata_unverified');
-  const inventory=await inspectSubaccount1(first.verification.authority,get);
   requireProof(inventory.ok&&inventory.exists===true&&inventory.exchangeIndex2Exists===true,'economic_settlement_subaccount_inventory_unverified');
   const feed=await readBracketedSettledCash(first.restricted.authority.material,observed,{get,now});
   requireProof(feed.ok&&feed.historicalCoverageComplete===true,'economic_settlement_complete_signed_bracket_required');
@@ -170,6 +184,58 @@ export function createEconomicSettlementService(deps:Deps){
  };
  return {
   enabled,
+  async retireStoppedTask(owner:string,confirmation:unknown){
+   if(!UUID.test(owner)||confirmation!==RETIRE_SETTLED_TASK_CONFIRM||!deps.retireStoppedTask)
+    return no('economic_settlement_retirement_explicit_owner_confirmation_required');
+   try{
+    const build=check(),{first,proof}=await collect(owner,build,undefined,true,true);
+    requireProof(first.workerScheduled,'economic_settlement_retirement_task_not_scheduled');
+    const plan=economicSettlementPlan(proof),fence=Number(first.worker.fencing_token);
+    requireProof(Number.isSafeInteger(fence)&&fence>0,'economic_settlement_retirement_fence_invalid');
+    const tx=await db.connect();let retired=false;
+    try{
+     await tx.query('BEGIN');
+     await tx.query("SET LOCAL statement_timeout='750ms'");
+     // Lock only this owner/account in the usual account-to-lease order.
+     // The full scope was just read again after the signed bracket. No signed
+     // requests or financial writes occur under these locks.
+     const account=await tx.query(`SELECT id FROM public.v13_production_account
+       WHERE id=$1 AND owner_user_id=$2::uuid AND subaccount=1 AND exchange_index=2
+       AND xmin::text=$3 FOR UPDATE NOWAIT`,[first.account.id,owner,(first.pin.row.revision as unknown[])[0]]);
+     requireProof(account.rows.length===1,'economic_settlement_retirement_account_changed');
+     const lease=await tx.query(`SELECT execution_account_id FROM private.kalshi_account_worker_lease
+      WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND fencing_token=$3::bigint
+      AND xmin::text=$4 AND state='owned' AND arm_requested=false AND account_kill=false
+      AND heartbeat_at<=clock_timestamp()-interval '30 seconds' FOR UPDATE NOWAIT`,
+      [first.account.id,owner,String(fence),String(first.worker.row_revision)]);
+     requireProof(lease.rows.length===1,'economic_settlement_retirement_lease_changed');
+     // Re-bind BOTH signing roles. Lock exact revisions until the local timer
+     // is retired so a concurrent revocation cannot invalidate signed proof.
+     const credentials=await tx.query(`SELECT ${CREDENTIAL_FIELDS} FROM private.kalshi_connection_credentials c
+       WHERE c.owner_user_id=$1::uuid AND c.financial_account_id=$2 AND c.provider_connection_id=$3::uuid
+       AND c.role IN ('verification','restricted_execution') AND c.revoked_at IS NULL
+       AND c.verified_at IS NOT NULL AND c.verification_reason='credential_verified'
+       ORDER BY c.role,c.id FOR SHARE NOWAIT`,[owner,first.pin.row.kalshi_connection_id,first.worker.provider_connection_id]);
+     requireProof(canonical(credentials.rows)===canonical(first.credentialRows),'economic_settlement_retirement_credentials_changed');
+     const marker=await tx.query(`SELECT reservation_id FROM private.strata_emergency_exit_reservations
+       WHERE reservation_id=$1::uuid AND owner_user_id=$2::uuid AND execution_account_id=$3
+       AND client_order_id=$4 AND state='UNKNOWN' AND trading_authorized=false AND xmin::text=$5 FOR SHARE NOWAIT`,
+       [first.pin.row.reservation_id,owner,first.account.id,first.pin.row.client_order_id,(first.pin.row.revision as unknown[])[7]]);
+     requireProof(marker.rows.length===1,'economic_settlement_retirement_marker_changed');
+     const pinned=await pinOwnerProtectiveHistory(tx,owner,build);
+     const age=now()-plan.observedAtMs;
+     requireProof(pinned?.digest===first.pin.digest&&check()===build&&Number.isSafeInteger(age)&&age>=0&&age<=5000,
+      'economic_settlement_retirement_stale_or_changed');
+     retired=deps.retireStoppedTask(owner,first.account.id,fence);
+    }finally{
+     // Read locks only. A lost rollback acknowledgement cannot un-retire a
+     // synchronously retired task; discard the client rather than reuse it.
+     await releaseRetirementReadLocks(tx);
+    }
+    if(!retired)return no('economic_settlement_retirement_local_task_busy_or_changed');
+    return {...no('economic_settlement_stopped_task_retired'),ok:true as const,taskRetired:true};
+   }catch(e){return safe(e);}
+  },
   async preview(owner:string){
    if(!UUID.test(owner))return no('economic_settlement_authenticated_owner_required');
    try{

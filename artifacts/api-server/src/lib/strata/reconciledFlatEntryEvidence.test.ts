@@ -42,7 +42,7 @@ test("production wiring does not convert ordinary reconciliation or successful e
  assert.match(exit,/reconcile:\(\)=>session.executor.reconcile\(\)/);
  assert.doesNotMatch(exit,/executor\.dispatch\(/);
  assert.match(exit,/catch \(error\)[\s\S]*state.entriesAuthorized = false/);
- assert.match(source,/technicalRelease.completeReconciliation\(eligible&&flat\)/);
+ assert.match(source,/technicalRelease.completeReconciliation\(eligible&&flat,/);
  assert.match(source,/if\(currentEntry\)throw new Error\("production_other_uncertain_order"\)/);
  assert.doesNotMatch(source,/state.entriesAuthorized\s*=\s*true/);
 });

@@ -26,6 +26,7 @@ import {beginExecutionStage,timedFinalFetch,type TimingObserver} from "../v13-pr
 import {logger} from "../logger";
 import {createEntryWireClockFetch} from "./entryWireClock";
 import {TechnicalReleaseEntryGate} from "./technicalReleaseEntryGate";
+import {describeOwnedEntryGateBlock} from "../v13-production/entryGateBlockAudit";
 import {reconciledFlatEntryEvidence} from "./reconciledFlatEntryEvidence";
 import { randomUUID } from "node:crypto";
 import type { Pool } from "@workspace/db";
@@ -82,6 +83,8 @@ export interface PersonalSessionControl {
   /** Process drain only. No automatic START and no unguarded lease release. */
   quiesce?():Promise<{stopped:boolean;managingExposure:boolean}>;
   isScheduled(userId: string, accountId: string): boolean;
+  /** Internal only: caller holds the exact stopped DB lease and fresh signed settlement proof. */
+  retireSettledStoppedTask?(userId:string,accountId:string,fence:number):boolean;
   start(input: {
     userId: string;
     accountId: string;
@@ -256,6 +259,21 @@ export function createOwnedTradingSupervisor(
     isScheduled(userId, accountId) {
       const running = workers.get(accountId);
       return running?.ownerUserId === userId && running.worker.isScheduled();
+    },
+    retireSettledStoppedTask(userId,accountId,fence) {
+      const r=workers.get(accountId);
+      if(closing||starts.has(accountId)||stops.has(accountId)||ownerStops.has(userId)||
+         !r||r.ownerUserId!==userId||r.heldAfterStop!==true||!r.state||
+         r.state.entriesAuthorized!==false||r.state.accountKill||r.state.presentedToken!==fence||
+         !r.worker.isScheduled()||r.worker.isIdle?.()!==true)return false;
+      // No await during local generation check, timer retirement and unregister.
+      // Keep every durable reservation, order, ledger row and lease untouched.
+      r.heldAfterStop=false;
+      r.worker.onTickFinished=null;
+      r.worker.stop();
+      if(r.worker.isScheduled())return false;
+      workers.delete(accountId);
+      return true;
     },
     async start(input) {
       if(closing)return {ok:false,reason:'worker_process_shutting_down',workerStarted:false};
@@ -597,6 +615,9 @@ export function createProductionPersonalSession(
       holderId,fence:String(state.fencingToken),policyHash});
     let heldRecoveryScope:RecoveryHoldScope|null=null;
     let protectiveExitPending=false;
+    let protectiveExitFailureLatched=false;
+    let ownerDisarmRequestedLocally=false;
+    let workerLeaseReportedDisarmed=false;
     const session = openOwnedExecutionSession({
       pool: db as Pool,
       ownerUserId: input.userId,
@@ -665,6 +686,7 @@ export function createProductionPersonalSession(
           await reconcileOwnedProtectiveExitOutcome({
             outcome,ownerId:input.userId,accountId:input.accountId,reservationId:reservation.reservationId,
             technicalRelease,state,reconcile:()=>session.executor.reconcile(),
+            reportStickyEntryHold:()=>{protectiveExitFailureLatched=true;},
           });
         } catch (error) {
           // Keep a recoverable same-session hold separate from operator STOP
@@ -672,7 +694,10 @@ export function createProductionPersonalSession(
           technicalRelease.beginReconciliation();
           if(error instanceof ProtectiveExitBookMoved||error instanceof ProtectiveExitOutcomeReadPending)
             protectiveExitPending=true;
-          else state.entriesAuthorized = false;
+          else {
+            if(state.entriesAuthorized===true)protectiveExitFailureLatched=true;
+            state.entriesAuthorized = false;
+          }
           throw error;
         }
       },
@@ -688,8 +713,10 @@ export function createProductionPersonalSession(
           technicalRelease.beginReconciliation();
           // During this exact recovery episode a temporary signed-history
           // failure retains the UNKNOWN and blocks the entire tick.
-          if(!protectiveExitPending||recovery.reason!=="authenticated_restart_history_unproven")
+          if(!protectiveExitPending||recovery.reason!=="authenticated_restart_history_unproven"){
+            if(state.entriesAuthorized===true)protectiveExitFailureLatched=true;
             state.entriesAuthorized=false;
+          }
           const recoveryLiveness=protectiveRecoveryLivenessStage({
             enabled:process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED==="true",
             sameFencedSession:!state.accountKill&&!state.globalKill&&
@@ -751,7 +778,10 @@ export function createProductionPersonalSession(
           state.entriesAuthorized = false;
           throw new Error(beat.reason);
         }
-        if (!beat.armRequested) state.entriesAuthorized = false;
+        if (!beat.armRequested) {
+          workerLeaseReportedDisarmed=true;
+          state.entriesAuthorized = false;
+        }
         // If a process died between persisting a cash maintenance hold and
         // requesting STOP, the next heartbeat still disables new entries.
         // Protective reduce-only exit management is left to the worker.
@@ -853,6 +883,10 @@ export function createProductionPersonalSession(
         policyVersion,sourceUrl,formulaVersion,artifactDigest:digest,policyHash,
       }),
       fetchImpl: measuredFetch,
+    });
+    session.worker.readEntryGateBlockReason=()=>describeOwnedEntryGateBlock({
+      state,ownerDisarmRequestedLocally,workerLeaseReportedDisarmed,protectiveExitFailureLatched,protectiveExitPending,
+      technicalHold:technicalRelease.diagnosticHold(),
     });
     if(directSource)session.executor.bindIndependentLiveSource(directSource);
     else { session.executor.containLiveEntries(); if(requireIndependentPaperCutover())state.entriesAuthorized=false; }
@@ -985,14 +1019,17 @@ export function createProductionPersonalSession(
         if(renewed.ok){technicalRenewal=renewed.earlyRotationDeferred?"deferred":"settled";subtimings?.mark("continuous_eligibility");eligible=await checkContinuousEligibility(db,input.userId,sha);}
       }else {subtimings?.mark("legacy_protective_release");eligible=(await verifyProtectiveExitStartupRelease(db,input.userId)).ok;}
       subtimings?.mark("flat_entry_evidence");
+      const flatDiagnostic={reason:"signed_flat_proof_not_confirmed"};
       const flat=await reconciledFlatEntryEvidence(db,{
         accountId:input.accountId,ownerId:input.userId,snapshot,nowMs:now(),
+        reportBlockReason:reason=>{flatDiagnostic.reason=reason;},
         ...(protectiveExitPending?{fence:{holderId,fencingToken:String(claimed.fencingToken),fingerprint}}:{}),
       });
       if(protectiveExitPending&&eligible&&flat&&state.entriesAuthorized===true&&
          state.armRequested===true&&!state.globalKill&&!state.accountKill&&state.presentedToken===claimed.fencingToken)
         protectiveExitPending=false;
-      technicalRelease.completeReconciliation(eligible&&flat);
+      technicalRelease.completeReconciliation(eligible&&flat,
+        eligible?flatDiagnostic.reason:"technical_release_not_current");
       return technicalRenewal?{technicalRenewal}:undefined;
     };
     session.executor.authorizeFinalEntry=async tx=>{
@@ -1037,7 +1074,7 @@ export function createProductionPersonalSession(
       ok: true,
       worker: session.worker,
       state,
-      disarm: (action) => {if(action==="KILL")recoveryAbort?.abort();finalPublicMetadata?.discardAll();return disarmWorkerLease(db, input.userId, input.accountId, action, new Date(now()).toISOString());},
+      disarm: (action) => {if(action==="STOP")ownerDisarmRequestedLocally=true;if(action==="KILL")recoveryAbort?.abort();finalPublicMetadata?.discardAll();return disarmWorkerLease(db, input.userId, input.accountId, action, new Date(now()).toISOString());},
     };
   });
 }

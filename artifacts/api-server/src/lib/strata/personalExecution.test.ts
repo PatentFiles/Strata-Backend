@@ -1384,3 +1384,47 @@ test('process quiesce retains an exposed protective worker and never reports fla
  assert.equal(dispatch.entriesAuthorized,false);assert.equal(dispatch.accountKill,false);assert.equal(worker.isScheduled(),true);
  worker.stop();
 });
+
+test('signed retirement hook only stops the exact disarmed idle owner task',async()=>{
+ let idle=false,stops=0;
+ const base=fakeWorker(), worker={...base,isIdle:()=>idle,stop:()=>{stops++;base.stop();}};
+ await worker.start();
+ const dispatch=state(true);
+ const supervisor=createOwnedTradingSupervisor(async()=>({ok:true,worker,state:dispatch,disarm:async()=>({entriesBlocked:true,managingExposure:true})}));
+ const id='retire-settled-task';
+ await supervisor.start({userId:USER,accountId:id,action:'START'});
+ assert.equal(supervisor.retireSettledStoppedTask!(USER,id,dispatch.presentedToken),false);
+ const stopped=await supervisor.stop({userId:USER,accountId:id});
+ assert.equal(stopped.managingExposure,true);assert.equal(worker.isScheduled(),true);
+ assert.equal(supervisor.retireSettledStoppedTask!(USER,id,dispatch.presentedToken),false);
+ idle=true;
+ assert.equal(supervisor.retireSettledStoppedTask!('foreign',id,dispatch.presentedToken),false);
+ assert.equal(supervisor.retireSettledStoppedTask!(USER,id,dispatch.presentedToken+1),false);
+ assert.equal(supervisor.retireSettledStoppedTask!(USER,id,dispatch.presentedToken),true);
+ assert.equal(supervisor.isScheduled(USER,id),false);
+ assert.equal(dispatch.accountKill,false);
+ assert.equal(stops,1);
+ assert.equal(supervisor.retireSettledStoppedTask!(USER,id,dispatch.presentedToken),false);
+});
+
+import {ProductionWorker} from "../v13-production/worker";
+test("old scheduler finally cannot make a newer generation falsely idle", {timeout:2000}, async()=>{
+ const task=new ProductionWorker({ledger:{readAccount:async()=>({})}, reconcile:async()=>({})} as never, 10000);
+ task.tick=async()=>{};
+ const latch=()=>{let resolve!:()=>void;const promise=new Promise<void>(r=>{resolve=r;});return {promise,resolve};};
+ const enteredA=latch(), enteredB=latch(), releaseA=latch(), releaseB=latch();
+ try{
+  task.onTickFinished=async()=>{enteredA.resolve();await releaseA.promise;};
+  await task.startRecovery();await enteredA.promise;
+  assert.equal(task.isIdle(),false);
+  task.stop();
+  task.onTickFinished=async()=>{enteredB.resolve();await releaseB.promise;};
+  await task.startRecovery();await enteredB.promise;
+  releaseA.resolve();
+  await new Promise<void>(r=>setImmediate(r));
+  assert.equal(task.isIdle(),false);
+  task.stop();releaseB.resolve();
+  await new Promise<void>(r=>setImmediate(r));
+  assert.equal(task.isIdle(),true);
+ }finally{task.stop();releaseA.resolve();releaseB.resolve();}
+});

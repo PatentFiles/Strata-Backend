@@ -672,20 +672,33 @@ function closedSettlementNoOp(
  // A terminal zero-fill order cannot contribute to gross settlement totals.
  // Keep it in the snapshot for independent order reconciliation.
  if(marketOrders.some(o=>!o.terminal))return false;
+ if(new Set(marketOrders.map(o=>o.request.clientOrderId)).size!==marketOrders.length)return false;
  const linked=marketOrders.filter(o=>o.filledHundredths!=="0");
  const buy=linked.filter(o=>o.request.action==="BUY"&&!o.request.reduceOnly);
  const sell=linked.filter(o=>o.request.action==="SELL"&&o.request.reduceOnly);
- if(linked.length!==2||buy.length!==1||sell.length!==1||buy[0]!.request.side!==sell[0]!.request.side||
-    linked.some(o=>!o.terminal||BigInt(o.filledHundredths)!==yes))return false;
- const lots=fills.filter(f=>f.market===market);
- const bought=lots.filter(f=>f.orderId===buy[0]!.orderId),sold=lots.filter(f=>f.orderId===sell[0]!.orderId);
- if(bought.length+sold.length!==lots.length||!bought.length||!sold.length)return false;
- const size=(set:Snapshot["fills"])=>set.reduce((n,f)=>n+BigInt(f.quantityHundredths),0n);
- if(size(bought)!==yes||size(sold)!==no||
-   Math.max(...bought.map(f=>f.occurredAtMs))>Math.min(...sold.map(f=>f.occurredAtMs))||
-   lots.some(f=>f.occurredAtMs>settledAt))return false;
+ // A single entry can close in two independently linked terminal exit
+ // orders. Never use the aggregate count as proof of either exit's fills.
+ if(buy.length!==1||sell.length<1||sell.length>2||linked.length!==1+sell.length)return false;
+ const entry=buy[0]!;
+ if(BigInt(entry.filledHundredths)!==yes||
+    sell.some(o=>o.request.side!==entry.request.side)||
+    sell.reduce((n,o)=>n+BigInt(o.filledHundredths),0n)!==no)return false;
+ const byOrder=new Map(linked.map(o=>[o.orderId,o]));
+ const filledByOrder=new Map<string,bigint>();
+ let lastBuy=-Infinity,firstSale=Infinity,fees=0n;
+ for(const f of fills){
+  if(f.market!==market)continue;
+  const order=byOrder.get(f.orderId);
+  if(!order||f.occurredAtMs>settledAt)return false;
+  filledByOrder.set(f.orderId,(filledByOrder.get(f.orderId)??0n)+BigInt(f.quantityHundredths));
+  fees+=BigInt(f.feeMicros);
+  if(order===entry)lastBuy=Math.max(lastBuy,f.occurredAtMs);
+  else firstSale=Math.min(firstSale,f.occurredAtMs);
+ }
+ if(linked.some(o=>filledByOrder.get(o.orderId)!==BigInt(o.filledHundredths)||
+   BigInt(o.filledHundredths)>requestQuantityHundredths(o.request))||lastBuy>firstSale)return false;
  const ofRecord=feeMicros(row.fee_cost);
- return ofRecord!==null&&BigInt(ofRecord)===lots.reduce((n,f)=>n+BigInt(f.feeMicros),0n);
+ return ofRecord!==null&&BigInt(ofRecord)===fees;
 }
 
 function payoutMicros(record: Record<string, unknown>): string | null {

@@ -3,6 +3,7 @@ import {signalTraceSourceAgeMs} from "./signalTraceSourceAge";
 import {onCommittedForwardSignal,type CommittedForwardSourceHint} from "../forwardTestSignalWake";
 import { ProductionExecutor } from "./executor";
 import {getEntryRefusalAudit} from "./entryRefusalAudit";
+import {isEntryGateBlockReason,isNewEntryHoldCause,type EntryGateBlockReason} from "./entryGateBlockAudit";
 import {enqueueLiveDecision,liveAnalyticsFailure} from "./liveDecisionAnalytics";
 import {deployedGitSha,requireIndependentPaperCutover} from "../strata/deployedGitSha";
 import {getOwnedFeeFailureStage} from "../strata/ownedFeeFailureDiagnostic";
@@ -38,12 +39,16 @@ export class ProductionWorker {
    * Returning false retains the normal fail-closed scheduler stop. */
   recoverUnreconciledEntry:((error:unknown)=>Promise<boolean>)|null=null;
   heldRecoveryActive:(()=>boolean)|null=null;
+  /** Synchronous advisory read; never queried by the admission predicate. */
+  readEntryGateBlockReason:(()=>EntryGateBlockReason)|null=null;
   /** Installed only after a verified STOP retains protective exposure.
    * All trading workers leave it null; it cannot reopen entry authority. */
   onTickFinished:(()=>Promise<void>)|null=null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private readonly idleWaiters=new Set<()=>void>();
+  private scheduledTicksInFlight=0;
+  isIdle():boolean{return !this.running && !this.starting && this.scheduledTicksInFlight===0;}
   whenIdle():Promise<void>{return this.running?new Promise(resolve=>this.idleWaiters.add(resolve)):Promise.resolve();}
   private lifecycle = 0;
   private starting: Promise<void> | null = null;
@@ -59,6 +64,7 @@ export class ProductionWorker {
   private technicalRenewalDebt = false;
   private detachWake:(()=>void)|null=null;
   private entryHoldReported = false;
+  private lastOwnedEntryHoldCause:EntryGateBlockReason|null=null;
   private lastTraceSweepAt = 0;
   private traceSweep: Promise<void> | null = null;
   private traceSweepsStopped = false;
@@ -72,6 +78,19 @@ export class ProductionWorker {
     readonly dispatchProtectiveExit?: ProtectiveExitDispatch,
     readonly signalTrace: SignalTracePort|null=null,
     readonly independentPaperCutover=requireIndependentPaperCutover()) {}
+  private entryGateBlockReason(tickLifecycle:number):EntryGateBlockReason{
+    if(this.lifecycle!==tickLifecycle)return "worker_lifecycle_changed";
+    try {
+      const reason=this.readEntryGateBlockReason?.();
+      if(isEntryGateBlockReason(reason))return reason;
+    }catch{/* Diagnostics cannot change the tick outcome. */}
+    return "entry_gate_reason_unavailable";
+  }
+  /** Advisory sink only; kept separate so orders-off tests can inspect rows
+   * without enabling the production queue or constructing a database pool. */
+  protected enqueueOwnedDecision(input:Parameters<typeof enqueueLiveDecision>[0]):void{
+    enqueueLiveDecision(input);
+  }
   private async recordDecision(input:Parameters<SignalTracePort["record"]>[0]):Promise<boolean>{
     return this.signalTrace?this.signalTrace.record(input):true;
   }
@@ -147,18 +166,30 @@ export class ProductionWorker {
           return;
         }
         const audit=(stage:"ENTRY_GATE"|"PREPARE"|"DISPATCH",reasonCode:string,sourceId?:string,error?:unknown)=>{
+          if(this.executor.exchange.mode!=="LIVE"||!this.executor.accountOwnerUserId)return;
+          let newCause:EntryGateBlockReason|undefined;
+          if(stage==="ENTRY_GATE"){
+            const cause=this.entryGateBlockReason(tickLifecycle);
+            if(isNewEntryHoldCause(this.lastOwnedEntryHoldCause,cause)){
+              this.lastOwnedEntryHoldCause=cause;
+              newCause=cause;
+            }
+            // A source-linked decision is always retained. The generic tick
+            // only reports a cause which was not already recorded for the hold.
+            if(!sourceId&&!newCause)return;
+          }
           const feeStage=getOwnedFeeFailureStage(error);
           const entryRefusalAudit=stage==="DISPATCH"?getEntryRefusalAudit(error):undefined;
-          if(this.executor.exchange.mode==="LIVE"&&this.executor.accountOwnerUserId)
-            enqueueLiveDecision({accountId:this.executor.ledger.accountId,ownerId:this.executor.accountOwnerUserId,
-              botId:this.executor.observedBotId??undefined,releaseSha:deployedGitSha(),observedAtMs:Date.now(),stage,outcome:"BLOCKED",reasonCode,sourceId,
-              ...(feeStage?{reasonDetail:feeStage}:{}),
-              ...(entryRefusalAudit?{facts:{entryRefusalAudit}}:{})});
+          this.enqueueOwnedDecision({accountId:this.executor.ledger.accountId,ownerId:this.executor.accountOwnerUserId,
+            botId:this.executor.observedBotId??undefined,releaseSha:deployedGitSha(),observedAtMs:Date.now(),stage,outcome:"BLOCKED",reasonCode,sourceId,
+            ...(feeStage?{reasonDetail:feeStage}:{}),
+            ...(newCause?{facts:{entryGateBlockReason:newCause}}:entryRefusalAudit?{facts:{entryRefusalAudit}}:{})});
         };
         if(!this.entriesOpen()||this.lifecycle!==tickLifecycle){
-          if(!this.entryHoldReported){this.entryHoldReported=true;audit("ENTRY_GATE","production_entries_not_authorized");}
+          audit("ENTRY_GATE","production_entries_not_authorized");
           return;
         }
+        this.lastOwnedEntryHoldCause=null;
         this.entryHoldReported=false;
         const prefetch=this.executor.prefetchDirectPublicMetadata;
         const id=await this.executor.captureIndependentEntry(prefetch?hint=>{
@@ -342,6 +373,8 @@ export class ProductionWorker {
     const loop = async (origin: "normal" | "committed_signal" = "normal") => {
       if (!current() || !this.timer) return;
       active=true;
+      this.scheduledTicksInFlight++;
+      try {
       const tickStartedAt = Date.now();
       try { await this.tick(origin); } catch (error) {
         if (!current()) return;
@@ -378,6 +411,7 @@ export class ProductionWorker {
       if (current() && this.timer) this.timer = setTimeout(pending?()=>loop("committed_signal"):()=>loop("normal"),
         pending?0:nextSequentialPollDelayMs(this.intervalMs, Date.now()-tickStartedAt));
       pending=false;
+      }finally{this.scheduledTicksInFlight--;}
     };
     this.detachWake=(this.independentPaperCutover&&this.executor.exchange?.mode==="LIVE")||this.executor.liveEntryContained||this.executor.independentSourceBound?null:onCommittedForwardSignal((hint)=>{
       if(!current()||!this.timer||this.recoveryOnly)return;
@@ -392,7 +426,7 @@ export class ProductionWorker {
     });
     this.timer = setTimeout(loop, 0);
   }
-  stop(): void {this.lifecycle++;this.starting=null; this.pendingSourceHint=undefined;this.metadataAttempt?.discard("entry_metadata_stopped"); this.traceSweepsStopped = true; this.detachWake?.();this.detachWake=null; if (this.timer) clearTimeout(this.timer); this.timer = null; }
+  stop(): void {this.lifecycle++;this.lastOwnedEntryHoldCause=null;this.starting=null; this.pendingSourceHint=undefined;this.metadataAttempt?.discard("entry_metadata_stopped"); this.traceSweepsStopped = true; this.detachWake?.();this.detachWake=null; if (this.timer) clearTimeout(this.timer); this.timer = null; }
   /** True only after start() has scheduled the loop. Database flags are not a substitute. */
   isScheduled(): boolean { return this.timer !== null; }
 }

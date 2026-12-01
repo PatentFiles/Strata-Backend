@@ -1,3 +1,4 @@
+import {directBookDepthAudit} from "./directBookDepthAudit";
 import type {CommittedForwardSourceHint} from '../forwardTestSignalWake';
 import {directTargetReadiness} from "./directTargetReadiness";
 import {createHash,createHmac,randomBytes,randomUUID,timingSafeEqual} from "node:crypto";
@@ -254,7 +255,7 @@ export class DirectEntrySource{
     this.#scope.worker.releaseSha===process.env.RAILWAY_GIT_COMMIT_SHA,
     "direct_live_worker_scope_invalid");
  }
- async #assertDatabase(db:Query){
+ async #assertDatabase(db:Query,lockedFinalHeldCustody=false){
   if(this.#environment==="SIMULATION"){
    requireProof(simulationEnvironment(),"direct_entry_simulation_requires_disposable");
    const r=await db.query("SELECT current_database() AS db,host(inet_server_addr()) AS host");
@@ -271,7 +272,13 @@ export class DirectEntrySource{
     "AND c.provider_connection_id=l.provider_connection_id AND c.vault_secret_id=l.vault_secret_id AND c.key_fingerprint=l.credential_fingerprint "+
     "WHERE a.id=$1 AND a.owner_user_id=$2::uuid AND l.holder_id=$3 AND l.fencing_token=$4::bigint "+
     "AND l.credential_fingerprint=$5 AND a.key_fingerprint=$5 AND l.state='owned' AND l.account_kill=false "+
-    "AND a.kill_switch=false AND a.execution_enabled=true AND l.heartbeat_at BETWEEN clock_timestamp()-interval '5 seconds' AND clock_timestamp() "+
+    // The final sender already SHARE-locks this exact lease and samples its
+    // database-clock age. It charges all elapsed time from before that read
+    // until wire and cannot POST on expiry. A second freshness filter here
+    // would instead throw while verifying custody, leaving a known pre-wire
+    // expiry as UNKNOWN. Every other reader still requires a fresh heartbeat.
+    "AND a.kill_switch=false AND a.execution_enabled=true "+
+    (lockedFinalHeldCustody?"":"AND l.heartbeat_at BETWEEN clock_timestamp()-interval '5 seconds' AND clock_timestamp() ")+
     "AND c.role='restricted_execution' AND c.revoked_at IS NULL AND c.verified_at IS NOT NULL AND c.verification_reason='credential_verified' FOR SHARE OF l,c",
     [this.#scope.accountId,this.#scope.ownerId,pin.holderId,pin.fencingToken,pin.credentialFingerprint]);
    requireProof(r.rows.length===1&&r.rows[0].execution_account_id===this.#scope.accountId,"direct_live_worker_lease_changed");
@@ -366,6 +373,9 @@ export class DirectEntrySource{
    const book=await this.feeds.book(market.ticker,signal?AbortSignal.any([signal,deadline]):deadline);
    failureStage="order_book_validation";
    const observed=this.#now();deadline.throwIfAborted();signal?.throwIfAborted();
+   // Retain enough context to distinguish an empty market at rollover from
+   // malformed data, without trusting either shape for order admission.
+   Object.assign(facts,directBookDepthAudit(book,close-observed));
    const quote=top(book,market.ticker,cycle,observed);
    const oldest=Math.min(cycle,provider,received,fetched,quote.started);
    requireProof(observed-oldest<=AGE&&oldest>=open&&observed<close,"direct_entry_original_source_expired");
@@ -577,7 +587,7 @@ export class DirectEntrySource{
  async #readHeld(db:Query,id:string,parentId:string,now:number,allowExpired:boolean):Promise<DirectHeldEvaluation|null>{
   this.assertExecutorBinding(this.#environment==="SIMULATION"?"SIMULATION":"LIVE",this.#scope);
   if(!UUID.test(id)||!time(now))return null;
-  await this.#assertDatabase(db);
+  await this.#assertDatabase(db,allowExpired);
   const pos=await this.#heldPosition(db,parentId);
   if(!pos)return null;
   const r=await db.query("SELECT payload,digest FROM public.v13_production_observation WHERE id=$1 AND account_id=$2 "+

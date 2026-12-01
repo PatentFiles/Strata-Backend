@@ -227,6 +227,7 @@ export interface SchedulableWorker {
   startRecovery(): Promise<void>;
   stop(): void;
   whenIdle?(): Promise<void>;
+  isIdle?(): boolean;
   /** Optional protected-stop reconciliation only; not an entry callback. */
   onTickFinished?:(()=>Promise<void>)|null;
 }
