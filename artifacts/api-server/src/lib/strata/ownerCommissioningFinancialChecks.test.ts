@@ -118,6 +118,34 @@ test("V2 does not commission changed scope, changed floor, missing policy or unr
  f.ports.refreshCash=async()=>({ok:false,observedAt});
  assert.equal((await f.run()).stage,"CASH_RECONCILIATION_REQUIRED");assert.ok(!f.calls.includes("commission"));
 });
+test("initial zero-cash account accepts only one signed $25 opening basis before policy approval",async()=>{
+ const f=transitionFixture();
+ f.status.funding.historicalOrCompletedTransferRecorded=true;
+ f.status.policy.approvedRecord=false;
+ f.status.openingBasis.cashMicros="0";
+ f.status.openingBasis.initialCashMicros="0";
+ f.status.openingBasis.differenceMicros="0";
+ let writes=0;
+ const refreshCash=async(id:string)=>{
+  assert.equal(id,owner);f.calls.push("cash");writes++;
+  f.status.openingBasis.cashMicros="25000000";
+  f.status.openingBasis.initialCashMicros="25000000";
+  return {ok:true,reason:"commissioning_signed_cash_recorded",observedAt};
+ };
+ const ports={...f.ports,refreshCash};
+ const verified=await advanceOwnerFinancialCommissioning(owner,advanceConsent,ports as never);
+ assert.equal(verified.stage,"POLICY_REQUIRED");assert.equal(verified.readOnly,false);
+ assert.equal((verified as {cashRecordPersisted?:boolean}).cashRecordPersisted,true);
+ assert.equal(writes,1);assert.equal(f.calls.includes("commission"),false);
+ assert.equal(f.status.account.commissioned,false);
+ const repeated=await advanceOwnerFinancialCommissioning(owner,advanceConsent,ports as never);
+ assert.equal(repeated.stage,"POLICY_REQUIRED");assert.equal(writes,1);
+ // Without owner V2 advance, read-only evidence cannot mutate initial cash.
+ f.status.openingBasis.cashMicros="0";f.status.openingBasis.initialCashMicros="0";
+ const v1=await advanceOwnerFinancialCommissioning(owner,consent,ports as never);
+ assert.equal(v1.stage,"POLICY_REQUIRED");assert.equal(writes,1);
+});
+
 test("commissioned opening-capital discrepancy and provisional hold remain separately authorized",async()=>{
  const f=transitionFixture();f.status.account.commissioned=true;f.status.funding.historicalOrCompletedTransferRecorded=true;
  f.status.openingBasis.differenceMicros="25000000";
