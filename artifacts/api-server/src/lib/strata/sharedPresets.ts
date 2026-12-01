@@ -143,6 +143,24 @@ export const TEST_TWENTY_PERCENT_PRESET: SharedPreset = {
   maxTotalLossCents: 1500,
   revision: 1,
 };
+/**
+ * Explicit high-risk owner selection: one entry may consume the ENTIRE funded
+ * budget. Fee-inclusive spending remains capped at available cash; this is
+ * NOT leverage and will not guarantee filling the displayed gross stake.
+ * Default onboarding continues to select the safer existing 20% or 6% preset.
+ */
+export const FULL_BALANCE_ALL_IN_PRESET_ID="strata-full-cash-all-in-v1";
+export const FULL_BALANCE_ALL_IN_PRESET:SharedPreset={
+ ...STANDARD_PROPORTIONAL_PRESET,
+ id:FULL_BALANCE_ALL_IN_PRESET_ID,
+ name:"Full cash - 100% all-in (high risk)",
+ description:"Explicit opt-in: permits up to 100% of verified cash for ONE fee-inclusive entry. Fees and reservations count toward the cap. A full loss can exhaust the account; no borrowed funds or automatic trading.",
+ maxEntryStakeCents:2500,
+ maxEntryAllInCents:2500,
+ maxDailyLossCents:2500,
+ maxTotalLossCents:2500,
+ revision:1,
+};
 export interface ScaledPolicyLimits {
   capitalLimitCents: number;
   maxEntryStakeCents: number;
