@@ -3,6 +3,7 @@ import type {Account} from '../v13-production/ledger';
 import type {PoolClient} from '@workspace/db';
 import {exactCashMicros} from './cashTransferPolicy';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
+import {readOwnerTopupPrepareReadiness} from './ownerTopupPrepareReadiness';
 import {randomUUID} from "node:crypto";
 import {getScopedKalshiJson,postScopedOwnerVariableTopup} from "../kalshiAccountClient";
 import {dedicatedSignerFingerprint} from "./commissioning";
@@ -188,7 +189,13 @@ export async function prepareOwnerTopup(db:Pool,uid:string,amount:number,deps:De
   return block("variable_topup_not_commissioned");
  await assertCashTransferSchema(db as never);
  const who=await authority(db,uid);
- if(!who)return block("owner_commissioned_account_not_safely_disarmed");
+ if(!who){
+  // Do not expose keys or guess at account state when the authority join fails.
+  // A separate owner-scoped read gives an actionable, non-money-moving reason.
+  const diagnostic=await readOwnerTopupPrepareReadiness(db,uid);
+  if(!diagnostic.ok)return block(diagnostic.reason);
+  return block(diagnostic.blockers[0]??'topup_setup_signer_unverified');
+ }
  const snapshot=await balances(who.creds,deps.get??getScopedKalshiJson);
  if(!snapshot)return block("authenticated_source_balances_missing");
  if(snapshot.bot!==micros(who.row.cash_micros))return block("bot_cash_ledger_mismatch_reconcile_first");

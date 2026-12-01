@@ -59,6 +59,7 @@ import type { KalshiUserRead } from "../lib/strata/kalshiUserRead";
 import { emptyKalshiUserRead } from "../lib/strata/kalshiUserRead";
 import type { OwnerFundingMaintenanceReadiness } from "../lib/strata/ownerFundingMaintenanceReadiness";
 import type { TopupStatus } from "../lib/strata/ownerVariableTopup";
+import type {TopupPrepareReadiness} from '../lib/strata/ownerTopupPrepareReadiness';
 import { QUALIFICATION_CONFIRMATION, RESIDUAL_RISK_CONFIRMATION, type QualificationResult } from "../lib/strata/qualifyAdvancedApi";
 import { readQualificationDiagnostics, type QualificationDiagnostic } from "../lib/strata/qualificationDiagnostics";
 import type { AccountSetupNextRequirement } from "../lib/strata/accountCredentialProbe";
@@ -143,6 +144,7 @@ export interface UserScopePort {
   settings(userId: string): Promise<UserExecutionView>;
   wallet(userId: string): Promise<KalshiUserRead>;
   botTopupReadiness(userId: string): Promise<OwnerFundingMaintenanceReadiness>;
+  ownerTopupPrepareReadiness(userId:string):Promise<TopupPrepareReadiness>;
   ownerTopupStatus(userId:string):Promise<TopupStatus>;
   prepareOwnerTopup(userId:string,amountCents:number):Promise<TopupStatus>;
   executeOwnerTopup(userId:string,body:unknown):Promise<TopupStatus>;
@@ -237,6 +239,8 @@ export function closedUserScopePort(): UserScopePort {
       requiresSignedKalshiCashRead:true as const,
       requiresAuthenticatedExchangeReconciliation:true as const,
       requiresOwnerTransferConsent:true as const,recordedBotCashCents:null,reconciledAt:null}),
+    ownerTopupPrepareReadiness: async()=>({ok:false,reason:'topup_not_configured',locallyEligible:false,
+      blockers:[],providerCashVerified:false as const,exchangeExposureVerified:false as const,transferAttempted:false as const}),
     ownerTopupStatus: async()=>({ok:false,reason:"topup_not_configured",planId:null,attemptId:null,state:"unavailable",kind:null,amountCents:null,transferAttempted:false}),
     prepareOwnerTopup: async()=>({ok:false,reason:"topup_not_configured",planId:null,attemptId:null,state:"unavailable",kind:null,amountCents:null,transferAttempted:false}),
     executeOwnerTopup: async()=>({ok:false,reason:"topup_not_configured",planId:null,attemptId:null,state:"unavailable",kind:null,amountCents:null,transferAttempted:false}),
@@ -585,6 +589,12 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
     // Signed Kalshi GET and receipt evidence persistence ONLY; no fund transfer.
     const report=await port.verifyHistoricalFunding(userId);
     res.status(report.ok?200:409).json(sanitizePublic(report));
+  });
+  // Read-only, owner-scoped local preflight. No Kalshi mutation or secret read.
+  router.get('/bot-topup/prepare-readiness',async(_req,res)=>{
+    const userId=subject(res);
+    if(!userId)return void res.status(401).json({error:'Unauthorized'});
+    res.status(200).json(sanitizePublic(await port.ownerTopupPrepareReadiness(userId)));
   });
   router.get("/bot-topup/status",async(_req,res)=>{
     const userId=subject(res);
