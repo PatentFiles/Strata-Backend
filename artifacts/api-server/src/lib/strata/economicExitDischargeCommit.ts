@@ -9,7 +9,9 @@ const HASH=/^[a-f0-9]{64}$/;type Row=Record<string,unknown>;
 export const dischargeNo=(reason:string,status='REFUSED')=>({ok:false as const,status,reason,ordersSubmitted:false,workerStarted:false,tradingAuthorized:false,
  transportOutcome:'UNKNOWN' as const,reserveReleased:false as boolean|null,leaseReleased:false as boolean|null});
 export type DischargeScope={ownerId:string;requestId:string;scopeDigest:string;releaseSha:string;controlEpoch:string;workerFence:string};
-type Deps={db?:Pool;now?:()=>number;verifyLocked:(tx:PoolClient,a:Account,p:EconomicDischargePlan)=>Promise<void>};
+type Deps={db?:Pool;now?:()=>number;
+ verifyLocked:(tx:PoolClient,a:Account,p:EconomicDischargePlan,prewriteRead:[string,(string|null)[]])=>Promise<void|{prewriteTotals:Row}>;
+};
 /** Read-only durable outcome. The account lock serializes behind a COMMIT whose
  * acknowledgement was lost. Absence is never authority to replay the writer. */
 export async function economicDischargeOutcome(owner:string,id:string,db:Pool=pool){
@@ -70,10 +72,13 @@ export async function commitEconomicDischarge(proof:EconomicDischargeProof,scope
    String(a.cash_micros)===plan.cashMicros&&String(a.initial_cash_micros)===plan.initialCashMicros&&String(a.reserved_micros)===plan.releaseReserveMicros,
    'economic_discharge_account_changed');
   requireProof(opened[5].rows.length===0,'economic_discharge_request_canceled');
-  await deps.verifyLocked(tx,a,plan);
+  const ledger=new ProductionLedger(db,a.id);
+  const locked=await deps.verifyLocked(tx,a,plan,ledger.conservationRead(a));
   let high=plan.observedAtMs;
   const clock=()=>{const at=now();requireProof(Number.isSafeInteger(at)&&at>=high&&at-plan.observedAtMs<=5000,'economic_discharge_evidence_expired');high=at;connection!.assertLive();};
-  clock();const ledger=new ProductionLedger(db,a.id);await ledger.assertConservation(tx,a);
+  clock();
+  if(locked)ledger.verifyConservation(a,locked.prewriteTotals);else await ledger.assertConservation(tx,a);
+  clock();
   // All three guarded rows are already pinned by the locked recheck. Target
   // separate tables and sequence the conditional writes through RETURNING.
   // A failed guard still rolls back everything and receives its original reason.
@@ -99,7 +104,7 @@ export async function commitEconomicDischarge(proof:EconomicDischargeProof,scope
   requireProof(update.parents===1,'economic_discharge_parent_changed');
   requireProof(typeof update.fencing_token==='string','economic_discharge_worker_fence_changed');
   requireProof(typeof update.revision==='string'&&typeof update.owner_control_epoch==='string','economic_discharge_stop_epoch_changed');
-  await ledger.assertConservation(tx,{...a,reserved_micros:'0'});
+  const after={...a,reserved_micros:'0'},[conservationSql,conservationArgs]=ledger.conservationRead(after);
   // Use the precision of the original row (already SHARE-locked by the
   // scope verifier). The proof still must match its millisecond projection;
   // a mismatch produces NULL and the NOT NULL/receipt guards refuse it.
@@ -136,9 +141,16 @@ export async function commitEconomicDischarge(proof:EconomicDischargeProof,scope
    requireProof(!literal.includes('\0'),'economic_discharge_invalid_statement_binding');
    return tx!.escapeLiteral(literal);
   });
-  const result=await tx.query(bind(insertReceipt,receiptArgs)+';'+bind(insertAudit,auditArgs));
-  requireProof(Array.isArray(result)&&result.length===2&&result[0].command==='INSERT'&&result[0].rowCount===1&&
-   result[1].command==='INSERT'&&result[1].rows.length===1,'economic_discharge_receipt_not_recognized');
+  // Check post-write conservation in the same protocol message as receipt and
+  // audit, but as an earlier statement with its own snapshot. No COMMIT can be
+  // sent unless conservation and both journal inserts are verified; otherwise
+  // every release, receipt and audit mutation rolls back together.
+  const result=await tx.query([bind(conservationSql,conservationArgs),bind(insertReceipt,receiptArgs),bind(insertAudit,auditArgs)].join(';'));
+  requireProof(Array.isArray(result)&&result.length===3&&result[0].command==='SELECT'&&result[0].rows.length===1,
+   'economic_discharge_conservation_result_unverified');
+  ledger.verifyConservation(after,result[0].rows[0]);
+  requireProof(result[1].command==='INSERT'&&result[1].rowCount===1&&
+   result[2].command==='INSERT'&&result[2].rows.length===1,'economic_discharge_receipt_not_recognized');
   clock();committing=true;await tx.query('COMMIT');committed=true;
  }catch(error){
   if(committing){discard=true;return {...dischargeNo('economic_discharge_commit_outcome_unverified','UNKNOWN'),requestId:scope.requestId,outcomeUnknown:true,reserveReleased:null,leaseReleased:null};}

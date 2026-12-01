@@ -4,6 +4,7 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';import {randomUUID} from 'node:crypto';
 import {pool,type Pool,type PoolClient} from '@workspace/db';
 import {economicDischargeFixture} from './economicExitDischargeFixture';
+import {orderedOwnerReads} from './economicRecoveryReadBatch';
 import {digest} from '../v13-production/types';
 import {economicSettlementFixture} from './ownerEconomicSettlementFixture';
 import {proveEconomicSettlement,economicSettlementPlan} from './ownerEconomicSettlementProof';
@@ -184,6 +185,66 @@ test('native economic discharge atomicity, original UNKNOWN, cancellation, owner
     if(kind==='hold')await pool.query("UPDATE public.v13_production_account SET blocked_reason='loss_limit'");
     const before=await current();assert.equal((await run(x,kind==='stale'?{now:()=>x.f.nowMs+5001}:{})).ok,false);assert.deepEqual(await current(),before);
    }
+  });
+  await t.test('incident budget: native ordered batching saves two round trips; aging past five seconds rolls back',async()=>{
+   for(const [startingAge,expected] of [[3900,'RECORDED'],[4000,'REFUSED']] as const){
+    const x=await seed(),before=await current(),calls:string[]=[];
+    let elapsed:number=startingAge,connection=0;
+    const db={connect:async()=>{const c=await pool.connect();const writer=++connection===1;
+     return new Proxy(c,{get(target,key){if(key==='query')return async(...args:unknown[])=>{
+      if(writer){calls.push(String(args[0]));elapsed+=175;}
+      return Reflect.apply(target.query,target,args);
+     };const value=Reflect.get(target,key,target);return typeof value==='function'?value.bind(target):value;}});
+    }} as unknown as Pool;
+    const result=await run(x,{db,now:()=>x.f.nowMs+elapsed,verifyLocked:async(tx,_a,_p,prewriteRead)=>{
+     await locked(tx);
+     await tx.query('SELECT 1');
+     const read=await orderedOwnerReads(tx,true,[['SELECT 1',[]],prewriteRead]);
+     return {prewriteTotals:(await read(1)).rows[0]!};
+    }});
+    assert.equal(result.status,expected,JSON.stringify(result));
+    const journalIndex=calls.findIndex(q=>q.includes('OWNER_ECONOMIC_OBLIGATION_DISCHARGED'));
+    assert.equal(journalIndex,5);
+    assert.ok(calls[journalIndex]!.startsWith('SELECT e.cash,'));
+    assert.equal(calls.filter(q=>q.includes('SELECT e.cash,')).length,2);
+    assert.ok(calls[3]!.startsWith('SELECT 1;'));
+    const checkpointAge=startingAge+(journalIndex+1)*175;
+    assert.equal(checkpointAge<=5000,expected==='RECORDED');
+    assert.ok(checkpointAge+2*175>5000,'unbatched database waits exceed the same deadline');
+    const after=await current();
+    if(expected==='RECORDED'){
+     assert.equal(calls[journalIndex+1],'COMMIT');assert.equal(after.reserved_micros,'0');
+     assert.equal(after.cash_micros,before.cash_micros);assert.equal(after.receipts,1);
+    }else{
+     assert.equal(result.reason,'economic_discharge_evidence_expired');
+     assert.equal(calls.includes('COMMIT'),false);assert.deepEqual(after,before);
+     assert.equal((await economicDischargeOutcome(x.scope.ownerId,x.scope.requestId,pool)).status,'NOT_RECORDED');
+    }
+   }
+  });
+  await t.test('invalid prewrite totals cannot enter the mutation path',async()=>{
+   const x=await seed(),before=await current();
+   const result=await run(x,{verifyLocked:async(tx)=>{await locked(tx);return {prewriteTotals:{cash:'0',pnl:'0',basis:'0',position_pnl:'0',amount:'0'}};}});
+   assert.equal(result.ok,false);assert.deepEqual(await current(),before);
+  });
+  await t.test('post-write conservation refusal rolls back both release and journal rows',async()=>{
+   const x=await seed(),before=await current();let tested=false;
+   const tally=async()=>(await pool.query("SELECT count(*)::int AS n FROM public.v13_production_observation WHERE kind='OWNER_ECONOMIC_OBLIGATION_DISCHARGED'")).rows[0].n;
+   const oldCount=await tally();
+   const db={connect:async()=>{const c=await pool.connect();return new Proxy(c,{get(target,key){
+    if(key==='query')return async(...args:unknown[])=>{
+     const results=await Reflect.apply(target.query,target,args);
+     if(String(args[0]).includes('OWNER_ECONOMIC_OBLIGATION_DISCHARGED')){
+      assert.equal(results[1].rowCount,1);assert.equal(results[2].rowCount,1);
+      results[0].rows[0].amount='1';tested=true;
+     }
+     return results;
+    };
+    const value=Reflect.get(target,key,target);return typeof value==='function'?value.bind(target):value;
+   }});}} as unknown as Pool;
+   const result=await run(x,{db});assert.ok(tested);assert.equal(result.status,'REFUSED');
+   assert.deepEqual(await current(),before);
+   assert.equal(await tally(),oldCount);
   });
   await t.test('a failed worker fence rolls back the earlier guarded parent write',async()=>{
    const x=await seed();
