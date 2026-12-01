@@ -273,6 +273,7 @@ export async function amendOwnedStakePolicy(
         old.maxQuoteAgeMs!==target.maxQuoteAgeMs ||
         old.maxFeeEvidenceAgeMs!==target.maxFeeEvidenceAgeMs
       : stakeCents > old.maxEntryStakeCents;
+    let revisedCommissioningDigest:string|null=null;
     if (revisesPolicy) {
     if (policyConfirmation !== OWNER_STAKE_POLICY_CONFIRM) return reject("explicit_owner_risk_policy_consent_required");
     // Existing drafts can occupy the next version: never overwrite or reuse
@@ -348,6 +349,7 @@ export async function amendOwnedStakePolicy(
     const nextCommissioningDigest=durable?createHash("sha256").update(JSON.stringify({
       accountId,fingerprint:asText(a.key_fingerprint),fee:durable.digest,policyId:next.id
     })).digest("hex"):null;
+    revisedCommissioningDigest=nextCommissioningDigest;
     const linked=await tx.query(`UPDATE public.v13_production_account SET policy_id=$1,
           commissioning_digest=COALESCE($5::text,commissioning_digest),
           revision=revision+1
@@ -396,7 +398,7 @@ export async function amendOwnedStakePolicy(
        WHERE account_id=$1 AND kind='OWNER_ACTIVATION_REQUEST') AS requested`,[accountId]);
     if(activated.rows[0]?.requested===true) {
       const payload={accountId,policyId:next.id,feeDigest:asText(a.fee_artifact_digest),
-        stakeCents,commissioningDigest:asText(a.commissioning_digest),
+        stakeCents,commissioningDigest:revisedCommissioningDigest??asText(a.commissioning_digest),
         minimumExitMicros:int(a.minimum_exit_micros)};
       await tx.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
         VALUES($1,$2,'OWNER_ACTIVATION_REQUEST',$3::jsonb,$4)`,
