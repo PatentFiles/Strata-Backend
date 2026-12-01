@@ -1,5 +1,5 @@
 import {pool,type Pool,type PoolClient} from '@workspace/db';
-import {readEconomicPendingMoneyBatch} from './economicRecoveryReadBatch';
+import {orderedOwnerReads,readEconomicPendingMoneyBatch} from './economicRecoveryReadBatch';
 import {canonical,digest,requireProof,type Request} from '../v13-production/types';
 import {deployedGitSha} from './deployedGitSha';
 import {captureEconomicSettlementScope,type EconomicAlreadyLockedScope} from './ownerEconomicSettlementService';
@@ -69,7 +69,7 @@ function verifyPendingMoney(histories:Row[][]){
 export function createEconomicDischargeService(deps:Deps){
  const db=deps.db??pool,now=deps.now??Date.now,sha=deps.sha??deployedGitSha,enabled=deps.enabled??economicDischargeEnabled;
  const check=()=>{const build=sha();requireProof(enabled()&&economicExitFinalityEnabled()&&SHA.test(build),'economic_discharge_release_not_qualified');return build;};
- const capture=async(tx:Pick<PoolClient,'query'>,owner:string,build:string,lock=false,alreadyLocked?:EconomicAlreadyLockedScope,observe?:EconomicDischargeTiming)=>{
+ const capture=async(tx:Pick<PoolClient,'query'>,owner:string,build:string,lock=false,alreadyLocked?:EconomicAlreadyLockedScope,observe?:EconomicDischargeTiming,prewriteRead?:[string,(string|null)[]])=>{
   const first=await (alreadyLocked?measured(observe)('lockedHistoryAndBinding',()=>captureEconomicSettlementScope(tx,owner,build,now(),deps.isScheduled,lock,alreadyLocked)):
    captureEconomicSettlementScope(tx,owner,build,now(),deps.isScheduled,lock,alreadyLocked));
   // This exact account was already read in the coherent capture (and is
@@ -79,7 +79,7 @@ export function createEconomicDischargeService(deps:Deps){
   requireProof(first.worker.state==='released'||Number.isSafeInteger(beat)&&beat<now()-120000,'economic_discharge_worker_not_stale');
   const maintenanceDigest=verifyPendingMoney(first.pendingMoney??await readEconomicPendingMoneyBatch(tx,first.account.id,lock));
   const combined=first.finalPinRequiredWithBooking;
-  const readBooking=()=>tx.query(`WITH ${combined?`current_pin AS MATERIALIZED (${PIN_SQL.replaceAll('$1','$2')}),`:''} pending AS MATERIALIZED (
+  const bookingSql=`WITH ${combined?`current_pin AS MATERIALIZED (${PIN_SQL.replaceAll('$1','$2')}),`:''} pending AS MATERIALIZED (
     SELECT 1 FROM private.kalshi_owner_topup_legs l JOIN private.kalshi_owner_topups p ON p.id=l.topup_id
     WHERE p.execution_account_id=$1 AND l.state IN ('claimed','uncertain') ${combined?'AND (SELECT count(*) FROM current_pin)>=0':''} LIMIT 1${lock?' FOR SHARE OF l':''}
    ), booking AS MATERIALIZED (
@@ -87,9 +87,17 @@ export function createEconomicDischargeService(deps:Deps){
      AND b.exit_intent_id=$3 AND b.reservation_id=$4::uuid LIMIT 2
    ) SELECT booking.*, EXISTS (SELECT 1 FROM pending) AS has_pending
      ${combined?", coalesce((SELECT jsonb_agg(to_jsonb(p)) FROM current_pin p),'[]'::jsonb) AS checked_pin":""}
-     FROM (SELECT 1) AS probe LEFT JOIN booking ON TRUE`,
-   [first.account.id,owner,first.exitId,first.pin.row.reservation_id]);
-  const rows=(await (combined?measured(observe)('lockedPinAndBooking',readBooking):readBooking())).rows as Row[];
+     FROM (SELECT 1) AS probe LEFT JOIN booking ON TRUE`;
+  const bookingArgs=[first.account.id,owner,first.exitId,String(first.pin.row.reservation_id)];
+  const readBooking=async()=>{
+   if(!prewriteRead)return {rows:(await tx.query(bookingSql,bookingArgs)).rows as Row[],prewriteTotals:undefined};
+   requireProof(combined,'economic_discharge_locked_scope_changed');
+   const read=await orderedOwnerReads(tx as Parameters<typeof orderedOwnerReads>[0],true,[[bookingSql,bookingArgs],prewriteRead]);
+   const [booking,conservation]=await Promise.all([read(0),read(1)]);
+   requireProof(conservation.rows.length===1,'economic_discharge_conservation_result_unverified');
+   return {rows:booking.rows,prewriteTotals:conservation.rows[0]!};
+  };
+  const {rows,prewriteTotals}=await (combined?measured(observe)('lockedPinAndBooking',readBooking):readBooking());
   if(combined){
    const pins=rows[0]?.checked_pin;
    requireProof(Array.isArray(pins)&&validateOwnerProtectiveHistoryPinRows(pins as Row[],owner,build)?.digest===first.pin.digest,
@@ -98,7 +106,7 @@ export function createEconomicDischargeService(deps:Deps){
   requireProof(rows.length===1&&rows[0]!.request_id,'economic_discharge_booked_settlement_required');
   const {has_pending,checked_pin:_checkedPin,...booking}=rows[0]!;
   requireProof(has_pending===false,'economic_discharge_pending_money_requires_review');
-  return {...first,booking,maintenanceDigest,dischargeScopeDigest:digest({scope:first.scopeDigest,booking,maintenanceDigest})};
+  return {...first,booking,maintenanceDigest,prewriteTotals,dischargeScopeDigest:digest({scope:first.scopeDigest,booking,maintenanceDigest})};
  };
  const collect=async(owner:string,build:string,expected?:string,observe?:EconomicDischargeTiming)=>{
   const measure=measured(observe);
@@ -178,10 +186,12 @@ export function createEconomicDischargeService(deps:Deps){
     if(prior.status==='UNKNOWN'||prior.status==='CANCELED')return prior;
     const {first,proof}=await collect(owner,build,String(input.scopeDigest),observe);
     return await measure('transaction',()=>commitEconomicDischarge(proof,{ownerId:owner,requestId:String(input.requestId),scopeDigest:first.dischargeScopeDigest,releaseSha:build,
-     controlEpoch:first.controlEpoch,workerFence:String(first.worker.fencing_token)},{db,now,verifyLocked:async(tx,a,p)=>{
+     controlEpoch:first.controlEpoch,workerFence:String(first.worker.fencing_token)},{db,now,verifyLocked:async(tx,a,p,prewriteRead)=>{
       requireProof(check()===build&&a.id===p.accountId,'economic_discharge_release_changed');
-      const locked=await measure('lockedScope',()=>capture(tx,owner,build,true,{account:a as unknown as Row,pin:first.pin},observe));
+      const locked=await measure('lockedScope',()=>capture(tx,owner,build,true,{account:a as unknown as Row,pin:first.pin},observe,prewriteRead));
       requireProof(locked.dischargeScopeDigest===first.dischargeScopeDigest&&digest(locked.history)===p.historyDigest,'economic_discharge_locked_scope_changed');
+      requireProof(locked.prewriteTotals,'economic_discharge_conservation_result_unverified');
+      return {prewriteTotals:locked.prewriteTotals};
      }}));
    }catch(e){return refusal(e);}
   },

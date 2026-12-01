@@ -250,25 +250,34 @@ export class ProductionLedger {
       await this.persist(tx, a);
     });
   }
-  async assertConservation(tx: PoolClient, a: Account): Promise<void> {
+  conservationRead(a: Account): [string, (string|null)[]] {
     // Three independent, one-row aggregates in one statement. Do not join raw
     // history rows: that would multiply amounts. Account lock and every
     // conservation equation remain unchanged; no history is omitted/cached.
     const hasFunding=a.net_funding_micros!==undefined;
     const fundingJoin=hasFunding?` CROSS JOIN (SELECT coalesce(sum(delta_micros),0)::text net,
       bool_and(owner_user_id=$2::uuid) AS owned FROM private.strata_owner_cash_flow_receipt WHERE execution_account_id=$1) f`:'';
-    const {rows:[totals]} = await tx.query(`SELECT e.cash,e.pnl,p.basis,p.position_pnl,r.amount${hasFunding?',f.net,f.owned':''}
+    return [`SELECT e.cash,e.pnl,p.basis,p.position_pnl,r.amount${hasFunding?',f.net,f.owned':''}
       FROM (SELECT coalesce(sum(cash_delta_micros),0)::text cash,
         coalesce(sum(pnl_micros),0)::text pnl FROM v13_production_event WHERE account_id=$1) e
       CROSS JOIN (SELECT coalesce(sum(basis_micros),0)::text basis,
         coalesce(sum(realized_pnl_micros),0)::text position_pnl FROM v13_production_position WHERE account_id=$1) p
       CROSS JOIN (SELECT coalesce(sum(reserved_micros),0)::text amount
-        FROM v13_production_intent WHERE account_id=$1) r${fundingJoin}`,hasFunding?[a.id,a.owner_user_id]:[a.id]);
-    if(hasFunding)requireProof(money(totals.net)===money(a.net_funding_micros!)&&totals.owned!==false,"production_funding_receipts_inconsistent");
-    requireProof(money(a.cash_micros) === fundedCapitalBasis(a) + money(totals.cash) &&
-      money(a.cash_micros) + money(totals.basis) === fundedCapitalBasis(a) + money(totals.pnl) &&
-      money(totals.position_pnl) === money(totals.pnl) &&
-      money(a.reserved_micros) === money(totals.amount), "production_money_conservation_failed");
+        FROM v13_production_intent WHERE account_id=$1) r${fundingJoin}`,hasFunding?[a.id,a.owner_user_id??null]:[a.id]];
+  }
+
+  verifyConservation(a: Account, totals: Record<string, unknown>): void {
+    requireProof(!!totals, "production_money_conservation_failed");
+    if(a.net_funding_micros!==undefined)requireProof(money(String(totals.net))===money(a.net_funding_micros!)&&totals.owned!==false,"production_funding_receipts_inconsistent");
+    requireProof(money(a.cash_micros) === fundedCapitalBasis(a) + money(String(totals.cash)) &&
+      money(a.cash_micros) + money(String(totals.basis)) === fundedCapitalBasis(a) + money(String(totals.pnl)) &&
+      money(String(totals.position_pnl)) === money(String(totals.pnl)) &&
+      money(a.reserved_micros) === money(String(totals.amount)), "production_money_conservation_failed");
+  }
+
+  async assertConservation(tx: PoolClient, a: Account): Promise<void> {
+    const { rows: [totals] } = await tx.query(...this.conservationRead(a));
+    this.verifyConservation(a, totals);
   }
 
   async finalAccountProof(tx: PoolClient, a: Account, snapshot: Snapshot, nowMs: number, projectDischargeProof=false): Promise<void> {
