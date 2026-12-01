@@ -154,10 +154,11 @@ export async function ownerTopupStatus(db:Pool,uid:string):Promise<TopupStatus>{
  catch { return block("topup_status_read_failed"); }
  if(!p)return {...block("topup_not_prepared"),ok:true};
  if(p.plan_state==="cancelled")return block("topup_cancelled");
- // Reading an existing prepared/claimed/uncertain plan is a successful
- // STATUS GET, not a declined transfer. The state remains nonterminal and
- // conveys NO exchange receipt, ledger credit, ARM, START or retry authority.
- return output(p,p.plan_state==="completed"?"topup_completed":"topup_requires_next_action",true);
+ // Status transport is already HTTP 200. Body ok:false intentionally means
+ // this saved plan is not COMPLETED; do not conflate a readable status with
+ // confirmed exchange settlement or a bot ledger credit.
+ return output(p,p.plan_state==="completed"?"topup_completed":"topup_requires_next_action",
+  p.plan_state==="completed");
 }
 async function exchangeClear(creds:Creds,expectedBot:bigint,now:number,get:Get):Promise<boolean>{
  try{

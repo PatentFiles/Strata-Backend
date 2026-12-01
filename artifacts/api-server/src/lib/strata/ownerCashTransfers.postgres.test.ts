@@ -139,7 +139,7 @@ test('real-schema owner cash movement: floor, one-use sends, exact receipts, led
  assert.equal(sent.state,'uncertain');assert.equal(sent.reason,'topup_exchange_accepted_receipt_verification_pending');
  assert.equal(postCount,1);
  const status=await ownerTopupStatus(pool as never,owner);
- assert.equal(status.ok,true);assert.equal(status.state,'uncertain');
+ assert.equal(status.ok,false);assert.equal(status.state,'uncertain');
  assert.equal(status.transferAttempted,true);
  assert.equal((await read()).cash_micros,'100000000');
  omitShardClientId=true; // Allowed by Kalshi: client_transfer_id is optional in detail GET.
