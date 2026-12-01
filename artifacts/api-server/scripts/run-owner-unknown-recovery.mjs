@@ -25,6 +25,8 @@ process.on('exit',()=>{process.stderr.write('unknown_recovery_network_attempts='
 `;
 export const offlineTests=[
  'src/lib/strata/ownerUnknownRecoveryPlan.test.ts',
+ 'src/lib/strata/ownerUnknownRecoveryCandidates.test.ts',
+
  'src/lib/strata/ownerUnknownRecoveryFence.test.ts',
  'src/lib/strata/ownerUnknownRecoveryHeld.test.ts',
  'src/lib/strata/ownerUnknownRecoveryService.test.ts',

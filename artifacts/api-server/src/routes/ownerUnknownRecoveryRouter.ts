@@ -21,6 +21,23 @@ export function createOwnerUnknownRecoveryRouter(requireUser:RequestHandler,port
   const s=res.locals.strata as {subject?:unknown}|undefined;
   return typeof s?.subject==='string'?s.subject:null;
  };
+ // Exact AAL2 owner from verified middleware; never a query/body-selected
+ // user or account. A GET cannot write, sign, cancel or resume execution.
+ router.get('/candidates',async(req,res)=>{
+  res.setHeader('Cache-Control','private, no-store');
+  const identity=owner(res);
+  if(!identity)return void res.status(401).json({error:'Unauthorized'});
+  if(Object.keys(req.query??{}).length||req.body&&Object.keys(req.body).length)
+   return void res.status(400).json({reason:'recovery_candidate_query_forbidden'});
+  if(!port)return void res.status(503).json({ok:false,reason:'recovery_service_unavailable'});
+  try{
+   const out=await port.candidates(identity);
+   res.status(out.ok?200:409).json(sanitizePublic(out));
+  }catch{
+   res.status(503).json({ok:false,reason:'unknown_accounting_candidates_unavailable',
+    ordersSubmitted:false,workerStarted:false,tradingAuthorized:false});
+  }
+ });
  for(const [path,action] of [['fence','fence'],['reconcile','reconcile'],['successor-fence','successorFence']] as const)router.post('/'+path,async(req,res)=>{
   const identity=owner(res);if(!identity)return void res.status(401).json({error:'Unauthorized'});
   if(!port)return void res.status(503).json({ok:false,reason:'recovery_service_unavailable'});
