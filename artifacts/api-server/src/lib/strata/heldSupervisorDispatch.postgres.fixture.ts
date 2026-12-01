@@ -522,6 +522,9 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const controls:PersonalSessionControl[]=[];let control:PersonalSessionControl|undefined;
  const moved=new Set<string>(), finalExpired=new Set<string>();
  let interruptOutcome=false, interruptedReads=0;
+ const heldTail=new Map<string,{start:number;dbEnd:number;oldest:number;minAgeAtDb:number;dbInjected:number}>();
+ const wireTail:Array<{oldestAgeMs:number;remainingMs:number;finalDbMs:number;dbInjectedMs:number}>=[];
+ const feeTail:number[]=[];
  const originalConnect=db.connect.bind(db);
  if(incident)db.connect=(async (...args:unknown[])=>{
   const c=await (originalConnect as (...as:unknown[])=>Promise<any>)(...args);
@@ -537,6 +540,24 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      // Synthetic latency at the exact final query. The held BTC proof starts
      // older than the reservation/heartbeat, so only source age must fail.
      await pause(3850);
+    }
+   }
+   if(typeof sql==='string'&&sql.includes('AS source_age_ms')&&sql.includes("r.state='UNKNOWN'")&&finalExpired.size>=2){
+    const params=as[0] as string[];
+    if(!finalExpired.has(params[1]!)){
+     if(sql.startsWith("/* protective_final_clock_resample */ "))return query.call(c,sql,...as);
+     const start=performance.now();
+     await query.call(c,'SELECT pg_sleep(0.850)');
+     const injectedEnd=performance.now(), result=await query.call(c,sql,...as), dbEnd=performance.now();
+     const row=result.rows[0], source=row?.owned_evaluation?.source;
+     if(source){
+      const oldest=Math.min(source.original_oldest_ms,Date.parse(source.evaluated_at)-Math.max(source.btc_provider_age_ms,source.btc_receive_age_ms,source.market_age_ms));
+      heldTail.set(params[4]!,{start,dbEnd,oldest,minAgeAtDb:row.source_age_ms+Date.parse(source.evaluated_at)-oldest,dbInjected:injectedEnd-start});
+     }
+     console.log("ATTEMPT_BOUND_FENCE",JSON.stringify({durable,matched:Boolean(source),sourceAge:source?
+       Math.ceil(row.source_age_ms+Date.parse(source.evaluated_at)-heldTail.get(params[4]!)!.oldest):null,
+       heartbeatAge:row?.heartbeat_age_ms,dbMs:Math.ceil(dbEnd-start),rawFeeReadsSoFar:feeTail.length}));
+     return result;
     }
    }
    return query.call(c,sql,...as);
@@ -579,6 +600,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(b.time_in_force,'immediate_or_cancel');assert(!submitted.some(x=>x.id===b.client_order_id));
     assert(Number.isSafeInteger(count)&&count>0);assert.equal(b.reduce_only,incident?submitted.length>0:submitted.length===1);
     const reducing=b.reduce_only===true,orderTime=new Date().toISOString();
+    if(incident&&reducing){
+     const t=heldTail.get(b.client_order_id);assert.ok(t,'actual final SQL must precede mock wire');
+     assert.ok(t.dbInjected>=840,'native PostgreSQL wait must be exercised');
+     const age=Math.ceil(Math.max(Date.now()-t.oldest,t.minAgeAtDb+(performance.now()-t.dbEnd)));
+     wireTail.push({oldestAgeMs:age,remainingMs:5000-age,finalDbMs:Math.ceil(t.dbEnd-t.start),dbInjectedMs:Math.ceil(t.dbInjected)});
+    }
     if(quoteSwing){
      assert.equal(b.side,reducing?'bid':'ask');
      if(reducing)assert.equal(count,qty);
@@ -666,7 +693,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    if(path==='/trade-api/v2/markets/'+successor)return respond({market:adverse==='mismatch'&&durations.prepare_entry?{...market,ticker:successor+'-OTHER'}:market});
    if(path==='/trade-api/v2/series/KXBTC15M')return respond({series:{ticker:'KXBTC15M',exchange_index:2,fee_type:'quadratic',fee_multiplier:'1'}});
    if(path==='/trade-api/v2/events/'+market.event_ticker)return respond({event:{event_ticker:market.event_ticker,series_ticker:'KXBTC15M',exchange_index:2,fee_type_override:null,fee_multiplier_override:null}});
-   if(path==='/trade-api/v2/series/fee_changes')return respond({series_fee_change_arr:[],cursor:''});
+   if(path==='/trade-api/v2/series/fee_changes'){
+    if(incident&&qty>0&&finalExpired.size>=2){
+     const start=performance.now();await pause(650);feeTail.push(Math.ceil(performance.now()-start));
+    }
+    return respond({series_fee_change_arr:[],cursor:''});
+   }
    if(path==='/trade-api/v2/events/fee_changes')return respond({event_fee_changes:[],cursor:''});
    throw Error('unrecognized synthetic request '+path);
   }catch(e){httpErrors.push(String(e));throw e;}
@@ -908,6 +940,10 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal(exits.length,9);assert.equal(exits.filter(x=>x.state==='BLOCKED'&&!x.exchange_order_id).length,4);
    assert.deepEqual(exits.filter(x=>x.state==='TERMINAL').map(x=>Number(x.filled_hundredths)),[0,0,0,0,300]);
    assert.equal(interruptedReads,5);
+   assert.equal(wireTail.length,5);
+   assert.ok(feeTail.length>=5&&feeTail.every(x=>x>=640),'independent final fee waits exercised');
+   console.log('PROTECTIVE_TAIL_REPLAY',JSON.stringify({durable,wireTail,feeTail}));
+   assert.ok(wireTail.every(x=>x.oldestAgeMs>=0&&x.remainingMs>0),'all simulated sends inside unmodified cutoff');
    assert(exits.every(x=>x.request.action==='SELL'&&x.request.reduceOnly));
    assert.deepEqual(submitted.map(x=>x.reduce),[false,true,true,true,true,true]);
    const afterCloseReads=reads;

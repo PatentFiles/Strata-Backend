@@ -30,7 +30,22 @@ const stubs={
  './monetaryFeeContract':`export async function verifyMonetaryFeeContract(){globalThis.fixture.monetaryCalls++;return {ok:true,monetaryFeeAuthorized:true,sourceDigest:globalThis.fixture.digest,verifiedAt:new Date(globalThis.fixture.now).toISOString()};}`,
  'pdfjs-dist/legacy/build/pdf.mjs':`export function getDocument(){throw Error('offline_pdf_forbidden');}`,
 };
-stubs['./ownerFeeEmergencyExitRead']=`export async function inspectOwnedEmergencyExitRead(){return globalThis.fixture.inspect();}`;
+stubs['./ownerFeeEmergencyExitRead']=`
+ const attempts=new WeakMap();
+ export async function inspectOwnedEmergencyExitRead(){return globalThis.fixture.inspect();}
+ export function beginProtectiveAdvisoryPublicRead(){return Object.freeze({});}
+ export function createProtectiveFeeAdvisoryAttempt(owner,account,material,order,lease){
+  const proof={};attempts.set(proof,{owner,account,material,order:JSON.stringify(order),lease,stage:'RESERVE'});return proof;
+ }
+ export async function inspectProtectiveAdvisoryAttempt(token,stage,owner,account,material,order,lease){
+  const m=attempts.get(token);
+  if(!m||m.stage!==stage||m.owner!==owner||m.account!==account||
+    m.material.keyId!==material.keyId||m.order!==JSON.stringify(order)||
+    m.lease.holderId!==lease.holderId||m.lease.fencingToken!==lease.fencingToken)
+   throw Error('offline_unexpected_protective_advisory_scope');
+  if(stage==='MARK')attempts.delete(token);else m.stage='MARK';
+  return globalThis.fixture.inspect();
+ }`;
 const entry=`export {verifyReviewedProtectiveExitFee} from ${JSON.stringify(strata+'/reviewedProtectiveExitFee.ts')};
 export {V13_CHAMPION_PARAMETER_SET,V13_CHAMPION_PARAMETER_HASH} from "@workspace/v13-strategy";
 export {computeV13LiveMoneyPolicyHash} from ${JSON.stringify(lib+'/v13LiveMoneyRisk.ts')};
@@ -248,7 +263,7 @@ function installExitFixture(f,spec){
  f.fetchHook=async(input,init)=>{
   if(f.direct&&(init?.method??'GET')==='GET'){
    const url=String(input);let data;
-   if(url==='https://api.exchange.coinbase.com/products/BTC-USD/ticker')data={price:'99990',time:iso(f.now)};
+   if(url==='https://api.exchange.coinbase.com/products/BTC-USD/ticker')data={price:f.heldBtc??'99990',time:iso(f.now)};
    else if(url==='https://external-api.kalshi.com/trade-api/v2/markets/'+market+'/orderbook')data={orderbook_fp:{yes_dollars:[['0.5000','100000']],no_dollars:[['0.5000','100000']]}};
    if(data){const response=Response.json(data);Object.defineProperty(response,'url',{value:url});return response;}
   }
@@ -302,7 +317,14 @@ for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceA
  const selection={positionId:parentId,market,side:'YES',quantityHundredths:'25',minimumExitMicros:400000,directHeldId};
  let error;try{await f.openInput.dispatchProtectiveExit(selection);}catch(e){error=e;}
  assert.equal(f.intents.length,2,String(error));assert.equal(f.reservations.length,1,String(error));
- assert.equal(f.intents[1].decision.ownedEvaluation.sourceDirectHeldId,directHeldId);
+ const sealed=f.intents[1].decision.ownedEvaluation;
+ assert.notEqual(sealed.sourceDirectHeldId,directHeldId);
+ assert.deepEqual([...f.directObservations.keys()],[directHeldId,sealed.sourceDirectHeldId]);
+ const original=JSON.parse(f.directObservations.get(directHeldId).payload.bytes);
+ const refreshed=JSON.parse(f.directObservations.get(sealed.sourceDirectHeldId).payload.bytes);
+ assert.equal(original.source.id,directHeldId);
+ assert.equal(refreshed.source.id,sealed.sourceDirectHeldId);
+ assert.equal(refreshed.source.original_oldest_ms,sealed.source.original_oldest_ms);
  assert.equal(f.posts.length,spec.posts,String(error));
  assert.ok(f.sql.some(q=>q.sql?.includes('AS reservation_age_ms')),'locked signed final fence ran');
  assert.ok(!f.sql.some(q=>q.sql?.includes('FROM forward_test_evaluations')),'no paper source read');
@@ -310,6 +332,15 @@ for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceA
  if(spec.blocked){assert.equal(f.intents[1].state,'BLOCKED');assert.equal(f.reservations[0].state,'VOID');assert.equal(f.audits.length,1);}
  else {assert.equal(f.intents[1].state,'DISPATCHED');assert.equal(f.reservations[0].state,'UNKNOWN');assert.ok(error);}
  if(spec.posts){assert.equal(f.posts[0].reduce_only,true);assert.equal(f.posts[0].ticker,market);assert.equal(f.posts[0].count,'0.25');}
+});
+await test('a changed market that no longer qualifies at the fresh held check creates no exit',async()=>{
+ const f=installExitFixture(await start(fixture('false',{direct:true})),{});
+ const directHeldId=await f.bound.executor.captureIndependentExit(parentId);assert.ok(directHeldId);
+ f.heldBtc='100020';f.now+=25;
+ const selection={positionId:parentId,market,side:'YES',quantityHundredths:'25',minimumExitMicros:400000,directHeldId};
+ await assert.rejects(f.openInput.dispatchProtectiveExit(selection),/fresh_held_exit_no_longer_qualifies/);
+ assert.equal(f.intents.length,1);assert.equal(f.reservations.length,0);assert.equal(f.posts.length,0);
+ assert.deepEqual([...f.directObservations.keys()],[directHeldId]);
 });
 await writeFile(out+'/stub-boundaries.json',JSON.stringify({namedStubs:Object.keys(stubs),stubUses,scope:'Actual supervisor callback, executor, ledger, reserve, UNKNOWN commit, fee verification, signing, no-send and reconciliation. Startup approvals and advisory inspection eligibility are stubbed; SQL and provider responses are synthetic. VM imports, fetch and timers exclude real networking/scheduling. No PostgreSQL execution or rollback proof.'},null,2)+'\n');
 

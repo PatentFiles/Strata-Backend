@@ -2,7 +2,7 @@ import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {createHash} from "node:crypto";
 import {pool} from "@workspace/db";
 import {dedicatedSignerFingerprint} from "./commissioning";
-import {inspectOwnedEmergencyExitRead} from "./ownerFeeEmergencyExitRead";
+import {inspectOwnedEmergencyExitRead,inspectProtectiveAdvisoryAttempt} from "./ownerFeeEmergencyExitRead";
 import type {EmergencyExitOrder} from "./ownerFeeEmergencyExit";
 import type {ExitWorkerLease} from "./ownerFeeEmergencyExitReserve";
 
@@ -62,6 +62,7 @@ export async function markOwnedEmergencyExitUnknownForReview(
     db?:DB;
     now?:()=>number;
   }={},
+  advisoryAttempt?:object,
 ):Promise<ExitUnknownCommitResult> {
   if(!UUID.test(ownerId)||!ACCOUNT.test(accountId)||!UUID.test(reservationId)||
      !lease||!HOLDER.test(lease.holderId)||
@@ -79,15 +80,15 @@ export async function markOwnedEmergencyExitUnknownForReview(
     return deny("emergency_exit_unknown_order_unverified");
   let advisory;
   try {
-    advisory=await (deps.inspect??inspectOwnedEmergencyExitRead)(
-      ownerId,accountId,material,order,
-    );
+    advisory=advisoryAttempt
+      ?await inspectProtectiveAdvisoryAttempt(advisoryAttempt,"MARK",ownerId,accountId,material,order,lease)
+      :await (deps.inspect??inspectOwnedEmergencyExitRead)(ownerId,accountId,material,order);
   }catch{
     return deny("emergency_exit_unknown_read_failed");
   }
-  if(!advisory||advisory.diagnosticEligible!==true||
-     advisory.tradingAuthorized!==false)
+  if(!advisory||advisory.diagnosticEligible!==true||advisory.tradingAuthorized!==false){
     return deny("emergency_exit_unknown_advisory_unverified");
+  }
   const baseline=advisory.verifiedPositionFp;
   const observed=advisory.verifiedPositionObservedAtMs;
   const at=(deps.now??Date.now)();

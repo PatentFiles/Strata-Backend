@@ -78,6 +78,9 @@ export type FirstReadReceiptWriter = Readonly<{
  database:Pick<ProductionLedger["pool"],"query">;
 }>;
 type PreparedPublicHandoff=Readonly<{invocation?:symbol;id:string;capability:string;policyHash:string;source:FinalPublicMetadataContext["source"]}>;
+export class FreshHeldExitNoLongerQualifies extends Error {
+ constructor(){super("fresh_held_exit_no_longer_qualifies");}
+}
 export class ExactPreparedExitPending extends Error {
  constructor(){super("production_exit_already_pending");}
 }
@@ -641,13 +644,37 @@ export class ProductionExecutor {
     }
   }
 
-  async prepareExit(parentId: string, minimumExitPrice: number, directHeldId?:string): Promise<string> {
+  async prepareExit(parentId: string, minimumExitPrice: number, directHeldId?:string,
+      options?:Readonly<{refreshHeldBeforeIntent:true}>): Promise<string> {
     const direct=this.#directSource;
     requireProof((direct!==null)=== (directHeldId!==undefined),"direct_held_intent_source_mismatch");
     if(direct)this.assertDirectBinding(direct);
     const parent = (await this.ledger.pool.query<Intent>("SELECT * FROM v13_production_intent WHERE id=$1 AND account_id=$2", [parentId, this.ledger.accountId])).rows[0];
     requireProof(parent?.kind === "ENTRY", "production_exit_parent_missing");
-    const book = await this.exchange.market(parent.market, parent.side, undefined, "EXIT");
+    if(options?.refreshHeldBeforeIntent)
+      requireProof(direct&&direct.environment==="LIVE_OBSERVATION"&&this.exchange.mode==="LIVE"&&directHeldId,
+        "direct_held_intent_source_mismatch");
+    let book:MarketEvidence;
+    if(options?.refreshHeldBeforeIntent){
+      const settled=await Promise.allSettled([
+        this.exchange.market(parent.market,parent.side,undefined,"EXIT"),
+        this.reconcile(),
+      ]);
+      if(settled[1].status==="rejected")throw settled[1].reason;
+      if(settled[0].status==="rejected")throw settled[0].reason;
+      book=settled[0].value;
+    }else book=await this.exchange.market(parent.market,parent.side,undefined,"EXIT");
+    let intentHeldId=directHeldId;
+    if(options?.refreshHeldBeforeIntent){
+      requireProof(direct,"direct_held_intent_source_mismatch");
+      // New scope-verified evaluation, not a new timestamp for the old one.
+      // No intent exists yet for this attempt. The sealed source, opening
+      // evidence and complete strategy are still verified under the lock.
+      const refreshed=await direct.captureHeld(this.ledger.pool,parentId);
+      if(!refreshed)throw new FreshHeldExitNoLongerQualifies();
+      requireProof(refreshed!==directHeldId,"direct_held_refresh_id_reused");
+      intentHeldId=refreshed;
+    }
     return this.ledger.transaction(async (tx, a) => {
       await this.gate(tx, a, true);
       const p = await this.ledger.policy(tx, a);
@@ -667,7 +694,7 @@ export class ProductionExecutor {
       requireProof(active.rows.length===0,"production_exit_already_pending");
       const pos = (await tx.query("SELECT * FROM v13_production_position WHERE id=$1 FOR UPDATE", [parentId])).rows[0];
       requireProof(pos && money(pos.quantity_hundredths) > 0n, "production_exit_not_owned");
-      const source = direct?await direct.readHeldExact(tx,directHeldId!,parentId,this.now()):(await tx.query(`SELECT * FROM forward_test_evaluations WHERE evaluation_source='paper'
+      const source = direct?await direct.readHeldExact(tx,intentHeldId!,parentId,this.now()):(await tx.query(`SELECT * FROM forward_test_evaluations WHERE evaluation_source='paper'
         AND market_ticker=$1 ORDER BY evaluated_at DESC,id DESC LIMIT 1 FOR SHARE`, [parent.market])).rows[0];
       const age = source ? this.now() - new Date(source.evaluated_at).getTime() : Infinity;
       requireProof(source && source.strategy_parameter_set_id === V13_CHAMPION_PARAMETER_SET.id &&

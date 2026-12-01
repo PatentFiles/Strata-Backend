@@ -1,7 +1,8 @@
+import {createHash} from "node:crypto";
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {pool} from "@workspace/db";
 import {dedicatedSignerFingerprint} from "./commissioning";
-import {readOwnedKalshiFeeds} from "./personalExchangeRead";
+import {getOwnedProductionKalshiJson,readOwnedKalshiFeeds} from "./personalExchangeRead";
 import {readExactEmergencyFeeEvidence} from "./ownerFeeEmergencyExitMarket";
 import {inspectEmergencyExitCandidate,type EmergencyExitOrder,
   type EmergencyExitDecision,type EmergencyExitEvidence} from "./ownerFeeEmergencyExit";
@@ -22,15 +23,101 @@ const deny=(reason:string):EmergencyExitDecision=>({
   ok:false,reason,diagnosticEligible:false,
   tradingAuthorized:false,needsIndependentApproval:true,
 });
+type Material={keyId:string;privateKey:string};
+type AdvisoryLease=Readonly<{holderId:string;fencingToken:number}>;
+type Attempt={ownerId:string;accountId:string;orderHash:string;signer:string;holderId:string;
+ fence:number;start:number;phase:"RESERVE"|"MARK"|"CONSUMED";
+ pending?:ReturnType<typeof readExactEmergencyFeeEvidence>;markerStart?:number;markerPending?:ReturnType<typeof readExactEmergencyFeeEvidence>};
+const attempts=new WeakMap<object,Attempt>();
+type PublicScope=Readonly<{ownerId:string;accountId:string;market:string;holderId:string;fence:number}>;
+const captures=new WeakMap<object,{scope:PublicScope;start:number;pending:ReturnType<typeof readExactEmergencyFeeEvidence>}>();
+/** Public read only. No authority or account database lookup occurs until the
+ * tightly scoped worker has committed and checked the actual sealed request. */
+export function beginProtectiveAdvisoryPublicRead(scope:PublicScope):object{
+ const token=Object.freeze({});
+ if(UUID.test(scope.ownerId)&&ACCOUNT_ID.test(scope.accountId)&&
+ /^KXBTC15M-[A-Za-z0-9-]+$/.test(scope.market)&&
+ /^[A-Za-z0-9._:-]{1,128}$/.test(scope.holderId)&&Number.isSafeInteger(scope.fence)&&scope.fence>0){
+  const start=performance.now(), pending=readExactEmergencyFeeEvidence(scope.market);
+  captures.set(token,{scope:Object.freeze({...scope}),start,pending});
+  void pending.catch(()=>undefined);
+ }
+ return token;
+}
+const orderHash=(order:EmergencyExitOrder)=>createHash("sha256").update(JSON.stringify(order)).digest("hex");
+export function createProtectiveFeeAdvisoryAttempt(
+ ownerId:string,accountId:string,material:Material,order:EmergencyExitOrder,lease:AdvisoryLease,capture?:object,
+):object{
+ const token=Object.freeze({});
+ const signer=dedicatedSignerFingerprint(material.keyId,material.privateKey);
+ const prior=capture?captures.get(capture):undefined;
+ if(capture){
+  captures.delete(capture);
+  if(!prior||prior.scope.ownerId!==ownerId||prior.scope.accountId!==accountId||
+     prior.scope.market!==order.ticker||prior.scope.holderId!==lease.holderId||
+     prior.scope.fence!==lease.fencingToken)return token;
+ }
+ if(signer&&UUID.test(ownerId)&&ACCOUNT_ID.test(accountId)&&
+     /^KXBTC15M-[A-Za-z0-9-]+$/.test(String(order.ticker))&&order.reduce_only===true&&
+     /^[A-Za-z0-9._:-]{1,128}$/.test(lease.holderId)&&
+     Number.isSafeInteger(lease.fencingToken)&&lease.fencingToken>0)
+  attempts.set(token,{ownerId,accountId,orderHash:orderHash(order),signer,
+    holderId:lease.holderId,fence:lease.fencingToken,start:prior?.start??performance.now(),phase:"RESERVE",pending:prior?.pending});
+ return token;
+}
+export async function inspectProtectiveAdvisoryAttempt(
+ token:object,stage:"RESERVE"|"MARK",ownerId:string,accountId:string,
+ material:Material,order:EmergencyExitOrder,lease:AdvisoryLease,
+):Promise<EmergencyExitDecision>{
+ const a=attempts.get(token);
+ // Consumed on invocation, including on a rejected stage. A failed reserve
+ // cannot authorize a marker: the marker still requires actual locked PREPARED.
+ if(!a||a.phase!==stage||a.ownerId!==ownerId||a.accountId!==accountId||
+    a.holderId!==lease.holderId||a.fence!==lease.fencingToken||
+    a.orderHash!==orderHash(order)||a.signer!==dedicatedSignerFingerprint(material.keyId,material.privateKey)){
+  attempts.delete(token);return deny("emergency_exit_advisory_attempt_invalid");
+ }
+ a.phase=stage==="RESERVE"?"MARK":"CONSUMED";
+ if(stage==="MARK")attempts.delete(token);
+ // MARK requires its own plain current fee observation. It runs in parallel
+ // with MARK's independent signed account/history and pending-count reads.
+ // There is no age extension and no other phase can adopt these bytes.
+ if(stage==="RESERVE"){
+  // Capture the distinct MARK public sample during RESERVE's advisory read.
+  // It has no financial authority. MARK still needs fresh signed account
+  // evidence and a subsequently committed, matching locked reservation.
+  a.markerStart=performance.now();
+  a.markerPending=readExactEmergencyFeeEvidence(String(order.ticker));
+  void a.markerPending.catch(()=>undefined);
+ }
+ const markerStarted=a.markerStart??NaN;
+
+ return inspectOwnedEmergencyExitRead(ownerId,accountId,material,order,{
+  // Each advisory stage still gets its own new signed balance and the complete
+  // same current/archive groups. Use the existing bounded per-credential lane.
+  readFeeds:(creds,observedAt)=>readOwnedKalshiFeeds(creds,observedAt,(...args)=>{
+   args[5]=ownerId;return getOwnedProductionKalshiJson(...args);
+  },{mode:"bounded_history_reads_v1",signal:AbortSignal.timeout(3000)}),
+  requireCompleteHistory:true,readFees:async(ticker)=>{
+  const timed=()=>performance.now()-(stage==="MARK"?markerStarted:a.start);
+  const invalid={ok:false as const,reason:"emergency_exit_advisory_expired"};
+  if(!Number.isFinite(timed())||timed()<0||timed()>3000)return invalid;
+    if(stage==="RESERVE"&&!a.pending)a.pending=readExactEmergencyFeeEvidence(ticker);
+  const pending=stage==="MARK"?a.markerPending:a.pending;
+  if(!pending)return invalid;
+  const fee=await pending;
+  return timed()>=0&&timed()<=3000&&fee.ok&&fee.marketTicker===ticker?fee:invalid;
+ }});
+}
 export async function inspectOwnedEmergencyExitRead(
   ownerId:string,accountId:string,material:{keyId:string;privateKey:string},
   order:EmergencyExitOrder,
   deps:{db?:DB;readFeeds?:typeof readOwnedKalshiFeeds;
     readFees?:typeof readExactEmergencyFeeEvidence;
-    signerFingerprint?:typeof dedicatedSignerFingerprint;now?:()=>number}={},
+    signerFingerprint?:typeof dedicatedSignerFingerprint;now?:()=>number;requireCompleteHistory?:boolean}={},
 ):Promise<EmergencyExitDecision>{
   if(!UUID.test(ownerId)||!ACCOUNT_ID.test(accountId))return deny("emergency_exit_owner_invalid");
-  const db=deps.db??pool;
+  const db:DB=deps.db??pool;
   const now=deps.now??Date.now,started=now();
   if(!Number.isSafeInteger(started)||started<=0)return deny("emergency_exit_clock_invalid");
   try{
@@ -57,8 +144,19 @@ export async function inspectOwnedEmergencyExitRead(
     if(!no(a.kill_switch)||!no(g.manual_kill_switch)||
        !yes(a.execution_enabled)||!yes(g.live_execution_enabled))
       return deny("emergency_exit_execution_gate_closed");
-    const feeds=await (deps.readFeeds??readOwnedKalshiFeeds)(material,started);
+    // After the scoped account/kill gate, none of these read-only sources
+    // depends on the output of the others. Keep a fresh invocation for each
+    // reserve and marker advisory; drain all reads and keep fail-closed checks.
+    const feedsRead=Promise.resolve().then(()=>(deps.readFeeds??readOwnedKalshiFeeds)(material,started));
+    const feesRead=Promise.resolve().then(()=>(deps.readFees??readExactEmergencyFeeEvidence)(String(order.ticker??""),now));
+    const unknownRead=Promise.resolve().then(()=>db.query(
+      "SELECT count(*)::integer AS n FROM public.v13_production_intent WHERE account_id=$1::text AND state IN ('DISPATCHED','UNKNOWN')"+economicExitNotDischarged("account_id","client_order_id"),
+      [accountId]));
+    const [feedsResult,feesResult,unknownResult]=await Promise.allSettled([feedsRead,feesRead,unknownRead]);
+    if(feedsResult.status==="rejected")return deny("emergency_exit_independent_reads_unavailable");
+    const feeds=feedsResult.value;
     if(!feeds.ok)return deny(feeds.reason);
+    if(deps.requireCompleteHistory&&feeds.historicalCoverageComplete!==true)return deny("emergency_exit_history_incomplete");
     const positions=feeds.positions.map(obj);
     if(positions.some(p=>!p))return deny("emergency_exit_live_position_unverified");
     const matching=positions.filter(p=>p?.ticker===order.ticker);
@@ -73,17 +171,16 @@ export async function inspectOwnedEmergencyExitRead(
         return deny("emergency_exit_orders_unreconciled");
       if(status==="resting"||status==="pending")resting++;
     }
-    const unknown=await db.query(
-      "SELECT count(*)::integer AS n FROM public.v13_production_intent WHERE account_id=$1::text AND state IN ('DISPATCHED','UNKNOWN')"+economicExitNotDischarged("account_id","client_order_id"),
-      [accountId]);
+    if(unknownResult.status==="rejected")return deny("emergency_exit_independent_reads_unavailable");
+    const unknown=unknownResult.value;
     // Postgres count(*)::integer should be a real integer. Number(null)=0
     // would silently treat missing/unreadable reconciliation evidence as clear.
     const pending=unknown.rows[0]?.n;
     if(unknown.rows.length!==1||typeof pending!=="number"||
        !Number.isSafeInteger(pending)||pending<0)
       return deny("emergency_exit_orders_unreconciled");
-    const fee=await (deps.readFees??readExactEmergencyFeeEvidence)(
-      String(order.ticker??""),now);
+    if(feesResult.status==="rejected")return deny("emergency_exit_independent_reads_unavailable");
+    const fee=feesResult.value;
     // No inferred marketOpen, no list-first market, no synthetic fee provenance.
     const evidence:EmergencyExitEvidence={
       authenticatedOwnerId:ownerId,accountOwnerId:ownerId,

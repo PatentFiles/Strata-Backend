@@ -1,3 +1,4 @@
+import {createEntryMetadataSnapshot} from "./entryMetadataSnapshot";
 import {platformFeeUploadEnabled,isUploadedBaselineId,UPLOADED_FEE_PROVENANCE} from "./platformFeeUploadMode";
 import {consumeDurablePhaseMetadata,type DurablePhaseMetadata} from './durablePhaseMetadata';
 import {durablePrepareMetadataClock,type PrefetchedPublicMetadata} from "./committedPublicMetadata";
@@ -68,13 +69,31 @@ export const DURABLE_FEE_SOURCE_LOCK_SQL=DURABLE_FEE_LOCK_SQL.replace(POLICY_SCO
  "AND m.approved_policy_hash=p.policy_hash AND p.fee_source_url=$4 AND p.state='APPROVED'");
 type FeeScope={owner:string;account:string;sha:string;policyHash:string};
 type FeeDb={query(sql:string,args:unknown[]):Promise<{rows:Record<string,unknown>[]}>};
+type ProtectiveFeeScope=Readonly<{owner:string;account:string;sha:string;source:string;ticker:string}>;
+type ProtectiveCapture={scope:ProtectiveFeeScope;metadata:ReturnType<typeof createEntryMetadataSnapshot>;
+  startedAtMs:number;sourceFresh:()=>boolean;ready:Promise<boolean>};
+const protectiveCaptures=new WeakMap<object,ProtectiveCapture>();
+/** Internal, invocation-local public evidence only. No account/model SQL, and
+ * never used by ENTRY, advisory fee checks or any signing code. */
+export function captureDurableProtectiveFinalMetadata(scope:ProtectiveFeeScope):object{
+ const token=Object.freeze({}),startedAtMs=Date.now(),mono=performance.now();
+ const metadata=createEntryMetadataSnapshot(scope.ticker,globalThis.fetch,{timeoutMs:3000});
+ const sourceFresh=()=>{
+  const wall=Date.now()-startedAtMs,elapsed=performance.now()-mono;
+  return Number.isFinite(wall)&&wall>=0&&wall<=5000&&Number.isFinite(elapsed)&&elapsed>=0&&elapsed<=5000;
+ };
+ const ready=probeCurrentKalshiFeeApi(globalThis.fetch,Date.now,scope.ticker,metadata.read).then(r=>r.ok,()=>false);
+ protectiveCaptures.set(token,{scope:Object.freeze({...scope}),metadata,startedAtMs,sourceFresh,ready});
+ return token;
+}
+
 type FeeDeps={fetcher?:typeof fetch;clock?:()=>number;monotonicNow?:()=>number};
 type FeePhase={phase:"FINAL_MARKET"|"WIRE_FEE";handle:DurablePhaseMetadata};
 type LockedScope={kind:'policy';scope:FeeScope}|{kind:'source';scope:Omit<FeeScope,'policyHash'>;source:string};
 export function verifyDurableOwnerFeeSource(tx:FeeDb,scope:Omit<FeeScope,'policyHash'>,source:string,ticker:string,intent:Intent,
- deps:FeeDeps={},prepareMetadata?:PrefetchedPublicMetadata,phaseMetadata?:FeePhase){
+ deps:FeeDeps={},prepareMetadata?:PrefetchedPublicMetadata,phaseMetadata?:FeePhase,protectiveToken?:object){
  if(!/^strata-durable-owner-fee:\/\/([a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/i.test(source))return Promise.resolve(deny('durable_source_invalid'));
- return verifyLockedDurableOwnerFee(tx,{kind:'source',scope,source},ticker,intent,deps,prepareMetadata,phaseMetadata);
+ return verifyLockedDurableOwnerFee(tx,{kind:'source',scope,source},ticker,intent,deps,prepareMetadata,phaseMetadata,protectiveToken);
 }
 /** No PDF request, time-based publication refresh or 429 retry occurs here.
  * Must remain composed with existing technical/account/lease/order fences. */
@@ -83,7 +102,7 @@ export function verifyDurableOwnerFee(tx:FeeDb,scope:FeeScope,ticker:string,inte
  return verifyLockedDurableOwnerFee(tx,{kind:'policy',scope},ticker,intent,deps,prepareMetadata,phaseMetadata);
 }
 async function verifyLockedDurableOwnerFee(tx:FeeDb,locked:LockedScope,ticker:string,intent:Intent,
- deps:FeeDeps,prepareMetadata?:PrefetchedPublicMetadata,phaseMetadata?:FeePhase){
+ deps:FeeDeps,prepareMetadata?:PrefetchedPublicMetadata,phaseMetadata?:FeePhase,protectiveToken?:object){
  if(process.env.NODE_ENV!=='test'&&Object.keys(deps).length)return deny('durable_fee_production_override_forbidden');
  if(process.env.STRATA_DURABLE_OWNER_FEE_ENABLED!=='true')return deny('durable_fee_feature_disabled');
  const now=deps.clock??Date.now,monotonic=deps.monotonicNow??(()=>performance.now());
@@ -111,8 +130,17 @@ async function verifyLockedDurableOwnerFee(tx:FeeDb,locked:LockedScope,ticker:st
  // direct. PREPARE bytes cannot satisfy FINAL/WIRE. Failed attempts never retry.
  if((prepareMetadata||phaseMetadata)&&intent!=='ENTRY'||prepareMetadata&&phaseMetadata)return deny('durable_fee_prefetch_scope_invalid');
  const phase=phaseMetadata?consumeDurablePhaseMetadata(phaseMetadata.handle,phaseMetadata.phase,scope,ticker):undefined;
- const prefetched=phase??(prepareMetadata?durablePrepareMetadataClock(prepareMetadata,scope,ticker):undefined);
- const metadata=phase?.metadata??prepareMetadata;
+ let protective:ProtectiveCapture|undefined;
+ if(protectiveToken){
+  protective=protectiveCaptures.get(protectiveToken);
+  protectiveCaptures.delete(protectiveToken);
+  if(intent!=="PROTECTIVE_EXIT"||locked.kind!=="source"||prepareMetadata||phaseMetadata||!protective||
+     protective.scope.owner!==scope.owner||protective.scope.account!==scope.account||
+     protective.scope.sha!==scope.sha||protective.scope.source!==locked.source||protective.scope.ticker!==ticker||
+     !await protective.ready||!protective.sourceFresh())return deny("durable_protective_final_capture_invalid");
+ }
+ const prefetched=protective??phase??(prepareMetadata?durablePrepareMetadataClock(prepareMetadata,scope,ticker):undefined);
+ const metadata=protective?.metadata??phase?.metadata??prepareMetadata;
  // Without a capability this probe owns fresh direct GETs.
  // Start the durable age conservatively BEFORE its earliest transport, never
  // at the last response or the generic probe's completion timestamp. Keep the
@@ -120,7 +148,7 @@ async function verifyLockedDurableOwnerFee(tx:FeeDb,locked:LockedScope,ticker:st
  const sourceStartedAt=prefetched?.startedAtMs??now(),sourceStartedMono=monotonic();
  if(!Number.isSafeInteger(sourceStartedAt)||sourceStartedAt<=0||!Number.isFinite(sourceStartedMono)||sourceStartedMono<0)
   return deny('durable_fee_observation_clock_invalid');
- const observation=await probeCurrentKalshiFeeApi(deps.fetcher??globalThis.fetch,now,ticker,metadata?.read,metadata?.capture);
+ const observation=await probeCurrentKalshiFeeApi(deps.fetcher??globalThis.fetch,now,ticker,metadata?.read,protective?undefined:(phase?.metadata.capture??prepareMetadata?.capture));
  const candidate=preparePdfFreeApiFeePolicyReview(observation,now());
  const assessedAt=now(),elapsedMono=monotonic()-sourceStartedMono;
  if((prefetched&&!prefetched.sourceFresh())||!Number.isSafeInteger(assessedAt)||assessedAt<sourceStartedAt||assessedAt-sourceStartedAt>5000||

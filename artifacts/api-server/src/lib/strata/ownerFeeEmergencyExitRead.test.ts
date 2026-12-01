@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {inspectOwnedEmergencyExitRead} from "./ownerFeeEmergencyExitRead";
+import {generateKeyPairSync} from "node:crypto";
+import {inspectOwnedEmergencyExitRead,createProtectiveFeeAdvisoryAttempt,inspectProtectiveAdvisoryAttempt} from "./ownerFeeEmergencyExitRead";
 import type {EmergencyExitOrder} from "./ownerFeeEmergencyExit";
 import type {readOwnedKalshiFeeds} from "./personalExchangeRead";
 import type {readExactEmergencyFeeEvidence} from "./ownerFeeEmergencyExitMarket";
@@ -18,7 +19,7 @@ const order:EmergencyExitOrder={
 };
 function harness(opt:{owner?:string;kill?:boolean;globalKill?:boolean;
   positions?:unknown[];orders?:unknown[];pending?:number|null;badFee?:boolean;
-  incomplete?:boolean;floor?:number|null;accountRows?:number;globalRows?:number}={}){
+  incomplete?:boolean;floor?:number|null;accountRows?:number;globalRows?:number;waitForFeeds?:Promise<void>}={}){
   let dbReads=0,feedReads=0,feeReads=0;
   const db={query:async(sql:string)=>{
     dbReads++;
@@ -37,7 +38,7 @@ function harness(opt:{owner?:string;kill?:boolean;globalKill?:boolean;
     }
     throw Error("unexpected_database_read");
   }};
-  const readFeeds=(async()=>{feedReads++;return opt.incomplete?
+  const readFeeds=(async()=>{feedReads++;await opt.waitForFeeds;return opt.incomplete?
     {ok:false as const,reason:"account_target_pair_mismatch"}:
     {ok:true as const,observedAtMs:NOW-100,cashMicros:"0",
       positions:opt.positions??[{ticker:MARKET,position_fp:"1.00",exchange_index:2}],
@@ -99,4 +100,41 @@ test("stored account exit floor is mandatory; absent, invalid and excessive floo
   assert.equal(outcome.reason,"emergency_exit_approved_floor_unverified");
   assert.equal(outcome.tradingAuthorized,false);
  }
+});
+
+
+test("fresh advisory fee and pending reads overlap a slow signed read but cannot authorize motion",async()=>{
+ let complete!:()=>void;
+ const waitForFeeds=new Promise<void>(resolve=>{complete=resolve;});
+ const h=harness({waitForFeeds});
+ let returned=false;
+ const attempt=h.run().then(r=>{returned=true;return r;});
+ await new Promise<void>(resolve=>setImmediate(resolve));
+ try{
+  assert.deepEqual(h.stats(),{dbReads:2,feedReads:1,feeReads:1});
+  assert.equal(returned,false);
+ }finally{complete();}
+ const answer=await attempt;
+ assert.equal(answer.diagnosticEligible,true);
+ assert.equal(answer.tradingAuthorized,false);
+});
+
+test("protective advisory token refuses forged, wrong order, wrong owner, wrong fence, and premature MARK",async()=>{
+ const material={keyId:"fixture-local-only",privateKey:generateKeyPairSync("rsa",{modulusLength:2048,
+   privateKeyEncoding:{type:"pkcs8",format:"pem"},publicKeyEncoding:{type:"spki",format:"pem"}}).privateKey};
+ const lease={holderId:"disposable-worker",fencingToken:7};
+ const make=()=>createProtectiveFeeAdvisoryAttempt(OWNER,ACCOUNT,material,order,lease);
+ const call=(token:object,phase:"RESERVE"|"MARK"="RESERVE",
+   ownerId=OWNER,request=order,worker=lease)=>inspectProtectiveAdvisoryAttempt(token,phase,ownerId,ACCOUNT,material,request,worker);
+ for(const attempt of [()=>call({}),()=>call(make(),"MARK"),
+  ()=>call(make(),"RESERVE","22222222-2222-2222-8222-222222222222"),
+  ()=>call(make(),"RESERVE",OWNER,{...order,price:"0.5700"}),
+  ()=>call(make(),"RESERVE",OWNER,order,{...lease,fencingToken:8})]){
+  const r=await attempt();
+  assert.equal(r.reason,"emergency_exit_advisory_attempt_invalid");
+  assert.equal(r.tradingAuthorized,false);
+ }
+ const token=make();
+ await call(token,"MARK");
+ assert.equal((await call(token)).reason,"emergency_exit_advisory_attempt_invalid");
 });

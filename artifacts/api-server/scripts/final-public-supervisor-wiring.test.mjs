@@ -30,7 +30,7 @@ const stubs={
  './monetaryFeeContract':`export async function verifyMonetaryFeeContract(){globalThis.fixture.monetaryCalls++;return {ok:true,monetaryFeeAuthorized:true,sourceDigest:globalThis.fixture.digest,verifiedAt:new Date(globalThis.fixture.now).toISOString()};}`,
  './ownerFeeEmergencyExitWorkerRecovery':forbidden('reconcileOwnedProtectiveExits'),
  './ownerFeeEmergencyExitReserve':forbidden('reserveOwnedEmergencyExitProof'),
- './ownerFeeEmergencyExitSignedDispatch':forbidden('dispatchReviewedProtectiveExitOnce')+forbidden('isDurableProtectiveExitNoSend'),
+ './ownerFeeEmergencyExitSignedDispatch':forbidden('dispatchReviewedProtectiveExitOnce')+forbidden('isDurableProtectiveExitNoSend')+forbidden('beginIndependentProtectiveInitialFee'),
  'pdfjs-dist/legacy/build/pdf.mjs':`export function getDocument(){throw Error('offline_pdf_forbidden');}`,
 };
 const entry=`export * from ${JSON.stringify(strata+'/sharedPersonalTradingControls.ts')};
