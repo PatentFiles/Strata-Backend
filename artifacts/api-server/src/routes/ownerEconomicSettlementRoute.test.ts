@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';import expr
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {economicSettlementRouter} from './ownerEconomicSettlementRoute';
-import {captureEconomicSettlementScope,createEconomicSettlementService,economicSettlementEnabled,ECONOMIC_SETTLEMENT_CONFIRM} from '../lib/strata/ownerEconomicSettlementService';
+import {captureEconomicSettlementScope,createEconomicSettlementService,economicSettlementEnabled,ECONOMIC_SETTLEMENT_CONFIRM,RETIRE_SETTLED_TASK_CONFIRM,releaseRetirementReadLocks} from '../lib/strata/ownerEconomicSettlementService';
 const owner='11111111-1111-4111-8111-111111111111',requestId='22222222-2222-4222-8222-222222222222';
 
 test('economic recovery is default-off and exact release bound',()=>{
@@ -22,6 +22,7 @@ test('mounted routes bind authenticated owner, require explicit intent and retai
  const calls:string[]=[];let enabled=true;
  const result={ok:true,status:'RECORDED',reason:'economic_settlement_posted_transport_remains_unknown',accountingPosted:true};
  const service={enabled:()=>enabled,preview:async(who:string)=>{calls.push('preview:'+who);return {...result,accountingPosted:false};},
+  retireStoppedTask:async(who:string,confirmation:unknown)=>{calls.push('retire:'+who);assert.equal(confirmation,RETIRE_SETTLED_TASK_CONFIRM);return {ok:true,taskRetired:true,accountingPosted:false};},
   apply:async(who:string)=>{calls.push('apply:'+who);return result;},
   outcome:async(who:string,id:string)=>{calls.push('outcome:'+who+':'+id);return result;},
   cancel:async(who:string,id:string)=>{calls.push('cancel:'+who+':'+id);return {ok:false,status:'CANCELED',accountingPosted:false};}} as unknown as ReturnType<typeof createEconomicSettlementService>;
@@ -36,13 +37,21 @@ test('mounted routes bind authenticated owner, require explicit intent and retai
   assert.equal((await post('/preview',{accountId:'foreign'},true,{'X-Strata-Read-Intent':'inspect-economic-settlement'})).status,400);
   assert.equal(calls.length,0);
   const p=await post('/preview',{},true,{'X-Strata-Read-Intent':'inspect-economic-settlement'});assert.equal(p.status,200);assert.equal(p.headers.get('cache-control'),'private, no-store');
+  const retirement={confirmation:RETIRE_SETTLED_TASK_CONFIRM,releaseRetirementReadLocks},intent={'X-Strata-Action-Intent':'retire-settled-stopped-task'};
+  assert.equal((await post('/retire-stopped-task',retirement,false,intent)).status,401);
+  assert.equal((await post('/retire-stopped-task',retirement)).status,400);
+  assert.equal((await post('/retire-stopped-task?owner=foreign',retirement,true,intent)).status,400);
+  assert.equal((await post('/retire-stopped-task',{...retirement,accountId:'foreign'},true,intent)).status,400);
+  const retired=await post('/retire-stopped-task',retirement,true,intent);
+  assert.equal(retired.status,200);
+  assert.deepEqual(await retired.json(),{ok:true,taskRetired:true,accountingPosted:false});
   assert.equal((await post('/apply')).status,400);
   assert.equal((await post('/apply',{},true,{'X-Strata-Action-Intent':'post-economic-settlement'})).status,200);
   enabled=false;assert.equal((await post('/preview',{},true,{'X-Strata-Read-Intent':'inspect-economic-settlement'})).status,404);
   assert.equal((await post('/apply',{},true,{'X-Strata-Action-Intent':'post-economic-settlement'})).status,404);
   const out=await fetch(`${base}/outcome?requestId=${requestId}`,{headers:{'X-Test-Owner':owner}});assert.equal(out.status,200);
   assert.equal((await post('/cancel',{requestId,confirmation:'CANCEL_ONLY_THIS_ECONOMIC_SETTLEMENT_REQUEST'})).status,200);
-  assert.deepEqual(calls,[`preview:${owner}`,`apply:${owner}`,`outcome:${owner}:${requestId}`,`cancel:${owner}:${requestId}`]);
+  assert.deepEqual(calls,[`preview:${owner}`,`retire:${owner}`,`apply:${owner}`,`outcome:${owner}:${requestId}`,`cancel:${owner}:${requestId}`]);
  }finally{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
 });
 test('ordinary reconciliation retains reserve when a settled parent still has uncertain exit transport',()=>{
@@ -97,4 +106,11 @@ test('only a stale disarmed owned lease can reach the read-only evidence path wh
   await assert.rejects(captureEconomicSettlementScope(tx as never,owner,build,now,scheduled),/economic_settlement_worker_must_be_stopped/);
   assert.equal(log.some(sql=>sql.includes('SELECT w.*,w.xmin')),false);
  }
+});
+
+test('retirement lock cleanup discards a broken connection without reversing known task retirement',async()=>{
+ const changes:(boolean|undefined)[]=[];
+ await releaseRetirementReadLocks({query:async()=>{throw Error('unacknowledged rollback');},release:(discard?:boolean)=>{changes.push(discard);}} as never);
+ await releaseRetirementReadLocks({query:async()=>({}),release:(discard?:boolean)=>{changes.push(discard);}} as never);
+ assert.deepEqual(changes,[true,undefined]);
 });

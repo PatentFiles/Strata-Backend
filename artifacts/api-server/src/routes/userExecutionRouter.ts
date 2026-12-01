@@ -391,7 +391,7 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
     catch{res.status(503).json({ok:false,reason:'owner_bot_catalog_unavailable'});}
   });
   router.get("/release/protective-history-preview",protectiveHistoryPreviewHandler());
-  router.use('/release/economic-settlement',economicSettlementRouter(createEconomicSettlementService({isScheduled:(owner,account)=>personalTradingSession.isScheduled(owner,account)})));
+  router.use('/release/economic-settlement',economicSettlementRouter(createEconomicSettlementService({isScheduled:(owner,account)=>personalTradingSession.isScheduled(owner,account),retireStoppedTask:(owner,account,fence)=>personalTradingSession.retireSettledStoppedTask?.(owner,account,fence)===true})));
   router.use('/release/economic-discharge',economicDischargeRouter(createEconomicDischargeService({isScheduled:(owner,account)=>personalTradingSession.isScheduled(owner,account)})));
   // Candidate-only feature gate; all actor identity comes from existing AAL2 middleware.
   router.get('/registered-opening-capital/preview',async(_req,res)=>{const owner=subject(res);if(!owner)return void res.status(401).json({reason:'unauthorized'});res.set('Cache-Control','private, no-store');const result=await registeredOpeningCapitalPreview(owner);res.status(result.ok?200:409).json(sanitizePublic(result));});

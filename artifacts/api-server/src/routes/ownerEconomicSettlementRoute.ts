@@ -16,6 +16,14 @@ export function economicSettlementRouter(service:Service){
   try{const result=await service.preview(res.locals.strata.subject);res.status(result.ok?200:409).json(result);}
   catch{res.status(503).json({ok:false,reason:'economic_settlement_preview_unavailable',accountingPosted:false,tradingAuthorized:false});}
  });
+ router.post('/retire-stopped-task',async(req,res)=>{
+  if(!service.enabled())return void res.status(404).end();
+  if(req.get('X-Strata-Action-Intent')!=='retire-settled-stopped-task'||Object.keys(req.query).length||
+   !req.body||Array.isArray(req.body)||Object.keys(req.body).join(',')!=='confirmation')
+   return void res.status(400).json({reason:'economic_settlement_retirement_explicit_owner_confirmation_required'});
+  try{const result=await service.retireStoppedTask(res.locals.strata.subject,req.body.confirmation);res.status(result.ok?200:409).json(result);}
+  catch{res.status(503).json({ok:false,reason:'economic_settlement_retirement_outcome_unavailable',accountingPosted:false,tradingAuthorized:false});}
+ });
  router.post('/apply',async(req,res)=>{
   if(!service.enabled())return void res.status(404).end();
   if(Object.keys(req.query).length||req.get('X-Strata-Action-Intent')!=='post-economic-settlement')return void res.status(400).json({reason:'economic_settlement_action_intent_required'});

@@ -22,7 +22,7 @@ const identity={ownerId:OWNER,accountId:"owner-execution-2",
 function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boolean;
  marker?:boolean;reject?:boolean;badHistory?:boolean;rawSigned?:boolean;
  finalRows?: "wrong_identity"|"duplicate"|"query_error";
- failPersist?:boolean;missingPersistenceProof?:boolean;failCommit?:boolean;commitDelayMs?:number;reservationAgeMs?:number;heartbeatAgeMs?:number;finalize?:boolean;leaseChanged?:boolean;finalizeFail?:string;secondFeeRejected?:boolean;secondFeeThrows?:boolean;clientOrderId?:string;reservationId?:string;initialPosition?:string;sourceAgeMs?:number;sourceProviderAgeMs?:number;directCustody?:"valid"|"invalid";releaseRemainingMs?:unknown;standing?:boolean;revokedStanding?:boolean;realFee?:boolean;count?:string;side?:"ask"|"bid"}={}){
+ failPersist?:boolean;missingPersistenceProof?:boolean;failCommit?:boolean;commitDelayMs?:number;reservationAgeMs?:number;heartbeatAgeMs?:number;finalize?:boolean;leaseChanged?:boolean;finalizeFail?:string;secondFeeRejected?:boolean;secondFeeThrows?:boolean;clientOrderId?:string;reservationId?:string;initialPosition?:string;sourceAgeMs?:number;sourceProviderAgeMs?:number;directCustody?:"valid"|"invalid";directCustodyDelayMs?:number;releaseRemainingMs?:unknown;standing?:boolean;revokedStanding?:boolean;realFee?:boolean;count?:string;side?:"ask"|"bid"}={}){
  const clientId=input.clientOrderId??CID,reservationId=input.reservationId??RES,count=input.count??"2.00",side=input.side??"ask";
  const calls:{fee:number;mark:number;post:number;read:number;releases:number;sql:string[]}={
    fee:0,mark:0,post:0,read:0,releases:0,sql:[],
@@ -83,7 +83,7 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
  },release:()=>{calls.releases++}})};
  const authorityDb={query:async(sql:string)=>({rows:sql.includes('AS standing_history')?[{standing_history:false}]:[{grant_id:RES,legacy_valid:true,valid_for_ms:60000}]})};
  const run=()=>dispatchReviewedProtectiveExitOnce({...identity,reservationId,order:{...o,count,side,client_order_id:clientId},
-   ...(input.directCustody?{directHeldSource:{assertExecutorBinding:()=>{},verifyHeldForFinalFence:async()=>input.directCustody==='valid'} as never}:{})},{
+   ...(input.directCustody?{directHeldSource:{assertExecutorBinding:()=>{},verifyHeldForFinalFence:async()=>{monotonic+=input.directCustodyDelayMs??0;return input.directCustody==='valid';}} as never}:{})},{
    db,monotonicNow:()=>monotonic,verifyFee:(async()=>{
      calls.fee++;
      if(input.realFee)return verifyReviewedProtectiveExitFee(OWNER,identity.accountId,MARKET,{
@@ -609,4 +609,23 @@ test("expired DB ages do not clear uncertain custody, malformed ages, changed le
   assert.equal(r.state,"UNKNOWN");assert.equal(h.calls.post,0);assert.equal(r.mayRetry,false);
   assert.equal(isDurableProtectiveExitNoSend(r,{ownerId:OWNER,accountId:identity.accountId,reservationId:RES}),false);
  }
+});
+
+test("authentic held custody finishing after the sampled heartbeat expires never posts and durably closes only that unsent exit",async()=>{
+ const h=harness({heartbeatAgeMs:4750,directCustody:"valid",directCustodyDelayMs:320,finalize:true});
+ const result=await h.run();
+ assert.equal(result.diagnosticStage,"wire_reservation_heartbeat_or_release_expired");
+ assert.equal(result.state,"BLOCKED");
+ assert.equal(result.postAttempted,false);
+ assert.equal(result.mayRetry,false);
+ assert.equal(h.calls.post,0);
+ assert.equal(h.calls.sql.filter(x=>x.startsWith("INSERT INTO private.strata_protective_exit_local_no_send")).length,1);
+ assert.equal((await h.run()).postAttempted,false);
+ assert.equal(h.calls.post,0);
+ const invalid=harness({heartbeatAgeMs:4750,directCustody:"invalid",directCustodyDelayMs:320,finalize:true});
+ const unresolved=await invalid.run();
+ assert.equal(unresolved.diagnosticStage,"held_source_custody");
+ assert.equal(unresolved.state,"UNKNOWN");
+ assert.equal(invalid.calls.post,0);
+ assert.equal(invalid.calls.sql.filter(x=>x.startsWith("INSERT INTO private.strata_protective_exit_local_no_send")).length,0);
 });

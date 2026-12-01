@@ -1,4 +1,5 @@
 import {isEntryRefusalAuditCode} from "./entryRefusalAudit";
+import {isEntryGateBlockReason} from "./entryGateBlockAudit";
 import {BoundedAnalyticsQueue} from './boundedAnalyticsQueue';
 import {randomUUID} from "node:crypto";
 import {type Pool,type PoolClient} from "@workspace/db";
@@ -64,8 +65,18 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
     (input.botId!==undefined&&!allowedBot(input.botId)))return null;
  const facts:Record<string,unknown>={};
  for(const [k,v] of Object.entries(input.facts??{})){
+  if(k==="entryGateBlockReason"){
+   if(input.stage==="ENTRY_GATE"&&input.outcome==="BLOCKED"&&isEntryGateBlockReason(v))facts[k]=v;
+   continue;
+  }
   if(k==="entryRefusalAudit"){
    if(input.stage==="DISPATCH"&&input.outcome==="BLOCKED"&&isEntryRefusalAuditCode(v))facts[k]=v;
+   continue;
+  }
+  if(k==="bookYesBidLevelCount"||k==="bookNoBidLevelCount"||k==="bookMsToClose"){
+   const isClock=k==="bookMsToClose",min=isClock?-900000:0,max=isClock?900000:1001;
+   if(input.stage==="OBSERVATION"&&input.outcome==="ERROR"&&input.reasonCode==="direct_entry_book_depth_invalid"&&
+     (v===null||typeof v==="number"&&Number.isSafeInteger(v)&&v>=min&&v<=max))facts[k]=v;
    continue;
   }
   if(input.stage==="OBSERVATION"&&input.outcome==="ERROR"){

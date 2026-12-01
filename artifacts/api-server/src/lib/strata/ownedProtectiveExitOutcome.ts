@@ -17,6 +17,7 @@ export async function reconcileOwnedProtectiveExitOutcome(input:{
  technicalRelease:Pick<TechnicalReleaseEntryGate,"beginReconciliation">;
  state:{entriesAuthorized?:boolean};
  reconcile:()=>Promise<void>;
+ reportStickyEntryHold?:()=>void;
 }):Promise<void>{
  input.technicalRelease.beginReconciliation();
  try{
@@ -27,5 +28,14 @@ export async function reconcileOwnedProtectiveExitOutcome(input:{
   if(outcome.state!=="RECONCILED"&&!isDurableProtectiveExitNoSend(outcome,input))
    throw Error(outcome.reason);
   await input.reconcile();
- }catch(error){input.technicalRelease.beginReconciliation();if(!(error instanceof ProtectiveExitOutcomeReadPending))input.state.entriesAuthorized=false;throw error;}
+ }catch(error){
+  input.technicalRelease.beginReconciliation();
+  if(!(error instanceof ProtectiveExitOutcomeReadPending)){
+   if(input.state.entriesAuthorized===true){
+    try { input.reportStickyEntryHold?.(); } catch { /* Advisory only. */ }
+   }
+   input.state.entriesAuthorized=false;
+  }
+  throw error;
+ }
 }

@@ -197,3 +197,95 @@ test('closed own round trip with matching gross counts and zero revenue is infor
    assert.equal(historyMappingDiagnostic(rejected)?.stage,"settlement_both_sides_open");
  }
 });
+
+const splitClose1:Request={market:request.market,side:"YES",action:"SELL",reduceOnly:true,
+ limitMicros:550000,timeInForce:"IOC",quantityVersion:"EXIT_HUNDREDTHS_V1",quantityHundredths:"125",clientOrderId:"split-close-client-1"};
+const splitClose2:Request={...splitClose1,quantityHundredths:"175",clientOrderId:"split-close-client-2"};
+const splitZero:Request={...splitClose1,quantityHundredths:"300",clientOrderId:"split-zero-client"};
+const splitRequests=[request,splitClose1,splitClose2,splitZero];
+const update=(value:unknown,fields:Record<string,unknown>)=>Object.assign(value as object,fields);
+function splitRoundTrip():OwnedKalshiRead{
+ const read=fixture();
+ read.orders.push(
+  {order_id:"split-close-1",client_order_id:splitClose1.clientOrderId,ticker:request.market,
+   book_side:"ask",reduce_only:true,status:"executed",yes_price_dollars:"0.5500",initial_count_fp:"1.25",fill_count_fp:"1.25"},
+  {order_id:"split-close-2",client_order_id:splitClose2.clientOrderId,ticker:request.market,
+   book_side:"ask",reduce_only:true,status:"executed",yes_price_dollars:"0.5500",initial_count_fp:"1.75",fill_count_fp:"1.75"},
+  {order_id:"split-zero",client_order_id:splitZero.clientOrderId,ticker:request.market,
+   book_side:"ask",reduce_only:true,status:"canceled",yes_price_dollars:"0.5500",initial_count_fp:"3.00",fill_count_fp:"0.00"},
+ );
+ read.fills.push(
+  {order_id:"split-close-1",trade_id:"split-fill-1",ticker:request.market,count_fp:"1.25",
+   yes_price_dollars:"0.5700",fee_cost:"0.021450",created_time:"2026-11-27T05:16:00Z"},
+  {order_id:"split-close-2",trade_id:"split-fill-2",ticker:request.market,count_fp:"1.75",
+   yes_price_dollars:"0.5600",fee_cost:"0.030100",created_time:"2026-11-27T05:16:05Z"},
+ );
+ update(read.settlements[0],{yes_count_fp:"3.00",no_count_fp:"3.00",revenue:0,fee_cost:"0.103750"});
+ return read;
+}
+test("two owned reduce-only exits map a gross matched zero-payout row without losing signed events",()=>{
+ const read=splitRoundTrip();
+ const valid=personalAccountSnapshot(identity,read,splitRequests);
+ assert.ok("identity" in valid);
+ assert.equal(valid.cashMicros,read.cashMicros);
+ assert.deepEqual(valid.positions,[]);
+ assert.deepEqual(valid.settlements,[]);
+ assert.deepEqual(valid.orders.map(o=>o.filledHundredths),["300","125","175","0"]);
+ assert.deepEqual(valid.fills.map(f=>[f.orderId,f.quantityHundredths,f.grossMicros,f.feeMicros]),
+  [["synthetic-order","300","1380000","52200"],["split-close-1","125","712500","21450"],["split-close-2","175","980000","30100"]]);
+ const rows=valid.orders.map((o,i)=>({id:i===0?"entry":`exit-${i}`,kind:i===0?"ENTRY":"EXIT",state:"TERMINAL",
+  market:request.market,side:request.side,filled_hundredths:o.filledHundredths,request:o.request,parent_id:i===0?null:"entry",
+  client_order_id:o.request.clientOrderId,exchange_order_id:o.orderId}));
+ const cashDeltas=["-1432200","691050","949900"];
+ const realized=["0","94300","114450"];
+ const events=valid.fills.map((f,i)=>({event_id:"fill:"+f.id,intent_id:rows[i]!.id,kind:"FILL",digest:digest(f),
+  payload:f,cash_delta_micros:cashDeltas[i]!,pnl_micros:realized[i]!,occurred_at:new Date(f.occurredAtMs)}));
+ const history:ReconciledReleaseHistory={rows,events,historyDigest:"fixture",reconciliationDigest:"fixture",
+  expectedRequests:splitRequests,requests:splitRequests,neverPosted:[],receipts:[],markers:[],
+  accountingOnlyExitClients:[],positions:[{id:"entry",quantity_hundredths:"0",basis_micros:"0",realized_pnl_micros:"208750"}]};
+ verifyReconciledReleaseRenewalSnapshot(history,valid);
+ assert.throws(()=>verifyReconciledReleaseRenewalSnapshot({...history,events:events.slice(0,2)},valid));
+ assert.throws(()=>verifyReconciledReleaseRenewalSnapshot({...history,events:[events[0]!,
+  {...events[1]!,cash_delta_micros:"691051"},events[2]!]},valid));
+ assert.throws(()=>verifyReconciledReleaseRenewalSnapshot({...history,positions:[
+  {...history.positions[0]!,realized_pnl_micros:"208751"}]},valid));
+ assert.throws(()=>verifyReconciledReleaseRenewalSnapshot({...history,rows:rows.map((r,i)=>
+  i===2?{...r,parent_id:"mismatched-entry"}:r)},valid));
+});
+test("split settlement proof still rejects incomplete, conflicting or economic activity",()=>{
+ const mutants:Array<[string,(x:OwnedKalshiRead,rs:Request[])=>void]>=[
+  ["non-terminal zero fill",x=>update(x.orders[3],{status:"pending"})],
+  ["explicitly not reduce-only",x=>update(x.orders[2],{reduce_only:false})],
+  ["near-match fee",x=>update(x.settlements[0],{fee_cost:"0.103751"})],
+  ["missing fee proof",x=>update(x.settlements[0],{fee_cost:null})],
+  ["nonzero payout",x=>update(x.settlements[0],{revenue:1})],
+  ["conflicting payout",x=>update(x.settlements[0],{revenue_dollars:"0.0100"})],
+  ["unequal venue gross quantities",x=>update(x.settlements[0],{no_count_fp:"2.99"})],
+  ["residual position",x=>update(x.positions[0],{position_fp:"0.01"})],
+  ["negative residual position",x=>update(x.positions[0],{position_fp:"-0.01"})],
+  ["missing one exit fill",x=>{x.fills.pop();}],
+  ["unmatched fill",x=>update(x.fills[2],{order_id:"unmatched"})],
+  ["same aggregate but swapped per-order fills",x=>{
+    update(x.fills[1],{count_fp:"1.75"});update(x.fills[2],{count_fp:"1.25"});}],
+  ["fill on terminal zero-fill order",x=>update(x.fills[2],{order_id:"split-zero"})],
+  ["fill before entry",x=>update(x.fills[2],{created_time:"2026-11-27T05:15:00Z"})],
+  ["fill after settlement",x=>update(x.fills[2],{created_time:"2026-11-27T05:30:06Z"})],
+  ["split exit is an opposing-side request",(x,rs)=>{
+    rs[2]={...splitClose2,side:"NO"};
+    update(x.orders[2],{book_side:"bid",yes_price_dollars:"0.4500"});
+    update(x.fills[2],{yes_price_dollars:"0.4400",no_price_dollars:"0.5600"});}],
+  ["third filled exit outside the narrow supported proof",(x,rs)=>{
+    rs[2]={...splitClose2,quantityHundredths:"100"};rs[3]={...splitZero,quantityHundredths:"75"};
+    update(x.orders[2],{initial_count_fp:"1.00",fill_count_fp:"1.00"});
+    update(x.orders[3],{initial_count_fp:"0.75",fill_count_fp:"0.75"});
+    update(x.fills[2],{count_fp:"1.00",fee_cost:"0.017200"});
+    x.fills.push({...x.fills[2] as object,order_id:"split-zero",trade_id:"split-fill-3",count_fp:"0.75",fee_cost:"0.012900"});}],
+  ["duplicate client-order proof",x=>x.orders.push({...x.orders[2] as object,order_id:"split-close-2-duplicate"})],
+  ["duplicate venue settlement",x=>x.settlements.push(structuredClone(x.settlements[0]))],
+  ["incomplete archive coverage",x=>{x.historicalCoverageComplete=false;}],
+ ];
+ for(const [scenario,change] of mutants){
+  const read=splitRoundTrip(),rs=splitRequests.slice();change(read,rs);
+  assert.deepEqual(personalAccountSnapshot(identity,read,rs),failed,scenario);
+ }
+});
