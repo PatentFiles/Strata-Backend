@@ -666,12 +666,16 @@ export class ProductionExecutor {
     let intentHeldId=directHeldId;
     if(options?.refreshHeldBeforeIntent){
       requireProof(direct,"direct_held_intent_source_mismatch");
-      // Complete signed account reconciliation first. Overlap the exact
-      // price/fee read with the already-required fresh held evaluation so
-      // the sealed SELL bid does not age through the reconciliation.
+      // Complete signed account reconciliation first, then obtain the exact
+      // SELL price and fees. Sample the held thesis only after that provider
+      // wait; its immutable evidence must remain fresh through the wire.
+      // The independently timestamped SELL quote and fee keep their own,
+      // unchanged checks below. No existing held receipt is refreshed.
       await this.reconcile();
-      const [market,held]=await Promise.allSettled([
+      const [market]=await Promise.allSettled([
         this.exchange.market(parent.market, parent.side, undefined, "EXIT"),
+      ]);
+      const [held]=await Promise.allSettled([
         direct.captureHeld(this.ledger.pool,parentId),
       ]);
       // An independently verified no-longer-qualifying held signal is a

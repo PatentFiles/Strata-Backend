@@ -163,7 +163,12 @@ test('normal protective exit uses the committed sealed request with independent 
  const exit=source.slice(source.indexOf('dispatchProtectiveExit: async selection'),source.indexOf('recoverProtectiveExits: async'));
  const prepare=executor.slice(executor.indexOf('async prepareExitWithCommittedRequest'),executor.indexOf('dispatch(id: string)'));
  assert.doesNotMatch(exit,/SELECT request FROM public\.v13_production_intent/);
- assert.match(prepare,/await this\.reconcile\(\);\s*const \[market,held\]=await Promise\.allSettled\(\[\s*this\.exchange\.market\([^\n]+, "EXIT"\),\s*direct\.captureHeld/);
+ // Do not start the held thesis clock during a slow independent quote/fee
+ // request. Still rerun the actual held strategy and read its immutable ID
+ // in the committed financial transaction.
+ assert.match(prepare,/await this\.reconcile\(\);\s*const \[market\]=await Promise\.allSettled\(\[\s*this\.exchange\.market\([^\n]+, "EXIT"\),\s*\]\);\s*const \[held\]=await Promise\.allSettled\(\[\s*direct\.captureHeld/);
+ assert.match(prepare,/held\.value!==directHeldId[\s\S]+direct\.readHeldExact\(tx,intentHeldId!,parentId,this\.now\(\)\)/);
+ assert.match(prepare,/this\.now\(\) - book\.observedAtMs <= p\.maxQuoteAgeMs[\s\S]+this\.now\(\) - book\.fee\.verifiedAtMs <= p\.maxFeeEvidenceAgeMs/);
  assert.match(exit,/await session\.executor\.prepareExitWithCommittedRequest[\s\S]+await refreshSealedExitDepth[\s\S]+sealedFinancialProtectiveExitOrder\(selection,request,marketDepth\)[\s\S]+await reserveOwnedEmergencyExitProof[\s\S]+await dispatchReviewedProtectiveExitOnce/);
  assert.match(prepare,/return this\.ledger\.transaction[\s\S]+INSERT INTO v13_production_intent[\s\S]+JSON\.stringify\(request\)[\s\S]+return Object\.freeze\(\{id, request:Object\.freeze\(request\)\}\)/);
  assert.match(ledger,/await tx\.query\("COMMIT"\);[^\n]*\n\s*return result;/);
