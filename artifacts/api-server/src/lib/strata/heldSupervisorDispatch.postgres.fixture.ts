@@ -411,9 +411,9 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident=false){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident=false, oneSidedHeld=false){
  const stages:Record<string,number>={}, durations:Record<string,number>={};
- let transportReached=0, mockWireCalls=0, recordedFailure="";
+ let transportReached=0, mockWireCalls=0, recordedFailure="", oneSidedReads=0;
  const originalTiming=ProductionExecutor.prototype.startTiming, originalGate=ProductionExecutor.prototype.gate;
  const originalProof=ProductionLedger.prototype.finalAccountProof;
  const fetchDescriptor=Object.getOwnPropertyDescriptor(processCommittedPublicMetadata,'fetchImpl')!;
@@ -686,9 +686,9 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    }
    if(incident&&qty>0&&path.endsWith('/orderbook')&&moved.size<2){
     const active=(await setup.query("SELECT id FROM public.v13_production_intent WHERE account_id=$1 AND kind='EXIT' AND state='PREPARED' AND market=$2 LIMIT 1",[account,successor])).rows[0];
-    if(active){moved.add(active.id);const resp=respond({orderbook_fp:{yes_dollars:[['0.4400','100.00']],no_dollars:[['0.4900','100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;}
+    if(active){moved.add(active.id);if(oneSidedHeld)oneSidedReads++;const resp=respond({orderbook_fp:{yes_dollars:[['0.4400','100.00']],no_dollars:oneSidedHeld?[]:[['0.4900','100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;}
    }
-   if(path.endsWith('/orderbook')){entryBookReads++;const noBid=incident?'0.4900':priceRefusal&&entryBookReads>1?'0.4800':'0.5000';const yesBid=incident&&qty>0?'0.4500':'0.5000';const resp=respond({orderbook_fp:{yes_dollars:[[yesBid,'100.00']],no_dollars:[[noBid,'100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;}
+   if(path.endsWith('/orderbook')){entryBookReads++;const noBid=incident?'0.4900':priceRefusal&&entryBookReads>1?'0.4800':'0.5000';const yesBid=incident&&qty>0?'0.4500':'0.5000';if(oneSidedHeld&&qty>0)oneSidedReads++;const resp=respond({orderbook_fp:{yes_dollars:[[yesBid,'100.00']],no_dollars:oneSidedHeld&&qty>0?[]:[[noBid,'100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;}
    if(path==='/trade-api/v2/markets')return respond({markets:[market],cursor:''});
    if(path==='/trade-api/v2/markets/'+successor)return respond({market:adverse==='mismatch'&&durations.prepare_entry?{...market,ticker:successor+'-OTHER'}:market});
    if(path==='/trade-api/v2/series/KXBTC15M')return respond({series:{ticker:'KXBTC15M',exchange_index:2,fee_type:'quadratic',fee_multiplier:'1'}});
@@ -933,6 +933,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   const expected=incident?6:2;
   await until(async()=>submitted.length===expected&&Number((await setup.query("SELECT coalesce(sum(quantity_hundredths),0) AS qty FROM public.v13_production_position WHERE account_id=$1",[account])).rows[0].qty)===0,describe,incident?90000:undefined);
   if(incident){
+   if(oneSidedHeld)assert.ok(oneSidedReads>=3,"one-sided depth reached the held lifecycle");
    const exits=(await setup.query("SELECT state,filled_hundredths,exchange_order_id,request FROM public.v13_production_intent WHERE account_id=$1 AND kind='EXIT' AND market=$2 ORDER BY created_at",[account,successor])).rows;
    const prepared=(await setup.query("SELECT count(*)::int n FROM public.v13_production_observation WHERE account_id=$1 AND kind='PROVEN_NOT_POSTED' AND payload->>'reason'='production_prepared_exit_expired'",[account])).rows[0].n;
    const final=(await setup.query("SELECT count(*)::int n FROM private.strata_protective_exit_local_no_send WHERE execution_account_id=$1 AND reason='final_evidence_expired'",[account])).rows[0].n;

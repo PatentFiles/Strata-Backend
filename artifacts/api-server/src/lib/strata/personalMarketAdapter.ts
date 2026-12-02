@@ -38,6 +38,7 @@ export function marketEvidenceFromBook(input: {
   nowMs: number;
   maxAgeMs: number;
   fee: V13VerifiedFeeEvidence | null;
+  purpose?: "ENTRY" | "EXIT";
 }): MarketEvidence {
   requireProof(TICKER.test(input.market), "production_market_invalid");
   requireProof(input.side === "YES" || input.side === "NO", "production_market_side_invalid");
@@ -46,24 +47,26 @@ export function marketEvidenceFromBook(input: {
   requireProof(age >= 0 && age <= input.maxAgeMs, "market_evidence_stale");
   const bids = input.side === "YES" ? input.book.yesBids : input.book.noBids;
   const asks = asksFromOpposite(input.side === "YES" ? input.book.noBids : input.book.yesBids);
-  requireProof(asks.length > 0 && bids.length > 0, "market_depth_missing");
+  requireProof((asks.length > 0 || input.purpose === "EXIT") && bids.length > 0, "market_depth_missing");
   requireProof(input.fee !== null, "fee_evidence_missing");
   const evidence: MarketEvidence = {
     observedAtMs: input.observedAtMs,
-    bestAskDollars: asks[0]!.priceDollars,
+    bestAskDollars: asks[0]?.priceDollars ?? "",
     asks,
     bestBidDollars: bids[0]!.priceDollars,
     bids,
     fee: input.fee,
   };
-  validateMarketEvidence(evidence);
+  validateMarketEvidence(evidence, input.purpose);
   return evidence;
 }
 
-export function validateMarketEvidence(evidence: MarketEvidence): void {
+export function validateMarketEvidence(evidence: MarketEvidence, purpose: "ENTRY" | "EXIT" = "ENTRY"): void {
   requireProof(Number.isSafeInteger(evidence.observedAtMs), "market_clock_invalid");
-  requireProof(PRICE.test(evidence.bestAskDollars) && PRICE.test(evidence.bestBidDollars), "market_price_invalid");
-  requireProof(evidence.asks.length > 0 && evidence.bids.length > 0, "market_depth_missing");
+  // Only a reduce-side reader may present no ask. Do not invent a quote.
+  const noAsk = purpose === "EXIT" && evidence.asks.length === 0 && evidence.bestAskDollars === "";
+  requireProof((noAsk || PRICE.test(evidence.bestAskDollars)) && PRICE.test(evidence.bestBidDollars), "market_price_invalid");
+  requireProof((noAsk || evidence.asks.length > 0) && evidence.bids.length > 0, "market_depth_missing");
   for (const level of [...evidence.asks, ...evidence.bids]) {
     requireProof(PRICE.test(level.priceDollars), "market_price_invalid");
     requireProof(/^\d+(?:\.\d+)?$/.test(level.availableContracts) && Number(level.availableContracts) > 0, "market_depth_missing");

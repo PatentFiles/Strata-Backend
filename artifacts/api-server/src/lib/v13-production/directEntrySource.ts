@@ -66,19 +66,19 @@ export type DirectHeldEvaluation={
  market_ticker:string;side:"YES"|"NO";quantity_hundredths:string;
  strategy_parameter_set_id:string;strategy_parameter_hash:string;
  evaluated_at:string;original_oldest_ms:number;market_close_ms:number;
- btc_price:number;target:number;signed_buffer:number;velocity:number|null;up_offer:number;down_offer:number;
+ btc_price:number;target:number;signed_buffer:number;velocity:number|null;up_offer:number|null;down_offer:number|null;
  feed_freshness:"current";btc_provider_age_ms:number;btc_receive_age_ms:number;market_age_ms:number;
 };
 type HeldReceipt={version:1;account:string;owner:string|null;source:DirectHeldEvaluation;quote:Quote;producerSeal:string};
 
-function top(book:ReadonlyResearchBook,market:string,cycle:number,now:number):Quote {
+function top(book:ReadonlyResearchBook,market:string,cycle:number,now:number,heldSide?:"YES"|"NO"):Quote {
  requireProof(book.ticker===market&&book.source==="KALSHI_PUBLIC_REST"&&book.timestampAuthority==="LOCAL_RECEIPT_ONLY"&&
   time(book.requestStartedAtMs)&&time(book.receivedAtMs)&&time(book.bodyCompletedAtMs)&&
   cycle<=book.requestStartedAtMs&&book.requestStartedAtMs<=book.receivedAtMs&&book.receivedAtMs<=book.bodyCompletedAtMs&&
   book.bodyCompletedAtMs<=now&&now-book.requestStartedAtMs<=AGE&&typeof book.rawResponseDigest==="string"&&HASH.test(book.rawResponseDigest),
   "direct_entry_book_provenance_invalid");
- const bid=(levels:ReadonlyResearchBook["yesBids"])=>{
-  requireProof(Array.isArray(levels)&&levels.length>0&&levels.length<=1000,"direct_entry_book_depth_invalid");
+ const bid=(levels:ReadonlyResearchBook["yesBids"],required:boolean)=>{
+  requireProof(Array.isArray(levels)&&(!required||levels.length>0)&&levels.length<=1000,"direct_entry_book_depth_invalid");
   const seen=new Set<number>();let best=0;
   for(const l of levels){
    requireProof(Number.isSafeInteger(l.priceTicks)&&l.priceTicks>0&&l.priceTicks<10000&&
@@ -88,7 +88,7 @@ function top(book:ReadonlyResearchBook,market:string,cycle:number,now:number):Qu
   }
   return best;
  };
- const yesBid=bid(book.yesBids),noBid=bid(book.noBids);
+ const yesBid=bid(book.yesBids,heldSide!=="NO"),noBid=bid(book.noBids,heldSide!=="YES");
  requireProof(yesBid+noBid<=10000,"direct_entry_book_crossed");
  return {timestampAuthority:"LOCAL_RECEIPT_ONLY",started:book.requestStartedAtMs,headers:book.receivedAtMs,
   completed:book.bodyCompletedAtMs,digest:book.rawResponseDigest,
@@ -548,9 +548,9 @@ export class DirectEntrySource{
    requireProof(this.feeds.book,"direct_held_book_missing");
    const book=await this.feeds.book(pos.market,signal?AbortSignal.any([signal,deadline]):deadline);
    const observed=this.#now();deadline.throwIfAborted();signal?.throwIfAborted();
-   const quote=top(book,pos.market,cycle,observed),oldest=Math.min(cycle,provider,received,fetched,quote.started);
+   const quote=top(book,pos.market,cycle,observed,pos.side as "YES"|"NO"),oldest=Math.min(cycle,provider,received,fetched,quote.started);
    requireProof(observed-oldest<=AGE&&oldest>=open&&observed<close,"direct_held_original_source_expired");
-   const up=(10000-quote.noBid)/10000,down=(10000-quote.yesBid)/10000;
+   const up=quote.noBid?(10000-quote.noBid)/10000:null,down=quote.yesBid?(10000-quote.yesBid)/10000:null;
    // A first held observation cannot infer historical velocity. The approved
    // wrong-side recross rule remains eligible from current evidence alone.
    const input={marketTicker:pos.market,btcPrice:btc.price,target:market.target,previousBuffer:null,velocity,

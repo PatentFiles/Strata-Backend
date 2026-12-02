@@ -45,7 +45,7 @@ export async function readOwnedEntryMarket(input:{
   const directRounding=readDirectRounding?await readDirectRounding():undefined;
   return attachMarketEvidenceReadTiming(ownedMarketEvidence({
     ...(readDirectRounding?{directRounding}:{}),
-    market,side,bookPayload,seriesPayload,marketPayload,eventPayload,seriesChangesPayload,eventChangesPayload,
+    market,side,purpose:input.purpose,bookPayload,seriesPayload,marketPayload,eventPayload,seriesChangesPayload,eventChangesPayload,
     observedAtMs:clock,nowMs:input.now(),configuredStakeCents:input.configuredStakeCents,
     policyVersion:input.policyVersion,sourceUrl:input.sourceUrl,formulaVersion:input.formulaVersion,
     artifactDigest:input.artifactDigest,policyHash:input.policyHash,verifiedAtMs:verifiedAtMs!,

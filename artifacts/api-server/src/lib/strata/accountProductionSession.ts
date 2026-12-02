@@ -122,7 +122,7 @@ export class AccountScopedExchange implements Exchange {
     requireProof(/^KXBTC15M[A-Za-z0-9._-]+$/.test(market), "production_market_invalid");
     requireProof(side === "YES" || side === "NO", "production_market_side_invalid");
     const evidence = await this.readMarket(market, side, context, purpose);
-    validateMarketEvidence(evidence);
+    validateMarketEvidence(evidence, purpose);
     return evidence;
   }
   async snapshot(id: Identity, historyFromMs: number): Promise<Snapshot> {

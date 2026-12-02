@@ -1,5 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {ownedMarketEvidence} from './personalExchangeRead';
+import {validateMarketEvidence} from './personalMarketAdapter';
+import {refreshSealedExitDepth} from './ownedProtectiveFinancialIntent';
 import {directAccountRoundingIdentity} from './directAccountRoundingEvidence';
 const now=Date.parse('2026-11-11T00:00:00Z');
 const evidence={version:'KALSHI_DIRECT_NUMBERED_SUBACCOUNT_V1',accountId:'12345678-1234-1234-1234-123456789abc',subaccount:1,exchangeIndex:2,executionCredentialFingerprint:'a'.repeat(64),verificationCredentialFingerprint:'b'.repeat(64),documentationPolicyDigest:'c'.repeat(64),scopeGeneration:1,authorityIssuedAtMs:now-1000,authorityExpiresAtMs:now+100000,observedAtMs:now,expiresAtMs:now+15000,balanceResponseDigest:'d'.repeat(64),keyMetadataDigest:'e'.repeat(64)};
@@ -22,3 +24,22 @@ test("book adapter uses the fee verifier's exact unit-multiplier encodings, with
     assert.throws(()=>verify(v),/production_event_fee_evidence_unverified/);
   }
 });
+
+for (const side of ['YES','NO'] as const) {
+  test(`only protective ${side} accepts the opposite ladder being explicitly empty`, async () => {
+    const levels=[['0.4500','1.30']];
+    const raw={orderbook_fp:{yes_dollars:side==='YES'?levels:[],no_dollars:side==='NO'?levels:[]}};
+    const held=ownedMarketEvidence({...fixture(),side,purpose:'EXIT',bookPayload:raw});
+    assert.deepEqual([held.bestBidDollars,held.bestAskDollars,held.asks],['0.4500','',[]]);
+    validateMarketEvidence(held,'EXIT');
+    assert.throws(()=>validateMarketEvidence(held,'ENTRY'),/market_price_invalid/);
+    assert.throws(()=>ownedMarketEvidence({...fixture(),side,bookPayload:raw}));
+    assert.deepEqual(await refreshSealedExitDepth(side,()=>now,async()=>raw),{
+      bestBidDollars:'0.4500',bids:[{priceDollars:'0.4500',availableContracts:'1.30'}]});
+    const empty={orderbook_fp:{yes_dollars:[],no_dollars:[]}};
+    assert.throws(()=>ownedMarketEvidence({...fixture(),side,purpose:'EXIT',bookPayload:empty}),/market_depth_missing/);
+    await assert.rejects(refreshSealedExitDepth(side,()=>now,async()=>empty),/orderbook_changed/);
+    const malformed={orderbook_fp:{yes_dollars:side==='YES'?levels:null,no_dollars:side==='NO'?levels:null}};
+    await assert.rejects(refreshSealedExitDepth(side,()=>now,async()=>malformed),/market_book_malformed/);
+  });
+}
