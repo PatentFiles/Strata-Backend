@@ -70,7 +70,7 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
  await insert('private.kalshi_account_worker_lease',{execution_account_id:account,owner_user_id:owner,holder_id:'worker',fencing_token:8,state:'owned',credential_fingerprint:fingerprint,account_kill:false,heartbeat_at:new Date()});
  await insert('public.v13_production_observation',{account_id:account,kind:'OWNER_ACTIVATION_REQUEST'});
  const results=[];
- for(const scenario of ['valid-unknown','revoke-after-provider','change-proof-after-provider','expire-during-query','expire-after-commit','stale-provider-delay','stale-provider-pool-wait','stale-provider-commit-delay','first-proof-only-stale','stale-provider-signing-delay','stale-source-final','stale-source-final-no-send-rollback','future-source-final','stale-source-after-commit','malformed-source-final','no-send-audit-rollback','incident-heartbeat-final','final-lock-probe','legacy-release-expiry','legacy-revoke-after-marker','legacy-final-lock-timeout','legacy-cleanup-ack-loss'] as const){
+ for(const scenario of ['valid-unknown','final-commit-rollback-tag','revoke-after-provider','change-proof-after-provider','expire-during-query','expire-after-commit','stale-provider-delay','stale-provider-pool-wait','stale-provider-commit-delay','first-proof-only-stale','stale-provider-signing-delay','stale-source-final','stale-source-final-no-send-rollback','future-source-final','stale-source-after-commit','malformed-source-final','no-send-audit-rollback','incident-heartbeat-final','final-lock-probe','legacy-release-expiry','legacy-revoke-after-marker','legacy-final-lock-timeout','legacy-cleanup-ack-loss','legacy-cleanup-rollback-tag'] as const){
   await db.query(`TRUNCATE public.v13_production_position,public.v13_production_intent,private.strata_emergency_exit_reservations,private.strata_protective_exit_local_no_send`);
   await db.query(`UPDATE private.strata_api_fee_standing_models SET valid_until=clock_timestamp()+interval '1 hour',revoked_at=NULL`);
   await db.query(`UPDATE private.strata_api_fee_standing_delegations SET valid_until=clock_timestamp()+interval '50 minutes',revoked_at=NULL`);
@@ -114,6 +114,12 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
    const c=await pool.connect();let finalAuthority=false;
    let lockRival:PoolClient|undefined;
    return {release:()=>c.release(),query:async(sql:string,args?:unknown[])=>{
+    if(sql==="COMMIT"&&connections===3&&scenario==="legacy-cleanup-rollback-tag"){
+     await assert.rejects(c.query("SELECT 1/0"),{code:"22012"});
+     const rolledBack=await c.query(sql);
+     assert.equal(rolledBack.command,"ROLLBACK");
+     return rolledBack;
+    }
     if(sql==='BEGIN'&&connections===1&&!firstMarkerPrepared){
      const out=await c.query(sql,args);firstMarkerPrepared=true;
      // Seed only the first PREPARED marker fixture. now() is this transaction's
@@ -122,6 +128,23 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
      await c.query("UPDATE private.strata_emergency_exit_reservations SET created_at=now() WHERE reservation_id=$1 AND state='PREPARED'",[reservationId]);
      await c.query('UPDATE private.kalshi_account_worker_lease SET heartbeat_at=now() WHERE execution_account_id=$1',[account]);
      return out;
+    }
+    if(sql==="BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='12000ms'"){
+     const setup=await c.query(sql);
+     assert.ok(Array.isArray(setup));
+     assert.deepEqual(setup.map(r=>r.command),["BEGIN","SET","SET"]);
+     if(scenario==="valid-unknown"){
+      const settings=await c.query("SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement");
+      assert.deepEqual(settings.rows,[{lock:"750ms",statement:"12s"}]);
+     }
+     return setup as never;
+    }
+    if(sql==="COMMIT"&&finalAuthority&&scenario==="final-commit-rollback-tag"){
+     // A real aborted native transaction resolves COMMIT with a ROLLBACK tag.
+     await assert.rejects(c.query("SELECT 1/0"),{code:"22012"});
+     const rolledBack=await c.query(sql);
+     assert.equal(rolledBack.command,"ROLLBACK");
+     return rolledBack;
     }
     if(sql.includes('SELECT d.delegation_id')){
      finalAuthority=true;finalSuccessorQueries++;
@@ -150,7 +173,7 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
       await db.query(`UPDATE public.v13_production_intent SET decision=jsonb_set(decision,'{ownedEvaluation,source,evaluated_at}',to_jsonb(clock_timestamp()-($1::double precision * interval '1 millisecond'))) WHERE kind='EXIT'`,[sourceAge]);
      }
      if(scenario==='legacy-release-expiry')await db.query("UPDATE private.strata_protective_exit_release SET expires_at=clock_timestamp()+interval '1 second'");
-     if(scenario==='legacy-revoke-after-marker'||scenario==='legacy-cleanup-ack-loss'){
+     if(scenario==='legacy-revoke-after-marker'||scenario==='legacy-cleanup-ack-loss'||scenario==='legacy-cleanup-rollback-tag'){
       assert.equal((await db.query("SELECT state FROM private.strata_emergency_exit_reservations")).rows[0].state,'UNKNOWN');
       await db.query("UPDATE private.strata_protective_exit_release SET revoked_at=clock_timestamp()");
      }
@@ -163,7 +186,7 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
     let out;
     try{out=await c.query(sql,args);}catch(error:any){failures.push({sql,code:error.code,message:error.message});throw error;}
     finally{if(lockRival){await lockRival.query("ROLLBACK");lockRival.release();lockRival=undefined;}}
-    if(sql.includes('AS reservation_age_ms')&&(scenario==='legacy-revoke-after-marker'||scenario==='legacy-cleanup-ack-loss'))assert.equal(out.rows.length,0,"real fence rejected revoked technical release");
+    if(sql.includes('AS reservation_age_ms')&&(scenario==='legacy-revoke-after-marker'||scenario==='legacy-cleanup-ack-loss'||scenario==='legacy-cleanup-rollback-tag'))assert.equal(out.rows.length,0,"real fence rejected revoked technical release");
     if(sql==='COMMIT'&&connections===3&&scenario==='legacy-cleanup-ack-loss')throw Error('cleanup commit acknowledgment lost');
     if(sql.includes('SELECT d.delegation_id')&&scenario==='expire-after-commit'){
      assert.equal(out.rows.length,1,'positive native authority must be observed before commit expiry');
@@ -251,6 +274,7 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
   const diagnostic=JSON.stringify({scenario,result,feeProofs,markerOutcome,feeCalls,providerCalls,authorityCalls,posts,signCalls,connections,finalSuccessorQueries,finalFenceQueries,failures,elapsedMs,authorityBudgetMs,sourceBudgetMs,releaseBudgetMs,heartbeatBudgetMs,reservationBudgetMs});
   assert.equal(feeCalls,2,scenario+' actual public verifier twice '+diagnostic);assert.equal(providerCalls,2);
   if(scenario==='expire-after-commit'||scenario==='stale-provider-commit-delay'||scenario==='stale-source-after-commit'||scenario==='no-send-audit-rollback'||scenario==='legacy-release-expiry')assert.equal(commitDelayed,true,'intended expiry must occur after the real final COMMIT '+diagnostic);
+  if(scenario==='final-commit-rollback-tag')assert.equal(result.diagnosticStage,'commit_unacknowledged',diagnostic);
   if(scenario==='stale-provider-signing-delay')assert.equal(signCalls,1,'intended expiry must occur inside real signing '+diagnostic);
   if(scenario==='stale-source-final'||scenario==='stale-source-final-no-send-rollback')
    assert.equal(result.diagnosticStage,'held_source_expired_before_commit',diagnostic);
