@@ -659,31 +659,15 @@ export function createProductionPersonalSession(
             ownerId:input.userId,accountId:input.accountId,market:selection.market,
             holderId,fencingToken:claimed.fencingToken,
           }):undefined;
-          const financialId = await session.executor.prepareExit(
+          const {request} = await session.executor.prepareExitWithCommittedRequest(
             selection.positionId,selection.minimumExitMicros/1_000_000,selection.directHeldId,
             directSource&&(apiSource||durableSource)?{refreshHeldBeforeIntent:true}:undefined,
           );
-          const financialLookup = db.query(
-            "SELECT request FROM public.v13_production_intent "+
-            "WHERE id=$1 AND account_id=$2 AND parent_id=$3 "+
-            "AND kind='EXIT' AND state='PREPARED' AND terminal=false",
-            [financialId,input.accountId,selection.positionId],
-          );
-          // A second signed GET starts only after the preparation committed.
-          // It checks depth only; signed dispatch still performs current fee,
-          // authority, lease and original strategy-evidence checks.
-          const marketLookup=refreshSealedExitDepth(selection.side,now,
+          // Independently refresh depth after COMMIT. Avoid queuing another
+          // pool checkout just to recover the request that was just committed.
+          const marketDepth=await refreshSealedExitDepth(selection.side,now,
             ()=>get(material,`/trade-api/v2/markets/${encodeURIComponent(selection.market)}/orderbook`,"?depth=100"));
-          const [financialResult,marketResult]=await Promise.allSettled([financialLookup,marketLookup]);
-          if(financialResult.status==="rejected")throw financialResult.reason;
-          const financialRows=financialResult.value;
-          const value=financialRows.rows[0]?.request;
-          const request=(typeof value==="string"?JSON.parse(value):value) as Request;
-          if(financialRows.rows.length!==1||!request||
-             typeof request!=="object"||Array.isArray(request))
-            throw Error("protective_exit_v13_intent_unverified");
-          if(marketResult.status==="rejected")throw marketResult.reason;
-          const order=sealedFinancialProtectiveExitOrder(selection,request,marketResult.value);
+          const order=sealedFinancialProtectiveExitOrder(selection,request,marketDepth);
           const lease = { holderId, fencingToken: claimed.fencingToken };
           const advisoryAttempt=directSource&&(apiSource||durableSource)
             ?createProtectiveFeeAdvisoryAttempt(input.userId,input.accountId,material,order,lease,advisoryPublicRead):undefined;
