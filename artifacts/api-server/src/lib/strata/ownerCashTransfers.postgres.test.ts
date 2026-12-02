@@ -19,6 +19,7 @@ const account='cash-transfer-native',foreign='cash-transfer-foreign',hash='a'.re
 const pair=generateKeyPairSync('rsa',{modulusLength:2048});const privateKey=pair.privateKey.export({type:'pkcs8',format:'pem'}).toString();
 const creds={keyId:'offline-cash-transfer-only',privateKey};const fp=dedicatedSignerFingerprint(creds.keyId,creds.privateKey)!;
 let bot=100000000n,cashier=500000000n,primary=200000000n,postCount=0,ambiguous=false,badReceipt=false,omitShardClientId=false;
+let shardProviderStatus:'complete'|'pending'|'failed'='complete';
 const transfers=new Map<string,Record<string,unknown>>();
 const usd=(x:bigint)=>String(x/1000000n)+'.'+String(x%1000000n).padStart(6,'0');
 const get:typeof getScopedKalshiJson=async(c,path,query='')=>{
@@ -32,8 +33,12 @@ const get:typeof getScopedKalshiJson=async(c,path,query='')=>{
 };
 function transfer(kind:'withdraw'|'bot'|'shard',amountCents:number,clientId?:string){
  postCount++;const n=BigInt(amountCents)*10000n,id='offline-transfer-'+randomUUID();
- if(kind==='withdraw'){bot-=n;cashier+=n;}else if(kind==='bot'){primary-=n;bot+=n;}else{cashier-=n;primary+=n;}
- transfers.set(id,{transfer_id:id,kind,amountCents,client_transfer_id:kind==='shard'?clientId:undefined,source:'event_contract',destination:'event_contract',source_exchange_shard:kind==='shard'?0:2,destination_exchange_shard:kind==='withdraw'?0:2,amount:usd(n),status:'complete',created_ts:Math.floor(Date.now()/1000)});
+ // A failed or still-pending provider reply has not moved the shard cash.
+ // These are signed, synthetic exchange fixtures, not actual funds.
+ if(kind==='withdraw'){bot-=n;cashier+=n;}
+ else if(kind==='bot'){primary-=n;bot+=n;}
+ else if(shardProviderStatus==='complete'){cashier-=n;primary+=n;}
+ transfers.set(id,{transfer_id:id,kind,amountCents,client_transfer_id:kind==='shard'?clientId:undefined,source:'event_contract',destination:'event_contract',source_exchange_shard:kind==='shard'?0:2,destination_exchange_shard:kind==='withdraw'?0:2,amount:usd(n),status:kind==='shard'?shardProviderStatus:'complete',created_ts:Math.floor(Date.now()/1000)});
  return id;
 }
 const post=async(_c:unknown,n:number)=>{const id=transfer('withdraw',n);if(ambiguous)throw Error('synthetic_response_lost_after_transfer');return {status:200,unreadable:false,transferId:id};};
@@ -52,7 +57,7 @@ function installTransport(){globalThis.fetch=async(input,init)=>{
 async function seed(){
  await setup.query('TRUNCATE public.v13_production_account,public.v13_live_money_policy,public.financial_accounts,auth.users,vault.secrets CASCADE');
  await setup.query('TRUNCATE vault.decrypted_secrets CASCADE');
- bot=100000000n;cashier=500000000n;primary=200000000n;postCount=0;ambiguous=false;badReceipt=false;omitShardClientId=false;transfers.clear();
+ bot=100000000n;cashier=500000000n;primary=200000000n;postCount=0;ambiguous=false;badReceipt=false;omitShardClientId=false;shardProviderStatus='complete';transfers.clear();
  for(const [user,id] of [[owner,account],[other,foreign]]){
  const fa=randomUUID(),pc=randomUUID(),secret=randomUUID();await setup.query('INSERT INTO auth.users(id,email,email_confirmed_at) VALUES($1,$2,now())',[user,user+'@example.invalid']);
  await setup.query('INSERT INTO vault.secrets(id) VALUES($1)',[secret]);await setup.query('INSERT INTO vault.decrypted_secrets VALUES($1,$2)',[secret,JSON.stringify({api_key_id:creds.keyId,private_key:privateKey})]);
@@ -71,6 +76,7 @@ async function send(id:string){return confirmManualSweep(owner,{quoteId:id,confi
 test('real-schema owner cash movement: floor, one-use sends, exact receipts, ledger and tenant isolation',async t=>{
  try{
  await installFullRecoverySchema(setup);await installCombinedPlatformShape(setup);await setup.query('ALTER TABLE auth.users ADD COLUMN banned_until timestamptz');
+ // The complete recovery migration manifest includes the terminal-failure schema.
  for(const file of ['lib/db/owner-self-release/001_explicit_owner_authority.sql','lib/db/owner-self-release/002_owner_standing_fee_v1.sql','docs/durable-fee/schema.sql','lib/db/owner-self-release/005_durable_fee_release_authorization.sql','lib/db/owner-self-release/006_capital_credit_repair.sql','lib/db/owner-self-release/007_platform_uploaded_fee_schedule.sql','lib/db/owner-self-release/008_terminal_lease_fee_renewal.sql','docs/member-read-budget/schema.sql'])await setup.query(readFileSync('../../'+file,'utf8'));
  await setup.query(`CREATE ROLE strata_paper_runtime NOLOGIN NOSUPERUSER NOBYPASSRLS; CREATE FUNCTION public.register_kalshi_credential(uuid,uuid,text,text,text) RETURNS uuid LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'registration_outside_cash_transfer_fixture'; END $$; CREATE FUNCTION vault.create_secret(text,text,text) RETURNS uuid LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'credential_creation_outside_cash_transfer_fixture'; END $$;`);
  for(const name of ['20261125183143_audit_runtime_least_privilege.sql','20261125205247_owner_arm_preparation.sql','20261126004500_economic_settlement_receipt.sql','20261126113609_economic_exit_obligation_discharge.sql','20261126183644_owner_cash_flow_accounting.sql'])await setup.query(readFileSync('../../supabase/migrations/'+name,'utf8'));
@@ -171,6 +177,54 @@ test('real-schema owner cash movement: floor, one-use sends, exact receipts, led
  assert.equal(accountAfter.kill_switch,true);
  assert.equal((await setup.query('SELECT count(*)::int n FROM private.strata_owner_cash_flow_receipt')).rows[0].n,2);
  assert.equal((await setup.query('SELECT count(*)::int n FROM public.v13_production_event')).rows[0].n,0);
+ });
+ await t.test('Kalshi pending shard receipt never moves a cent, releases a hold, or sends a second POST',async()=>{
+  await seed();primary=0n;shardProviderStatus='pending';
+  const prepared=await prepareOwnerTopup(pool as never,owner,500,{get});
+  assert.equal(prepared.kind,'shard');
+  const sent=await executeOwnerTopup(pool as never,owner,{attemptId:prepared.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get,post:topupPost as never});
+  assert.equal(sent.ok,true,JSON.stringify(sent));assert.equal(postCount,1);
+  const pending=await reconcileOwnerTopup(pool as never,owner,{get});
+  assert.equal(pending.reason,'shard_transfer_still_pending_at_kalshi');
+  assert.equal(pending.state,'uncertain');
+  const a=await read();
+  assert.equal(a.blocked_reason,'owner_topup_maintenance');
+  assert.equal(a.cash_micros,'100000000');
+  assert.equal(a.initial_cash_micros,'100000000');
+  assert.equal(a.net_funding_micros,'0');
+  assert.equal((await executeOwnerTopup(pool as never,owner,{attemptId:prepared.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get,post:topupPost as never})).ok,false);
+  assert.equal(postCount,1);
+ });
+ await t.test('Kalshi terminal failed shard receipt + signed unchanged balances closes only that held plan',async()=>{
+  await seed();primary=0n;shardProviderStatus='failed';
+  const plan=await prepareOwnerTopup(pool as never,owner,500,{get});
+  assert.equal(plan.ok,true,JSON.stringify(plan));
+  await executeOwnerTopup(pool as never,owner,{attemptId:plan.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get,post:topupPost as never});
+  assert.equal(postCount,1);
+  // A wrong provider amount with an otherwise failed status must NOT clear hold.
+  badReceipt=true;
+  const invalid=await reconcileOwnerTopup(pool as never,owner,{get});
+  assert.equal(invalid.reason,'shard_specific_receipt_identity_unverified');
+  assert.equal((await read()).blocked_reason,'owner_topup_maintenance');
+  badReceipt=false;
+  assert.equal((await reconcileOwnerTopup(pool as never,other,{get})).ok,false);
+  const done=await reconcileOwnerTopup(pool as never,owner,{get});
+  assert.equal(done.ok,true,JSON.stringify(done));assert.equal(done.state,'failed');
+  assert.equal(done.reason,'topup_provider_failed_signed_no_funds_moved');
+  assert.equal((await ownerTopupStatus(pool as never,owner)).state,'failed');
+  assert.equal((await reconcileOwnerTopup(pool as never,owner,{get})).state,'failed');
+  const a=await read();
+  assert.equal(a.blocked_reason,null);assert.equal(a.kill_switch,true);
+  assert.equal(a.execution_enabled,false);assert.equal(a.cash_micros,'100000000');
+  assert.equal(a.initial_cash_micros,'100000000');assert.equal(a.net_funding_micros,'0');
+  assert.equal((await setup.query("SELECT state FROM private.kalshi_owner_topup_legs WHERE id=$1",[plan.attemptId])).rows[0].state,'failed');
+  assert.equal((await setup.query("SELECT state FROM private.kalshi_owner_topups WHERE id=$1",[plan.planId])).rows[0].state,'failed');
+  assert.equal((await setup.query("SELECT count(*)::int n FROM private.strata_owner_cash_flow_receipt")).rows[0].n,0);
+  assert.equal((await setup.query("SELECT count(*)::int n FROM public.v13_production_event")).rows[0].n,0);
+  assert.equal(postCount,1);
+  // Newly prepared transfer is a DIFFERENT consent/ID; no auto transfer.
+  assert.equal((await prepareOwnerTopup(pool as never,owner,500,{get})).state,'prepared');
+  assert.equal(postCount,1);
  });
  await t.test('automatic rule is opt-in; excess mode uses saved floor and rejects underfunded retention',async()=>{
  await seed();assert.equal((await readAutoRule(owner)).enabled,false);await processAutoRule(owner);assert.equal(postCount,0);

@@ -18,7 +18,7 @@ import {readOwnedKalshiFeeds} from "./personalExchangeRead";
 export const OWNER_TOPUP_CONFIRM="I_AUTHORIZE_THIS_EXACT_KALSHI_TOPUP_AMOUNT_AND_DESTINATION";
 export type TopupStatus={
  ok:boolean;reason:string;planId:string|null;attemptId:string|null;
- state:"unavailable"|"prepared"|"claimed"|"uncertain"|"completed";
+ state:"unavailable"|"prepared"|"claimed"|"uncertain"|"completed"|"failed";
  kind:"shard"|"bot"|null;amountCents:number|null;transferAttempted:boolean;
 };
 type Row=Record<string,unknown>;
@@ -141,7 +141,7 @@ const readPlan=async(db:Pool,uid:string)=>{
 };
 const output=(p:Row,reason:string,ok=false):TopupStatus=>({
  ok,reason,planId:str(p.id)||null,attemptId:str(p.attempt_id)||null,
- state:p.plan_state==="completed"?"completed":
+ state:p.plan_state==="completed"?"completed":p.plan_state==="failed"?"failed":
  ["prepared","claimed","uncertain"].includes(str(p.state))
  ?str(p.state) as TopupStatus["state"]:"unavailable",
  kind:p.kind==="shard"?"shard":p.kind==="bot"?"bot":null,
@@ -154,6 +154,7 @@ export async function ownerTopupStatus(db:Pool,uid:string):Promise<TopupStatus>{
  catch { return block("topup_status_read_failed"); }
  if(!p)return {...block("topup_not_prepared"),ok:true};
  if(p.plan_state==="cancelled")return block("topup_cancelled");
+ if(p.plan_state==="failed")return output(p,"topup_provider_failed_signed_no_funds_moved",true);
  // Status transport is already HTTP 200. Body ok:false intentionally means
  // this saved plan is not COMPLETED; do not conflate a readable status with
  // confirmed exchange settlement or a bot ledger credit.
@@ -404,11 +405,95 @@ export function exactOwnedBotTransferReceipt(
    Number(t.created_ts)<=attemptedSeconds+300&&
    (t.client_transfer_id===undefined||t.client_transfer_id===attemptId);
 }
+/** Kalshi returns 'pending', 'complete', or (since Nov 27, 2026)
+ * 'failed'. Reject ALL unexpected IDs, shards, source/destination, amounts
+ * and nonmatching supplied client IDs, even if the response says failed.
+ */
+export function exactShardReceiptStatus(item:unknown,providerId:unknown,
+ attemptId:unknown,amountMicros:bigint):"pending"|"complete"|"failed"|null{
+ if(!item||typeof item!=="object"||Array.isArray(item))return null;
+ const rec=item as Row;
+ if(typeof providerId!=="string"||!/^[A-Za-z0-9_-]{8,128}$/.test(providerId)||
+    rec.transfer_id!==providerId||
+    (rec.client_transfer_id!==undefined&&rec.client_transfer_id!==attemptId)||
+    Number(rec.source_exchange_shard)!==0||Number(rec.destination_exchange_shard)!==2||
+    rec.source!=="event_contract"||rec.destination!=="event_contract"||
+    dollarsMicro(rec.amount)!==amountMicros)return null;
+ return rec.status==="pending"||rec.status==="complete"||rec.status==="failed"
+   ?rec.status:null;
+}
+
+/** Only an authenticated, exchange-confirmed FAILED first shard leg with
+ * unchanged exact 3-way signed cash, flat exchange and zero open exposure
+ * may close its one-shot claim and undo its maintenance hold.
+ * The original failed attempt is preserved forever. No new exchange POST,
+ * trade, credit, reserve release or initial basis mutation is possible.
+ */
+async function commitFailedShardTopup(db:Pool,uid:string,plan:Row,
+ owner:Row,b:Snapshot):Promise<TopupStatus>{
+ const tx=await db.connect();let committed=false;
+ try{
+  await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+  await tx.query("SET LOCAL lock_timeout='1500ms'");
+  await tx.query("SET LOCAL statement_timeout='12000ms'");
+  const r=await tx.query(`SELECT a.id,a.blocked_reason,a.commissioned,
+    a.execution_enabled,a.kill_switch,a.cash_precision_verified,
+    a.cash_micros::text,a.reserved_micros::text,
+    (SELECT count(*)::int FROM public.v13_production_position x
+      WHERE x.account_id=a.id AND x.quantity_hundredths<>0) positions,
+    (SELECT count(*)::int FROM public.v13_production_intent i
+      WHERE i.account_id=a.id AND i.state NOT IN ('TERMINAL','BLOCKED')
+      ) intents,
+    (SELECT count(*)::int FROM private.kalshi_account_worker_lease w
+      WHERE w.execution_account_id=a.id AND w.state='owned') workers
+    FROM public.v13_production_account a
+    WHERE a.id=$1 AND a.owner_user_id=$2::uuid FOR UPDATE`,
+    [owner.id,uid]);
+  const a=r.rows[0];
+  if(r.rows.length!==1||!a||a.blocked_reason!=="owner_topup_maintenance"||
+    !safe(a,true)||micros(a.cash_micros)!==b.bot)
+   throw Error('topup_failed_state_changed');
+  const leg=await tx.query(`UPDATE private.kalshi_owner_topup_legs l
+    SET state='failed',verified_at=clock_timestamp(),updated_at=clock_timestamp(),
+      shard_zero_after_micros=$4::bigint,
+      primary_two_after_micros=$5::bigint,bot_two_after_micros=$6::bigint
+    WHERE l.id=$1::uuid AND l.topup_id=$2::uuid
+    AND l.state IN ('claimed','uncertain')
+    AND l.exchange_transfer_id=$3
+    AND EXISTS(SELECT 1 FROM private.kalshi_owner_topups p
+      WHERE p.id=l.topup_id AND p.owner_user_id=$7::uuid
+        AND p.execution_account_id=$8 AND p.state='active')
+    RETURNING l.id`,[plan.attempt_id,plan.id,plan.exchange_transfer_id,
+      String(b.zero),String(b.primary),String(b.bot),uid,owner.id]);
+  if(leg.rows.length!==1)throw Error('topup_failed_leg_changed');
+  const failed=await tx.query(`UPDATE private.kalshi_owner_topups
+    SET state='failed',failed_at=clock_timestamp(),updated_at=clock_timestamp()
+    WHERE id=$1::uuid AND owner_user_id=$2::uuid
+      AND execution_account_id=$3 AND state='active' RETURNING id`,
+    [plan.id,uid,owner.id]);
+  if(failed.rows.length!==1)throw Error('topup_failed_plan_changed');
+  const unlocked=await tx.query(`UPDATE public.v13_production_account
+    SET blocked_reason=$3 WHERE id=$1 AND owner_user_id=$2::uuid
+      AND blocked_reason='owner_topup_maintenance'
+      AND kill_switch=true AND execution_enabled=false
+      AND reserved_micros=0 AND cash_micros=$4::bigint RETURNING id`,
+    [owner.id,uid,plan.prior_blocked_reason??null,String(b.bot)]);
+  if(unlocked.rows.length!==1)throw Error('topup_failed_hold_raced');
+  await tx.query("COMMIT");committed=true;
+  return {...output({...plan,plan_state:"failed",state:"failed"},
+    "topup_provider_failed_signed_no_funds_moved",true),
+    state:"failed",transferAttempted:true};
+ }catch{
+  if(!committed)try{await tx.query("ROLLBACK");}catch{}
+  return output(plan,"topup_failed_receipt_recovery_unavailable");
+ }finally{tx.release();}
+}
 /** Strict provider receipt + exact signed after balances. NEVER retries POST. */
 export async function reconcileOwnerTopup(db:Pool,uid:string,deps:Deps={}):Promise<TopupStatus>{
  const p=await readPlan(db,uid);
  if(!p)return block("topup_no_plan");
  if(p.plan_state==="completed")return output(p,"topup_completed",true);
+ if(p.plan_state==="failed")return output(p,"topup_provider_failed_signed_no_funds_moved",true);
  if(p.state==="prepared")return output(p,"topup_not_submitted");
  if(p.state!=="claimed"&&p.state!=="uncertain")
   return output(p,"topup_state_invalid");
@@ -426,11 +511,10 @@ export async function reconcileOwnerTopup(db:Pool,uid:string,deps:Deps={}):Promi
  if(before.some(v=>v===null))return output(p,"topup_baseline_invalid");
  const diff=BigInt(amount)*MICROS_PER_CENT;
  const b=await balances(who.creds,deps.get??getScopedKalshiJson);
- if(!b||b.zero!==(kind==="shard"?before[0]!-diff:before[0])||
-    b.primary!==(kind==="shard"?before[1]!+diff:before[1]!-diff)||
-    b.bot!==(kind==="bot"?before[2]!+diff:before[2]))
-  return output(p,"topup_exact_signed_after_balances_unverified");
- // Evidence of a specific transfer is independent of a balance movement.
+ if(!b)return output(p,"topup_authenticated_signed_balances_unavailable");
+ // Read the Kalshi-issued transfer ID and terminal status BEFORE interpreting
+ // cash deltas. Otherwise a genuine FAILED/PENDING transfer is mislabeled as
+ // an unexplained cash mismatch and holds the owner forever.
  if(kind==="shard"){
   if(!str(p.exchange_transfer_id))return output(p,"shard_receipt_id_missing_manual_reconciliation");
   let data:unknown;
@@ -438,19 +522,24 @@ export async function reconcileOwnerTopup(db:Pool,uid:string,deps:Deps={}):Promi
     SHARD_DETAIL+encodeURIComponent(str(p.exchange_transfer_id)),"");}
   catch{return output(p,"shard_receipt_read_unavailable");}
   const root=data&&typeof data==="object"?data as Row:{};
-  const rec=root.transfer&&typeof root.transfer==="object"?root.transfer as Row:{};
-  if(rec.transfer_id!==p.exchange_transfer_id||
-     // Kalshi explicitly makes client_transfer_id optional on receipt GET.
-     // The immutable server-issued transfer_id, owner-bound request claim,
-     // exact source/destination/shards, centicents and signed cash still
-     // independently authenticate the attempted transfer.
-     (rec.client_transfer_id!==undefined&&rec.client_transfer_id!==p.attempt_id)||
-     rec.status!=="complete"||
-     Number(rec.source_exchange_shard)!==0||Number(rec.destination_exchange_shard)!==2||
-     rec.source!=="event_contract"||rec.destination!=="event_contract"||
-     dollarsMicro(rec.amount)!==diff)
-    return output(p,"shard_specific_receipt_not_completed");
+  const status=exactShardReceiptStatus(root.transfer,p.exchange_transfer_id,p.attempt_id,diff);
+  if(!status)return output(p,"shard_specific_receipt_identity_unverified");
+  if(status==="pending")return output(p,"shard_transfer_still_pending_at_kalshi");
+  if(status==="failed"){
+   // Terminal failure is NOT by itself proof that no money moved. Require
+   // all 3 balances exactly unchanged plus full signed flatness.
+   if(b.zero!==before[0]||b.primary!==before[1]||b.bot!==before[2])
+    return output(p,"shard_failed_but_signed_cash_mismatch");
+   if(!await exchangeClear(who.creds,b.bot,(deps.now??Date.now)(),
+      deps.get??getScopedKalshiJson))
+    return output(p,"shard_failed_exchange_exposure_unverified");
+   return commitFailedShardTopup(db,uid,p,who.row,b);
+  }
+  if(b.zero!==before[0]!-diff||b.primary!==before[1]!+diff||b.bot!==before[2])
+   return output(p,"shard_complete_but_signed_cash_mismatch");
  }else{
+  if(b.zero!==before[0]||b.primary!==before[1]!-diff||b.bot!==before[2]!+diff)
+   return output(p,"topup_exact_signed_after_balances_unverified");
   const get=deps.get??getScopedKalshiJson;
   let cursor="",complete=false,found=0;const visited=new Set<string>();
   for(let page=0;page<15;page++){
