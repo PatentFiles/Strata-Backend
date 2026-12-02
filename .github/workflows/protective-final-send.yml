@@ -52,3 +52,5 @@ jobs:
           NODE_ENV: test
           DATABASE_URL: postgresql://synthetic@127.0.0.1:1/offline
         run: pnpm --filter @workspace/api-server run test:protective-exit-proof
+      - name: Full protective lifecycle with the opposite ladder empty
+        run: pnpm --filter @workspace/api-server run test:one-sided-protective-exit
