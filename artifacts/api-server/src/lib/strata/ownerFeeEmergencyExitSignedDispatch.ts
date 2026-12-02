@@ -20,6 +20,7 @@ import type {EmergencyExitOrder} from "./ownerFeeEmergencyExit";
 import type {ExitWorkerLease} from "./ownerFeeEmergencyExitReserve";
 import type {DirectEntrySource} from "../v13-production/directEntrySource";
 import type {PoolClient} from "@workspace/db";
+import {logger} from "../logger";
 
 /**
  * P0 protective-exit signed transport candidate. Never wired to a public route;
@@ -39,7 +40,7 @@ const CLIENT=/^v13p-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 const MARKET=/^KXBTC15M-[A-Za-z0-9-]+$/;
 const QUANTITY=/^\d{1,9}\.\d{2}$/;
 const PRICE=/^0\.(?!0000)\d{4}$/;
-type DBClient={query(sql:string,args?:unknown[]):Promise<{rows:Record<string,unknown>[]}>;release():void};
+type DBClient={query(sql:string,args?:unknown[]):Promise<{rows:Record<string,unknown>[];command?:string}>;release():void};
 type DB={connect():Promise<DBClient>};
 type FinalFenceStage=
  |"fee_authority_clock"|"fee_authority_denied"|"signer_identity"|"standing_release_denied"
@@ -51,7 +52,7 @@ type FinalFenceStage=
  |"wire_clock_invalid"|"wire_economic_evidence_expired"|"wire_reservation_heartbeat_or_release_expired"
  |"wire_held_source_expired"|"wire_fee_evidence_expired";
 type FinalFenceOperation=
- |"connect"|"begin"|"lock_timeout_setup"|"statement_timeout_setup"|"fee_authority"
+ |"connect"|"transaction_setup"|"fee_authority"
  |"signer_fingerprint"|"standing_history"|"standing_review"|"locked_intent_read"
  |"economic_evidence_read"|"held_source_verification"|"commit";
 type FinalFenceFault={operation:FinalFenceOperation;sqlState?:string};
@@ -205,7 +206,9 @@ async function finalizeNeverSent(token:object,db:DB):Promise<boolean>{
   if(blocked.rows.length!==1)return false;
   const released=await c.query("UPDATE private.strata_emergency_exit_reservations SET state='VOID',updated_at=now() WHERE reservation_id=$1::uuid AND owner_user_id=$2::uuid AND execution_account_id=$3 AND client_order_id=$4 AND state='UNKNOWN' RETURNING reservation_id",[reservationId,ownerId,accountId,order.client_order_id]);
   if(released.rows.length!==1)return false;
-  await c.query("COMMIT");committed=true;return true;
+  const acknowledged=await c.query("COMMIT");
+  if(acknowledged?.command!=="COMMIT")return false;
+  committed=true;return true;
  }catch{return false;}
  finally{if(c){if(!committed){try{await c.query("ROLLBACK");}catch{}}c.release();}}
 }
@@ -227,17 +230,30 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
  Promise<{attempted:boolean;receipt:Receipt;expiredBeforeSend?:true;noExactRowBeforeCommit?:true;diagnosticStage?:FinalFenceStage;diagnosticFault?:FinalFenceFault}>{
  let c:DBClient|null=null,committed=false,eligible=false,commitStarted=false;
  let operation:FinalFenceOperation="connect";
-  let economicObservedAt:number|null=null,economicDeadline=Infinity;
+ let economicObservedAt:number|null=null,economicDeadline=Infinity;
  const denied=(diagnosticStage:FinalFenceStage)=>({attempted:false,receipt:null,diagnosticStage});
  let evidenceStart=NaN,remainingMs=NaN,sourceRemainingMs=NaN,feeAuthorityStart=NaN,feeAuthorityRemainingMs=NaN;
+ const profileStarted=performance.now();
+ let databaseFenceEnded=NaN;
+ const timings:Record<string,number>={};
+ const measure=async<T>(name:string,read:()=>Promise<T>):Promise<T>=>{
+  const start=performance.now();
+  try{return await read();}finally{
+   const elapsed=performance.now()-start;
+   if(Number.isFinite(elapsed)&&elapsed>=0)timings[name]=Math.round(elapsed*100)/100;
+  }
+ };
  try{
-  c=await db.connect();
-  operation="begin";
-  await c.query("BEGIN");
-  operation="lock_timeout_setup";
-  await c.query("SET LOCAL lock_timeout='750ms'");
-  operation="statement_timeout_setup";
-  await c.query("SET LOCAL statement_timeout='12000ms'");
+ try{
+  c=await measure("pool_checkout",()=>db.connect());
+  operation="transaction_setup";
+  // Three fixed commands, one database round trip. No interpolation and no
+  // locked evidence read before both transaction-local limits are confirmed.
+  const setup:unknown=await measure("transaction_setup",()=>c!.query(
+   "BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='12000ms'"));
+  if(!Array.isArray(setup)||setup.length!==3||
+    setup[0]?.command!=="BEGIN"||setup[1]?.command!=="SET"||setup[2]?.command!=="SET")
+   throw Error("protective_final_transaction_setup_unverified");
   if(feeAuthority){
    feeAuthorityStart=monotonicNow();
    if(!Number.isFinite(feeAuthorityStart)||feeAuthorityStart<0)return denied("fee_authority_clock");
@@ -245,7 +261,7 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
    // COMMIT releases these locks before signing/network; original DB expiry
    // remains bounded at the existing synchronous beforeSend boundary.
    operation="fee_authority";
-   const approved=await feeAuthority.verify(input.ownerId,input.accountId,sha,c);
+   const approved=await measure("fee_authority",()=>feeAuthority.verify(input.ownerId,input.accountId,sha,c!));
    if(!approved.ok||approved.authorityFingerprint!==feeAuthority.fingerprint||
       typeof approved.validForMs!=="number"||!Number.isFinite(approved.validForMs)||approved.validForMs<=0)
     return denied("fee_authority_denied");
@@ -261,9 +277,9 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
   const digest=createHash("sha256").update(JSON.stringify(input.order)).digest("hex");
   if(!fingerprint||!/^[a-f0-9]{64}$/.test(fingerprint))return denied("signer_identity");
   operation="standing_history";
-  const standingMode=await hasStandingReviewHistory(c,input.ownerId,input.accountId,sha);
+  const standingMode=await measure("standing_history",()=>hasStandingReviewHistory(c!,input.ownerId,input.accountId,sha));
   operation="standing_review";
-  const standingAllowed=standingMode&&await checkStandingExitReview(c,input.ownerId,input.accountId,sha);
+  const standingAllowed=standingMode&&await measure("standing_review",()=>checkStandingExitReview(c!,input.ownerId,input.accountId,sha));
   if(standingMode&&!standingAllowed)return denied("standing_release_denied");
   const sql=`SELECT r.reservation_id,
  EXTRACT(EPOCH FROM (clock_timestamp()-r.updated_at))*1000::double precision AS reservation_age_ms,
@@ -334,9 +350,9 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
   evidenceStart=monotonicNow();
   if(!Number.isFinite(evidenceStart)||evidenceStart<0)return denied("evidence_clock");
   operation="locked_intent_read";
-  const rows=await c.query(sql,[sha,input.reservationId,input.ownerId,
+  const rows=await measure("locked_intent_read",()=>c!.query(sql,[sha,input.reservationId,input.ownerId,
     input.accountId,input.order.client_order_id,input.order.ticker,side,units,
-    input.lease.holderId,input.lease.fencingToken,proceeds,digest,fingerprint,standingAllowed]);
+    input.lease.holderId,input.lease.fencingToken,proceeds,digest,fingerprint,standingAllowed]));
   // Only a successful query with zero rows proves this invocation did not
   // reach FINAL COMMIT or POST. The diagnostic alone also describes ambiguous
   // rows and is never the authorization for clearing the one-use marker.
@@ -361,8 +377,10 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
    input.directHeldSource.assertExecutorBinding("LIVE",{accountId:input.accountId,ownerId:input.ownerId});
    // Read the sealed original receipt inside the actual locked final fence.
    // Valid expiry remains distinguishable from tampering or lost custody.
-   if(!await input.directHeldSource.verifyHeldForFinalFence(c as unknown as Pick<PoolClient,"query">,
-       owned.sourceDirectHeldId,row.parent_id,Math.ceil(Date.parse(owned.source.evaluated_at)+row.source_age_ms),owned.source))
+   const directSource=input.directHeldSource,sourceId=owned.sourceDirectHeldId,parentId=row.parent_id;
+   const heldSource=owned.source,heldClock=Math.ceil(Date.parse(owned.source.evaluated_at)+row.source_age_ms);
+   if(!await measure("held_source_custody",()=>directSource.verifyHeldForFinalFence(
+      c as unknown as Pick<PoolClient,"query">,sourceId,parentId,heldClock,heldSource)))
      return denied("held_source_custody");
   }
   const releaseRemaining=standingAllowed?Infinity:row.release_remaining_ms;
@@ -377,8 +395,8 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
    // transport UNKNOWN. Recheck the immutable discharge and fresh exact signed
    // settlement proof on this real locked final sender, not just on ARM.
    operation="economic_evidence_read";
-   const economicProof=await inspectEconomicProtectiveEvidence(c,input.economicEvidence,
-     {ownerId:input.ownerId,accountId:input.accountId,clientId:String(input.order.client_order_id),intentId:String(row.economic_target_intent_id)},Date.now());
+   const economicProof=await measure("economic_evidence",()=>inspectEconomicProtectiveEvidence(c!,input.economicEvidence,
+     {ownerId:input.ownerId,accountId:input.accountId,clientId:String(input.order.client_order_id),intentId:String(row.economic_target_intent_id)},Date.now()));
    // This read is after the exact locked intent/reservation match and before
    // any final COMMIT or send. Only verified expiry gets audited no-send.
    if(economicProof?.kind==="expired")return {attempted:false,receipt:null,expiredBeforeSend:true,diagnosticStage:"economic_evidence_expired_before_commit"};
@@ -406,9 +424,9 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
   if(input.advisoryAttempt&&Number.isFinite(beforeSample)&&beforeSample>=evidenceStart&&
      beforeSample-evidenceStart>=Math.min(sourceRemainingMs,remainingMs)){
    operation="locked_intent_read";
-   const again=await c.query("/* protective_final_clock_resample */ "+sql,[sha,input.reservationId,input.ownerId,
+   const again=await measure("clock_resample",()=>c!.query("/* protective_final_clock_resample */ "+sql,[sha,input.reservationId,input.ownerId,
      input.accountId,input.order.client_order_id,input.order.ticker,side,units,
-     input.lease.holderId,input.lease.fencingToken,proceeds,digest,fingerprint,standingAllowed]);
+     input.lease.holderId,input.lease.fencingToken,proceeds,digest,fingerprint,standingAllowed]));
    const pin=again.rows[0];
    if(again.rows.length!==1||pin?.reservation_id!==row.reservation_id||pin.parent_id!==row.parent_id||
      JSON.stringify(pin.owned_evaluation)!==JSON.stringify(row.owned_evaluation)||
@@ -430,13 +448,18 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
   // No row lock may be held across the external transport.
   operation="commit";
   commitStarted=true;
-  await c.query("COMMIT");committed=true;eligible=true;
+  const acknowledged=await measure("commit",()=>c!.query("COMMIT"));
+  // PostgreSQL may resolve a COMMIT on an aborted transaction as ROLLBACK.
+  // Only the explicit COMMIT tag can cross the wire gate.
+  if(acknowledged?.command!=="COMMIT")throw Error("protective_final_commit_unacknowledged");
+  committed=true;eligible=true;
  }catch(error){
   // Ambiguous COMMIT: keep durable UNKNOWN, never transmit and never retry.
   return {...denied(commitStarted?"commit_unacknowledged":"db_or_reader_exception"),diagnosticFault:finalFenceFault(operation,error)};
  }finally{
   if(c){if(!committed){try{await c.query("ROLLBACK");}catch{}}
    c.release();}
+  databaseFenceEnded=performance.now();
  }
  if(!eligible)return denied("send_not_entered");
  // At this point a kill can update immediately. An in-flight POST cannot be
@@ -461,6 +484,15 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
  }catch{
   return !attempted&&!expiryStage?denied("send_not_entered"):
     {attempted,receipt:null,...(!attempted&&expiryStage?{expiredBeforeSend:true as const,diagnosticStage:expiryStage}:{})};
+ }
+ }finally{
+  try{
+   const duration=databaseFenceEnded-profileStarted;
+   if(process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED==="true"&&
+       Number.isFinite(duration)&&duration>=0&&(!committed||duration>=350))
+    logger.info({event:"strata_protective_exit_final_timing",committed,lastOperation:operation,
+     databaseFenceMs:Math.round(duration*100)/100,timings});
+  }catch{/* Diagnostic reporting cannot alter the result. */}
  }
 }
 type ProtectivePolicy=Awaited<ReturnType<typeof readOwnerV3ProtectiveSource>>;
