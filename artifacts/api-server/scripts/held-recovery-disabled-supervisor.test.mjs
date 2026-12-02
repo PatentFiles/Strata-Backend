@@ -20,3 +20,13 @@ for(const enabled of [undefined,'false','TRUE','1'])test(`supervisor recovery fl
  assert.equal(context.recoveryAttempted,false);
  assert.deepEqual(Object.keys(session.worker),['recoverUnreconciledEntry']);
 });
+
+for(const configured of ['', 'different-owner-execution-account'])test('enabled canary refuses other account scope before any side effect: '+configured,async()=>{
+ const session={worker:{}};
+ const forbidden=new Proxy({}, {get(){throw Error('canary_callback_touched_dependency');},set(){throw Error('canary_callback_mutated_dependency');}});
+ const context={session,input:{accountId:'fixture-account'},process:{env:{STRATA_UNKNOWN_ENTRY_PROTECTIVE_RECOVERY_ENABLED:'true',STRATA_UNKNOWN_ENTRY_PROTECTIVE_RECOVERY_CANARY_ACCOUNT:configured}},recoveryAttempted:false,
+  state:forbidden,db:forbidden,technicalRelease:forbidden,now(){throw Error('canary_callback_read_clock');},Error};
+ runInNewContext(code,context);
+ assert.equal(await session.worker.recoverUnreconciledEntry(new Error('personal_exchange_history_unreconciled')),false);
+ assert.equal(context.recoveryAttempted,false);
+});
