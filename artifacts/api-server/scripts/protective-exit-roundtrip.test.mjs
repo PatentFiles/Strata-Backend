@@ -141,7 +141,8 @@ function fixture(value,{api=true,old='false',direct=false}={}){
   if(sql.includes('WITH unresolved_intents AS'))return {rows:[{n:'0'}]};
   if(sql.startsWith('BEGIN; SELECT * FROM v13_production_account'))return [{command:'BEGIN',rows:[]},{command:'SELECT',rows:[{id:account}]}];
   if(sql.includes('SELECT a.id')&&sql.includes('FOR SHARE OF a,p,live,c,lease'))return {rows:f.accountFenceClosed?[]:[{id:account}]};
-  if(['BEGIN','COMMIT','ROLLBACK'].includes(sql)||sql.startsWith('SET '))return {rows:[]};
+  if(['BEGIN','COMMIT','ROLLBACK'].includes(sql))return {command:sql,rows:[]};
+  if(sql.startsWith('SET '))return {command:'SET',rows:[]};
   if(sql.startsWith('SELECT id FROM public.v13_production_account WHERE id=$1 AND owner_user_id=$2::uuid FOR UPDATE')){ownedRow(args[0],args[1]);return {rows:[{id:args[0]}]};}
   if(sql.includes('AS positions')&&sql.includes('AS unresolved'))return {rows:[{positions:f.stopExposure?1:0,orders:0,unresolved:0}]};
   if(sql.includes('-- account-worker:release')||sql.includes('-- account-worker:hold')||sql.includes('-- account-worker:kill'))return {rows:[{id:account}]};
@@ -227,7 +228,10 @@ function installExitFixture(f,spec){
    f.intents.push({id,account_id,parent_id,kind:'EXIT',market,side,request:JSON.parse(request),decision:JSON.parse(decision),policy_hash,fee_fingerprint,capability_digest,client_order_id,state:'PREPARED',terminal:false,exchange_order_id:null,filled_hundredths:'0',reserved_micros:'0',created_at:new Date(f.now),dispatch_at:null});return rows();
   }
   if(sql.startsWith('UPDATE v13_production_account SET cash_micros=')){Object.assign(f.row,{cash_micros:args[1],reserved_micros:args[2],blocked_reason:args[3],revision:String(Number(f.row.revision)+1)});if(args[4])f.row.reconciled_at=args[4];return rows();}
-  if(sql.startsWith('SELECT request FROM public.v13_production_intent')){f.now+=spec.sourceAge??0;f.mono+=spec.sourceAge??0;return rows({request:f.intents.find(i=>i.id===args[0]).request});}
+  if(sql==="BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='12000ms'"){
+   return ["BEGIN","SET","SET"].map(command=>({command,rows:[]}));
+  }
+  if(sql.startsWith('SELECT request FROM public.v13_production_intent'))throw Error('redundant_post_commit_exit_lookup');
   if(sql.startsWith('SELECT id FROM public.v13_production_account')||sql.startsWith('SELECT a.id FROM public.v13_production_account a '))return rows({id:account});
   if(sql.startsWith('INSERT INTO private.strata_emergency_exit_reservations')){
    const [reservation_id,owner_user_id,execution_account_id,market_ticker,client_order_id,reducing_side,quantity_hundredths,order_digest,worker_fencing_token,worker_holder_id,initial_position_fp,position_observed_at_ms,order_request_json]=args;
@@ -238,12 +242,12 @@ function installExitFixture(f,spec){
   if(sql.startsWith('SELECT r.reservation_id')&&sql.includes('AS intent_id'))return r?.state==='UNKNOWN'&&intent.state==='DISPATCHED'?rows({reservation_id:r.reservation_id,intent_id:intent.id}):rows();
   if(sql.startsWith('SELECT r.reservation_id')&&sql.includes('AS reservation_age_ms')){
    assert.equal(intent.state,'DISPATCHED');assert.equal(r.state,'UNKNOWN');assert.equal(intent.request.clientOrderId,r.client_order_id);f.finalPending=true;
-   return rows({reservation_id:r.reservation_id,reservation_age_ms:0,heartbeat_age_ms:0,parent_id:parentId,owned_evaluation:intent.decision.ownedEvaluation,max_quote_age_ms:policyRow.max_quote_age_ms,source_age_ms:f.now-Date.parse(intent.decision.ownedEvaluation.source.evaluated_at),release_remaining_ms:spec.standing?null:(spec.releaseMs??60000)});
+   return rows({reservation_id:r.reservation_id,reservation_age_ms:0,heartbeat_age_ms:0,parent_id:parentId,owned_evaluation:intent.decision.ownedEvaluation,max_quote_age_ms:policyRow.max_quote_age_ms,source_age_ms:f.now-Date.parse(intent.decision.ownedEvaluation.source.evaluated_at)+(spec.sourceAge??0),release_remaining_ms:spec.standing?null:(spec.releaseMs??60000)});
   }
   if(sql.startsWith('SELECT r.reservation_id'))return r?.state==='PREPARED'?rows({reservation_id:r.reservation_id}):rows();
   if(sql.startsWith("UPDATE private.strata_emergency_exit_reservations SET state='UNKNOWN'")){if(r.state!=='PREPARED')return rows();r.state='UNKNOWN';return rows({reservation_id:r.reservation_id,client_order_id:r.client_order_id});}
   if(sql.startsWith("UPDATE public.v13_production_intent SET state='DISPATCHED'")){intent.state='DISPATCHED';return rows({client_order_id:intent.client_order_id});}
-  if(sql==='COMMIT'&&f.finalPending){f.finalPending=false;f.mono+=spec.commitDelay??0;f.now+=spec.commitDelay??0;return rows();}
+  if(sql==='COMMIT'&&f.finalPending){f.finalPending=false;f.mono+=spec.commitDelay??0;f.now+=spec.commitDelay??0;return {command:'COMMIT',rows:[]};}
   if(sql.startsWith('SELECT execution_account_id FROM private.kalshi_account_worker_lease'))return rows({execution_account_id:account});
   if(sql.startsWith('INSERT INTO private.strata_protective_exit_local_no_send')){f.audits.push(args);return rows({reservation_id:r.reservation_id});}
   if(sql.startsWith("UPDATE public.v13_production_intent SET state='BLOCKED'")){intent.state='BLOCKED';intent.terminal=true;return rows({id:intent.id});}
