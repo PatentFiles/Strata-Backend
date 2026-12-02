@@ -6,7 +6,7 @@ import {installCombinedPlatformShape} from './restrictedCombinedRuntime.fixture'
 import {dedicatedSignerFingerprint} from './commissioning';
 import {ProductionLedger,type Account} from '../v13-production/ledger';
 import {sweepAvailability,quoteManualSweep,confirmManualSweep,reconcileManualSweep,CASHIER_SWEEP_CONFIRMATION} from './manualProfitWithdrawals';
-import {prepareOwnerTopup,executeOwnerTopup,reconcileOwnerTopup,OWNER_TOPUP_CONFIRM} from './ownerVariableTopup';
+import {prepareOwnerTopup,executeOwnerTopup,reconcileOwnerTopup,ownerTopupStatus,OWNER_TOPUP_CONFIRM} from './ownerVariableTopup';
 import {readOwnerTopupPrepareReadiness} from './ownerTopupPrepareReadiness';
 import {saveAutoRule,readAutoRule,processAutoRule,AUTO_CONFIRMATION} from './autoProfitWithdrawals';
 import {getScopedKalshiJson} from '../kalshiAccountClient';
@@ -18,13 +18,13 @@ const owner='11111111-1111-4111-8111-111111111111',other='22222222-2222-4222-822
 const account='cash-transfer-native',foreign='cash-transfer-foreign',hash='a'.repeat(64);
 const pair=generateKeyPairSync('rsa',{modulusLength:2048});const privateKey=pair.privateKey.export({type:'pkcs8',format:'pem'}).toString();
 const creds={keyId:'offline-cash-transfer-only',privateKey};const fp=dedicatedSignerFingerprint(creds.keyId,creds.privateKey)!;
-let bot=100000000n,cashier=500000000n,primary=200000000n,postCount=0,ambiguous=false,badReceipt=false;
+let bot=100000000n,cashier=500000000n,primary=200000000n,postCount=0,ambiguous=false,badReceipt=false,omitShardClientId=false;
 const transfers=new Map<string,Record<string,unknown>>();
 const usd=(x:bigint)=>String(x/1000000n)+'.'+String(x%1000000n).padStart(6,'0');
 const get:typeof getScopedKalshiJson=async(c,path,query='')=>{
  assert.equal(c.keyId,creds.keyId);const q=new URLSearchParams(query);
  if(path.endsWith('/balance')){const sub=Number(q.get('subaccount')),index=Number(q.get('exchange_index'));assert.ok(sub===0||sub===1);assert.ok(index===0||index===2);return {subaccount:sub,exchange_index:index,balance_dollars:usd(sub===1?bot:index===2?primary:cashier),updated_ts:Math.floor(Date.now()/1000)};}
- if(path.includes('/intra_exchange_instance_transfers/')){const t=transfers.get(path.split('/').at(-1)!);assert.ok(t);return {transfer:{...t,...(badReceipt?{amount:'999.000000'}:{})}};}
+ if(path.includes('/intra_exchange_instance_transfers/')){const t=transfers.get(path.split('/').at(-1)!);assert.ok(t);const r:Record<string,unknown>={...t,...(badReceipt?{amount:'999.000000'}:{})};if(omitShardClientId)delete r.client_transfer_id;return {transfer:r};}
  if(path.endsWith('/subaccounts/transfers'))return {transfers:[...transfers.values()].filter(t=>t.kind==='bot').map(t=>({transfer_id:t.transfer_id,from_subaccount:0,to_subaccount:1,exchange_index:2,amount_cents:t.amountCents,created_ts:t.created_ts})),cursor:''};
  if(path.endsWith('/intra_exchange_instance_transfers'))return {transfers:[...transfers.values()],cursor:''};
  for(const kind of ['orders','fills','positions','settlements'])if(path.endsWith('/'+kind))return {[kind==='positions'?'market_positions':kind]:[],cursor:''};
@@ -52,7 +52,7 @@ function installTransport(){globalThis.fetch=async(input,init)=>{
 async function seed(){
  await setup.query('TRUNCATE public.v13_production_account,public.v13_live_money_policy,public.financial_accounts,auth.users,vault.secrets CASCADE');
  await setup.query('TRUNCATE vault.decrypted_secrets CASCADE');
- bot=100000000n;cashier=500000000n;primary=200000000n;postCount=0;ambiguous=false;badReceipt=false;transfers.clear();
+ bot=100000000n;cashier=500000000n;primary=200000000n;postCount=0;ambiguous=false;badReceipt=false;omitShardClientId=false;transfers.clear();
  for(const [user,id] of [[owner,account],[other,foreign]]){
  const fa=randomUUID(),pc=randomUUID(),secret=randomUUID();await setup.query('INSERT INTO auth.users(id,email,email_confirmed_at) VALUES($1,$2,now())',[user,user+'@example.invalid']);
  await setup.query('INSERT INTO vault.secrets(id) VALUES($1)',[secret]);await setup.query('INSERT INTO vault.decrypted_secrets VALUES($1,$2)',[secret,JSON.stringify({api_key_id:creds.keyId,private_key:privateKey})]);
@@ -129,6 +129,48 @@ test('real-schema owner cash movement: floor, one-use sends, exact receipts, led
  await executeOwnerTopup(pool as never,owner,{attemptId:p.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get,post:topupPost as never});
  const next=await reconcileOwnerTopup(pool as never,owner,{get});assert.equal(next.kind,'bot',JSON.stringify(next));assert.equal(next.state,'prepared');assert.equal(postCount,1);assert.equal((await read()).net_funding_micros,'0');
  await executeOwnerTopup(pool as never,owner,{attemptId:next.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get,post:topupPost as never});const done=await reconcileOwnerTopup(pool as never,owner,{get});assert.equal(done.state,'completed',JSON.stringify(done));assert.equal(postCount,2);assert.equal((await read()).net_funding_micros,'25000000');
+ });
+ await t.test('one $5 Kalshi shard to bot and $5 bot back to primary: pending accepted, optional client ID, no duplicate POST, exact receipts',async()=>{
+ await seed();primary=0n;
+ const plan=await prepareOwnerTopup(pool as never,owner,500,{get});
+ assert.equal(plan.ok,true,JSON.stringify(plan));assert.equal(plan.kind,'shard');
+ const sent=await executeOwnerTopup(pool as never,owner,{attemptId:plan.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get,post:topupPost as never});
+ assert.equal(sent.ok,true,JSON.stringify(sent));
+ assert.equal(sent.state,'uncertain');assert.equal(sent.reason,'topup_exchange_accepted_receipt_verification_pending');
+ assert.equal(postCount,1);
+ const status=await ownerTopupStatus(pool as never,owner);
+ assert.equal(status.ok,false);assert.equal(status.state,'uncertain');
+ assert.equal(status.transferAttempted,true);
+ assert.equal((await read()).cash_micros,'100000000');
+ omitShardClientId=true; // Allowed by Kalshi: client_transfer_id is optional in detail GET.
+ const next=await reconcileOwnerTopup(pool as never,owner,{get});
+ assert.equal(next.ok,true,JSON.stringify(next));
+ assert.equal(next.kind,'bot');assert.equal(next.state,'prepared');assert.equal(next.transferAttempted,false);
+ assert.equal(postCount,1);
+ const duplicate=await executeOwnerTopup(pool as never,owner,{attemptId:plan.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get,post:topupPost as never});
+ assert.equal(duplicate.ok,false);assert.equal(postCount,1);
+ const finalLeg=await executeOwnerTopup(pool as never,owner,{attemptId:next.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get,post:topupPost as never});
+ assert.equal(finalLeg.ok,true,JSON.stringify(finalLeg));assert.equal(postCount,2);
+ const credited=await reconcileOwnerTopup(pool as never,owner,{get});
+ assert.equal(credited.ok,true,JSON.stringify(credited));assert.equal(credited.state,'completed');
+ assert.equal((await read()).cash_micros,'105000000');
+ assert.equal((await read()).net_funding_micros,'5000000');
+ assert.equal((await reconcileOwnerTopup(pool as never,owner,{get})).state,'completed');
+ assert.equal(postCount,2);
+ const refund=await quoteManualSweep(owner,{amountCents:500,minimumRetainedCents:0},get);
+ assert.equal(refund.ok,true,JSON.stringify(refund));
+ const withdraw=await confirmManualSweep(owner,{quoteId:refund.id!,confirmation:CASHIER_SWEEP_CONFIRMATION},get,post as never);
+ assert.ok(['pending','uncertain'].includes(withdraw.state??''),JSON.stringify(withdraw));assert.equal(postCount,3);
+ const returned=await reconcileManualSweep(owner,refund.id!,get);
+ assert.equal(returned.ok,true,JSON.stringify(returned));assert.equal(returned.state,'completed');
+ const accountAfter=await read();
+ assert.equal(accountAfter.cash_micros,'100000000');
+ assert.equal(accountAfter.net_funding_micros,'0');
+ assert.equal(accountAfter.initial_cash_micros,'100000000');
+ assert.equal(accountAfter.execution_enabled,false);
+ assert.equal(accountAfter.kill_switch,true);
+ assert.equal((await setup.query('SELECT count(*)::int n FROM private.strata_owner_cash_flow_receipt')).rows[0].n,2);
+ assert.equal((await setup.query('SELECT count(*)::int n FROM public.v13_production_event')).rows[0].n,0);
  });
  await t.test('automatic rule is opt-in; excess mode uses saved floor and rejects underfunded retention',async()=>{
  await seed();assert.equal((await readAutoRule(owner)).enabled,false);await processAutoRule(owner);assert.equal(postCount,0);
