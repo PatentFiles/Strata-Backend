@@ -37,11 +37,15 @@ export async function assertOwnedBotAtOrder(db:Q,owner:string,account:string,pol
 export async function readOwnerBotCatalog(owner:string,db:Q){
  if(!UUID.test(owner))return error('authenticated_owner_required');
  let rows:Record<string,unknown>[];
- try{rows=(await db.query(`SELECT a.id,a.kill_switch,a.execution_enabled,a.blocked_reason,a.reserved_micros::text,
+ try{rows=(await db.query(`SELECT a.id,a.kill_switch,a.execution_enabled,a.commissioned,a.cash_precision_verified,
+ a.cash_micros::text,a.blocked_reason,a.reserved_micros::text,
  a.reconciled_at,a.policy_id,p.state policy_state,p.policy_hash,p.strategy_parameter_set_id,p.strategy_parameter_hash,
  (SELECT count(*)::int FROM public.v13_production_position x WHERE x.account_id=a.id AND x.quantity_hundredths<>0) open_positions,
  (SELECT count(*)::int FROM public.v13_production_intent i WHERE i.account_id=a.id AND
   (i.terminal IS DISTINCT FROM TRUE OR i.state IN ('PREPARED','DISPATCHED','UNKNOWN') OR i.reserved_micros<>0)${unresolvedEconomicExposureSQL('i.account_id','i.client_order_id','i.kind')}) unresolved_intents,
+ (SELECT count(*)::int FROM private.kalshi_owner_topups t
+  WHERE t.execution_account_id=a.id AND t.owner_user_id=a.owner_user_id
+  AND t.state='active') active_topups,
  (SELECT count(*)::int FROM private.strata_emergency_exit_reservations x WHERE x.execution_account_id=a.id AND
   x.state IN ('PREPARED','DISPATCHED','UNKNOWN')${unresolvedEconomicExposureSQL('x.execution_account_id','x.client_order_id')}) pending_exits,
  w.state worker_state,w.arm_requested,w.account_kill,
@@ -84,8 +88,17 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
  const readTime=Date.parse(String(a.reconciled_at??''));
  const fresh=Number.isFinite(readTime)&&readTime<=Date.now()&&Date.now()-readTime<900_000;
  const flat=Number(a.open_positions)===0&&Number(a.unresolved_intents)===0&&Number(a.pending_exits)===0;
- const eligible=policyOk&&selectionValid&&stopped&&a.blocked_reason===null&&
-  String(a.reserved_micros)==='0'&&flat&&fresh;
+ // A real funding maintenance hold cannot grant trading authority, but a
+ // KILLed, safely stopped flat account with exactly one active transfer plan
+ // can stage a strategy preference. Signed cash stays mandatory for ARM/START.
+ const fundingStaging=a.blocked_reason==='owner_topup_maintenance'&&
+  a.commissioned===true&&a.cash_precision_verified===true&&
+  a.execution_enabled===false&&a.kill_switch===true&&
+  Number(a.active_topups)===1&&/^(0|[1-9]\d*)$/.test(String(a.cash_micros))&&
+  stopped&&String(a.reserved_micros)==='0'&&flat;
+ const eligible=policyOk&&selectionValid&&stopped&&
+  (a.blocked_reason===null||fundingStaging)&&
+  String(a.reserved_micros)==='0'&&flat&&(fresh||fundingStaging);
  const warrenLive=qualifiedWarrenRelease(sha);
  return {ok:true as const,version:'OWNER_BOT_CATALOG_V2' as const,accountId:String(a.id),
   releaseSha:sha,policyHash:policyOk?String(a.policy_hash):null,
@@ -95,8 +108,10 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
   openPositions:Number(a.open_positions),unresolvedIntents:Number(a.unresolved_intents),
   pendingProtectiveExits:Number(a.pending_exits),
   protectiveManagementPending:protectiveStopping&&protectiveExposure,
-  selectionEnabled:eligible,executionAuthority:'ACCOUNT_OWNER_ONLY' as const,
-   reason:eligible?(requiresReauthorization?
+  selectionEnabled:eligible,fundingHoldSelectionOnly:fundingStaging,
+  executionAuthority:'ACCOUNT_OWNER_ONLY' as const,
+   reason:eligible&&fundingStaging?'owner_bot_choice_pending_funding_reconciliation':
+    eligible?(requiresReauthorization?
     (selectionPolicyChanged?'owner_bot_changed_financial_policy_requires_review':'owner_bot_requires_exact_release_reauthorization'):
     'owner_can_review_strategy_change'):
    !policyOk?'owner_bot_policy_not_approved':!selectionValid?'owner_bot_selection_invalid':
@@ -123,6 +138,10 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
   tx=await db.connect();await tx.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
   await tx.query("SET LOCAL lock_timeout='1500ms'");await tx.query("SET LOCAL statement_timeout='12000ms'");
   const a=(await tx.query(`SELECT a.id,a.owner_user_id,a.policy_id,a.blocked_reason,a.kill_switch,a.execution_enabled,
+ a.commissioned,a.cash_precision_verified,a.cash_micros::text,
+ (SELECT count(*)::int FROM private.kalshi_owner_topups t
+  WHERE t.execution_account_id=a.id AND t.owner_user_id=a.owner_user_id
+  AND t.state='active') active_topups,
  a.reserved_micros::text,a.reconciled_at,a.owner_control_epoch,a.revision,
  p.state policy_state,p.policy_hash,p.strategy_parameter_set_id,p.strategy_parameter_hash
  FROM public.v13_production_account a JOIN public.v13_live_money_policy p
@@ -131,9 +150,16 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
  AND a.subaccount=1 AND a.exchange_index=2 FOR UPDATE OF a,p`,[owner])).rows;
   if(a.length!==1)return error('bot_account_scope_unverified');
   const row=a[0]!;
+  // One exact KILLed active funding plan may stage only the bot identity.
+  // All other holds and any reserved cash remain execution blockers.
+  const fundingStaging=row.blocked_reason==='owner_topup_maintenance'&&
+   row.commissioned===true&&row.cash_precision_verified===true&&
+   row.kill_switch===true&&row.execution_enabled===false&&
+   Number(row.active_topups)===1&&/^(0|[1-9]\d*)$/.test(String(row.cash_micros));
   if(row.policy_state!=='APPROVED'||row.policy_hash!==b.expectedPolicyHash||
    row.strategy_parameter_set_id!==CHAMPION_BOT||row.strategy_parameter_hash!==V13_CHAMPION_PARAMETER_HASH||
-   row.blocked_reason!==null||String(row.reserved_micros)!=='0')return error('bot_policy_or_financial_hold');
+   (row.blocked_reason!==null&&!fundingStaging)||String(row.reserved_micros)!=='0')
+   return error('bot_policy_or_financial_hold');
   const prior=(await tx.query('SELECT * FROM private.strata_owner_bot_selection WHERE execution_account_id=$1 AND owner_user_id=$2::uuid FOR UPDATE',[row.id,owner])).rows;
   if(prior.length>1)return error('bot_selection_ambiguous');
   const s=prior[0],old=s?String(s.bot_id):CHAMPION_BOT,revision=s?Number(s.revision):0;
@@ -156,7 +182,10 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
        row.kill_switch===true&&row.execution_enabled===false));
   if(!safeStopped)return error('bot_worker_must_be_stopped');
   const fresh=Date.parse(String(row.reconciled_at??'')),now=Date.now();
-  if(!Number.isFinite(fresh)||now-fresh<0||now-fresh>900_000)return error('bot_fresh_cash_reconciliation_required');
+  // The original signed cash timestamp may be stale during an outstanding
+  // transfer. This exception is not reused by ARM, START, or an order.
+  if(!fundingStaging&&(!Number.isFinite(fresh)||now-fresh<0||now-fresh>900_000))
+   return error('bot_fresh_cash_reconciliation_required');
   const risk=(await tx.query(`SELECT
    (SELECT count(*)::int FROM public.v13_production_position WHERE account_id=$1 AND quantity_hundredths<>0) positions,
    (SELECT count(*)::int FROM public.v13_production_intent i WHERE i.account_id=$1 AND
@@ -183,7 +212,9 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
    released_at=clock_timestamp(),heartbeat_at=clock_timestamp()
    WHERE execution_account_id=$1 AND owner_user_id=$2::uuid`,[row.id,owner]);
   commitAttempted=true;await tx.query('COMMIT');committed=true;
-  return {ok:true as const,reason:'bot_selected_requires_new_arm',botId:bot,selectionRevision:newRevision,workerStarted:false,ordersSubmitted:false};
+  return {ok:true as const,
+   reason:fundingStaging?'bot_preference_staged_funding_hold_still_active':'bot_selected_requires_new_arm',
+   botId:bot,selectionRevision:newRevision,workerStarted:false,ordersSubmitted:false};
  }catch{return error(commitAttempted?'bot_selection_commit_uncertain_read_outcome':'bot_selection_not_recorded');}
  finally{if(tx){if(!committed&&!commitAttempted)try{await tx.query('ROLLBACK');}catch{/* never retry uncertain transaction */}tx.release(commitAttempted&&!committed?Error('uncertain_bot_selection_commit'):undefined);}}
 }

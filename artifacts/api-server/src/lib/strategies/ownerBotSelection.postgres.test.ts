@@ -23,6 +23,9 @@ test('native PostgreSQL: owner-only bot selection retains original policy and re
   await pool.query("DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$; DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$; DO $$ BEGIN CREATE ROLE strata_api_runtime NOLOGIN NOBYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END $$;");
   await pool.query('GRANT USAGE ON SCHEMA private TO strata_api_runtime');
   await pool.query('CREATE TABLE IF NOT EXISTS auth.users(id uuid primary key)');
+  // The owner bot catalog now verifies a single durable funding maintenance
+  // plan before allowing a stopped owner to stage a non-trading choice.
+  await pool.query('CREATE TABLE IF NOT EXISTS private.kalshi_owner_topups(execution_account_id text,owner_user_id uuid,state text)');
   await pool.query('ALTER TABLE public.v13_production_account ADD COLUMN IF NOT EXISTS owner_user_id uuid; ALTER TABLE public.v13_production_account ADD COLUMN IF NOT EXISTS owner_control_epoch bigint NOT NULL DEFAULT 0');
   await pool.query('CREATE TABLE IF NOT EXISTS private.kalshi_account_worker_lease(execution_account_id text primary key,owner_user_id uuid,state text,arm_requested boolean,account_kill boolean,fencing_token bigint default 1,released_at timestamptz,heartbeat_at timestamptz)');
   await pool.query('CREATE TABLE IF NOT EXISTS private.strata_emergency_exit_reservations(execution_account_id text,state text)');
@@ -121,6 +124,41 @@ test('native PostgreSQL: owner-only bot selection retains original policy and re
   assert.deepEqual(stopped,{kill_switch:true,execution_enabled:false},'switch closes START authority; owner must re-ARM');
   assert.equal(await readRuntimeBotChoice(pool,owner,account,policyHash,nextSha),WARREN_BOT);
   assert.equal((await pool.query('SELECT count(*)::int n FROM private.strata_owner_bot_selection_history')).rows[0].n,2);
+  // A single real owner funding maintenance plan may stage a strategy while
+  // KILLed and ledger-stale, but must NOT release maintenance or touch cash.
+  await pool.query('CREATE TABLE IF NOT EXISTS private.kalshi_owner_topups(execution_account_id text,owner_user_id uuid,state text)');
+  await pool.query(`UPDATE public.v13_production_account SET
+   blocked_reason='owner_topup_maintenance',kill_switch=true,execution_enabled=false,
+   reconciled_at=clock_timestamp()-interval '2 hours'
+   WHERE id=$1`,[account]);
+  await pool.query(`UPDATE private.kalshi_account_worker_lease
+   SET state='killed',arm_requested=false,account_kill=true
+   WHERE execution_account_id=$1`,[account]);
+  const beforePlan=await readOwnerBotCatalog(owner,pool);
+  assert.equal(beforePlan.ok,true);
+  if(beforePlan.ok)assert.equal(beforePlan.selectionEnabled,false);
+  await pool.query(`INSERT INTO private.kalshi_owner_topups(execution_account_id,owner_user_id,state)
+   VALUES($1,$2::uuid,'active')`,[account,owner]);
+  const staged=await readOwnerBotCatalog(owner,pool);
+  assert.equal(staged.ok,true);
+  if(staged.ok){assert.equal(staged.selectionEnabled,true);assert.equal(staged.fundingHoldSelectionOnly,true);}
+  const changedUnderHold=await selectOwnedBot(owner,body(CHAMPION_BOT,2,{expectedSha:nextSha}),pool);
+  assert.equal(changedUnderHold.ok,true,JSON.stringify(changedUnderHold));
+  if(changedUnderHold.ok)assert.equal(changedUnderHold.reason,'bot_preference_staged_funding_hold_still_active');
+  const safe=(await pool.query(`SELECT blocked_reason,execution_enabled,kill_switch,
+     cash_micros::text AS cash,reserved_micros::text AS reserved,owner_control_epoch::text AS epoch
+     FROM public.v13_production_account WHERE id=$1`,[account])).rows[0];
+  assert.deepEqual(safe,{blocked_reason:'owner_topup_maintenance',execution_enabled:false,
+   kill_switch:true,cash:'25000000',reserved:'0',epoch:'3'});
+  assert.equal((await pool.query('SELECT count(*)::int n FROM private.kalshi_owner_topups WHERE state=$1',['active'])).rows[0].n,1);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM private.strata_owner_bot_selection_history')).rows[0].n,3);
+  const replayHold=await selectOwnedBot(owner,body(CHAMPION_BOT,3,{expectedSha:nextSha}),pool);
+  assert.equal(replayHold.ok,true);
+  // Wrong owner, missing active plan and any live worker must still fail.
+  assert.equal((await selectOwnedBot(foreign,body(WARREN_BOT,0,{expectedSha:nextSha}),pool)).ok,false);
+  await pool.query(`UPDATE private.kalshi_account_worker_lease SET state='owned',arm_requested=true,
+   account_kill=false WHERE execution_account_id=$1`,[account]);
+  assert.equal((await selectOwnedBot(owner,body(WARREN_BOT,3,{expectedSha:nextSha}),pool)).ok,false);
   const acl=(await pool.query(`SELECT c.relrowsecurity AS rls,
    has_table_privilege('anon','private.strata_owner_bot_selection','SELECT') AS anon_select,
    has_table_privilege('authenticated','private.strata_owner_bot_selection','UPDATE') AS authed_update

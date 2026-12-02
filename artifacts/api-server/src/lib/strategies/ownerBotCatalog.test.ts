@@ -26,6 +26,28 @@ test('a running worker, old cash or missing approval cannot save strategy',async
   assert.equal(r.ok,true);if(r.ok)assert.equal(r.selectionEnabled,false);
  }
 });
+test('exact one-plan, KILLed, flat funding hold only permits a STOPPED bot preference; never trade',async()=>{
+ const staging={...row,worker_state:null,arm_requested:null,account_kill:null,
+  kill_switch:true,execution_enabled:false,commissioned:true,cash_precision_verified:true,
+  cash_micros:'25000000',active_topups:1,blocked_reason:'owner_topup_maintenance',
+  reconciled_at:new Date(0)};
+ const ok=await readOwnerBotCatalog(owner,db([staging]));
+ assert.equal(ok.ok,true);
+ if(ok.ok){assert.equal(ok.selectionEnabled,true);assert.equal(ok.fundingHoldSelectionOnly,true);
+  assert.equal(ok.reason,'owner_bot_choice_pending_funding_reconciliation');
+  assert.equal(ok.workerMayBeActive,false);}
+ for(const bad of [
+  {active_topups:0},{active_topups:2},{blocked_reason:'fee_hold'},
+  {commissioned:false},{cash_precision_verified:false},{cash_micros:'unknown'},
+  {worker_state:'owned',arm_requested:true,account_kill:false},
+  {kill_switch:false},{execution_enabled:true},{open_positions:1},
+  {pending_exits:1},{unresolved_intents:1},{reserved_micros:'10'}
+ ]){
+  const out=await readOwnerBotCatalog(owner,db([{...staging,...bad}]));
+  assert.equal(out.ok,true);
+  if(out.ok)assert.equal(out.selectionEnabled,false,JSON.stringify(bad));
+ }
+});
 test('no owner spoofing or guessed default for missing/ambiguous account',async()=>{
  assert.equal((await readOwnerBotCatalog('wrong',db([row]))).ok,false);
  for(const rows of [[],[row,row]])assert.equal((await readOwnerBotCatalog(owner,db(rows))).ok,false);
