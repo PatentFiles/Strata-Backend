@@ -52,6 +52,9 @@ function fixture(){
 function signedPorts(f:ReturnType<typeof fixture>){
  const calls={mockPosts:0,persist:0,markerState:"PREPARED"};
  const db={connect:async()=>({release(){},query:async(sql:string)=>{
+  if(sql==="BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='12000ms'")
+   return ["BEGIN","SET","SET"].map(command=>({command,rows:[]})) as never;
+  if(sql==="COMMIT")return {command:"COMMIT",rows:[]};
   if(sql.startsWith("SELECT release_id FROM private.strata_standing_execution_reviews"))return {rows:[]};
   if(sql.startsWith("SELECT r.reservation_id"))return {rows:[{
    reservation_id:RES,reservation_age_ms:0,heartbeat_age_ms:0,max_quote_age_ms:5000,

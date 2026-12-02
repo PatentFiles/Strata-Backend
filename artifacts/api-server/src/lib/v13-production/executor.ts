@@ -646,6 +646,14 @@ export class ProductionExecutor {
 
   async prepareExit(parentId: string, minimumExitPrice: number, directHeldId?:string,
       options?:Readonly<{refreshHeldBeforeIntent:true}>): Promise<string> {
+    return (await this.prepareExitWithCommittedRequest(parentId,minimumExitPrice,directHeldId,options)).id;
+  }
+
+  // The ledger transaction resolves only after COMMIT. The immutable request
+  // returned here is the exact request written by that transaction, not an
+  // authority token. The signed dispatcher still locks and verifies the row.
+  async prepareExitWithCommittedRequest(parentId: string, minimumExitPrice: number, directHeldId?:string,
+      options?:Readonly<{refreshHeldBeforeIntent:true}>): Promise<Readonly<{id:string;request:Readonly<Request>}>> {
     const direct=this.#directSource;
     requireProof((direct!==null)=== (directHeldId!==undefined),"direct_held_intent_source_mismatch");
     if(direct)this.assertDirectBinding(direct);
@@ -655,26 +663,27 @@ export class ProductionExecutor {
       requireProof(direct&&direct.environment==="LIVE_OBSERVATION"&&this.exchange.mode==="LIVE"&&directHeldId,
         "direct_held_intent_source_mismatch");
     let book:MarketEvidence;
-    if(options?.refreshHeldBeforeIntent){
-      const settled=await Promise.allSettled([
-        this.exchange.market(parent.market, parent.side, undefined, "EXIT"),
-        this.reconcile(),
-      ]);
-      if(settled[1].status==="rejected")throw settled[1].reason;
-      if(settled[0].status==="rejected")throw settled[0].reason;
-      book=settled[0].value;
-    }else book=await this.exchange.market(parent.market, parent.side, undefined, "EXIT");
     let intentHeldId=directHeldId;
     if(options?.refreshHeldBeforeIntent){
       requireProof(direct,"direct_held_intent_source_mismatch");
-      // New scope-verified evaluation, not a new timestamp for the old one.
-      // No intent exists yet for this attempt. The sealed source, opening
-      // evidence and complete strategy are still verified under the lock.
-      const refreshed=await direct.captureHeld(this.ledger.pool,parentId);
-      if(!refreshed)throw new FreshHeldExitNoLongerQualifies();
-      requireProof(refreshed!==directHeldId,"direct_held_refresh_id_reused");
-      intentHeldId=refreshed;
-    }
+      // Complete signed account reconciliation first. Overlap the exact
+      // price/fee read with the already-required fresh held evaluation so
+      // the sealed SELL bid does not age through the reconciliation.
+      await this.reconcile();
+      const [market,held]=await Promise.allSettled([
+        this.exchange.market(parent.market, parent.side, undefined, "EXIT"),
+        direct.captureHeld(this.ledger.pool,parentId),
+      ]);
+      // An independently verified no-longer-qualifying held signal is a
+      // temporary hold even if the overlapping, now-unneeded bid read failed.
+      if(held.status==="fulfilled"&&!held.value)throw new FreshHeldExitNoLongerQualifies();
+      if(market.status==="rejected")throw market.reason;
+      if(held.status==="rejected")throw held.reason;
+      if(!held.value)throw new FreshHeldExitNoLongerQualifies();
+      requireProof(held.value!==directHeldId,"direct_held_refresh_id_reused");
+      book=market.value;
+      intentHeldId=held.value;
+    }else book=await this.exchange.market(parent.market, parent.side, undefined, "EXIT");
     return this.ledger.transaction(async (tx, a) => {
       await this.gate(tx, a, true);
       const p = await this.ledger.policy(tx, a);
@@ -733,7 +742,7 @@ export class ProductionExecutor {
       [id, a.id, parentId, parent.market, parent.side, JSON.stringify(request), JSON.stringify(decision),
         p.policyHash, book.fee.fingerprint, digest({ id, request, decision, policyHash: p.policyHash, fee: book.fee.fingerprint }), request.clientOrderId]);
       await this.ledger.persist(tx, a);
-      return id;
+      return Object.freeze({id, request:Object.freeze(request)});
     });
   }
 

@@ -52,9 +52,13 @@ for(const spec of cases)test(spec.name,async t=>{
   return {release:()=>events.push('release'),query:async(sql:string,values?:unknown[])=>{
    events.push(sql);
    if(sql==='BEGIN'){transactionStart=dbClock;return {rows:[]};}
+   if(sql==="BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='12000ms'"){
+    transactionStart=dbClock;
+    return [{command:"BEGIN"},{command:"SET"},{command:"SET"}] as never;
+   }
    if(sql==='COMMIT'){
     if(connections===1&&spec.commitAckLost){sqlErrors.push({code:'synthetic_ack_lost',message:'committed but acknowledgment lost'});throw Error('synthetic_ack_lost');}
-    return {rows:[]};
+    return {rows:[],command:"COMMIT"};
    }
    if(sql==='ROLLBACK'||sql.startsWith('SET LOCAL'))return {rows:[]};
    if(sql.startsWith('SELECT id FROM public.v13_production_account'))return {rows:[{id:account}]};

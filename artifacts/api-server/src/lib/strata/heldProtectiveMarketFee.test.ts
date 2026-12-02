@@ -153,3 +153,19 @@ test('EXIT purpose cannot acquire any entry metadata phase or direct rounding ev
   assert.deepEqual(publicReads.sort(),Object.keys(payloads).sort());
  }
 });
+
+
+test('normal protective exit uses the committed sealed request with independent depth and signed fencing',()=>{
+ const source=readFileSync('src/lib/strata/personalExecutionSupervisor.ts','utf8');
+ const executor=readFileSync('src/lib/v13-production/executor.ts','utf8');
+ const ledger=readFileSync('src/lib/v13-production/ledger.ts','utf8');
+ const signed=readFileSync('src/lib/strata/ownerFeeEmergencyExitSignedDispatch.ts','utf8');
+ const exit=source.slice(source.indexOf('dispatchProtectiveExit: async selection'),source.indexOf('recoverProtectiveExits: async'));
+ const prepare=executor.slice(executor.indexOf('async prepareExitWithCommittedRequest'),executor.indexOf('dispatch(id: string)'));
+ assert.doesNotMatch(exit,/SELECT request FROM public\.v13_production_intent/);
+ assert.match(prepare,/await this\.reconcile\(\);\s*const \[market,held\]=await Promise\.allSettled\(\[\s*this\.exchange\.market\([^\n]+, "EXIT"\),\s*direct\.captureHeld/);
+ assert.match(exit,/await session\.executor\.prepareExitWithCommittedRequest[\s\S]+await refreshSealedExitDepth[\s\S]+sealedFinancialProtectiveExitOrder\(selection,request,marketDepth\)[\s\S]+await reserveOwnedEmergencyExitProof[\s\S]+await dispatchReviewedProtectiveExitOnce/);
+ assert.match(prepare,/return this\.ledger\.transaction[\s\S]+INSERT INTO v13_production_intent[\s\S]+JSON\.stringify\(request\)[\s\S]+return Object\.freeze\(\{id, request:Object\.freeze\(request\)\}\)/);
+ assert.match(ledger,/await tx\.query\("COMMIT"\);[^\n]*\n\s*return result;/);
+ assert.match(signed,/JOIN public\.v13_production_intent i ON i\.account_id=a\.id AND i\.client_order_id=r\.client_order_id/);
+});

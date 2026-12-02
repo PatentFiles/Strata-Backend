@@ -23,7 +23,7 @@ const identity={ownerId:OWNER,accountId:"owner-execution-2",
 function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boolean;
  marker?:boolean;reject?:boolean;badHistory?:boolean;rawSigned?:boolean;postReadRefusal?:"typed"|"raw";
  finalRows?: "wrong_identity"|"duplicate"|"query_error";
- failPersist?:boolean;missingPersistenceProof?:boolean;failCommit?:boolean;commitDelayMs?:number;reservationAgeMs?:number;heartbeatAgeMs?:number;finalize?:boolean;leaseChanged?:boolean;finalizeFail?:string;secondFeeRejected?:boolean;secondFeeThrows?:boolean;clientOrderId?:string;reservationId?:string;initialPosition?:string;sourceAgeMs?:number;sourceProviderAgeMs?:number;directCustody?:"valid"|"invalid";directCustodyDelayMs?:number;releaseRemainingMs?:unknown;standing?:boolean;revokedStanding?:boolean;realFee?:boolean;count?:string;side?:"ask"|"bid"}={}){
+ invalidFinalSetup?:boolean;finalCommitRolledBack?:boolean;failPersist?:boolean;missingPersistenceProof?:boolean;failCommit?:boolean;commitDelayMs?:number;reservationAgeMs?:number;heartbeatAgeMs?:number;finalize?:boolean;leaseChanged?:boolean;finalizeFail?:string;secondFeeRejected?:boolean;secondFeeThrows?:boolean;clientOrderId?:string;reservationId?:string;initialPosition?:string;sourceAgeMs?:number;sourceProviderAgeMs?:number;directCustody?:"valid"|"invalid";directCustodyDelayMs?:number;releaseRemainingMs?:unknown;standing?:boolean;revokedStanding?:boolean;realFee?:boolean;count?:string;side?:"ask"|"bid"}={}){
  const clientId=input.clientOrderId??CID,reservationId=input.reservationId??RES,count=input.count??"2.00",side=input.side??"ask";
  const calls:{fee:number;mark:number;post:number;read:number;releases:number;sql:string[]}={
    fee:0,mark:0,post:0,read:0,releases:0,sql:[],
@@ -35,6 +35,9 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
   ts_ms:1792200000000};
  const db={connect:async()=>({query:async (sql:string)=>{
   calls.sql.push(sql);
+  if(sql==="BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='12000ms'")
+   return (input.invalidFinalSetup?[{command:"BEGIN"},{command:"SET"}]:
+    [{command:"BEGIN"},{command:"SET"},{command:"SET"}]) as never;
   if(sql.startsWith("SELECT release_id FROM private.strata_standing_execution_reviews"))return {rows:input.standing?[{release_id:"standing"}]:[]};
   if(sql.startsWith("SELECT r.release_id"))return {rows:input.standing&&!input.revokedStanding?[{release_id:"standing"}]:[]};
   if(sql.includes("AS intent_id"))return {rows:input.finalize?[{reservation_id:reservationId,intent_id:"exit-intent"}]:[]};
@@ -52,6 +55,8 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
   if(sql==="COMMIT"&&input.finalizeFail==="commit"&&calls.sql.some(x=>x.startsWith("INSERT INTO private.strata_protective_exit_local_no_send")))throw Error("finalize acknowledgement lost");
   if(sql==="COMMIT")monotonic+=input.commitDelayMs??0;
   if(sql==="COMMIT"&&input.failCommit)throw Error("commit_acknowledgement_lost");
+  if(sql==="COMMIT")return {rows:[],command:input.finalCommitRolledBack||
+   (input.finalizeFail==="rollback_tag"&&calls.sql.some(x=>x.startsWith("INSERT INTO private.strata_protective_exit_local_no_send")))?"ROLLBACK":"COMMIT"};
   if(sql.startsWith("SELECT r.reservation_id")){
    assert.doesNotMatch(sql,/private\.strata_owner_sha_approvals oa/);
    assert.match(sql,/private\.strata_protective_exit_release v/);
@@ -643,4 +648,37 @@ test("authentic held custody finishing after the sampled heartbeat expires never
  assert.equal(unresolved.state,"UNKNOWN");
  assert.equal(invalid.calls.post,0);
  assert.equal(invalid.calls.sql.filter(x=>x.startsWith("INSERT INTO private.strata_protective_exit_local_no_send")).length,0);
+});
+
+test("final fence batches both local timeout settings and refuses an incomplete acknowledgement",async()=>{
+ const batched="BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='12000ms'";
+ const good=harness(),result=await good.run();
+ assert.equal(result.postAttempted,true);
+ assert.equal(good.calls.sql.filter(q=>q===batched).length,1);
+ assert.ok(good.calls.sql.indexOf(batched)<good.calls.sql.findIndex(q=>q.startsWith("SELECT r.reservation_id")));
+ const bad=harness({invalidFinalSetup:true}),refused=await bad.run();
+ assert.equal(refused.postAttempted,false);assert.equal(refused.mayRetry,false);
+ assert.equal(refused.diagnosticFault?.operation,"transaction_setup");
+ assert.ok(bad.calls.sql.includes("ROLLBACK"));
+ assert.ok(!bad.calls.sql.includes("COMMIT"));
+ assert.ok(!bad.calls.sql.some(q=>q.startsWith("SELECT r.reservation_id")));
+});
+
+test("a resolved ROLLBACK command after final COMMIT request never reaches the wire",async()=>{
+ const h=harness({finalCommitRolledBack:true});
+ const r=await h.run();
+ assert.equal(r.state,"UNKNOWN");
+ assert.equal(r.diagnosticStage,"commit_unacknowledged");
+ assert.equal(r.postAttempted,false);
+ assert.equal(r.mayRetry,false);
+ assert.equal(h.calls.post,0);
+ assert.equal(h.calls.read,0);
+});
+
+test("resolved ROLLBACK of a no-send audit preserves UNKNOWN without retry permission",async()=>{
+ const h=harness({sourceAgeMs:5001,directCustody:"valid",finalize:true,finalizeFail:"rollback_tag"});
+ const r=await h.run();
+ assert.equal(r.state,"UNKNOWN");assert.equal(r.postAttempted,false);assert.equal(r.mayRetry,false);
+ assert.equal(isDurableProtectiveExitNoSend(r,{ownerId:OWNER,accountId:identity.accountId,reservationId:RES}),false);
+ assert.equal(h.calls.post,0);
 });
