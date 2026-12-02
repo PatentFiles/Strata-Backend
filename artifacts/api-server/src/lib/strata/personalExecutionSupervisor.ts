@@ -956,6 +956,10 @@ export function createProductionPersonalSession(
     session.worker.recoverUnreconciledEntry=async error=>{
       if(process.env.STRATA_UNKNOWN_ENTRY_PROTECTIVE_RECOVERY_ENABLED!=="true"||recoveryAttempted||
         !(error instanceof Error)||error.message!=="personal_exchange_history_unreconciled")return false;
+      // An explicitly configured canary may exercise only its exact account.
+      // Leave legacy deployments unchanged when no canary scope is configured.
+      const recoveryCanaryAccount=process.env.STRATA_UNKNOWN_ENTRY_PROTECTIVE_RECOVERY_CANARY_ACCOUNT;
+      if(recoveryCanaryAccount!==undefined&&recoveryCanaryAccount!==input.accountId)return false;
       recoveryAttempted=true;
       const episodeDeadline=now()+15000;
       // Sticky local entry hold closes before ANY await. Public prefetch cannot
