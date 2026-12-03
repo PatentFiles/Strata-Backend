@@ -18,18 +18,25 @@ function uniqueOffset(statement){
 const start=uniqueOffset("    finalLedger=session.executor.ledger;");
 const end=uniqueOffset("    let recoveryAttempted=false;");
 assert.ok(end>start);
-const hook=transformSync(text.slice(start,end),{loader:"ts",target:"es2022"}).code;
+// The slice runs inside an async supervisor factory, including its held-only returns.
+const hook=transformSync(`(async () => {\n${text.slice(start,end)}\n})()`,
+  {loader:"ts",target:"es2022"}).code;
 const scope=Object.freeze({accountId:"account-a",ownerId:"owner-a",holderId:"holder-a",
   releaseSha:"a".repeat(40),fence:"7",policyHash:"b".repeat(64)});
-function session({entriesAuthorized=true,apiSource=true,durableSource=false,directSource=null,enabled=true,patch={},coordinator}={}){
+async function session({entriesAuthorized=true,apiSource=true,durableSource=false,directSource=null,
+  enabled=true,patch={},coordinator,options={},heldBootstrap={}}={}){
   const state={armRequested:true,entriesAuthorized,accountKill:false,globalKill:false,
     presentedToken:7,fencingToken:7,...patch};
   const starts=[],scopes=[];
+  let finalPhasesStarted=0;
   const attempt={source:{evaluationId:"committed-exact-source"},drained:Promise.resolve(),
     pause(){},discard(){}};
-  const executor={};
-  const context={state,apiSource,durableSource,directSource,options:{publicMetadataPrefetch:enabled},activeMetadata:null,
-    session:{executor},finalLedger:null,
+  const executor={containLiveEntries(){}};
+  const {worker={},...heldDependencies}=heldBootstrap;
+  const context={held:null,transferred:null,heldOpening:null,...heldDependencies,
+    state,apiSource,durableSource,directSource,options:{publicMetadataPrefetch:enabled,...options},
+    session:{executor,worker},finalLedger:null,activeMetadata:null,finalPublicMetadata:null,Error,
+    FinalPublicMetadataPhases:class {constructor(){finalPhasesStarted++;}},
     metadataScope(){scopes.push(scope);return scope;},
     processCommittedPublicMetadata:{start(bound,hint){
       starts.push({scope:bound,hint});
@@ -39,13 +46,64 @@ function session({entriesAuthorized=true,apiSource=true,durableSource=false,dire
     fetch(){throw Error("network_forbidden_in_hook_test");},
     setTimeout(){throw Error("scheduling_forbidden_in_hook_test");},
   };
-  runInNewContext(hook,context,{timeout:1000});
+  const result=await runInNewContext(hook,context,{timeout:1000});
   return {run:executor.prefetchCommittedPublicMetadata,runDirect:executor.prefetchDirectPublicMetadata,
-    state,starts,scopes,executor};
+    state,starts,scopes,executor,result,finalPhasesStarted};
 }
 
-test("sticky observed entry hold suppresses advisory reads even when a committed hint claims authority",()=>{
-  const held=session({entriesAuthorized:false});
+for(const admitted of [true,false]){
+  test("transferred held-only "+(admitted?"startup":"refusal")+" skips all entry metadata options",async()=>{
+    const calls=[];
+    const signal=new AbortController().signal;
+    const heldOpening={signal,mayStart:()=>true};
+    const transferred={accountId:scope.accountId,parentId:"position-a",market:"KXBTC15M-fixture",
+      side:"YES",quantityHundredths:100};
+    const material=Object.freeze({});
+    const get=()=>{throw Error("signed_read_forbidden_in_hook_test");};
+    const held={
+      async prove(...args){
+        calls.push("prove");
+        assert.deepEqual(args,[material,get,signal,heldOpening.mayStart]);
+        if(!admitted)throw Error("held_proof_refused");
+        return {};
+      },
+      assertCurrentLease(){},
+    };
+    const worker={
+      async startHeldOnly(admission){
+        assert.equal(admission.positionId,transferred.parentId);
+        assert.equal(admission.assertCurrentLease,held.assertCurrentLease);
+        calls.push("startHeldOnly");
+      },
+      stop(){calls.push("stop");},
+    };
+    const s=await session({entriesAuthorized:false,patch:{armRequested:false},directSource:producer().source,
+      options:{overlapFinalAccountSnapshot:true,earlyDirectPublicMetadataPrefetch:true,
+        overlapInitialMarketRead:true,finalPublicMetadataPrefetch:true},
+      heldBootstrap:{held,transferred,heldOpening,worker,material,get,
+        checkHeldOpening(){assert.equal(heldOpening.mayStart(),true);},
+        withoutOwnerArmFence:start=>start()},
+    });
+    assert.deepEqual(calls,admitted?["prove","startHeldOnly"]:["prove","stop"]);
+    assert.equal(s.result.ok,admitted);
+    if(admitted){
+      assert.equal(s.result.worker,worker);
+      assert.equal(s.result.state,s.state);
+    }else assert.equal(s.result.reason,"held_proof_refused");
+    for(const key of ["prefetchCommittedPublicMetadata","prefetchDirectPublicMetadata","finalPublicMetadata",
+      "earlyDirectPublicMetadataPrefetch","overlapInitialMarketRead","overlapFinalAccountSnapshot"]){
+      assert.equal(Object.hasOwn(s.executor,key),false,key);
+    }
+    assert.deepEqual(s.starts,[]);
+    assert.deepEqual(s.scopes,[]);
+    assert.equal(s.finalPhasesStarted,0);
+    assert.equal(s.state.armRequested,false);
+    assert.equal(s.state.entriesAuthorized,false);
+  });
+}
+
+test("sticky observed entry hold suppresses advisory reads even when a committed hint claims authority",async()=>{
+  const held=await session({entriesAuthorized:false});
   for(let i=0;i<100;i++){
     assert.equal(held.run({evaluationId:"source-"+i,qualifyingTrigger:true,
       entriesAuthorized:true,armRequested:true}),null);
@@ -54,8 +112,8 @@ test("sticky observed entry hold suppresses advisory reads even when a committed
   assert.equal(held.state.entriesAuthorized,false,"hints cannot lift the observed hold");
 });
 
-test("fresh legitimate START-state session can prefetch; held session remains held",()=>{
-  const held=session({entriesAuthorized:false}),restarted=session({entriesAuthorized:true});
+test("fresh legitimate START-state session can prefetch; held session remains held",async()=>{
+  const held=await session({entriesAuthorized:false}),restarted=await session({entriesAuthorized:true});
   assert.equal(held.run({evaluationId:"source-held"}),null);
   const hint=Object.freeze({evaluationId:"source-new-start"});
   const attempt=restarted.run(hint);assert.ok(attempt);
@@ -64,21 +122,28 @@ test("fresh legitimate START-state session can prefetch; held session remains he
   assert.equal(restarted.run(hint),null,"existing one-active-attempt bound remains unchanged");
 });
 
-test("existing arm, kill and fence exclusions still suppress advisory work",()=>{
+test("existing arm, kill and fence exclusions still suppress advisory work",async()=>{
   for(const patch of [{armRequested:false},{accountKill:true},{globalKill:true},{presentedToken:6}]){
-    const s=session({patch});assert.equal(s.run({evaluationId:"source"}),null);
+    const s=await session({patch});assert.equal(s.run({evaluationId:"source"}),null);
     assert.equal(s.starts.length,0);assert.equal(s.scopes.length,0);
   }
 });
 
-test("public-coordinator hook still requires supported API or durable source and explicit opt-in",()=>{
-  for(const args of [{apiSource:false},{enabled:false},{enabled:"true"}])assert.equal(session(args).run,undefined);
-  assert.ok(session({patch:{entriesAuthorized:undefined}}).run({evaluationId:"source"}),
+test("public-coordinator hook still requires supported API or durable source and explicit opt-in",async()=>{
+  for(const args of [{apiSource:false},{enabled:false},{enabled:"true"}]){
+    const s=await session(args);
+    assert.equal(s.run,undefined);
+    assert.deepEqual(s.starts,[]);
+    assert.deepEqual(s.scopes,[]);
+    assert.equal(s.finalPhasesStarted,0);
+  }
+  const legacy=await session({patch:{entriesAuthorized:undefined}});
+  assert.ok(legacy.run({evaluationId:"source"}),
     "only explicit sticky false adds an exclusion; absent legacy field is not a new authority gate");
 });
 
-for(const patch of [{},{entriesAuthorized:false},{accountKill:true},{globalKill:true},{armRequested:false},{presentedToken:6}])test("durable hook preserves all entry controls "+JSON.stringify(patch),()=>{
- const s=session({apiSource:false,durableSource:true,patch});const attempt=s.run({evaluationId:"source"});
+for(const patch of [{},{entriesAuthorized:false},{accountKill:true},{globalKill:true},{armRequested:false},{presentedToken:6}])test("durable hook preserves all entry controls "+JSON.stringify(patch),async()=>{
+ const s=await session({apiSource:false,durableSource:true,patch});const attempt=s.run({evaluationId:"source"});
  assert.equal(!!attempt,Object.keys(patch).length===0);
 });
 
@@ -92,21 +157,21 @@ function producer(){
   };
 }
 
-test("direct sessions never expose generic prefetch and require strict opt-in and a fee source for direct PREPARE",()=>{
+test("direct sessions never expose generic prefetch and require strict opt-in and a fee source for direct PREPARE",async()=>{
   for(const apiSource of [false,true])for(const durableSource of [false,true]){
     for(const enabled of [false,true,"true"]){
-      const s=session({apiSource,durableSource,enabled,directSource:producer().source});
+      const s=await session({apiSource,durableSource,enabled,directSource:producer().source});
       assert.equal(s.run,undefined);
       assert.equal(typeof s.runDirect,enabled===true&&(apiSource||durableSource)?"function":"undefined");
       assert.equal(s.starts.length,0);assert.equal(s.scopes.length,0);
     }
   }
-  assert.equal(session().runDirect,undefined);
+  assert.equal((await session()).runDirect,undefined);
 });
 
 for(const [lane,feeSource] of [["reviewed",{apiSource:true}],["durable",{apiSource:false,durableSource:true}]]){
-  test(lane+" direct PREPARE rejects copied and foreign hints before reading scope",()=>{
-    const own=producer(),foreign=producer(),s=session({...feeSource,directSource:own.source});
+  test(lane+" direct PREPARE rejects copied and foreign hints before reading scope",async()=>{
+    const own=producer(),foreign=producer(),s=await session({...feeSource,directSource:own.source});
     const hint=own.commit({evaluationId:"same",qualifyingTrigger:true});
     for(const other of [Object.freeze({...hint}),foreign.commit(hint)]){
       assert.equal(s.runDirect(other),null);
@@ -118,14 +183,14 @@ for(const [lane,feeSource] of [["reviewed",{apiSource:true}],["durable",{apiSour
     assert.equal(s.starts.length,1);assert.equal(s.scopes.length,1);
   });
 
-  test(lane+" direct PREPARE rechecks observed holds, STOP, kills, lost lease and fence for an owned hint",()=>{
+  test(lane+" direct PREPARE rechecks observed holds, STOP, kills, lost lease and fence for an owned hint",async()=>{
     const states=[
       ["held or authority revoked",{entriesAuthorized:false}],["STOP",{armRequested:false}],
       ["account kill",{accountKill:true}],["global kill",{globalKill:true}],
       ["lost lease",{presentedToken:-1,entriesAuthorized:false}],["changed fence",{fencingToken:8}],
     ];
     for(const [name,patch] of states){
-      const own=producer(),s=session({...feeSource,directSource:own.source});
+      const own=producer(),s=await session({...feeSource,directSource:own.source});
       const hint=own.commit({evaluationId:"source",entriesAuthorized:true,armRequested:true,presentedToken:7});
       Object.assign(s.state,patch);
       assert.equal(s.runDirect(hint),null,name);
@@ -157,7 +222,7 @@ test("owned direct hint starts only bounded public PREPARE and exposes no consum
     try{await hold;return Response.json(pages.get(String(input)));}
     finally{active--;}
   },()=>at,()=>0);
-  const own=producer(),s=session({directSource:own.source,coordinator});
+  const own=producer(),s=await session({directSource:own.source,coordinator});
   const hint=own.commit({evaluationId:"exact",marketTicker:market,evaluatedAtMs:at-100,committedAtMs:at,
     btcProviderAgeMs:100,btcReceiveAgeMs:0,marketAgeMs:0,qualifyingTrigger:true,
     directSourceSha256:"c".repeat(64),directOldestMs:at-200});

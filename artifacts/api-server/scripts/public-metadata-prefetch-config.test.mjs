@@ -13,6 +13,7 @@ const overlapFlag="STRATA_FINAL_ACCOUNT_SNAPSHOT_OVERLAP_ENABLED";
 const earlyDirectFlag="STRATA_EARLY_DIRECT_PUBLIC_METADATA_PREFETCH_ENABLED";
 const initialMarketFlag="STRATA_OVERLAP_INITIAL_MARKET_READ_ENABLED";
 const boundedFlag="STRATA_BOUNDED_HISTORY_READS_ENABLED";
+const cooperativeHeldFlag="STRATA_COOPERATIVE_HELD_INCUMBENT_ENABLED";
 // Compile the ACTUAL process-wide construction module. Only its DB, supervisor
 // factory and HTTP-control-port dependencies are offline stubs. Config parsing
 // and option forwarding are real; no worker, DB, provider or socket is started.
@@ -48,19 +49,20 @@ function construct(value,{extra={},throwDiagnostic=false}={}){
     fetch(){throw Error("network_forbidden_in_configuration_test");}};
   return {run:()=>runInNewContext(source,context,{timeout:1000}),calls,values,module,diagnostics,envReads};
 }
-function verifySharedConstruction(c,enabled,finalEnabled=false,overlapEnabled=false,boundedEnabled=false,earlyDirectEnabled=false,initialMarketEnabled=false){
+function verifySharedConstruction(c,enabled,finalEnabled=false,overlapEnabled=false,boundedEnabled=false,earlyDirectEnabled=false,initialMarketEnabled=false,cooperativeHeldEnabled=false){
   assert.equal(c.calls.length,2);const [session,controls]=c.calls;
   assert.equal(session.kind,"supervisor");assert.equal(session.options.publicMetadataPrefetch,enabled);
-  assert.deepEqual(Object.keys(session.options),["overlapFinalAccountSnapshot","boundedHistoryReads","publicMetadataPrefetch","finalPublicMetadataPrefetch","earlyDirectPublicMetadataPrefetch","overlapInitialMarketRead"]);
+  assert.deepEqual(Object.keys(session.options),["overlapFinalAccountSnapshot","boundedHistoryReads","publicMetadataPrefetch","finalPublicMetadataPrefetch","earlyDirectPublicMetadataPrefetch","overlapInitialMarketRead","bindCooperativeHeldIncumbent"]);
   assert.equal(session.options.earlyDirectPublicMetadataPrefetch,earlyDirectEnabled);
   assert.equal(session.options.overlapInitialMarketRead,initialMarketEnabled);
   assert.equal(session.options.finalPublicMetadataPrefetch,finalEnabled);
   assert.equal(session.options.overlapFinalAccountSnapshot,overlapEnabled);
   assert.equal(session.options.boundedHistoryReads,boundedEnabled);
+  assert.equal(session.options.bindCooperativeHeldIncumbent,cooperativeHeldEnabled);
   assert.equal(controls.kind,"controls");assert.equal(controls.pool,session.pool);
   assert.equal(controls.options.session,c.module.exports.personalTradingSession);
   assert.equal(c.module.exports.personalTradingControls.session,c.module.exports.personalTradingSession);
-  assert.deepEqual(c.envReads,[flag,finalFlag,initialMarketFlag,earlyDirectFlag,overlapFlag,boundedFlag],"only the six explicit independent rollout flags are read, exactly once each");
+  assert.deepEqual(c.envReads,[flag,finalFlag,initialMarketFlag,earlyDirectFlag,overlapFlag,boundedFlag,cooperativeHeldFlag],"only the seven explicit independent rollout flags are read, exactly once each");
 }
 
 test("unset and exact false retain OFF at the actual shared supervisor construction",()=>{
@@ -148,6 +150,20 @@ test("same-feed rollout flags require exact true and are independent",()=>{
     for(const initial of [undefined,"false","true","TRUE"," true",true,null]){
       const c=construct(undefined,{extra:{[earlyDirectFlag]:early,[initialMarketFlag]:initial}});
       c.run();verifySharedConstruction(c,false,false,false,false,early==="true",initial==="true");
+    }
+  }
+});
+
+test("cooperative held incumbent binding requires its own exact true",()=>{
+  for(const otherEnabled of [false,true]){
+    const otherFlags={[finalFlag]:String(otherEnabled),[overlapFlag]:String(otherEnabled),
+      [boundedFlag]:String(otherEnabled),[earlyDirectFlag]:String(otherEnabled),[initialMarketFlag]:String(otherEnabled)};
+    for(const value of [undefined,"false","true","","TRUE"," true","true ","1","on",true,false,1,null]){
+      const extra={...otherFlags,...(value===undefined?{}:{[cooperativeHeldFlag]:value})};
+      const c=construct(String(otherEnabled),{extra});c.run();
+      verifySharedConstruction(c,otherEnabled,otherEnabled,otherEnabled,otherEnabled,otherEnabled,otherEnabled,value==="true");
+      assert.deepEqual(c.diagnostics,[]);
+      assert.equal(c.values[cooperativeHeldFlag],value);
     }
   }
 });
