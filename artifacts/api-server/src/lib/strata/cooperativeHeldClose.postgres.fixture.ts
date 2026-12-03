@@ -480,6 +480,7 @@ export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", re
           assert.equal(receipts[0].payload.holderId, transferAudit.nextHolder);
           assert.equal(String(receipts[0].payload.fencingToken), transferAudit.nextToken);
           assert.notEqual(receipts[0].payload.signedHistoryDigest, transferAudit.historyDigest);
+          assert.equal(receipts[0].payload.firstWorkDeadlineMs, undefined);
           const normalStart = await replacement.start({userId:owner,accountId:account,action:"START"});
           assert.equal(normalStart.workerStarted, false);
 
@@ -509,8 +510,9 @@ export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", re
             SELECT kind,count(*)::int AS n FROM public.v13_production_observation
             WHERE account_id=$1 AND kind IN ('DIRECT_HELD_LIVE_V1','COOPERATIVE_HELD_RETIRED',
               'COOPERATIVE_HELD_BOOTSTRAP','COOPERATIVE_HELD_FIRST_WORK','DIRECT_ENTRY_LIVE_V1') GROUP BY kind ORDER BY kind`,[account])).rows;
+          // Local transfer has no V2 bootstrap acknowledgment or durable first-work slot.
           assert.deepEqual(observations,[
-            {kind:"COOPERATIVE_HELD_BOOTSTRAP",n:1},{kind:"COOPERATIVE_HELD_FIRST_WORK",n:1},
+            {kind:"COOPERATIVE_HELD_BOOTSTRAP",n:1},
             {kind:"COOPERATIVE_HELD_RETIRED",n:1},{kind:"DIRECT_HELD_LIVE_V1",n:4},
           ]);
           console.info("COOPERATIVE_HELD_CLOSE", JSON.stringify({feeMode, submits:exchange.summary().submitted.map(({count,filled,sourceAgeMs})=>({count,filled,sourceAgeMs})),stillArmed:false,reservedMicros:closed.reserved_micros}));

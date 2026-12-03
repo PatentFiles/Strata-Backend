@@ -97,7 +97,12 @@ test('actual supervisor snapshot body retains signed GET order, DB sequence, aut
   .replace('const scopedGet:typeof getScopedKalshiJson=','const scopedGet=')
   .replace('let latest: Awaited<ReturnType<typeof readOwnedKalshiFeeds>>;','let latest;');
  const names=['createOwnedSnapshotTiming','heldReadAbort','state','technicalRelease','finalLedger','db','readUnresolvedIntentMode','input','heartbeatLease','holderId','fingerprint','now','get','getScopedKalshiJson','createOwnedFeedReadTiming','recordOwnedFeedReadTiming','readOwnedKalshiFeeds','material','emptySnapshot','identity','loadRequests','directRounding','heartbeatLeaseInTransaction','options','apiSource','durableSource','heldRecoveryScope'];
- const factory=new Function(...names,`return async function(){${body}}`);
+ // These cases exercise ordinary snapshots without a transferred held session.
+ const factory=new Function(...names,`
+  const heldOpening=undefined;
+  const held=heldOpening?.handoff;
+  return async function(){${body}};
+ `);
  for(const transactional of [false,true])for(const failure of ['none','unresolved','heartbeat','provider','requests'] as const){
   const calls:string[]=[];let clocks=0;const sentinel=new Error('private-provider-error');const identity={subaccount:1 as const,exchangeIndex:2 as const,keyFingerprint:'fixture'};
   const get=async(...args:any[])=>{calls.push('get:'+args[1]);if(failure==='provider')throw sentinel;return response(args[1]);};
@@ -105,10 +110,11 @@ test('actual supervisor snapshot body retains signed GET order, DB sequence, aut
   const capture=new OwnedFeedTimingCapture();
   const snapshot=factory(createOwnedSnapshotTiming,null,{}, {beginReconciliation(){calls.push('begin');}},transactional?{currentFinalSnapshotEntry:()=>null,currentTransaction:()=>({query:async()=>({rows:[]})})}:null,{},async()=>{calls.push('unresolved');return failure==='unresolved'?{ok:false}:{ok:true,mode:'entries'};},{accountId:'fixture',userId:'owner'},async()=>{calls.push('heartbeat');return failure==='heartbeat'?{ok:false,reason:'stale_worker_fence'}:{ok:true,armRequested:true};},'holder','fingerprint',()=>{clocks++;return 1234;},get,get,createOwnedFeedReadTiming,recordOwnedFeedReadTiming,read,creds,personalAccountSnapshot,identity,async()=>{calls.push('requests');if(failure==='requests')throw sentinel;return [];},null,async()=>{calls.push('transactionalHeartbeat');return failure==='heartbeat'?{ok:false,reason:'stale_worker_fence'}:{ok:true,armRequested:true};},{},false,false,null);
   let result:unknown,error:unknown;await capture.run(async()=>{try{result=await snapshot();}catch(e){error=e;}});
+  if(failure==='none')assert.ifError(error);
   const expected=['begin','unresolved'];if(failure!=='unresolved')expected.push(transactional?'transactionalHeartbeat':'heartbeat');
   if(!['unresolved','heartbeat'].includes(failure)){expected.push(...['balance',...(failure==='provider'?[]:['orders','historical/orders','fills','historical/fills','positions','settlements'])].map(p=>'get:/trade-api/v2/'+(p.startsWith('historical/')?p:'portfolio/'+p)));if(failure!=='provider')expected.push('requests');}
   assert.deepEqual(calls,expected);assert.equal(clocks,failure==='unresolved'?0:failure==='heartbeat'?1:2);
-  if(failure==='none'){assert.equal(error,undefined);assert.ok(result);assert.equal(capture.snapshotPhases()?.completed,true);}
+  if(failure==='none'){assert.ok(result);assert.equal(capture.snapshotPhases()?.completed,true);}
   else {assert.ok(error);assert.equal(capture.snapshotPhases()?.completed,false);if(failure==='provider'||failure==='requests')assert.equal(error,sentinel);}
  }
 });
