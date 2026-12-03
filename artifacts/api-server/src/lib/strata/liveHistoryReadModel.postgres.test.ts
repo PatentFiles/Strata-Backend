@@ -280,7 +280,7 @@ test('transport acknowledgment exposes timing but never guesses a fill, order or
   await pool.query('INSERT INTO public.v13_production_observation VALUES($1,$2,$3,$4,$5)',
    [options.observation??id+'-post',options.account??'account-a',options.kind??'POST_ATTEMPT',
     {id,clientOrderId:options.client??'v13p-'+id,acknowledgedOrderId:options.order??'venue-order',
-     outcome:'GET_RECONCILIATION_REQUIRED',wireEvidenceTiming:{originalEvidenceAgeMs:4326,finalBookAgeMs:1100,irrelevant:'not exposed'}},
+     outcome:'GET_RECONCILIATION_REQUIRED',wireEvidenceTiming:{originalEvidenceAgeMs:4326,finalBookAgeMs:1100,preSendBestAskMicros:520000,localWireAdmissionAtMs:Date.parse(dispatch),wireToAckMs:'malformed',irrelevant:'not exposed'}},
     post]);
  }
  await observe('matched');
@@ -308,7 +308,7 @@ test('transport acknowledgment exposes timing but never guesses a fill, order or
  assert.equal(Date.parse(ack.observedAt as string),Date.parse(post));
  assert.deepEqual({...ack,observedAt:post},{observationId:'matched-post',observedAt:post,clientOrderId:'v13p-matched',
   acknowledgedOrderId:'venue-order',outcome:'GET_RECONCILIATION_REQUIRED',
-  wireEvidenceTiming:{originalEvidenceAgeMs:4326,finalBookAgeMs:1100}});
+  wireEvidenceTiming:{originalEvidenceAgeMs:4326,finalBookAgeMs:1100,preSendBestAskMicros:520000,localWireAdmissionAtMs:Date.parse(dispatch)}});
  assert.equal(page.summary.submittedOrders,1,'sole count is the preexisting signed-order fixture');
  assert.equal(page.summary.fills,0);
  assert.equal(page.summary.netPnlMicros,null);
