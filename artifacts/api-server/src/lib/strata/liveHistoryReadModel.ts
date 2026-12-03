@@ -156,9 +156,9 @@ WITH accounts AS MATERIALIZED (
     'localWireAdmissionAtMs',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'localWireAdmissionAtMs')='number'
      AND p.payload->'wireEvidenceTiming'->>'localWireAdmissionAtMs' ~ '^[0-9]{1,13}$'
      THEN p.payload->'wireEvidenceTiming'->'localWireAdmissionAtMs' END,
-    'wireToAckMs',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'wireToAckMs')='number'
-     AND p.payload->'wireEvidenceTiming'->>'wireToAckMs' ~ '^[0-9]{1,9}$'
-     THEN p.payload->'wireEvidenceTiming'->'wireToAckMs' END,
+    'finalAdmissionToAckElapsedMs',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'finalAdmissionToAckElapsedMs')='number'
+     AND p.payload->'wireEvidenceTiming'->>'finalAdmissionToAckElapsedMs' ~ '^[0-9]{1,9}$'
+     THEN p.payload->'wireEvidenceTiming'->'finalAdmissionToAckElapsedMs' END,
     'venueAckTimestampMs',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'venueAckTimestampMs')='number'
      AND p.payload->'wireEvidenceTiming'->>'venueAckTimestampMs' ~ '^[1-9][0-9]{12}$'
      THEN p.payload->'wireEvidenceTiming'->'venueAckTimestampMs' END
