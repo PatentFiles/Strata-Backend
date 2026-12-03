@@ -158,7 +158,10 @@ WITH accounts AS MATERIALIZED (
      THEN p.payload->'wireEvidenceTiming'->'localWireAdmissionAtMs' END,
     'wireToAckMs',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'wireToAckMs')='number'
      AND p.payload->'wireEvidenceTiming'->>'wireToAckMs' ~ '^[0-9]{1,9}$'
-     THEN p.payload->'wireEvidenceTiming'->'wireToAckMs' END
+     THEN p.payload->'wireEvidenceTiming'->'wireToAckMs' END,
+    'venueAckTimestampMs',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'venueAckTimestampMs')='number'
+     AND p.payload->'wireEvidenceTiming'->>'venueAckTimestampMs' ~ '^[1-9][0-9]{12}$'
+     THEN p.payload->'wireEvidenceTiming'->'venueAckTimestampMs' END
    ))
   ) AS diagnostic
   FROM (
