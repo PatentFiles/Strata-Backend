@@ -1,0 +1,140 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createHash} from 'node:crypto';
+import {MatchedReplay} from './engine';
+import {replayJournal} from './journal';
+import {OPEN,MARKET,Fixture} from './fixtures.test-support';
+import {canonical} from './schema';
+const replay=(f:Fixture)=>{const r=new MatchedReplay(f.exp);for(const e of f.events)r.push(e);return r.finish({journalIntegrityVerified:true});};
+function complete(values:number[],options:{latencyMs?:number[];oneSidedExit?:boolean;missingFees?:boolean;missingTick?:number}={}){
+ const f=new Fixture(options.latencyMs?{latencyMs:options.latencyMs}:{}).head();
+ for(let i=0;i<900;i++){
+  if(i===options.missingTick)continue;
+  const buffer=values[i]??values.at(-1)!;
+  if(options.missingFees){const at=OPEN+i*1000;f.market(at);f.book(at);f.btc(at+1,buffer);}
+  else f.cycle(i,buffer,options.oneSidedExit&&i>=3?{no_dollars_fp:[]}:{});
+ }
+ return f.end();
+}
+const lane=(r:ReturnType<typeof replay>,variant='RETAIN_ALL',mode='REVIEWED',latency=0)=>r.lanes.find(x=>x.variant===variant&&x.feeMode===mode&&x.latencyMs===latency)!;
+const row=(r:ReturnType<typeof replay>,variant='RETAIN_ALL',mode='REVIEWED',latency=0)=>lane(r,variant,mode,latency).markets.find(x=>x.market===MARKET)!;
+test('complete matched trajectory counts truly added market and after-cost loss, never profits from signal count',()=>{
+ const r=replay(complete([-1,3,10,-2]));
+ assert.equal(r.coverage[0]!.eligible,true);
+ const candidate=row(r),base=row(r,'CHAMPION');
+ assert.equal(candidate.lane,'WARREN_DELAYED');assert.equal(candidate.entryHundredths,900);
+ assert.equal(candidate.exitHundredths,900);assert.equal(candidate.netCashDeltaMicros,'-720000');
+ assert.equal(base.entryHundredths,0);
+ const c=r.comparisons.find(x=>x.variant==='RETAIN_ALL'&&x.feeMode==='REVIEWED'&&x.split==='HOLDOUT')!;
+ assert.equal(c.addedMarkets,1);assert.equal(c.displacedChampionMarkets,0);assert.equal(c.positiveModeledDelta,false);
+ assert.equal(r.executionAuthority,'NONE');assert.equal(r.liveRolloutEnabled,false);
+ assert.ok(r.releaseBlocks.includes('SYNTHETIC_TEST_DATA_NOT_ECONOMIC_EVIDENCE'));
+});
+test('whole-market baseline labels a delayed entry that replaces a later Champion opportunity',()=>{
+ const r=replay(complete([-1,3,10,-11]));
+ assert.ok(row(r,'CHAMPION').entryHundredths>0);
+ const c=r.comparisons.find(x=>x.variant==='RETAIN_ALL'&&x.feeMode==='REVIEWED'&&x.split==='HOLDOUT')!;
+ assert.equal(c.addedMarkets,0);assert.equal(c.displacedChampionMarkets,1);
+});
+test('Champion priority and economic outcomes match both lanes on an immediate cross',()=>{
+ const r=replay(complete([-1,10,-2]));
+ assert.equal(row(r).lane,'C52_C53');assert.equal(row(r).netCashDeltaMicros,row(r,'CHAMPION').netCashDeltaMicros);
+ assert.equal(row(r,'CLEAR_CONFIRM_ONLY').netCashDeltaMicros,row(r,'CHAMPION').netCashDeltaMicros);
+ assert.equal(row(r,'RETAIN_ALL','DURABLE').netCashDeltaMicros,row(r).netCashDeltaMicros);
+});
+for(const size of ['0.50','0.00'])test(`latency models ${size==='0.00'?'zero':'fractional partial'} IOC fill instead of assuming full displayed execution`,()=>{
+ const f=new Fixture({latencyMs:[250]}).head();f.cycle(0,-1);f.cycle(1,10);
+ f.book(OPEN+1120,{no_dollars_fp:size==='0.00'?[]:[['0.4800',size]]});
+ for(let i=2;i<900;i++)f.cycle(i,-2);
+ const r=replay(f.end()),c=row(r,'CHAMPION','REVIEWED',250);
+ assert.equal(c.entryHundredths,size==='0.00'?0:50);
+ if(size==='0.00')assert.ok(c.zeroFillAttempts>0);else assert.ok(c.partialFillAttempts>0);
+ assert.ok(BigInt(lane(r,'CHAMPION','REVIEWED',250).simulatedEndingCashMicros)>=0n);
+});
+test('a better book received at the wire timestamp cannot rescue an earlier zero-fill decision',()=>{
+ const f=new Fixture({latencyMs:[250]}).head();f.cycle(0,-1);f.cycle(1,10);
+ f.book(OPEN+1120,{no_dollars_fp:[]});f.book(OPEN+1251);
+ for(let i=2;i<900;i++)f.cycle(i,-2);
+ const r=replay(f.end());assert.equal(row(r,'CHAMPION','REVIEWED',250).entryHundredths,0);
+});
+test('held-side reduce-only simulation is not blocked by an empty opposite ladder',()=>{
+ const r=replay(complete([-1,3,10,-2],{oneSidedExit:true}));
+ assert.equal(row(r).exitHundredths,row(r).entryHundredths);assert.equal(lane(r).unresolvedPosition,null);
+});
+test('missing contemporaneous fees exclude the paired cohort instead of assuming zero costs',()=>{
+ const r=replay(complete([-1,3,10,-2],{missingFees:true}));
+ assert.equal(row(r).entryHundredths,0);
+ assert.ok(row(r).excludedReasons.includes('ENTRY_FEE_EVIDENCE_MISSING_OR_STALE'));
+ assert.equal(r.comparisons.find(c=>c.variant==='RETAIN_ALL'&&c.split==='HOLDOUT')!.commonEligibleMarkets,0);
+});
+test('broken journal sequence and excessive sampling gaps exclude their complete market',()=>{
+ const f=complete([-1,3,10,-2]);
+ const firstWs=f.events.find(e=>e.kind==='WS')!;
+ const bad=structuredClone(f.events);bad.splice(bad.findIndex(e=>e.seq===firstWs.seq),1);
+ const a=new MatchedReplay(f.exp);assert.throws(()=>{for(const e of bad)a.push(e);},/JOURNAL_SEQUENCE_GAP/);
+ const g=new Fixture().head();g.cycle(0,-1);g.cycle(7,10);
+ for(let i=8;i<900;i++)g.cycle(i,-2);
+ const r=replay(g.end());assert.ok(r.coverage[0]!.reasons.includes('BTC_SAMPLING_GAP'));
+ assert.equal(r.capture.btcSamplingGapsOverFiveSeconds,1);assert.equal(r.capture.maximumBtcReceiptGapMs,7000);
+});
+for(const status of ['determined','finalized'])test(`settlement ${status} ${status==='finalized'?'uses exact official result':'does not invent a fill or payout'}`,()=>{
+ const f=new Fixture().head();
+ for(let i=0;i<900;i++)f.cycle(i,i===0?-1:i===1?3:10+i/100);
+ f.market(OPEN+901000,{status,result:'yes',settlement_ts:new Date(OPEN+901000).toISOString()});
+ const r=replay(f.end(OPEN+902000)),c=row(r);
+ assert.ok(c.entryHundredths>0);
+ if(status==='finalized'){
+  assert.equal(c.exitHundredths,c.entryHundredths);assert.ok(BigInt(c.netCashDeltaMicros!)>0n);
+  assert.equal(c.reasons.OFFICIAL_FINALIZED_SETTLEMENT,1);
+ }else{
+  assert.equal(c.netCashDeltaMicros,null);assert.ok(c.excludedReasons.includes('UNRESOLVED_SIMULATED_POSITION'));
+ }
+});
+test('source substitution and mutable target are not silently accepted',()=>{
+ const f=new Fixture().head();f.cycle(0,-1);
+ const corrupted=structuredClone(f.events);const btc=corrupted.find(e=>e.kind==='BTC')!;
+ btc.payload.source='A_DIFFERENT_BENCHMARK';const r=new MatchedReplay(f.exp);
+ assert.throws(()=>{for(const e of corrupted)r.push(e);},/BTC_SOURCE_MISMATCH/);
+ const g=new Fixture().head();g.cycle(0,-1);g.market(OPEN+1000,{floor_strike:100001});
+ const report=replay(g.end());assert.ok(report.coverage[0]!.reasons.includes('MARKET_IDENTITY_CHANGED'));
+});
+test('journal verifies original bytes and refuses tampering, truncation, trailing data and absent seals',async()=>{
+ const directory=mkdtempSync(join(tmpdir(),'warren-journal-'));
+ try{
+  const f=complete([-1,3,10,-2]),config=join(directory,'experiment.json'),capture=join(directory,'capture.jsonl');
+  writeFileSync(config,JSON.stringify(f.exp));
+  const lines=f.events.slice(0,-1).map(e=>canonical(e)+'\n').join('');
+  const hash=createHash('sha256').update(lines).digest('hex');
+  const ending={...f.events.at(-1)!,payload:{...f.events.at(-1)!.payload,captureSha256:hash}};
+  const body=lines+canonical(ending)+'\n';writeFileSync(capture,body);
+  const report=await replayJournal(config,capture);assert.equal(report.capture.journalIntegrityVerified,true);
+  assert.equal(report.captureFileSha256,createHash('sha256').update(body).digest('hex'));
+  for(const invalid of [body.replace('100003','100004'),body.slice(0,-1),body+'\n',lines]){
+   writeFileSync(capture,invalid);await assert.rejects(replayJournal(config,capture));
+  }
+ }finally{rmSync(directory,{recursive:true,force:true});}
+});
+
+test('an entirely missing planned market is visible and invalidates apparent holdout coverage',()=>{
+ const f=new Fixture({captureEndMs:OPEN+1800000,holdoutStartMs:OPEN+900000}).head();
+ for(let i=0;i<900;i++)f.cycle(i,-1);
+ const report=replay(f.end(OPEN+1800000));
+ assert.deepEqual(report.missingMarketWindows,[{openMs:OPEN+900000,closeMs:OPEN+1800000}]);
+ assert.ok(report.releaseBlocks.includes('MISSING_PLANNED_MARKET_WINDOW'));
+ assert.ok(report.comparisons.filter(c=>c.split==='HOLDOUT').every(c=>c.commonEligibleMarkets===0));
+});
+test('a changed fee model before dispatch cannot silently replace the approved decision economics',()=>{
+ const f=new Fixture({latencyMs:[250]}).head();f.cycle(0,-1);f.cycle(1,10);
+ f.fees(OPEN+1120,{exitRatePpm:140000});
+ for(let i=2;i<900;i++)f.cycle(i,-2);
+ const report=replay(f.end()),c=row(report,'CHAMPION','REVIEWED',250);
+ assert.equal(c.entryHundredths,0);assert.equal(c.reasons.WIRE_FEES_UNVERIFIED,1);
+});
+test('sampling cadence never relaxes the five-second final-wire reference cutoff',()=>{
+ const report=replay(complete([-1,10],{latencyMs:[6000]}));
+ const c=row(report,'CHAMPION','REVIEWED',6000);
+ assert.equal(c.entryHundredths,0);assert.equal(c.reasons.WIRE_ORIGINAL_EVIDENCE_STALE,1);
+});

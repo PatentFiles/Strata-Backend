@@ -9,6 +9,8 @@ on:
       - 'artifacts/api-server/src/routes/userExecutionRouter.ts'
       - 'lib/db/owner-self-release/009_owner_bot_selection.sql'
       - 'artifacts/api-server/package.json'
+      - 'artifacts/api-server/scripts/run-warren-matched-research.mjs'
+      - 'research/warren-matched-20261203/**'
       - '.github/workflows/warren-buffett-research.yml'
   workflow_dispatch:
 permissions:
@@ -29,6 +31,16 @@ jobs:
         run: pnpm run typecheck
       - name: Verify variant model and source proofs
         run: pnpm --filter @workspace/api-server test:warren-buffett
+      - name: Verify matched replay with network and credential isolation
+        run: pnpm --filter @workspace/api-server test:warren-matched-replay
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install pinned standalone collector dependencies
+        run: python -m pip install --only-binary=:all: -r research/warren-matched-20261203/requirements.txt
+      - name: Verify read-only capture security, scope checks and journal recovery
+        working-directory: research/warren-matched-20261203
+        run: python -B -m unittest -v test_capture.py
       - name: Install isolated PostgreSQL 16 binaries
         run: sudo apt-get update && sudo apt-get install -y postgresql-16
       - name: Verify owner strategy selection, exact revocation and private RLS on disposable PostgreSQL

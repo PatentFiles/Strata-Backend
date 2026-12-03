@@ -11,7 +11,11 @@ If the initial valid BTC crossing occurs too near the Kalshi market target,
 a later *continuous, fresh, same-market, same-side* sample may qualify on the
 original $8–$15 Scout or $20+ Confirm entry bands. An adverse recross,
 target change, feed gap, stale provider timestamp, 15-second expiry,
-new market, restart, or lost velocity invalidates the pending signal. No
+new market or restart invalidates the pending signal. Lost directional velocity
+blocks qualification but retains the pending cross until expiry in the current
+V1 implementation. The isolated matched replay compares this behavior with
+clearing only the pending cross immediately; neither research option changes
+the live default. No
 previous observation is falsely labeled a fresh crossing. Quotes and book
 must be newly observed and remain within the original 5-second final-wire
 freshness limit. Scout/Confirm entry offers remain ≤52¢/≤53¢.

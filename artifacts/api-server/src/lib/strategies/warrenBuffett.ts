@@ -47,6 +47,10 @@ export class WarrenBuffettResearch {
  private serial=0;
  private emittedMarket:string|null=null;
  invalidate():void {this.resetHistory();}
+ /** Research ablation only: forget the pending crossing without changing the
+  * receipt-time velocity window or the prior BTC sample. Live callers never
+  * invoke this; the established retain-on-momentum-loss default is unchanged. */
+ discardPendingCrossForResearch():void {this.cross=null;this.candidate=null;}
  private resetHistory():void {
   this.previous=null;this.cross=null;this.points=[];this.candidate=null;
   // A feed gap is not permission to emit a second same-market signal.
