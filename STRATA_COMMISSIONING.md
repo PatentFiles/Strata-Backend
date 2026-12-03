@@ -22,7 +22,7 @@ Commissioning creates at most one account and leaves `executionEnabled` false an
 | Policy | `POST /api/strata/commissioning/policy/propose` and `/policy/approve` | Operator supplies the seven limit fields. No defaults. Approval binds V1.3 champion `v13-champion-2-c52-confirm53` and hash `314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161`, then recomputes the policy hash. |
 | Exit floor | `POST /api/strata/commissioning/minimum-exit/approve` | No reviewed derivation exists. The field is the reduce-only IOC minimum price in micros, range 1..999999. Phrase `APPROVE_MINIMUM_EXIT_FLOOR`. Source `operator_approved`. |
 | Commission | `POST /api/strata/commissioning/commission` | Phrase `COMMISSION_WITHOUT_EXECUTION`. The request cannot supply a fingerprint, digest, cash, or execution flag. |
-| Arm | `POST /api/strata/commissioning/arm` | Phrase `ARM_V13_PRODUCTION`. Sets `execution_enabled` true and `kill_switch` false only. Does not commission, start the worker, or change environment variables. |
+| Arm | Legacy global ARM is retired and returns a refusal. Personal ARM remains available only through the authenticated owner workflow. |
 | Disarm | `POST /api/strata/commissioning/disarm` | Phrase `DISARM_V13_PRODUCTION`. Sets execution off and the kill switch on. Refuses while an owned position or unresolved intent exists. This is not emergency stop. |
 
 `kalshiConnectionStatus` is `NOT_CONFIGURED`, `VERIFYING`, `BLOCKED`, `READY_TO_COMMISSION`, `COMMISSIONED_DISARMED`, `READY_TO_START`, or `RUNNING`. `READY_TO_START` also requires the Railway transport gates and a stopped worker. `RUNNING` requires the ProductionWorker timer to be scheduled.

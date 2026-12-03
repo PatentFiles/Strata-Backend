@@ -20,7 +20,7 @@ function fixture() {
   let primary=3450,bot=0,posts=0;
   let exchangeRows:Record<string,unknown>[]=[];
   let historyError=false;
-  let storedHistorical:{owner:string;verified_at:string;transfer:string}|null=null;
+  let storedHistorical:{owner:string;verified_at:string;transfer:string;created:unknown}|null=null;
   let attemptedSeconds=Math.floor(Date.now()/1000);
   const ownerRow={
     id:"owner-acct",owner_user_id:OWNER,financial_account_id:"33333333-3333-4333-8333-333333333333",
@@ -38,10 +38,16 @@ function fixture() {
       return {rows:storedHistorical&&params?.[0]===storedHistorical.owner?
         [{verified_at:storedHistorical.verified_at}]:[]};
     }
+    if(sql.includes("historical-funding:conflict-readback")) {
+      return {rows:storedHistorical&&params?.[0]===storedHistorical.owner&&params?.[1]==="owner-acct"?
+        [{verified_at:storedHistorical.verified_at,exact_match:storedHistorical.transfer===params?.[2]&&
+          storedHistorical.created===params?.[3]&&params?.[4]===0&&params?.[5]===2500}]:[]};
+    }
     if(sql.includes("historical-funding:record")) {
       if(params?.[0]!==OWNER||params?.[1]!=="owner-acct"||params?.[4]!==0||params?.[5]!==2500)
         return {rows:[]};
-      storedHistorical={owner:OWNER,verified_at:new Date().toISOString(),transfer:String(params?.[2])};
+      if(storedHistorical)return {rows:[]};
+      storedHistorical={owner:OWNER,verified_at:new Date().toISOString(),transfer:String(params?.[2]),created:params?.[3]};
       return {rows:[{verified_at:storedHistorical.verified_at}]};
     }
     if(sql.includes("pilot-transfer:prepare")){
@@ -343,4 +349,25 @@ test("pilot funding cannot submit POST if owner safety changes after preparation
     assert.equal(result.ok,false,field);
     assert.equal(f.getPosts(),0,field);
   }
+});
+
+test("historical funding reuses only an exact immutable receipt, not mismatched transfers",async()=>{
+  const f=fixture();
+  f.setBalances(0,2500);
+  const original=f.makeHistory();
+  f.setHistory([original]);
+  const first=await verifyOwnedHistoricalFunding(f.db,OWNER,{get:f.get});
+  assert.equal(first.historicalVerified,true);
+  const again=await verifyOwnedHistoricalFunding(f.db,OWNER,{get:f.get});
+  assert.deepEqual(again,first);
+  for(const changed of [{...original,transfer_id:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
+    {...original,created_ts:Number(original.created_ts)-1}]){
+    f.setHistory([changed]);
+    const refused=await verifyOwnedHistoricalFunding(f.db,OWNER,{get:f.get});
+    assert.equal(refused.reason,"historical_funding_existing_receipt_mismatch");
+    assert.equal(refused.historicalVerified,false);
+    assert.equal(refused.transferAttempted,false);
+  }
+  assert.equal((await historicalFundingStatus(f.db,OWNER)).historicalVerifiedAt,first.historicalVerifiedAt);
+  assert.equal(f.getPosts(),0);
 });

@@ -416,6 +416,14 @@ const HISTORY_SAVE_SQL = `
  ON CONFLICT (execution_account_id) DO NOTHING
  RETURNING verified_at::text AS verified_at
 `;
+const HISTORY_CONFLICT_READBACK_SQL = `
+ -- historical-funding:conflict-readback
+ SELECT verified_at::text AS verified_at,
+     exchange_transfer_id=$3 AND transfer_created_at=to_timestamp($4::bigint)
+       AND primary_after_cents=$5 AND bot_after_cents=$6 AS exact_match
+ FROM private.kalshi_owner_historical_funding
+ WHERE owner_user_id=$1::uuid AND execution_account_id=$2
+`;
 export async function historicalFundingStatus(db:Query,userId:string):Promise<HistoricalFundingResult>{
   try {
     const result=await db.query(HISTORY_STATUS_SQL,[userId]);
@@ -497,8 +505,15 @@ export async function verifyOwnedHistoricalFunding(
   // Never attach a receipt to another owner's account, even if it was
   // previously stored by another user (DB unique receipt constraint).
   try {
-    const saved=await db.query(HISTORY_SAVE_SQL,
-      [userId,bound.row.id,latest.id,latest.time,balances.primary,balances.bot]);
+    const params=[userId,bound.row.id,latest.id,latest.time,balances.primary,balances.bot];
+    let saved=await db.query(HISTORY_SAVE_SQL,params);
+    if(saved.rows.length===0){
+      saved=await db.query(HISTORY_CONFLICT_READBACK_SQL,params);
+      if(saved.rows.length===1&&saved.rows[0]!.exact_match===false)
+        return refusal("historical_funding_existing_receipt_mismatch",balances.bot);
+      if(saved.rows.length===1&&saved.rows[0]!.exact_match!==true)
+        return refusal("historical_funding_persistence_unverified",balances.bot);
+    }
     if(saved.rows.length!==1||typeof saved.rows[0]!.verified_at!=="string")
       return refusal("historical_funding_persistence_unverified",balances.bot);
     return {ok:true,reason:"historical_funding_verified",historicalVerified:true,
