@@ -167,3 +167,35 @@ test("reservation INSERT that returns after the original cutoff rolls back, neve
   await assert.rejects(x.run(undefined,{window,verifyDepth:async()=>{}}),ProtectiveExitPostCommitExpired);
   assert.deepEqual(x.stats(),{connections:1,inserts:1,commit:0,rollback:1,release:1,checked:1});
 });
+
+test("definitive moved depth cancels a noncooperative signed peer and keeps its typed reason",async()=>{
+  const signedStarted=deferred(),signedLate=deferred();
+  const x=h({onInspect:async()=>{signedStarted.resolve();await signedLate.promise;}});
+  const window=postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>NOW);
+  const first=new ProtectiveExitBookMoved();
+  const outcome=x.run(undefined,{window,verifyDepth:async()=>{await signedStarted.promise;throw first;}});
+  try{
+    await assert.rejects(outcome,error=>error===first);
+    assert.equal(window.signal.aborted,true);
+    assert.equal(window.signal.reason,first);
+    assert.equal(x.stats().connections,0);
+  }finally{signedLate.resolve();}
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(x.stats().commit,0);
+});
+
+test("definitive signed refusal cancels noncooperative late depth; retains reason and never enters SQL",async()=>{
+  const depthStarted=deferred(),depthLate=deferred();
+  const x=h({ready:false,onInspect:async()=>{await depthStarted.promise;}});
+  const window=postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>NOW);
+  const outcome=x.run(undefined,{window,verifyDepth:async()=>{depthStarted.resolve();await depthLate.promise;throw Error("noncooperative late quote");}});
+  try{
+    const denied=await outcome;
+    assert.equal(denied.reason,"exit_unverified");
+    assert.equal(denied.reservationPrepared,false);
+    assert.equal(window.signal.aborted,true);
+    assert.equal(x.stats().connections,0);
+  }finally{depthLate.resolve();}
+  await new Promise(resolve=>setImmediate(resolve)); // Node fails this test on unhandled late rejection.
+  assert.equal(x.stats().inserts,0);
+});

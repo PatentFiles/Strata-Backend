@@ -42,6 +42,10 @@ jobs:
           node "$runner" "$replay" reviewed/candidate/post_commit_overlap
           echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_overlap"
           node "$runner" "$replay" durable/candidate/post_commit_overlap
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_fee_stale"
+          node "$runner" "$replay" reviewed/candidate/post_commit_fee_stale
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_fee_stale"
+          node "$runner" "$replay" durable/candidate/post_commit_fee_stale
           echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_moved"
           node "$runner" "$replay" reviewed/candidate/post_commit_moved
           echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_moved"

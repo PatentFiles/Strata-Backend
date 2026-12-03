@@ -704,20 +704,28 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline'){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline'){
  let stalledAt=0,abortAt=0,abortName="",failedAttempt="",heldFeeGets=0,cleanupDepthRejected=false,preparedAt=0,lateReadReturned=false;
  const originalPrepare=ProductionExecutor.prototype.prepareExitWithCommittedRequest;
  const exitOverlap=adverse?.startsWith("post_commit_")===true;
  const ab=adverse==="post_commit_ab_candidate"||adverse==="post_commit_ab_serial";
  const serialAB=adverse==="post_commit_ab_serial";
  let exitPrepareCount=0, markFeeAt=0, markFeeDone=0, latestOldest=0, firstCleanupVisibleAt=0;
+ const feeStale=adverse==="post_commit_fee_stale";
+ const originalWarn=console.warn,protectiveRefusals:string[]=[];
+ if(feeStale)console.warn=(...args:unknown[])=>{
+  const payload=args[1] as {reason?:unknown}|undefined;
+  if(args[0]==="strata_personal_worker_tick_rejected"&&typeof payload?.reason==="string")
+   protectiveRefusals.push(payload.reason);
+  originalWarn.apply(console,args);
+ };
  const exitNegative=adverse==="post_commit_moved"||adverse==="post_commit_timeout";
  let firstExitClient="",signedLate=false,depthAbortAt=0;
  const abRequests:Record<string,number>={};
  let exitPreparedAt=0,depthAt=0,balanceAt=0,depthFinishedAt=0,originalOldest=0,exitWireAge=0;
  const sealTransportScope=new AsyncLocalStorage<string>();
  let activeExitClient="",wireExitClient="";
- let depthSignalSeen=false,signedSignalSeen=false;
+ let depthArgumentSignalSeen=false,depthSignalSeen=false,signedSignalSeen=false;
  let advisoryGateAt=0,advisoryGateDoneAt=0,advisoryGateResult="";
  const exactAdvisoryGate=(sql:unknown)=>typeof sql==="string"&&sql.includes(") AS accounts,")&&sql.includes(") AS globals");
  const observeAdvisoryGate=async<T>(sql:unknown,execute:()=>Promise<T>)=>{
@@ -731,10 +739,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    return result;
   }catch(error){advisoryGateResult=error instanceof Error?error.message:String(error);throw error;}
  };
- const fixtureGet:typeof getScopedKalshiJson=(creds,path,query,transport,host,rateOwner,signal,onFetch,quota)=>{
-  const invoke=()=>getScopedKalshiJson(creds,path,query,transport,host??PERSONAL_KALSHI_HOST,rateOwner,signal,onFetch,quota);
-  if(exitOverlap&&activeExitClient===firstExitClient&&firstExitClient&&!depthAt&&path.endsWith("/orderbook")&&query==="?depth=100")
+ const fixtureGet:typeof getScopedKalshiJson=(creds,path,query,transport,_host,_rateOwner,signal,_onFetch,quota)=>{
+  const invoke=()=>getScopedKalshiJson(creds,path,query,transport,PERSONAL_KALSHI_HOST,undefined,signal,undefined,quota);
+  if(exitOverlap&&activeExitClient===firstExitClient&&firstExitClient&&!depthAt&&path.endsWith("/orderbook")&&query==="?depth=100"){
+   depthArgumentSignalSeen=!!signal;
    return sealTransportScope.run(firstExitClient,invoke);
+  }
   return invoke();
  };
  const originalHeldCapture=DirectEntrySource.prototype.captureHeld;
@@ -745,6 +755,9 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  if(stalledFee||exitOverlap)ProductionExecutor.prototype.prepareExitWithCommittedRequest=async function(...args){
   if(!preparedAt)preparedAt=performance.now();
   try{
+   // Artificially age only the initial public/advisory capture. This is
+   // before fresh committed held source capture and keeps the real fee TTL.
+   if(feeStale&&!exitPreparedAt)await pause(950);
    const prepared=await originalPrepare.apply(this,args);
    if(exitOverlap){
     exitPrepareCount++;
@@ -1025,7 +1038,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     if(ab)abRequests[path]=(abRequests[path]??0)+1;
     if(sealTransportScope.getStore()===firstExitClient&&path.endsWith('/orderbook')&&!depthAt){
      depthAt=Date.now();
-     if(!serialAB)assert.ok(init?.signal,"exact post-COMMIT depth has an abort signal");
+     depthSignalSeen=!!init?.signal;
      if(adverse==="post_commit_timeout"){
       const signal=init.signal;
       if(!signal)throw Error("post-COMMIT seal abort signal missing");
@@ -1050,7 +1063,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
       // Deliberately noncooperative mock: return after both the sibling and
       // signed read deadlines. No late response may resurrect authority.
       await pause(5500);signedLate=true;
-     }else await pause(ab?1950:1250);
+     }else await pause(feeStale?1250:ab?650:150);
     }
     if(ab&&depthAt&&!markFeeAt&&path==='/trade-api/v2/series/fee_changes'&&u.searchParams.has("limit")){
      markFeeAt=Date.now();await pause(750);markFeeDone=Date.now();
@@ -1237,7 +1250,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     ...(exitOverlap?{kalshiGet:fixtureGet}:{})}:{});controls.push(control);
   const started=await control.start({userId:owner,accountId:account,action:'START'});
   assert.equal(started.workerStarted,true,JSON.stringify({started,httpErrors}));
-  const profile=()=>({firstExitClient,activeExitClient,wireExitClient,depthSignalSeen,signedSignalSeen,exitPrepareCount,exitPreparedAt,depthAt,depthFinishedAt,balanceAt,advisoryGateAt,advisoryGateDoneAt,advisoryGateResult,markFeeAt,markFeeDone,originalOldest,exitWireAge});
+  const profile=()=>({firstExitClient,activeExitClient,wireExitClient,depthArgumentSignalSeen,depthSignalSeen,signedSignalSeen,exitPrepareCount,exitPreparedAt,depthAt,depthFinishedAt,balanceAt,advisoryGateAt,advisoryGateDoneAt,advisoryGateResult,markFeeAt,markFeeDone,originalOldest,exitWireAge});
   const describe=async()=>({submitted,httpErrors,cash,qty,reads,...(exitOverlap?{protectiveFirstAttempt:profile()}:{}),
    account:(await setup.query("SELECT blocked_reason,cash_micros,reserved_micros FROM public.v13_production_account WHERE id=$1",[account])).rows,
    decisions:(await setup.query("SELECT stage,outcome,reason_code FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at DESC LIMIT 8",[account])).rows,
@@ -1416,7 +1429,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   }
   if(exitNegative){
    await until(async()=>adverse==="post_commit_timeout"?depthAbortAt>0:depthFinishedAt>0,describe,9000);
-   assert.ok(firstExitClient&&originalOldest>0&&depthSignalSeen&&signedSignalSeen&&depthAt>=exitPreparedAt&&balanceAt>=exitPreparedAt,JSON.stringify(profile()));
+   assert.ok(firstExitClient&&originalOldest>0&&depthArgumentSignalSeen&&depthSignalSeen&&signedSignalSeen&&depthAt>=exitPreparedAt&&balanceAt>=exitPreparedAt,JSON.stringify(profile()));
    assert.ok(depthAbortAt===0||depthAbortAt-originalOldest<=5150,"allow clock scheduling jitter, not a send-cap extension");
    const reservationCount=async()=>(await setup.query(
       "SELECT count(*)::int n FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1 AND client_order_id=$2",
@@ -1464,12 +1477,13 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      actualMockWireAgeMs:exitWireAge,attempts:exitPrepareCount,entryCount:submitted.filter(x=>!x.reduce).length,
      firstAttemptProviderRequests:abRequests}));
    }
-   assert.ok((serialAB||depthSignalSeen)&&signedSignalSeen,JSON.stringify(profile()));
+   assert.ok((serialAB||(depthArgumentSignalSeen&&depthSignalSeen))&&signedSignalSeen,JSON.stringify(profile()));
    assert.ok(exitWireAge>0&&exitWireAge<=5000,JSON.stringify(profile()));
-   assert.equal(wireExitClient===firstExitClient,!serialAB,JSON.stringify(profile()));
+   assert.equal(wireExitClient===firstExitClient,!serialAB&&!feeStale,JSON.stringify(profile()));
+   if(feeStale)assert.ok(protectiveRefusals.includes("emergency_exit_exact_fee_evidence_unverified"),JSON.stringify({profile:profile(),protectiveRefusals}));
    assert.deepEqual(submitted.map(x=>x.reduce),[false,true],"one reduce-only close, no additional entries");
    const rows=(await setup.query("SELECT state FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1",[account])).rows;
-   if(serialAB)assert.equal(rows.filter(r=>r.state==="RECONCILED").length,1);
+   if(serialAB||feeStale)assert.equal(rows.filter(r=>r.state==="RECONCILED").length,1);
    else assert.deepEqual(rows,[{state:"RECONCILED"}]);
    assert.deepEqual(httpErrors,[]);
    if(entryReadsAtPostCommitStop!==undefined){
@@ -1516,6 +1530,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   finally{
    if(incident||exitOverlap)db.connect=originalConnect as typeof db.connect;
    if(exitOverlap)db.query=originalQuery;
+   if(feeStale)console.warn=originalWarn;
    ProductionExecutor.prototype.prepareExitWithCommittedRequest=originalPrepare;
    DirectEntrySource.prototype.captureHeld=originalHeldCapture;
    FinalPublicMetadataPhases.prototype.start=oldPhaseStart;ProductionLedger.prototype.assertFinalWireClock=originalWireClock;

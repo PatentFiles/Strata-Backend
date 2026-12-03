@@ -80,10 +80,32 @@ export async function reserveOwnedEmergencyExitProof(
     // Inspection and independent post-COMMIT depth are read-only peers.
     // Exact sealed bytes are never changed by either, and neither can
     // begin the locked reservation without the other's success.
-    const depth=Promise.resolve().then(independent.verifyDepth);
-    const [depthResult,inspection]=await Promise.allSettled([depth,
-      joinAbortableProtectiveRead(independent.window.signal,()=>inspect(depth))]);
-    independent.window.check();
+    const {window}=independent;
+    // An irreversible refusal ends this attempt immediately. Neither a
+    // slow nor a non-cooperative read can keep the other reader/controller
+    // alive or postpone the financial intent's existing no-send recovery.
+    // Capture first refusal before canceling so sibling aborts cannot mask it.
+    type Refusal={type:"error";error:unknown}|{type:"deny";reason:string};
+    const refused:{first?:Refusal}={};
+    const fail=(refusal:Refusal)=>{
+      if(refused.first)return;
+      try{window.check();}catch(error){refusal={type:"error",error};}
+      refused.first=refusal;
+      window.abandonReads(refusal.type==="deny"?Error(refusal.reason):refusal.error);
+    };
+    const depth=joinAbortableProtectiveRead(window.signal,independent.verifyDepth).catch(error=>{
+      fail({type:"error",error});throw error;
+    });
+    const proof=joinAbortableProtectiveRead(window.signal,()=>inspect(depth)).then(result=>{
+      if(result.diagnosticEligible!==true||result.tradingAuthorized!==false)
+        fail({type:"deny",reason:result.reason});
+      return result;
+    },error=>{fail({type:"error",error});throw error;});
+    const [depthResult,inspection]=await Promise.allSettled([depth,proof]);
+    const failure=refused.first;
+    if(failure?.type==="deny")return deny(failure.reason);
+    if(failure?.type==="error")throw failure.error;
+    window.check();
     if(depthResult.status==="rejected")throw depthResult.reason;
     if(inspection.status==="rejected")throw inspection.reason;
     inspected=inspection.value;

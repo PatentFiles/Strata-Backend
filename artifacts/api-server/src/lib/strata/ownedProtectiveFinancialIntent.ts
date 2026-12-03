@@ -24,7 +24,8 @@ export function postCommitProtectiveWindow(freshness:ProtectiveSealFreshness,now
   // A backwards wall-clock correction must never buy extra time for an
   // existing receipt. Either the original wall or elapsed limit can end it.
   const initialBudget=cutoff-initialWall, elapsedCutoff=initialMonotonic+initialBudget;
-  const signal=AbortSignal.timeout(initialBudget+1);
+  const scope=new AbortController();
+  const signal=AbortSignal.any([scope.signal,AbortSignal.timeout(initialBudget+1)]);
   const remaining=()=>{
     const clock=now(),elapsed=monotonicNow();
     if(signal.aborted||!Number.isSafeInteger(clock)||!Number.isFinite(elapsed)||
@@ -32,7 +33,10 @@ export function postCommitProtectiveWindow(freshness:ProtectiveSealFreshness,now
       throw new ProtectiveExitPostCommitExpired();
     return Math.max(1,Math.floor(Math.min(cutoff-clock,elapsedCutoff-elapsed))+1);
   };
-  return Object.freeze({signal,check:()=>{remaining();},remaining});
+  return Object.freeze({signal,check:()=>{remaining();},remaining,
+    // Only the pre-reserve read siblings borrow this signal. Financial
+    // queries are never attached to it.
+    abandonReads:(reason:unknown)=>scope.abort(reason)});
 }
 export type PostCommitProtectiveWindow=ReturnType<typeof postCommitProtectiveWindow>;
 
