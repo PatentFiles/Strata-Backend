@@ -1121,7 +1121,10 @@ export class ProductionExecutor {
         await tx.query("UPDATE v13_production_intent SET state='UNKNOWN' WHERE id=$1", [id]);
         await this.ledger.observe(tx, "POST_ATTEMPT", { id, clientOrderId: i.client_order_id,
           outcome: "GET_RECONCILIATION_REQUIRED",
-          ...(wireEvidenceTiming?{wireEvidenceTiming:{...wireEvidenceTiming,wireToAckMs}}:{}),
+          ...(wireEvidenceTiming?{wireEvidenceTiming:{
+            ...wireEvidenceTiming,wireToAckMs,
+            venueAckTimestampMs:wireToAckMs!==undefined?response.venueAckTimestampMs:undefined,
+          }}:{}),
           ...(this.exchange.mode === "LIVE" && this.accountOwnerUserId &&
             typeof acknowledgedOrderId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(acknowledgedOrderId)
             ? { acknowledgedOrderId } : {}),
