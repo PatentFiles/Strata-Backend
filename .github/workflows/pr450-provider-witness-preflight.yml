@@ -145,7 +145,10 @@ jobs:
           nonce=$(openssl rand -hex 16)
           k --as "system:serviceaccount:$ns:fixture-operator" patch deployment fixture --type=merge             -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"strata.example/rehearsal-revision\":\"$nonce\"}}}}}"             -o json > "$tmp/patch-response.json"
           k rollout status deployment/fixture --timeout=70s
-          k get pod -l app=fixture -o json | jq -e '.items | select(length == 1) | .[0]' > "$tmp/replacement.json"
+          k get pod -l app=fixture -o json | jq -e --arg nonce "$nonce" '
+                [.items[] | select(.metadata.deletionTimestamp == null and
+                 .metadata.annotations["strata.example/rehearsal-revision"] == $nonce and
+                 .status.containerStatuses[0].ready == true)] | select(length == 1) | .[0]' > "$tmp/replacement.json"
           out=$(jq -er '.status.containerStatuses[0].containerID | sub("^containerd://";"")' "$tmp/replacement.json")
           [[ "$out" =~ ^[0-9a-f]{64}$ && "$out" != "$orig" && "$out" != "$next" ]]
           docker exec "$node" crictl inspect "$out" > "$tmp/replacement-live.json"
