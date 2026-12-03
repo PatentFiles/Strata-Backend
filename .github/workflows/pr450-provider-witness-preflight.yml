@@ -1,0 +1,181 @@
+name: Strata 450 provider witness preflight
+on:
+  push:
+    branches: [staging/pr450-provider-witness-preflight]
+    paths: [.github/workflows/pr450-provider-witness-preflight.yml]
+permissions:
+  contents: read
+concurrency:
+  group: strata-450-provider-witness-preflight
+  cancel-in-progress: false
+jobs:
+  provider-witness-only:
+    if: github.repository == 'PatentFiles/Strata-Backend'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PROBE_IMAGE: pr450-witness-inert:fixture
+      WITNESS_NO_ORDERS: '1'
+    steps:
+      - name: Observe real crash, automatic restart and distinct audited replacement
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$WITNESS_NO_ORDERS" = 1
+          prefix="strata-pr450-$(printf '%08x' "$GITHUB_RUN_ID")"
+          ns="pr450-proof-$(openssl rand -hex 8)"
+          tmp=$(mktemp -d)
+          export KUBECONFIG="$tmp/kubeconfig"
+          mkdir "$tmp/audit"
+          cluster=false
+          cleanup() { if "$cluster"; then kind delete cluster --name "$prefix" >/dev/null 2>&1 || true; fi; rm -rf "$tmp"; }
+          trap cleanup EXIT
+          export prefix ns tmp
+          echo "::notice::Provider lifecycle preflight only. No app worker, exchange, fees, cloud database, or production routes."
+          command -v kind docker kubectl jq python3
+          cat >"$tmp/policy.yaml" <<POLICY
+          apiVersion: audit.k8s.io/v1
+          kind: Policy
+          omitStages: [RequestReceived]
+          rules:
+          - level: RequestResponse
+            verbs: [patch]
+            namespaces: [$ns]
+            resources:
+            - group: apps
+              resources: [deployments]
+          - level: None
+          POLICY
+          cat >"$tmp/cluster.yaml" <<KIND
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+          - role: control-plane
+            extraMounts:
+            - hostPath: $tmp/policy.yaml
+              containerPath: /etc/kubernetes/audit-policy.yaml
+              readOnly: true
+            - hostPath: $tmp/audit
+              containerPath: /var/log/strata-audit
+            kubeadmConfigPatches:
+            - |
+              kind: ClusterConfiguration
+              apiServer:
+                extraArgs:
+                - name: audit-policy-file
+                  value: /etc/kubernetes/audit-policy.yaml
+                - name: audit-log-path
+                  value: /var/log/strata-audit/apiserver.jsonl
+                extraVolumes:
+                - name: audit-policy
+                  hostPath: /etc/kubernetes/audit-policy.yaml
+                  mountPath: /etc/kubernetes/audit-policy.yaml
+                  readOnly: true
+                  pathType: File
+                - name: audit-log
+                  hostPath: /var/log/strata-audit
+                  mountPath: /var/log/strata-audit
+                  readOnly: false
+                  pathType: Directory
+          KIND
+          cluster=true
+          kind create cluster --name "$prefix" --config "$tmp/cluster.yaml" --wait 120s
+          node="$prefix-control-plane"
+          test "$(docker inspect --format '{{index .Config.Labels "io.x-k8s.kind.cluster"}}' "$node")" = "$prefix"
+          base=$(docker inspect --format '{{.Image}}' "$node")
+          docker tag "$base" "$PROBE_IMAGE"
+          kind load docker-image --name "$prefix" "$PROBE_IMAGE"
+          k() { kubectl --context "kind-$prefix" --request-timeout=10s -n "$ns" "$@"; }
+          k create namespace "$ns"
+          k create serviceaccount fixture-operator
+          k create role fixture-patch --verb=patch --resource=deployments.apps --resource-name=fixture
+          k create rolebinding fixture-patch --role=fixture-patch --serviceaccount="$ns:fixture-operator"
+          cat <<MANIFEST | k apply -f -
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata: {name: deny}
+          spec: {podSelector: {}, policyTypes: [Ingress, Egress], ingress: [], egress: []}
+          ---
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: {name: fixture}
+          spec:
+            replicas: 1
+            selector: {matchLabels: {app: fixture}}
+            strategy: {type: Recreate}
+            template:
+              metadata: {labels: {app: fixture}}
+              spec:
+                automountServiceAccountToken: false
+                containers:
+                - name: fixture
+                  image: $PROBE_IMAGE
+                  imagePullPolicy: Never
+                  command: ["/bin/sleep", "3600"]
+                  args: []
+                  securityContext:
+                    runAsUser: 65534
+                    runAsNonRoot: true
+                    allowPrivilegeEscalation: false
+                    readOnlyRootFilesystem: true
+                    capabilities: {drop: [ALL]}
+                    seccompProfile: {type: RuntimeDefault}
+          MANIFEST
+          k rollout status deployment/fixture --timeout=70s
+          k get pod -l app=fixture -o json | jq -e '.items | select(length == 1) | .[0]' > "$tmp/original.json"
+          name=$(jq -er '.metadata.name' "$tmp/original.json")
+          orig=$(jq -er '.status.containerStatuses[0].containerID | sub("^containerd://";"")' "$tmp/original.json")
+          [[ "$orig" =~ ^[0-9a-f]{64}$ ]]
+          docker exec "$node" crictl inspect "$orig" > "$tmp/old-live.json"
+          jq -e --arg id "$orig" '.status.id == $id and .status.state == "CONTAINER_RUNNING"' "$tmp/old-live.json" >/dev/null
+          docker exec "$node" ctr -n k8s.io tasks kill --signal SIGKILL "$orig"
+          for i in {1..45}; do
+            if k get pod "$name" -o json > "$tmp/restart.json" &&
+               jq -e --arg id "containerd://$orig" '.status.containerStatuses[0] |
+                  .restartCount == 1 and .lastState.terminated.containerID == $id and
+                  .lastState.terminated.exitCode == 137 and .state.running != null' "$tmp/restart.json" >/dev/null; then break; fi
+            sleep 1
+          done
+          jq -e --arg id "containerd://$orig" '.status.containerStatuses[0] | .restartCount == 1 and .lastState.terminated.containerID == $id and .lastState.terminated.exitCode == 137 and .state.running != null' "$tmp/restart.json" >/dev/null
+          docker exec "$node" crictl inspect "$orig" > "$tmp/old-exit.json"
+          next=$(jq -er '.status.containerStatuses[0].containerID | sub("^containerd://";"")' "$tmp/restart.json")
+          [[ "$next" =~ ^[0-9a-f]{64}$ && "$next" != "$orig" ]]
+          docker exec "$node" crictl inspect "$next" > "$tmp/restart-live.json"
+          nonce=$(openssl rand -hex 16)
+          k --as "system:serviceaccount:$ns:fixture-operator" patch deployment fixture --type=merge             -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"strata.example/rehearsal-revision\":\"$nonce\"}}}}}"             -o json > "$tmp/patch-response.json"
+          k rollout status deployment/fixture --timeout=70s
+          k get pod -l app=fixture -o json | jq -e '.items | select(length == 1) | .[0]' > "$tmp/replacement.json"
+          out=$(jq -er '.status.containerStatuses[0].containerID | sub("^containerd://";"")' "$tmp/replacement.json")
+          [[ "$out" =~ ^[0-9a-f]{64}$ && "$out" != "$orig" && "$out" != "$next" ]]
+          docker exec "$node" crictl inspect "$out" > "$tmp/replacement-live.json"
+          docker exec "$node" cat /var/log/strata-audit/apiserver.jsonl > "$tmp/observed-audit.jsonl"
+          export nonce orig next out
+          python3 - <<'PY'
+          import datetime, json, os, pathlib
+          p=pathlib.Path(os.environ['tmp'])
+          j=lambda name:json.loads((p/(name+'.json')).read_text())
+          t=lambda d:datetime.datetime.fromisoformat(d.replace('Z','+00:00'))
+          original,restart,new=map(j,('original','restart','replacement'))
+          predecessor,reboot,replacement=(j(name)['status'] for name in ('old-exit','restart-live','replacement-live'))
+          assert original['metadata']['uid']==restart['metadata']['uid']!=new['metadata']['uid']
+          assert original['metadata']['ownerReferences'][0]['uid']!=new['metadata']['ownerReferences'][0]['uid']
+          assert predecessor['state']=='CONTAINER_EXITED' and predecessor['exitCode']==137 and predecessor.get('reason')!='OOMKilled'
+          assert reboot['state']==replacement['state']=='CONTAINER_RUNNING'
+          assert [predecessor['id'],reboot['id'],replacement['id']]==[os.environ[k] for k in ('orig','next','out')]
+          response=j('patch-response')
+          patch=json.loads(next(line for line in (p/'observed-audit.jsonl').read_text().splitlines()
+             if (row:=json.loads(line)).get('stage')=='ResponseComplete'
+             and row.get('verb')=='patch' and row.get('responseStatus',{}).get('code')==200
+             and row.get('impersonatedUser',{}).get('username')=='system:serviceaccount:'+os.environ['ns']+':fixture-operator'
+             and row.get('responseObject',{}).get('metadata',{}).get('resourceVersion')==response['metadata']['resourceVersion']))
+          assert patch['responseObject']['metadata']['uid']==response['metadata']['uid']
+          mark='strata.example/rehearsal-revision'
+          assert patch['requestObject']['spec']['template']['metadata']['annotations'][mark]==os.environ['nonce']
+          assert new['metadata']['annotations'][mark]==os.environ['nonce']
+          images=[pod['status']['containerStatuses'][0]['imageID'] for pod in (original,restart,new)]
+          assert len(set(images))==1
+          assert t(predecessor['finishedAt'])<t(reboot['startedAt'])<=t(patch['requestReceivedTimestamp'])<t(replacement['startedAt'])
+          print(json.dumps({'result':'PROVIDER_LIFECYCLE_PREFLIGHT_ONLY','ordersEnabled':False,
+            'workerCloseTested':False,'auditId':patch['auditID'],'containerIDs':[os.environ[k] for k in ('orig','next','out')]}))
+          PY
