@@ -1,3 +1,4 @@
+import {joinAbortableProtectiveRead} from "./protectivePreparationDeadline";
 import {validateMetadataCapture,type MetadataCaptureManifest,type ValidatedMetadataCapture} from "./metadataCapture";
 import {annotateFeeFailure} from "./feeFailureDiagnostics";
 import {beginPublicMetadataRead} from "./publicMetadataReadRateLimit";
@@ -61,18 +62,22 @@ const canonicalTime = (value: unknown): number | null =>
     ? (Number.isFinite(Date.parse(value)) ? Date.parse(value) : null) : null;
 
 /** Read ONLY fixed Kalshi URLs; fail closed on redirect, malformed types or size. */
-async function getJson(path: string, fetchImpl: typeof fetch): Promise<JsonObject> {
+async function getJson(path: string, fetchImpl: typeof fetch,external?:AbortSignal): Promise<JsonObject> {
   let response:Response|undefined;
   let failureReason="provider_request_failed";
-  const signal=AbortSignal.timeout(TIMEOUT_MS);
+  const timeout=AbortSignal.timeout(TIMEOUT_MS);
+  const signal=external?AbortSignal.any([timeout,external]):timeout;
   try {
+  signal.throwIfAborted();
   const attempt=beginPublicMetadataRead(fetchImpl,path);
   const url = KALSHI_API_ORIGIN + path;
-  response = await fetchImpl(url, {
+  const request=()=>fetchImpl(url, {
     method: "GET", redirect: "error", cache: "no-store",
     headers: { Accept: "application/json" },
     signal,
   });
+  response=await (external?joinAbortableProtectiveRead(signal,request):request());
+  signal.throwIfAborted();
   attempt.response(response);
   failureReason=response.status!==200?"provider_http_rejected":"provider_response_invalid";
   if (response.status !== 200 || response.url && response.url !== url ||
@@ -82,7 +87,8 @@ async function getJson(path: string, fetchImpl: typeof fetch): Promise<JsonObjec
   }
   const size = Number(response.headers.get("content-length") ?? "0");
   if (!Number.isSafeInteger(size) || size > MAX_BYTES) throw Error("official_api_response_invalid");
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  const bytes = new Uint8Array(await (external?joinAbortableProtectiveRead(signal,()=>response!.arrayBuffer()):response.arrayBuffer()));
+  signal.throwIfAborted();
   if (bytes.length < 2 || bytes.length > MAX_BYTES) throw Error("official_api_response_invalid");
   const result = plain(JSON.parse(new TextDecoder().decode(bytes)));
   if (!result) throw Error("official_api_response_invalid");
@@ -161,6 +167,7 @@ export async function probeCurrentKalshiFeeApi(
   expectedMarketTicker?: string,
   readMetadata?: (path:string)=>Promise<JsonObject>,
   captureMetadata?: () => MetadataCaptureManifest,
+  external?:AbortSignal,
 ): Promise<KalshiMarketFeeReadOnly> {
   // Order-time calls MUST bind evidence to the exact order market.
   // An ambiguous/absent ticker cannot fall back to another open market.
@@ -169,7 +176,7 @@ export async function probeCurrentKalshiFeeApi(
   if(captureMetadata && expectedMarketTicker===undefined)return fail("exact_market_identity_invalid");
   const started = clock();
   try {
-    const metadata=readMetadata??((path:string)=>getJson(path,fetchImpl));
+    const metadata=readMetadata??((path:string)=>getJson(path,fetchImpl,external));
     let target:JsonObject;
     let exactPayload:JsonObject|undefined;
     if(expectedMarketTicker!==undefined){

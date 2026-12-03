@@ -220,3 +220,35 @@ test('producer receipt still loses to contradictory signed provider evidence',as
  assert.equal(result.authenticatedExchangeFlat,false);assert.ok(result.blockedReasons.includes('proven_never_posted_provider_record_conflict'));
  assert.equal(result.tradingAuthorized,false);assert.equal(result.ordersSubmitted,false);
 });
+
+test('four signed expiry proofs do not hide three venue zero-fills or the final reduce-only NO close', async()=>{
+ const f=fixture(false,true);
+ f.parent.side='NO'; f.parent.request={...f.parent.request,side:'NO',limitMicros:510000};
+ const base=at-60000,delays=[6334,6348,5044,5006], blockedPrices=[340000,310000,250000,210000];
+ f.rows=[f.parent];f.observations=[];
+ const row=(n:number,limitMicros:number,blocked:boolean,filled:number)=>{
+  const id='incident-protective-'+n,client_order_id='v13p-'+id;
+  const syntheticSource=base+n*8000;
+  const intent:Row={...f.exit,id,client_order_id,side:'NO',state:blocked?'BLOCKED':'TERMINAL',
+   filled_hundredths:String(filled),dispatch_at:blocked?null:new Date(syntheticSource+2200),
+   exchange_order_id:blocked?null:'synthetic-venue-'+n,
+   request:{...f.exit.request,clientOrderId:client_order_id,side:'NO',limitMicros,quantityHundredths:'300'},
+   decision:{ownedEvaluation:{source:{evaluated_at:new Date(syntheticSource).toISOString()}},policy:{maxQuoteAgeMs:5000}}};
+  intent.capability_digest=digest({id,request:intent.request,decision:intent.decision,policyHash:intent.policy_hash,fee:intent.fee_fingerprint});
+  f.rows.push(intent);
+  if(blocked){
+   const payload={id,reason:'production_prepared_exit_expired',reservationId:null,sourceAtMs:syntheticSource,
+    maxQuoteAgeMs:5000,evidenceObservedAtMs:syntheticSource+delays[n]!,ownedQuantityHundredths:'300'};
+   f.observations.push({id:'signed-proof-'+n,account_id:accountId,kind:'PROVEN_NOT_POSTED',payload,digest:digest(payload)});
+  }
+  return intent;
+ };
+ const noSends=blockedPrices.map((price,n)=>row(n,price,true,0));
+ const venue=[190000,190000,200000,190000].map((price,n)=>row(n+4,price,false,n===3?300:0));
+ const h=await history(f);
+ assert.deepEqual(h.neverPosted.map(x=>x.clientOrderId),noSends.map(x=>x.client_order_id));
+ assert.deepEqual(h.expectedRequests.map(x=>x.clientOrderId),[f.parent,...venue].map(x=>x.client_order_id));
+ // No exclusion is permitted when an otherwise similar record carries a signed send contradiction.
+ f.observations.push({...f.observations[3],id:'unresolved-wire',kind:'POST_UNCERTAIN'});
+ await assert.rejects(history(f),/invalid_or_contradictory/);
+});

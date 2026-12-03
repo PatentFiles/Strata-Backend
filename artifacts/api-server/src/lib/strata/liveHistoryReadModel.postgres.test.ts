@@ -22,7 +22,7 @@ before(async()=>{
  CREATE TABLE public.v13_live_money_policy(execution_account_id text,policy_hash text,version int,strategy_version text,strategy_parameter_hash text);
  CREATE TABLE public.v13_production_intent(id text PRIMARY KEY,account_id text,market text,side text,kind text,state text,
  terminal boolean,created_at timestamptz,filled_hundredths bigint,exchange_order_id text,parent_id text,evaluation_id text,
- direct_source_id text,decision jsonb,request jsonb,policy_hash text);
+ direct_source_id text,decision jsonb,request jsonb,policy_hash text,client_order_id text,dispatch_at timestamptz);
  CREATE TABLE public.v13_production_position(id text PRIMARY KEY,account_id text,quantity_hundredths bigint,realized_pnl_micros bigint);
  CREATE TABLE public.v13_production_event(account_id text,event_id text,intent_id text,kind text,payload jsonb,cash_delta_micros bigint,pnl_micros bigint,occurred_at timestamptz);
  CREATE TABLE public.v13_production_observation(id text,account_id text,kind text,payload jsonb,observed_at timestamptz);
@@ -264,4 +264,60 @@ test('old observations never borrow current bot; historical inference is explici
  assert.equal(attributeBot({...row,reason_code:'warren_market_signal_already_emitted'},[]).bot_source,'WARREN_REASON_INFERRED');
  const recorded=attributeBot({...row,details:{facts:{botId:WARREN_BOT}}},[]);
  assert.equal(recorded.bot_source,'RECORDED_OBSERVATION');
+});
+
+
+test('transport acknowledgment exposes timing but never guesses a fill, order or P&L',async()=>{
+ const at='2026-12-02T10:01:01.000Z',dispatch='2026-12-02T10:01:02.000Z',post='2026-12-02T10:01:03.000Z';
+ const ids=['matched','ambiguous','wrong-client','wrong-ledger-order','invalid','other-owner','contradictory'];
+ for(const id of ids){
+  await pool.query(`INSERT INTO public.v13_production_intent
+   (id,account_id,market,side,kind,state,terminal,created_at,filled_hundredths,client_order_id,dispatch_at,exchange_order_id,decision,request)
+   VALUES($1,'account-a','KXBTC15M-POST-ACK','YES','ENTRY','UNKNOWN',false,$2,0,$3,$4,$5,'{}','{}')`,
+   [id,at,'v13p-'+id,dispatch,id==='wrong-ledger-order'?'signed-order':null]);
+ }
+ async function observe(id:string,options:{account?:string,kind?:string,client?:string,order?:unknown,observation?:string}={}){
+  await pool.query('INSERT INTO public.v13_production_observation VALUES($1,$2,$3,$4,$5)',
+   [options.observation??id+'-post',options.account??'account-a',options.kind??'POST_ATTEMPT',
+    {id,clientOrderId:options.client??'v13p-'+id,acknowledgedOrderId:options.order??'venue-order',
+     outcome:'GET_RECONCILIATION_REQUIRED',wireEvidenceTiming:{originalEvidenceAgeMs:4326,finalBookAgeMs:1100,irrelevant:'not exposed'}},
+    post]);
+ }
+ await observe('matched');
+ await observe('matched',{account:'account-b',order:'other-account-shadow'});
+ await observe('ambiguous');await observe('ambiguous',{observation:'ambiguous-second',order:'other-order'});
+ await observe('wrong-client',{client:'different-client'});
+ await observe('wrong-ledger-order');
+ await observe('invalid',{order:['not-a-string']});
+ await observe('other-owner',{account:'account-b'});
+ await observe('contradictory');await observe('contradictory',{observation:'conflicting-no-send',kind:'PROVEN_NOT_POSTED'});
+ const query={market:'POST-ACK',from:'2026-12-02T10:00:00Z',to:'2026-12-02T10:02:00Z'};
+ const page=await readLiveHistory(owner,query);
+ assert.equal(page.rows.length,ids.length);
+ const row=page.rows.find(r=>r.row_id==='intent:matched')!;
+ assert.equal(row.status,'SUBMISSION_UNCERTAIN');
+ assert.equal(row.submitted_orders,0);
+ assert.equal(row.fill_count,'0');
+ assert.equal(row.net_pnl_micros,null);
+ const details=row.details as Record<string,unknown>;
+ assert.equal(details.exchangeOrderId,null);
+ assert.equal(Date.parse(details.dispatchAt as string),Date.parse(dispatch));
+ assert.deepEqual(details.entryAt,null);
+ assert.deepEqual(details.exitAt,null);
+ const ack=details.postAcknowledgment as Record<string,unknown>;
+ assert.equal(Date.parse(ack.observedAt as string),Date.parse(post));
+ assert.deepEqual({...ack,observedAt:post},{observationId:'matched-post',observedAt:post,clientOrderId:'v13p-matched',
+  acknowledgedOrderId:'venue-order',outcome:'GET_RECONCILIATION_REQUIRED',
+  wireEvidenceTiming:{originalEvidenceAgeMs:4326,finalBookAgeMs:1100}});
+ assert.equal(page.summary.submittedOrders,1,'sole count is the preexisting signed-order fixture');
+ assert.equal(page.summary.fills,0);
+ assert.equal(page.summary.netPnlMicros,null);
+ for(const r of page.rows.filter(r=>r!==row)){
+  assert.equal(r.status,'SUBMISSION_UNCERTAIN');
+  assert.equal((r.details as Record<string,unknown>).postAcknowledgment,null,r.row_id);
+ }
+ await pool.query(`UPDATE public.v13_production_intent SET exchange_order_id='venue-order',state='DISPATCHED' WHERE id='matched'`);
+ const reconciled=(await readLiveHistory(owner,query)).rows.find(r=>r.row_id==='intent:matched')!;
+ assert.equal(reconciled.status,'ORDER_SUBMITTED');
+ assert.deepEqual((reconciled.details as Record<string,unknown>).postAcknowledgment,ack,'keep the transport trace after normal ledger update');
 });

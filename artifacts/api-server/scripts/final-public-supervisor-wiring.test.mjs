@@ -4,6 +4,7 @@ import {createRequire} from 'node:module';
 import {readFile,writeFile,mkdtemp,mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {createHash,generateKeyPairSync} from 'node:crypto';
+import {EventEmitter} from 'node:events';
 import {runInNewContext} from 'node:vm';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -24,16 +25,17 @@ const stubs={
  '../logger':`export const logger={info:(...v)=>globalThis.fixture.logs.push(v),warn:(...v)=>globalThis.fixture.logs.push(v),error:(...v)=>globalThis.fixture.logs.push(v)};`,
  '../kalshiAccountClient':`export class KalshiApiError extends Error{}; export function reviewedKalshiCents(){throw Error('offline_signed_conversion_forbidden');} export function readKalshiDedicatedPairEvidence(){throw Error('offline_provider_forbidden');} export const getScopedKalshiJson=(...args)=>globalThis.fixture.signedGet(...args);`,
  './protectiveExitStartupRelease':`export async function verifyProtectiveExitStartupRelease(){globalThis.fixture.startupReleaseCalls++;return {ok:true,reason:'offline_fixture_release'};}`,
- './continuousExecutionAuthorization':`export async function hasContinuousGrantHistory(){globalThis.fixture.standingHistoryCalls++;return false;} ${['checkContinuousBootstrap','checkContinuousEligibility','renewContinuousTechnicalLease'].map(forbidden).join('\n')}`,
+ './continuousExecutionAuthorization':`export async function hasContinuousGrantHistory(){globalThis.fixture.standingHistoryCalls++;return globalThis.fixture.cooperative;} export async function checkContinuousBootstrap(){return globalThis.fixture.cooperative;} ${['checkContinuousEligibility','renewContinuousTechnicalLease'].map(forbidden).join('\n')}`,
  './apiFeeStandingDelegation':forbidden('renewStandingFeeObservationLease'),
  './ownerFeeSourceStage':`export function parseOwnerFeeSource(){return null;} ${forbidden('verifyOwnerFeeSourceStage')}`,
  './monetaryFeeContract':`export async function verifyMonetaryFeeContract(){globalThis.fixture.monetaryCalls++;return {ok:true,monetaryFeeAuthorized:true,sourceDigest:globalThis.fixture.digest,verifiedAt:new Date(globalThis.fixture.now).toISOString()};}`,
- './ownerFeeEmergencyExitWorkerRecovery':forbidden('reconcileOwnedProtectiveExits'),
+ './ownerFeeEmergencyExitWorkerRecovery':`export async function reconcileOwnedProtectiveExits(){if(!globalThis.fixture.cooperative)throw Error('offline_forbidden_reconcileOwnedProtectiveExits');return {ok:true};}`,
  './ownerFeeEmergencyExitReserve':forbidden('reserveOwnedEmergencyExitProof'),
- './ownerFeeEmergencyExitSignedDispatch':forbidden('dispatchReviewedProtectiveExitOnce')+forbidden('isDurableProtectiveExitNoSend')+forbidden('beginIndependentProtectiveInitialFee'),
+ './ownerFeeEmergencyExitSignedDispatch':forbidden('dispatchReviewedProtectiveExitOnce')+forbidden('isDurableProtectiveExitNoSend')+forbidden('beginIndependentProtectiveInitialFee')+forbidden('drainIndependentProtectiveInitialFee'),
  'pdfjs-dist/legacy/build/pdf.mjs':`export function getDocument(){throw Error('offline_pdf_forbidden');}`,
 };
 const entry=`export * from ${JSON.stringify(strata+'/sharedPersonalTradingControls.ts')};
+export {createProductionPersonalSession} from ${JSON.stringify(strata+'/personalExecutionSupervisor.ts')};
 export {FinalPublicMetadataPhases} from ${JSON.stringify(strata+'/finalPublicMetadataPhases.ts')};
 export {processCommittedPublicMetadata} from ${JSON.stringify(strata+'/committedPublicMetadata.ts')};
 export {ProductionExecutor} from ${JSON.stringify(lib+'/v13-production/executor.ts')};
@@ -52,9 +54,17 @@ const built=await build({stdin:{contents:entry,resolveDir:base,sourcefile:'offli
  });
  b.onLoad({filter:/.*/,namespace:'offline'},args=>({loader:'js',resolveDir:base,contents:args.path==='session-wrapper'?`
   import * as real from ${JSON.stringify(strata+'/accountProductionSession.ts')};
-  export function openOwnedExecutionSession(input){const bound=real.openOwnedExecutionSession(input);globalThis.fixture.bound=bound;globalThis.fixture.openInput=input;globalThis.fixture.boundByAccount.set(input.executionAccountId,bound);return bound;}
+  export function openOwnedExecutionSession(input){const f=globalThis.fixture,bound=real.openOwnedExecutionSession(input);f.bound=bound;f.openInput=input;f.boundByAccount.set(input.executionAccountId,bound);
+   if(f.cooperative){
+    bound.executor.reconcile=async()=>{await input.readSnapshot();};bound.executor.gate=async()=>{};
+    bound.executor.captureIndependentExit=async()=> 'offline-held-source';
+    bound.worker.dispatchProtectiveExit=()=>f.committedOutcome();
+   }
+   return bound;
+  }
   export async function scheduleOwnedAccountWorker(bound,mode){
    globalThis.fixture.scheduleCalls.push(mode);
+   if(globalThis.fixture.cooperative)return real.scheduleOwnedAccountWorker(bound,mode);
    const actual=bound.worker,stop=actual.stop.bind(actual);let scheduled=true;
    actual.isScheduled=()=>scheduled;
    actual.start=async()=>{throw Error('real_worker_start_forbidden');};actual.startRecovery=actual.start;actual.tick=actual.start;
@@ -85,9 +95,10 @@ function pages(){return {
  '/series/fee_changes?series_ticker=KXBTC15M&show_historical=false':{series_fee_change_arr:[],cursor:''},
  ['/events/fee_changes?event_ticker='+event+'&limit=100']:{event_fee_changes:[],cursor:''},
 };}
-function fixture(value,{api=true,old='false'}={}){
+function fixture(value,{api=true,old='false',cooperative=false}={}){
  const f={now:at,digest:'d'.repeat(64),policy:'b'.repeat(64),logs:[],warnings:[],calls:[],sql:[],scheduleCalls:[],startupReleaseCalls:0,standingHistoryCalls:0,startupFeedReads:0,monetaryCalls:0,workerStops:0,books:0,externalNetworkCalls:0,orderTransportCalls:0,realTimers:0,abortSignalDeadlines:[],timers:new Map(),publicPages:pages(),stopExposure:false,reviewMutator:r=>r};
  f.oldFlag=old;f.boundByAccount=new Map();f.accountRows=new Map();f.transportInFlight=0;f.maxTransportInFlight=0;
+ f.cooperative=cooperative;
  f.source=api?'strata-api-reviewed://kxbtc15m/'+grant:'https://kalshi.com/docs/kalshi-fee-schedule.pdf';
  f.row={key_fingerprint:fingerprint,credential_fingerprint:fingerprint,cash_micros:'60000000000',reserved_micros:'0',reconciled_at:iso(at-1000),commissioned:true,execution_enabled:true,kill_switch:false,blocked_reason:null,fee_artifact_digest:f.digest,cash_precision_verified:true,subaccount:1,exchange_index:2,financial_account_id:'financial-offline',provider_connection_id:'provider-offline',vault_secret_id:'vault-offline',decrypted_secret:JSON.stringify({api_key_id:keyId,private_key:privateKey}),policy_hash:f.policy,fee_policy_version:'strata_api_fee_source_signed_review_v2',fee_source_url:f.source,fee_formula_version:'standard-quadratic-0.07-v1',policy_state:'APPROVED',configured_stake_cents:500};
  f.review=()=>f.reviewMutator({grant_id:grant,owner_user_id:owner,issuer_admin_id:'22222222-2222-4222-8222-222222222222',rate_decision_digest:f.exports.PDF_FREE_API_RATE_REVIEW_DECISION_SHA256,fee_model_version:f.exports.PDF_FREE_RATE_REVIEW_VECTOR_VERSION,policy_version:'strata_api_fee_source_signed_review_v2',scope:'KXBTC15M:INDEX2',issued_at:iso(at-20000),expires_at:iso(at+60000),revoked_at:null,authorized_stages:['STEP_9','STEP_11','ORDER_ENTRY'],consent_owner:owner,confirmed_at:iso(at-15000),consent_revoked_at:null,first_review_id:'66666666-6666-4666-8666-666666666666',first_reviewer:'22222222-2222-4222-8222-222222222222',first_digest:f.exports.PDF_FREE_API_RATE_REVIEW_DECISION_SHA256,first_model:f.exports.PDF_FREE_RATE_REVIEW_VECTOR_VERSION,first_scope:'KXBTC15M:INDEX2',first_signed:iso(at-30000),first_expires:iso(at+70000),first_revoked:null});
@@ -103,21 +114,45 @@ function fixture(value,{api=true,old='false'}={}){
   if(sql.includes("to_regclass('private.kalshi_account_worker_lease')"))return {rows:[{name:'offline-test-port'}]};
   if(sql.includes('SELECT state, account_kill FROM private.kalshi_account_worker_lease'))return {rows:[{state:'released',account_kill:false}]};
   if(sql.includes('-- account-worker:arm')){ownedRow(args[0],args[1]);return {rows:[{id:args[0]}]};}
-  if(sql.includes('-- account-worker:acquire')){ownedRow(args[0],args[7]);return {rows:[{fencing_token:'3'}]};}
+  if(sql.includes('-- account-worker:acquire')){ownedRow(args[0],args[7]);f.holder=args[1];return {rows:[{fencing_token:'3'}]};}
+  if(cooperative){
+   if(sql.includes('inv.active_count'))return {rows:[{...f.row,owner_id:owner,account_id:account,conserved:true,active_count:4,role_count:4,key_count:4,secret_count:4,restricted_count:1,verified_count:4}]};
+   if(sql.includes('FROM private.strata_owner_bot_selection'))return {rows:[]};
+   if(sql.includes('-- account-worker:heartbeat')){assert.equal(args[3],f.holder);f.heartbeats=(f.heartbeats??0)+1;return {rows:[{fencing_token:'3'}]};}
+   if(sql.includes('SELECT arm_requested, account_kill, state'))return {rows:[{arm_requested:!f.disarmed,account_kill:false,state:'owned'}]};
+   if(sql.includes('FROM v13_production_position WHERE account_id=$1'))return {rows:f.held?[{id:'held',market,side:'NO',quantity_hundredths:'300'}]:[]};
+   if(/^\s*SELECT \* FROM (public\.)?v13_production_account\b/.test(sql))return {rows:[{id:account,minimum_exit_micros:10000}]};
+   if(sql.includes('SELECT execution_account_id FROM private.kalshi_account_worker_lease'))return {rows:[{execution_account_id:account}]};
+   if(sql.includes('AS "leaseVersion"')){
+    assert.deepEqual(Array.from(args),[account,owner,f.holder,'3',release]);
+    return {rows:f.held&&!f.disarmed?[{ownerId:owner,accountId:account,releaseSha:release,accountRevision:'1',controlEpoch:'2',
+     leaseVersion:'9',fencingToken:'3',credentialId:'credential',keyFingerprint:fingerprint,financialAccountId:f.row.financial_account_id,
+     providerConnectionId:f.row.provider_connection_id,vaultSecretId:f.row.vault_secret_id,policyHash:f.policy,feeDigest:f.digest,
+     parentId:'held',market,side:'NO',quantityHundredths:'300',cashMicros:f.row.cash_micros,reservedMicros:'300000'}]:[]};
+   }
+   if(sql.includes('FOR SHARE OF u,profile,p,c,f,pc,g'))return {rows:[{id:'credential'}]};
+   if(sql.includes('UPDATE private.kalshi_account_worker_lease SET arm_requested=false')){
+    f.disarmed=true;f.drainWrites=(f.drainWrites??0)+1;
+    assert.equal(args[2],f.holder);assert.equal(args[3],'3');assert.equal(args[8],'9');
+    return {rows:[{lease_version:'10'}]};
+   }
+   if(sql.startsWith("SELECT set_config('lock_timeout'"))return {rows:[]};
+  }
   if(sql.includes('WITH unresolved_intents AS'))return {rows:[{n:'0'}]};
   if(sql.startsWith('BEGIN; SELECT * FROM v13_production_account'))return [{command:'BEGIN',rows:[]},{command:'SELECT',rows:[{id:account}]}];
   if(sql.includes('SELECT a.id')&&sql.includes('FOR SHARE OF a,p,live,c,lease'))return {rows:f.accountFenceClosed?[]:[{id:account}]};
-  if(['BEGIN','COMMIT','ROLLBACK'].includes(sql)||sql.startsWith('SET '))return {rows:[]};
+  if(['BEGIN','COMMIT','ROLLBACK'].includes(sql)||sql.startsWith('SET '))return {command:sql,rows:[]};
   if(sql.startsWith('SELECT id FROM public.v13_production_account WHERE id=$1 AND owner_user_id=$2::uuid FOR UPDATE')){ownedRow(args[0],args[1]);return {rows:[{id:args[0]}]};}
   if(sql.includes('AS positions')&&sql.includes('AS unresolved'))return {rows:[{positions:f.stopExposure?1:0,orders:0,unresolved:0}]};
   if(sql.includes('-- account-worker:release')||sql.includes('-- account-worker:hold')||sql.includes('-- account-worker:kill'))return {rows:[{id:account}]};
   throw Error('unexpected_offline_sql:'+sql);
  };
- f.db={query,connect:async()=>{f.sql.push({offlineConnect:true});return {query,release(){f.sql.push({offlineRelease:true});}};}};
+ f.db={query,connect:async()=>{f.sql.push({offlineConnect:true});return Object.assign(new EventEmitter(),{query,release(){f.sql.push({offlineRelease:true});}});}};
  f.signedGet=async(_material,p)=>{assert.equal(p,`/trade-api/v2/markets/${market}/orderbook`);f.books++;return {orderbook_fp:{yes_dollars:[['0.5000','100000']],no_dollars:[['0.5000','100000']]}};};
  f.fetch=async(input,init)=>{const url=String(input);if((init?.method??'GET')!=='GET'){f.orderTransportCalls++;throw Error('offline_order_transport_forbidden');}assert.ok(url.startsWith('https://external-api.kalshi.com/trade-api/v2/'));assert.equal(init?.redirect,'error');const p=url.replace('https://external-api.kalshi.com/trade-api/v2','');assert.ok(p in f.publicPages,'unexpected fixture public path '+p);const call={path:p,at:f.now,signal:init?.signal,index:f.calls.length};f.calls.push(call);f.transportInFlight++;f.maxTransportInFlight=Math.max(f.maxTransportInFlight,f.transportInFlight);try{if(f.pausePublic)await f.pausePublic;return f.respond?await f.respond(call):Response.json(f.publicPages[p]);}finally{f.transportInFlight--;}};
  class ClockDate extends Date{constructor(...a){super(...(a.length?a:[f.now]));}static now(){return f.now;}}
- const env=Object.freeze({[oldFlag]:old,...(value===undefined?{}:{[finalFlag]:value}),NODE_ENV:'production',RAILWAY_GIT_COMMIT_SHA:release,STRATA_PROTECTIVE_EXIT_SIGNED_RELEASE:'true'});
+ const env=Object.freeze({[oldFlag]:old,...(value===undefined?{}:{[finalFlag]:value}),NODE_ENV:'production',RAILWAY_GIT_COMMIT_SHA:release,STRATA_PROTECTIVE_EXIT_SIGNED_RELEASE:'true',
+  ...(cooperative?{STRATA_PUBLIC_SELF_SERVICE_ENABLED:'true',STRATA_PUBLIC_SELF_SERVICE_QUALIFIED_SHA:release,STRATA_INDEPENDENT_LIVE_SOURCE_V1:'true',STRATA_COOPERATIVE_HELD_INCUMBENT_ENABLED:'true'}:{})});
  const OfflineAbortSignal={timeout(ms){const controller=new AbortController();f.abortSignalDeadlines.push({ms,controller});return controller.signal;},abort:AbortSignal.abort.bind(AbortSignal),any:AbortSignal.any.bind(AbortSignal)};
  const allowedModules=new Set(['node:crypto','node:async_hooks','node:buffer','node:path','node:util','node:events']);
  const context={fixture:f,module:{exports:{}},process:{env},console:{warn:(...x)=>f.warnings.push(x),info:(...x)=>f.logs.push(x),log:(...x)=>f.logs.push(x)},Date:ClockDate,performance:{now:()=>0},fetch:f.fetch,Response,Request,Headers,URL,URLSearchParams,AbortController,AbortSignal:OfflineAbortSignal,ReadableStream,TextDecoder,TextEncoder,Buffer,queueMicrotask,structuredClone,
@@ -138,6 +173,82 @@ function phases(f){assert.ok(f.bound.executor.finalPublicMetadata instanceof f.e
 async function cleaned(f){await turns();const d=f.exports.processCommittedPublicMetadata.diagnostics();assert.equal(d.activeRequests,0);assert.equal(d.queuedRequests,0);assert.equal(d.accounts,0);assert.equal(f.orderTransportCalls,0);assert.equal(f.externalNetworkCalls,0);assert.equal(f.realTimers,0);const inertExpiryTimers=f.timers.size;return {...JSON.parse(JSON.stringify(d)),inertExpiryTimers,virtualAbortSignalDeadlines:f.abortSignalDeadlines.length};}
 const order=c=>({ticker:market,subaccount:1,exchange_index:2,reduce_only:false,time_in_force:'immediate_or_cancel',self_trade_prevention_type:'taker_at_cross',post_only:false,client_order_id:'v13p-'+c.intentId,side:'bid',count:'1.00',price:'0.5000'});
 async function wire(f,c){return f.bound.executor.ledger.transaction(async()=>f.bound.exchange.fetchImpl('https://external-api.kalshi.com/trade-api/v2/portfolio/events/orders',{method:'POST',body:JSON.stringify(order(c))}));}
+
+await check('cooperative lease is acquired by the production gate and only staging can request a drain',async()=>{
+ const f=fixture(undefined,{cooperative:true});
+ const normal={userId:owner,accountId:account,action:'START'};
+ const request={ownerId:owner,accountId:account,releaseSha:release};
+ assert.equal((await f.start()).workerStarted,true,JSON.stringify(f.logs));
+ assert.match(f.holder,/^personal-drain-[a-f0-9]{64}$/);
+ assert.equal(f.heartbeats,1);
+ for(const method of ['releaseHeldIncumbent','startTransferredHeld','heldHandoffDestinationId',
+   'drainCoordinatedHeldIncumbent','acceptCoordinatedHeld','reclaimCoordinatedHeldIncumbent','recoverCoordinatedHeldTransfer']){
+  assert.equal(Object.hasOwn(f.controls.session,method),false);
+ }
+ await f.stop();
+
+ const noProvider=async()=>{throw Error('offline_provider_forbidden');};
+ const staging=f.exports.createProductionPersonalSession(f.db,{cooperativeHeldHandoffStaging:{transport:noProvider}});
+ assert.equal((await staging.start(normal)).workerStarted,true,JSON.stringify(f.logs));
+ for(const denied of [{...request,releaseSha:'f'.repeat(40)},{...request,ownerId:'22222222-2222-4222-8222-222222222222'}]){
+  assert.equal((await staging.releaseHeldIncumbent(denied)).status,'REFUSED');
+  assert.equal(staging.isScheduled(owner,account),true);
+ }
+ f.held=true;
+ let entered,settle;
+ const atCommit=new Promise(resolve=>{entered=resolve;});
+ const outcome=new Promise(resolve=>{settle=resolve;});
+ f.committedOutcome=async()=>{entered();await outcome;f.outcomeSettled=true;};
+ const [[timer,next]]=f.timers;
+ f.timers.delete(timer);
+ const tick=next.fn();
+ await atCommit;
+ const heartbeatAtDrain=f.heartbeats;
+ let finished=false;
+ const releasePending=staging.releaseHeldIncumbent(request).then(result=>{finished=true;return result;});
+ try{
+  await turns();
+  assert.equal(staging.isScheduled(owner,account),false);
+  assert.equal((await staging.start(normal)).reason,'worker_control_in_progress');
+  assert.equal(f.drainWrites,undefined);
+  assert.equal(finished,false);
+  await next.fn();
+  assert.equal(f.heartbeats,heartbeatAtDrain);
+ }finally{settle();await tick;}
+ assert.equal((await releasePending).status,'REFUSED','no synthetic complete history is supplied');
+ assert.equal(f.outcomeSettled,true);
+ assert.equal(f.drainWrites,1);
+ assert.equal(f.heartbeats,heartbeatAtDrain);
+ assert.equal(f.orderTransportCalls,0);
+ return {heartbeats:heartbeatAtDrain,lateHeartbeats:0,drainWrites:f.drainWrites};
+});
+
+for(const action of ['STOP','KILL'])await check(`operator ${action} cancels an in-flight cooperative drain`,async()=>{
+ const f=fixture(undefined,{cooperative:true});
+ const staging=f.exports.createProductionPersonalSession(f.db,{cooperativeHeldHandoffStaging:{
+  transport:async()=>{throw Error('cancelled_drain_must_not_capture_history');},
+ }});
+ assert.equal((await staging.start({userId:owner,accountId:account,action:'START'})).workerStarted,true);
+ f.held=true;
+ f.stopExposure=true;
+ let entered,settle;
+ const atCommit=new Promise(resolve=>{entered=resolve;});
+ const outcome=new Promise(resolve=>{settle=resolve;});
+ f.committedOutcome=async()=>{entered();await outcome;};
+ const [[,next]]=f.timers;
+ const tick=next.fn();
+ await atCommit;
+ const pending=staging.releaseHeldIncumbent({ownerId:owner,accountId:account,releaseSha:release});
+ try{
+  await turns();
+  assert.equal(staging.isScheduled(owner,account),false);
+  assert.equal((await staging.stop({userId:owner,accountId:account,action})).workerStopped,true);
+ }finally{settle();await tick;}
+ assert.equal((await pending).status,'REFUSED');
+ assert.equal(f.drainWrites,undefined);
+ assert.ok(f.sql.some(q=>q.sql?.includes(`-- account-worker:${action==='STOP'?'hold':'kill'}`)));
+ assert.equal(f.orderTransportCalls,0);
+});
 try{
  await check('exact final flag through real shared module and supervisor construction matrix',async()=>{
   const rows=[];for(const value of [undefined,'false','true','','TRUE','False',' true','true ','1','0','yes',true,false,null]){const f=await start(fixture(value));assert.equal(f.bound.executor.finalPublicMetadata instanceof f.exports.FinalPublicMetadataPhases,value==='true');assert.equal(f.bound.executor.prefetchCommittedPublicMetadata,null);assert.equal(f.warnings.length,[undefined,'false','true'].includes(value)?0:1);assert.deepEqual(f.scheduleCalls,['entries']);await f.stop();await cleaned(f);rows.push({value:value===undefined?'<unset>':value,installed:value==='true',oldFlag:'false',startupFeeReviewQueries:f.sql.filter(x=>x.sql?.includes('-- api-fee:two-person-source-stage.')).length});}return {rows};

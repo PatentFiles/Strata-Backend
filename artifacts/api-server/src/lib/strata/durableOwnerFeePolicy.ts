@@ -91,9 +91,9 @@ type FeeDeps={fetcher?:typeof fetch;clock?:()=>number;monotonicNow?:()=>number};
 type FeePhase={phase:"FINAL_MARKET"|"WIRE_FEE";handle:DurablePhaseMetadata};
 type LockedScope={kind:'policy';scope:FeeScope}|{kind:'source';scope:Omit<FeeScope,'policyHash'>;source:string};
 export function verifyDurableOwnerFeeSource(tx:FeeDb,scope:Omit<FeeScope,'policyHash'>,source:string,ticker:string,intent:Intent,
- deps:FeeDeps={},prepareMetadata?:PrefetchedPublicMetadata,phaseMetadata?:FeePhase,protectiveToken?:object){
+ deps:FeeDeps={},prepareMetadata?:PrefetchedPublicMetadata,phaseMetadata?:FeePhase,protectiveToken?:object,signal?:AbortSignal){
  if(!/^strata-durable-owner-fee:\/\/([a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/i.test(source))return Promise.resolve(deny('durable_source_invalid'));
- return verifyLockedDurableOwnerFee(tx,{kind:'source',scope,source},ticker,intent,deps,prepareMetadata,phaseMetadata,protectiveToken);
+ return verifyLockedDurableOwnerFee(tx,{kind:'source',scope,source},ticker,intent,deps,prepareMetadata,phaseMetadata,protectiveToken,signal);
 }
 /** No PDF request, time-based publication refresh or 429 retry occurs here.
  * Must remain composed with existing technical/account/lease/order fences. */
@@ -102,7 +102,7 @@ export function verifyDurableOwnerFee(tx:FeeDb,scope:FeeScope,ticker:string,inte
  return verifyLockedDurableOwnerFee(tx,{kind:'policy',scope},ticker,intent,deps,prepareMetadata,phaseMetadata);
 }
 async function verifyLockedDurableOwnerFee(tx:FeeDb,locked:LockedScope,ticker:string,intent:Intent,
- deps:FeeDeps,prepareMetadata?:PrefetchedPublicMetadata,phaseMetadata?:FeePhase,protectiveToken?:object){
+ deps:FeeDeps,prepareMetadata?:PrefetchedPublicMetadata,phaseMetadata?:FeePhase,protectiveToken?:object,signal?:AbortSignal){
  if(process.env.NODE_ENV!=='test'&&Object.keys(deps).length)return deny('durable_fee_production_override_forbidden');
  if(process.env.STRATA_DURABLE_OWNER_FEE_ENABLED!=='true')return deny('durable_fee_feature_disabled');
  const now=deps.clock??Date.now,monotonic=deps.monotonicNow??(()=>performance.now());
@@ -148,7 +148,8 @@ async function verifyLockedDurableOwnerFee(tx:FeeDb,locked:LockedScope,ticker:st
  const sourceStartedAt=prefetched?.startedAtMs??now(),sourceStartedMono=monotonic();
  if(!Number.isSafeInteger(sourceStartedAt)||sourceStartedAt<=0||!Number.isFinite(sourceStartedMono)||sourceStartedMono<0)
   return deny('durable_fee_observation_clock_invalid');
- const observation=await probeCurrentKalshiFeeApi(deps.fetcher??globalThis.fetch,now,ticker,metadata?.read,protective?undefined:(phase?.metadata.capture??prepareMetadata?.capture));
+ signal?.throwIfAborted();
+ const observation=await probeCurrentKalshiFeeApi(deps.fetcher??globalThis.fetch,now,ticker,metadata?.read,protective?undefined:(phase?.metadata.capture??prepareMetadata?.capture),signal);
  const candidate=preparePdfFreeApiFeePolicyReview(observation,now());
  const assessedAt=now(),elapsedMono=monotonic()-sourceStartedMono;
  if((prefetched&&!prefetched.sourceFresh())||!Number.isSafeInteger(assessedAt)||assessedAt<sourceStartedAt||assessedAt-sourceStartedAt>5000||

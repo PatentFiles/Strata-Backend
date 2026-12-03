@@ -1,3 +1,5 @@
+import {pool} from '@workspace/db';
+import {boundedProtectiveFeeReadDatabase,type protectivePreparationDeadline} from './protectivePreparationDeadline';
 import {parseDurableFeeSource,verifyDurableFeeStage} from './durableFeeConsumers';
 import {DURABLE_FEE_VERSION,isDurableFeeVersion} from './durableOwnerFeePolicy';
 import {API_SOURCE_POLICY_VERSION,API_SOURCE_FORMULA_VERSION,parseReviewedApiSource} from './apiFeeSourceStage';
@@ -12,14 +14,18 @@ import {verifyOwnerV3ProtectiveFee} from './ownerStandingFeeAuthorization';
 export async function readHeldProtectiveMarketFee(input:{ownerId:string;accountId:string;market:string;
  sourceUrl:string;policyVersion:string;formulaVersion:string;digest:string},deps:{
  verify?:typeof verifyReviewedProtectiveExitFee;fresh?:typeof isReviewedProtectiveExitFeeFresh;
- verifyV3?:typeof verifyOwnerV3ProtectiveFee;clock?:()=>number;
+ verifyV3?:typeof verifyOwnerV3ProtectiveFee;clock?:()=>number;deadline?:ReturnType<typeof protectivePreparationDeadline>;
 }={},borrowedTransaction?:Parameters<typeof verifyDurableFeeStage>[6]):Promise<number>{
+ const deadline=deps.deadline;
+ if(deadline&&borrowedTransaction)throw Error("protective_borrowed_transaction_cannot_be_interrupted");
+ const readDb=deadline?boundedProtectiveFeeReadDatabase(deadline,pool):borrowedTransaction;
  // Owner V3 protective recovery is not a new entry or automatic extension
  // of an expired fee grant. It requires unchanged genuine source provenance,
  // the exact owned account and a live official market/fee re-observation.
  if(parseDurableFeeSource(input.sourceUrl)){
   if(!isDurableFeeVersion(input.policyVersion)||input.formulaVersion!==V3_FEE_FORMULA_VERSION)throw Error('held_durable_fee_policy_invalid');
-  const checked=await verifyDurableFeeStage(input.ownerId,input.accountId,input.sourceUrl,'PROTECTIVE_EXIT',input.market,undefined,borrowedTransaction);
+  const checked=await verifyDurableFeeStage(input.ownerId,input.accountId,input.sourceUrl,'PROTECTIVE_EXIT',input.market,undefined,readDb,undefined,undefined,deadline?.signal);
+  deadline?.check();
   const now=(deps.clock??Date.now)();
   if(!checked.ok||checked.sourceDigest!==input.digest||now<checked.verifiedAtMs||now-checked.verifiedAtMs>=5000)throw Error('held_durable_fee_current_market_unverified');
   return checked.verifiedAtMs;
@@ -44,7 +50,8 @@ export async function readHeldProtectiveMarketFee(input:{ownerId:string;accountI
  // protective verifier proves the separately signed fixed rate-model digest.
  // Do not compare these different identities: original artifact provenance is
  // retained in market evidence; locked policy and final dispatch bind authority.
- const proof=await(deps.verify??verifyReviewedProtectiveExitFee)(input.ownerId,input.accountId,input.market);
+ const proof=await(deps.verify??verifyReviewedProtectiveExitFee)(input.ownerId,input.accountId,input.market,readDb?{db:readDb,signal:deadline?.signal}:undefined);
+ deadline?.check();
  const verifiedAt=Date.parse(proof.verifiedAt??'');
  if(!proof.ok||!proof.monetaryFeeAuthorized||proof.marketTicker!==input.market||
     proof.sourceDigest!==PDF_FREE_API_RATE_REVIEW_DECISION_SHA256||!Number.isSafeInteger(verifiedAt)||verifiedAt<=0||

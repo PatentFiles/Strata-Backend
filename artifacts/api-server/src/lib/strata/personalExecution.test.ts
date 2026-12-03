@@ -17,7 +17,7 @@ import { dedicatedSignerFingerprint } from "./commissioning";
 import { persistOwnedCashReconciliation, RECORD_OWNED_CASH_CONFIRMATION } from "./personalCashReconciliation";
 import { marketEvidenceFromBook, parseKalshiOrderBook, readSubaccountSpendableCash } from "./personalMarketAdapter";
 import { authorizeOwnedPolicy, createOwnedPolicyDraft, persistOwnedPolicyApproval, APPROVE_OWNED_POLICY_CONFIRMATION } from "./personalPolicyApproval";
-import { createOwnedTradingSupervisor, createProductionPersonalSession, productionPersonalSession, classifyStopExposureRow, verifiedStartCash } from "./personalExecutionSupervisor";
+import { createOwnedTradingSupervisor, createProductionPersonalSession, createTradingSupervisor, productionPersonalSession, classifyStopExposureRow, verifiedStartCash } from "./personalExecutionSupervisor";
 import {
   approveOwnedPolicyForUser,
   readOwnedApprovedFeeEvidence,
@@ -458,6 +458,91 @@ for (const ownerWide of [false, true]) {
       }
     });
   }
+}
+
+for (const { action, acknowledged, overlapKill } of [
+  { action: "STOP", acknowledged: true, overlapKill: false },
+  { action: "KILL", acknowledged: true, overlapKill: false },
+  { action: "STOP", acknowledged: false, overlapKill: false },
+  { action: "STOP", acknowledged: false, overlapKill: true },
+] as const) {
+  test(`transferred opening ${action} fences during signed I/O, acknowledged=${acknowledged}, overlapping KILL=${overlapKill}`,
+    { timeout: 2_000 }, async () => {
+      const latch = () => {
+        let resolve!: () => void;
+        const promise = new Promise<void>(done => { resolve = done; });
+        return { promise, resolve };
+      };
+      const { promise: signedRead, resolve: signedReadReached } = latch();
+      const { promise: releaseRead, resolve: completeRead } = latch();
+      const { promise: durableWrite, resolve: durableWriteReached } = latch();
+      const { promise: receipt, resolve: completeWrite } = latch();
+      const worker = fakeWorker();
+      let signedSignal: AbortSignal | null | undefined;
+      let mayOpen: (() => boolean) | undefined;
+      const writes: string[] = [];
+      const signer = keyMaterial();
+      const supervisor = createTradingSupervisor(async (_input, opening) => {
+        assert(opening);
+        mayOpen = opening.mayStart;
+        await assert.rejects(getScopedKalshiJson(signer, "/trade-api/v2/portfolio/balance",
+          "?subaccount=1&exchange_index=2", async (_url, init) => {
+            const headers = new Headers(init?.headers);
+            assert.equal(headers.get("KALSHI-ACCESS-KEY"), signer.keyId);
+            assert.ok(headers.get("KALSHI-ACCESS-SIGNATURE"));
+            signedSignal = init?.signal;
+            signedReadReached();
+            await releaseRead;
+            return Response.json({ subaccount:1, exchange_index:2, balance:2500 });
+          }, "https://external-api.kalshi.com", undefined, opening.signal), { name:"AbortError" });
+        if (!acknowledged) return { ok:false, reason:"late_signed_read" };
+        await worker.start();
+        return { ok:true, worker };
+      }, async (owner, account, command) => {
+        assert.deepEqual([owner, account], [USER, "acct-a"]);
+        writes.push(command);
+        if (overlapKill && command === "KILL") return { entriesBlocked:true, managingExposure:false };
+        assert.equal(command, action);
+        durableWriteReached();
+        await receipt;
+        return { entriesBlocked:acknowledged, managingExposure:command === "STOP" && acknowledged };
+      });
+      type Take = Parameters<typeof supervisor.startTransferred>[1];
+      // The test factory supplies signed I/O and never uses the lease binding.
+      const handoff = {
+        issueRecovery: async () => assert.fail("cancelled capability retried"),
+      } as unknown as NonNullable<ReturnType<Take>>;
+      const starting = supervisor.startTransferred({ ownerId:USER, accountId:"acct-a", releaseSha:"a".repeat(40) }, () => handoff);
+      try {
+        await Promise.race([signedRead, starting.then(result => assert.fail(JSON.stringify(result)))]);
+        const stopping = supervisor.control.stop({ userId:USER, accountId:"acct-a", action });
+        try {
+          await durableWrite;
+          assert.equal(signedSignal?.aborted, true);
+          if (overlapKill) {
+            completeRead();
+            assert.equal((await starting).workerStarted, false);
+            assert.deepEqual(await supervisor.control.stop({ userId:USER, accountId:"acct-a", action:"KILL" }),
+              { workerStopped:true, managingExposure:false });
+          }
+          completeWrite();
+          assert.deepEqual(await stopping, { workerStopped:acknowledged, managingExposure:false });
+          assert.deepEqual(writes, overlapKill ? ["STOP", "KILL"] : [action]);
+          assert.equal(mayOpen?.(), false, "the opening stays cancelled after the control barrier is gone");
+          if (!overlapKill) {
+            assert.deepEqual(await supervisor.control.start({ userId:USER, accountId:"acct-a", action:"START" }),
+              { ok:false, reason:"held_handoff_worker_control_in_progress", workerStarted:false });
+          }
+        } finally { completeWrite(); }
+        completeRead();
+        assert.deepEqual(await starting, { ok:false, reason:"held_bootstrap_cancelled", workerStarted:false });
+        assert.equal(supervisor.control.isScheduled(USER, "acct-a"), false);
+        assert.equal(worker.isScheduled(), false);
+      } finally {
+        completeRead();
+        await starting;
+      }
+    });
 }
 
 test("concurrent owner START requests share one opening worker", async () => {

@@ -8,11 +8,15 @@ import {createGuardedDurableFeeFetch} from './guardedDurableFeeWire';
 import {createDirectRoundingRuntime} from './directRoundingRuntime';
 import {createDirectRoundingOwnedAdapters} from './directRoundingOwnedAdapters';
 import {releaseFailedStartLease} from "./failedStartLeaseCleanup";
-import {createProtectiveFeeAdvisoryAttempt,beginProtectiveAdvisoryPublicRead} from "./ownerFeeEmergencyExitRead";
+import {createProtectiveFeeAdvisoryAttempt,beginProtectiveAdvisoryPublicRead,drainProtectiveAdvisoryPublicRead} from "./ownerFeeEmergencyExitRead";
+import {boundedProtectiveMemberBudgetQuery,joinAbortableProtectiveRead,ProtectivePreparationInterrupted,type ProtectivePreparationDeadline,protectivePreparationDeadline} from "./protectivePreparationDeadline";
 import {readHeldProtectiveMarketFee} from "./heldProtectiveMarketFee";
 import {holdUnknownEntryRecovery,type RecoveryHoldScope} from "./unknownEntryRecoveryHold";
 import {createUnknownEntryHeldFence} from "./unknownEntryHeldFence";
 import {createBoundedUnknownEntryReadRunner} from "./boundedUnknownEntryReadRunner";
+import {acknowledgedEntryGapResolved,acknowledgedEntryGapStillMissing,fillOrderGap,readAcknowledgedEntry,
+  type AcknowledgedEntry,type FillOrderGap} from "./acknowledgedEntryHistoryGap";
+import {historyMappingDiagnostic} from "./personalHistoryMappingDiagnostic";
 import {FinalPublicMetadataPhases} from "./finalPublicMetadataPhases";
 import {createFeeVerificationTiming} from "./feeVerificationTiming";
 import {createOwnedFeedReadTiming,recordOwnedFeedReadTiming,createOwnedSnapshotTiming} from "./ownedFeedReadTiming";
@@ -26,7 +30,7 @@ import { probeCurrentKalshiFeeApi } from "./twoSourceFeeEvidence";
 import {beginExecutionStage,timedFinalFetch,type TimingObserver} from "../v13-production/stageTiming";
 import {logger} from "../logger";
 import {createEntryWireClockFetch} from "./entryWireClock";
-import {TechnicalReleaseEntryGate} from "./technicalReleaseEntryGate";
+import {TechnicalReleaseEntryGate,readStandingEntryGrantHistory} from "./technicalReleaseEntryGate";
 import {describeOwnedEntryGateBlock} from "../v13-production/entryGateBlockAudit";
 import {reconciledFlatEntryEvidence} from "./reconciledFlatEntryEvidence";
 import { randomUUID } from "node:crypto";
@@ -48,7 +52,7 @@ import { readUnresolvedIntentMode } from "./workerUncertainOrderGate";
 import {reconcileOwnedProtectiveExits} from "./ownerFeeEmergencyExitWorkerRecovery";
 import { sealedFinancialProtectiveExitOrder, ProtectiveExitBookMoved, refreshSealedExitDepth } from "./ownedProtectiveFinancialIntent";
 import { reserveOwnedEmergencyExitProof } from "./ownerFeeEmergencyExitReserve";
-import { dispatchReviewedProtectiveExitOnce, beginIndependentProtectiveInitialFee } from "./ownerFeeEmergencyExitSignedDispatch";
+import { dispatchReviewedProtectiveExitOnce, beginIndependentProtectiveInitialFee,drainIndependentProtectiveInitialFee } from "./ownerFeeEmergencyExitSignedDispatch";
 import { verifyProtectiveExitStartupRelease } from "./protectiveExitStartupRelease";
 import { verifyPersonalStartupAuthority } from "./personalStartupAuthority";
 import {checkContinuousEligibility,renewContinuousTechnicalLease,hasContinuousGrantHistory} from "./continuousExecutionAuthorization";
@@ -75,9 +79,15 @@ import {
   PERSONAL_KALSHI_HOST,
   PERSONAL_MARKET_METADATA_HOST,
   readOwnedKalshiFeeds,
+  type OwnedKalshiRead,
 } from "./personalExchangeRead";
-import type { Identity, Request } from "../v13-production/types";
+import { canonical, type Identity, type Request } from "../v13-production/types";
 import { ExactPreparedExitPending, FreshHeldExitNoLongerQualifies } from "../v13-production/executor";
+import { captureDrainedHeldHistory, cooperativeHeldReleaseQualified, createCoordinatedHeldHandoff, createIncumbentHeldDrain,
+  drainIncumbentHeldLease, heldHandoffScope, takeHeldHandoff, transferDrainedHeldLease,
+  type CoordinatedHeldAuthorization, type CoordinatedHeldReclaimAuthorization, type HeldDrainScope,
+  type CoordinatedHeldTransferRecoveryAuthorization, type HeldBootstrapAcknowledgment, type HeldTransferAcknowledgment,
+  type HeldHandoffCapability, type IncumbentLease } from "./cooperativeHeldHandoff";
 
 type LeaseAction = "STOP" | "KILL";
 
@@ -105,7 +115,10 @@ interface RunningWorker {
   state?: AccountDispatchState;
   disarm?: (action: LeaseAction) => Promise<{ entriesBlocked: boolean; managingExposure: boolean }>;
   heldAfterStop?:boolean;
+  transferredHeldOnly?:boolean;
   finalizeWhenFlat?:()=>Promise<void>;
+  incumbent?: IncumbentRelease;
+  incumbentReclaimCancelled?: boolean;
 }
 
 /**
@@ -146,6 +159,7 @@ const SIGNER_SQL = `
          a.commissioned, a.execution_enabled, a.kill_switch, a.blocked_reason, a.fee_artifact_digest,
          a.cash_precision_verified, a.subaccount, a.exchange_index,
          c.key_fingerprint AS credential_fingerprint,
+         c.id::text AS credential_id,
          c.financial_account_id::text AS financial_account_id,
          c.provider_connection_id::text AS provider_connection_id,
          c.vault_secret_id::text AS vault_secret_id,
@@ -185,12 +199,41 @@ export async function personalProductionFetch(
   return containedProductionFetch(input,init);
 }
 
-export function createOwnedTradingSupervisor(
-  open: (input: { userId: string; accountId: string; action: "START" | "ARM" }) => Promise<
-    | { ok: true; worker: SchedulableWorker; state?: AccountDispatchState; disarm?: RunningWorker["disarm"] }
-    | { ok: false; reason: string }
-  >,
-): PersonalSessionControl {
+type OwnerStart = Parameters<PersonalSessionControl["start"]>[0];
+type WorkerOpening = OwnerStart | {userId:string;accountId:string;action:"HELD_HANDOFF"};
+type StartResult = Awaited<ReturnType<PersonalSessionControl["start"]>>;
+type HeldStartResult = StartResult & { recoveryCapability?: HeldHandoffCapability };
+type ReleaseRequest = Readonly<{ownerId: string; accountId: string; releaseSha: string}>;
+type HeldCoordinator = ReturnType<typeof createCoordinatedHeldHandoff>;
+type CoordinatedAcceptResult = Exclude<Awaited<ReturnType<HeldCoordinator["accept"]>>, { status: "COMMITTED" }> |
+  { status: "COMMITTED"; observationId: string; start: HeldStartResult };
+type ReleaseMode = "drain" | "accept" | "reclaim";
+type IncumbentRelease = {
+  lease: IncumbentLease;
+  gate: ReturnType<typeof createIncumbentHeldDrain>;
+  stopScheduling: () => void;
+  release: (mayDrain: () => boolean, transport: typeof fetch) => ReturnType<typeof transferDrainedHeldLease>;
+};
+type OpenWorker = { ok: true; worker: SchedulableWorker; state?: AccountDispatchState;
+  disarm?: RunningWorker["disarm"]; incumbent?: IncumbentRelease }
+  | { ok: false; reason: string };
+type CommittedHandoff = NonNullable<ReturnType<typeof takeHeldHandoff>>;
+type HeldOpening = {
+  handoff: CommittedHandoff;
+  signal: AbortSignal;
+  mayStart: () => boolean;
+  unregisterRetired: (worker: SchedulableWorker) => void;
+};
+
+export function createOwnedTradingSupervisor(open: (input: OwnerStart) => Promise<OpenWorker>): PersonalSessionControl {
+  return createTradingSupervisor(input => input.action === "HELD_HANDOFF"
+    ? Promise.resolve({ok:false,reason:"held_bootstrap_capability_invalid"})
+    : open(input)).control;
+}
+
+/** Server-internal lifecycle owner. The staging callbacks supply held admission. */
+export function createTradingSupervisor(open: (input: WorkerOpening, held?: HeldOpening) => Promise<OpenWorker>,
+  stopOpeningHandoff?: (userId:string,accountId:string,action:LeaseAction) => Promise<{entriesBlocked:boolean;managingExposure:boolean}>) {
   const workers = new Map<string, RunningWorker>();
   let closing=false;
   let shutdown:Promise<{stopped:boolean;managingExposure:boolean}>|null=null;
@@ -199,21 +242,37 @@ export function createOwnedTradingSupervisor(
   // while it can still install a scheduled worker after the caller returns.
   const starts = new Map<string, {
     ownerUserId: string;
-    result: Promise<{ ok: boolean; reason: string; workerStarted: boolean }>;
+    transferredHeldOnly: boolean;
+    cancelHeldOpening?: () => void;
+    result: Promise<StartResult>;
   }>();
   // A new START is refused while any earlier control can still disarm its
   // account. Do not queue an automatic restart behind STOP/KILL. Counts allow
   // KILL to close local gates immediately even when another STOP is waiting.
-  const stops = new Map<string, { ownerUserId: string; pending: number }>();
+  const stops = new Map<string, { ownerUserId: string; pending: number; fenceHandoff: boolean }>();
   const ownerStops = new Map<string, number>();
+  const releases = new Map<string, { ownerId: string; cancelled: boolean; accepting: boolean }>();
   const stopAccount = async (userId: string, accountId: string, action: LeaseAction) => {
     const pending = starts.get(accountId), running = workers.get(accountId), stopping = stops.get(accountId);
-    if ([pending, running, stopping].some(operation => operation && operation.ownerUserId !== userId))
+    const release = releases.get(accountId);
+    if ([pending, running, stopping].some(operation => operation && operation.ownerUserId !== userId) ||
+        (release && release.ownerId !== userId))
       return { workerStopped: false, managingExposure: false };
-    const control = stopping ?? { ownerUserId: userId, pending: 0 };
+    if (release) release.cancelled = true;
+    if (running?.incumbent) running.incumbentReclaimCancelled = true;
+    const control = stopping ?? { ownerUserId: userId, pending: 0, fenceHandoff: false };
+    if (pending?.cancelHeldOpening || (release?.accepting && !running)) control.fenceHandoff = true;
     control.pending++;
     stops.set(accountId, control);
     try {
+      if (control.fenceHandoff) {
+        // The transferred lease exists before the factory starts. Fence it
+        // now. Overlapping controls still need the fence if the factory
+        // unwinds before an earlier control's durable write returns.
+        pending?.cancelHeldOpening?.();
+        const stopped = await stopOpeningHandoff?.(userId, accountId, action);
+        return { workerStopped: stopped?.entriesBlocked === true, managingExposure: false };
+      }
       if (pending) {
         try { await pending.result; }
         catch { return { workerStopped: false, managingExposure: false }; }
@@ -226,7 +285,112 @@ export function createOwnedTradingSupervisor(
       if (control.pending === 0 && stops.get(accountId) === control) stops.delete(accountId);
     }
   };
-  return {
+  const start = async (input: WorkerOpening, take?: () => CommittedHandoff | undefined): Promise<HeldStartResult> => {
+    if(closing)return {ok:false,reason:'worker_process_shutting_down',workerStarted:false};
+    input = { ...input };
+    const stopping = stops.get(input.accountId);
+    if (stopping || ownerStops.has(input.userId) || releases.has(input.accountId)) {
+      return { ok: false, reason: stopping && stopping.ownerUserId !== input.userId
+        ? "foreign_execution_account" : "worker_control_in_progress", workerStarted: false };
+    }
+    const pending = starts.get(input.accountId);
+    if (pending) {
+      if (pending.ownerUserId !== input.userId)
+        return { ok: false, reason: "foreign_execution_account", workerStarted: false };
+      if(take || pending.transferredHeldOnly)
+        return {ok:false,reason:"held_handoff_worker_control_in_progress",workerStarted:false};
+      return pending.result;
+    }
+    const existing = workers.get(input.accountId);
+    if (existing && existing.ownerUserId !== input.userId) {
+      return { ok: false, reason: "foreign_execution_account", workerStarted: false };
+    }
+    if (existing?.worker.isScheduled()) {
+      if(take || existing.transferredHeldOnly)
+        return {ok:false,reason:"held_handoff_worker_already_managing",workerStarted:false};
+      return { ok: true, reason: "worker_already_running", workerStarted: true };
+    }
+    if(existing && !existing.worker.isIdle?.() && (take || existing.transferredHeldOnly))
+      return {ok:false,reason:"held_handoff_worker_control_in_progress",workerStarted:false};
+    // All process-local control checks and the one-use take are synchronous
+    // with starts.set below. A refused admission does not spend the capability.
+    const handoff = take?.();
+    if(take&&!handoff)return {ok:false,reason:"held_bootstrap_capability_invalid",workerStarted:false};
+    // The control maps are temporary barriers. This signal belongs to the
+    // spent capability and stays aborted even if the durable disarm fails.
+    const cancellation = handoff ? new AbortController() : undefined;
+    const mayStart = () => !cancellation?.signal.aborted && !closing &&
+      !stops.has(input.accountId) && !ownerStops.has(input.userId);
+    const unregisterRetired = (worker: SchedulableWorker) => {
+      if(workers.get(input.accountId)?.worker===worker)workers.delete(input.accountId);
+    };
+    // Register before invoking open so STOP can cancel held admission or
+    // disarm an already opened worker before its first timer can run.
+    const result = Promise.resolve().then(async () => {
+      let opened: OpenWorker;
+      try {
+        opened = await open(input, handoff && cancellation
+          ? {handoff,signal:cancellation.signal,mayStart,unregisterRetired} : undefined);
+      } catch (error) {
+        if (!handoff) throw error;
+        opened = {ok:false,reason:"held_bootstrap_unverified"};
+      }
+      if (handoff && !mayStart()) {
+        if (opened.ok) opened.worker.stop();
+        return {ok:false,reason:"held_bootstrap_cancelled",workerStarted:false};
+      }
+      if (!opened.ok) {
+        const recovery = handoff && mayStart() ? await handoff.issueRecovery() : undefined;
+        return {ok:false,reason:opened.reason,workerStarted:false,
+          ...(recovery && mayStart() ? {recoveryCapability:recovery} : {})};
+      }
+      if(closing&&opened.state)opened.state.entriesAuthorized=false;
+      if (!opened.worker.isScheduled()) {
+        opened.worker.stop();
+        return { ok: false, reason: "worker_not_scheduled", workerStarted: false };
+      }
+      const registered:RunningWorker={
+        ownerUserId:input.userId,worker:opened.worker,state:opened.state,disarm:opened.disarm,
+        heldAfterStop:false,transferredHeldOnly:!!handoff,incumbent:opened.incumbent,
+      };
+      let nextProtectedCheck=0;
+      registered.finalizeWhenFlat=async()=>{
+        if(workers.get(input.accountId)!==registered||!registered.heldAfterStop||closing)return;
+        const time=Date.now();
+        if(time<nextProtectedCheck)return;
+        nextProtectedCheck=time+10_000;
+        await stopAccount(input.userId,input.accountId,'STOP');
+      };
+      workers.set(input.accountId,registered);
+      opening.cancelHeldOpening = undefined;
+      return closing?{ok:false,reason:'worker_process_shutting_down',workerStarted:false}:
+        { ok: true, reason: "worker_scheduled", workerStarted: true };
+    });
+    const opening = { ownerUserId: input.userId, transferredHeldOnly:!!handoff, result,
+      cancelHeldOpening: cancellation ? () => cancellation.abort() : undefined };
+    starts.set(input.accountId, opening);
+    try { return await result; }
+    finally { if (starts.get(input.accountId)?.result === result) starts.delete(input.accountId); }
+  };
+  const reserveRelease = <T>(input: ReleaseRequest, mode: ReleaseMode, refused: T,
+    run: (mayContinue: () => boolean, relinquish: () => void, incumbent?: IncumbentRelease) => Promise<T>): Promise<T> => {
+    const { ownerId, accountId, releaseSha } = input;
+    const running = workers.get(accountId);
+    if (closing || starts.has(accountId) || stops.has(accountId) || ownerStops.has(ownerId) ||
+        releases.has(accountId) || !cooperativeHeldReleaseQualified(releaseSha))
+      return Promise.resolve(refused);
+    if (mode === "accept" ? !!running : !running?.incumbent || running.ownerUserId !== ownerId)
+      return Promise.resolve(refused);
+    if (mode === "drain" && !running?.worker.isScheduled()) return Promise.resolve(refused);
+    if (mode === "reclaim" && (running?.incumbentReclaimCancelled || running?.worker.isScheduled() ||
+        running?.worker.isIdle?.() !== true)) return Promise.resolve(refused);
+    const release = { ownerId, cancelled: false, accepting: mode === "accept" };
+    releases.set(accountId, release);
+    const relinquish = () => { if (releases.get(accountId) === release) releases.delete(accountId); };
+    return run(() => !closing && !release.cancelled && workers.get(accountId) === running,
+      relinquish, running?.incumbent).finally(relinquish);
+  };
+  const control: PersonalSessionControl = {
     quiesce(){
       if(shutdown)return shutdown;
       closing=true;
@@ -236,9 +400,16 @@ export function createOwnedTradingSupervisor(
         const identities=new Map<string,string>();
         for(const [id,r] of workers)identities.set(id,r.ownerUserId);
         for(const [id,r] of starts)identities.set(id,r.ownerUserId);
+        for(const [id,r] of releases)identities.set(id,r.ownerId);
         const running=new Set(workers.values());
         const results=await Promise.allSettled([...identities].map(async([id,owner])=>{
           const opening=starts.get(id);
+          if(opening?.cancelHeldOpening){
+            const fenced=await stopAccount(owner,id,'STOP');
+            // The pool may still be in use by the cancelled factory.
+            await opening.result;
+            return fenced;
+          }
           if(opening)await opening.result;
           // A pending factory can install a worker after the initial snapshot.
           // Keep its idle barrier even when fenced STOP unregisters it.
@@ -264,7 +435,7 @@ export function createOwnedTradingSupervisor(
     },
     retireSettledStoppedTask(userId,accountId,fence) {
       const r=workers.get(accountId);
-      if(closing||starts.has(accountId)||stops.has(accountId)||ownerStops.has(userId)||
+      if(closing||starts.has(accountId)||stops.has(accountId)||ownerStops.has(userId)||releases.has(accountId)||
          !r||r.ownerUserId!==userId||r.heldAfterStop!==true||!r.state||
          r.state.entriesAuthorized!==false||r.state.accountKill||r.state.presentedToken!==fence||
          !r.worker.isScheduled()||r.worker.isIdle?.()!==true)return false;
@@ -277,60 +448,7 @@ export function createOwnedTradingSupervisor(
       workers.delete(accountId);
       return true;
     },
-    async start(input) {
-      if(closing)return {ok:false,reason:'worker_process_shutting_down',workerStarted:false};
-      input = { ...input };
-      const stopping = stops.get(input.accountId);
-      if (stopping || ownerStops.has(input.userId)) {
-        return { ok: false, reason: stopping && stopping.ownerUserId !== input.userId
-          ? "foreign_execution_account" : "worker_control_in_progress", workerStarted: false };
-      }
-      const pending = starts.get(input.accountId);
-      if (pending) {
-        if (pending.ownerUserId !== input.userId)
-          return { ok: false, reason: "foreign_execution_account", workerStarted: false };
-        return pending.result;
-      }
-      const existing = workers.get(input.accountId);
-      if (existing && existing.ownerUserId !== input.userId) {
-        return { ok: false, reason: "foreign_execution_account", workerStarted: false };
-      }
-      if (existing?.worker.isScheduled()) {
-        return { ok: true, reason: "worker_already_running", workerStarted: true };
-      }
-      // Register before invoking open, including a synchronously completing
-      // adapter. Promise continuations then apply pending STOP before the
-      // worker's first scheduled timer can run.
-      const result = Promise.resolve().then(async () => {
-        const opened = await open(input);
-        if (!opened.ok) return { ok: false, reason: opened.reason, workerStarted: false };
-        if(closing&&opened.state)opened.state.entriesAuthorized=false;
-        if (!opened.worker.isScheduled()) {
-          opened.worker.stop();
-          return { ok: false, reason: "worker_not_scheduled", workerStarted: false };
-        }
-        const registered:RunningWorker={
-          ownerUserId:input.userId,worker:opened.worker,state:opened.state,disarm:opened.disarm,
-          heldAfterStop:false,
-        };
-        let nextProtectedCheck=0;
-        registered.finalizeWhenFlat=async()=>{
-          if(workers.get(input.accountId)!==registered||!registered.heldAfterStop||closing)return;
-          const time=Date.now();
-          if(time<nextProtectedCheck)return;
-          nextProtectedCheck=time+10_000;
-          // Re-enter exactly the same authenticated STOP path: account lock,
-          // lease lock, signed financial exposure proof, then release if flat.
-          await stopAccount(input.userId,input.accountId,'STOP');
-        };
-        workers.set(input.accountId,registered);
-        return closing?{ok:false,reason:'worker_process_shutting_down',workerStarted:false}:
-          { ok: true, reason: "worker_scheduled", workerStarted: true };
-      });
-      starts.set(input.accountId, { ownerUserId: input.userId, result });
-      try { return await result; }
-      finally { if (starts.get(input.accountId)?.result === result) starts.delete(input.accountId); }
-    },
+    start: input => start(input),
     async stop(input) {
       return stopAccount(input.userId, input.accountId, input.action ?? "STOP");
     },
@@ -343,6 +461,7 @@ export function createOwnedTradingSupervisor(
           ...[...workers].filter(([, running]) => running.ownerUserId === userId).map(([id]) => id),
           ...[...starts].filter(([, pending]) => pending.ownerUserId === userId).map(([id]) => id),
           ...[...stops].filter(([, stopping]) => stopping.ownerUserId === userId).map(([id]) => id),
+          ...[...releases].filter(([, release]) => release.ownerId === userId).map(([id]) => id),
         ]);
         // Close all available local gates immediately, then retain the owner
         // barrier until EVERY disarm settles, including after one fails.
@@ -360,6 +479,12 @@ export function createOwnedTradingSupervisor(
         else ownerStops.set(userId, remaining);
       }
     },
+  };
+  return {
+    control,
+    startTransferred: (scope: ReleaseRequest, take: () => CommittedHandoff | undefined) =>
+      start({userId:scope.ownerId,accountId:scope.accountId,action:"HELD_HANDOFF"},take),
+    reserveRelease,
   };
 }
 
@@ -379,13 +504,53 @@ export function createProductionPersonalSession(
     boundedHistoryReads?: boolean;
     /** Inactive candidate; no production caller supplies this option. Requires reviewed registry. */
     directPrecisionSizing?: boolean;
+    /** Server-side binding only. Grants no command or successor authority. */
+    bindCooperativeHeldIncumbent?: boolean;
+    /** Offline/staging composition only. The API runtime never supplies it. */
+    cooperativeHeldHandoffStaging?: {
+      transport: typeof fetch;
+      coordinatorPublicKey?: Parameters<typeof createCoordinatedHeldHandoff>[1];
+      onTransferAcknowledged?: (ack: HeldTransferAcknowledgment) => void;
+      onBootstrapAcknowledged?: (ack: HeldBootstrapAcknowledgment) => void;
+    };
   } = {},
-): PersonalSessionControl {
-  const get:typeof getScopedKalshiJson = options.kalshiGet ?? ((creds, path, query = "", fetchImpl = fetch,_host,_owner,signal) =>
-    getScopedKalshiJson(creds, path, query, fetchImpl, PERSONAL_KALSHI_HOST,undefined,signal));
+): PersonalSessionControl & {
+  /** Server-only continuation of an acknowledged cooperative transfer. */
+  startTransferredHeld(capability: HeldHandoffCapability): Promise<HeldStartResult>;
+  releaseHeldIncumbent(input: ReleaseRequest): ReturnType<IncumbentRelease["release"]>;
+  heldHandoffDestinationId?: string;
+  drainCoordinatedHeldIncumbent(authorization: CoordinatedHeldAuthorization): ReturnType<HeldCoordinator["drain"]>;
+  acceptCoordinatedHeld(serializedReceipt: string): Promise<CoordinatedAcceptResult>;
+  reclaimCoordinatedHeldIncumbent(serializedReceipt: string,
+    authorization: CoordinatedHeldReclaimAuthorization): Promise<CoordinatedAcceptResult>;
+  recoverCoordinatedHeldTransfer(serializedReceipt: string,
+    authorization: CoordinatedHeldTransferRecoveryAuthorization): Promise<CoordinatedAcceptResult>;
+} {
+  const signedGet:typeof getScopedKalshiJson = (creds, path, query = "", fetchImpl = fetch,_host,_owner,signal,_balanceObserver,protectiveQuota) =>
+    getScopedKalshiJson(creds, path, query, fetchImpl, PERSONAL_KALSHI_HOST,undefined,signal,undefined,protectiveQuota);
   const verifyFee = options.verifyFee ?? verifyCurrentFeeArtifact;
-  const now = options.now ?? Date.now;
-  return createOwnedTradingSupervisor(async (input) => {
+  const staging = process.env.RAILWAY_ENVIRONMENT_ID || process.env.RAILWAY_SERVICE_ID || process.env.RAILWAY_PROJECT_ID
+    ? undefined : options.cooperativeHeldHandoffStaging;
+  const coordinated = staging?.coordinatorPublicKey && "connect" in db
+    ? createCoordinatedHeldHandoff(db, staging.coordinatorPublicKey, staging.transport) : undefined;
+  const supervisor = createTradingSupervisor(async (input, heldOpening) => {
+    const held = heldOpening?.handoff;
+    if((input.action==="HELD_HANDOFF")!==!!held || (held && !staging))
+      return {ok:false,reason:"held_bootstrap_capability_invalid"};
+    const checkHeldOpening = () => {
+      if (heldOpening && !heldOpening.mayStart()) throw Error("held_bootstrap_cancelled");
+    };
+    if(held){
+      checkHeldOpening();
+      await held.assertBootstrap();
+      checkHeldOpening();
+    }
+    const transferred = held?.scope;
+    const get: typeof getScopedKalshiJson = held && staging
+      ? (creds, path, query, _fetch, host, owner, signal, balanceObserver, quota) =>
+        signedGet(creds, path, query, staging.transport, host, owner, signal, balanceObserver, quota)
+      : options.kalshiGet ?? signedGet;
+    const now = held ? Date.now : options.now ?? Date.now;
     const loaded = await loadSigner(db, input.userId, input.accountId);
     if (!loaded.ok) return loaded;
     const material = parseSecret(loaded.row.decrypted_secret);
@@ -454,29 +619,44 @@ export function createProductionPersonalSession(
       return { ok: false, reason: "fee_evidence_missing" };
     }
     const observedAt = now();
-    const feeds = await readOwnedKalshiFeeds(material, observedAt, get, options.boundedHistoryReads===true&&(parseReviewedApiSource(sourceUrl)||parseDurableFeeSource(sourceUrl))?{mode:"bounded_history_reads_v1"}:undefined);
-    if (!feeds.ok) return feeds;
     const identity: Identity = { subaccount: 1, exchangeIndex: 2, keyFingerprint: fingerprint };
-    const requests = await loadRequests(db, input.accountId);
-    const snapshot = emptySnapshot(identity, feeds, requests);
-    if (!("identity" in snapshot)) return snapshot;
-    // Never bypass cash reconciliation just because the account has historical
-    // settled fills. A non-empty history is not permission to spend stale cash.
-    const cashProof=verifiedStartCash({
-      ledgerMicros:loaded.row.cash_micros,
-      exchangeMicros:feeds.cashMicros,
-      reservedMicros:loaded.row.reserved_micros,
-      reconciledAt:loaded.row.reconciled_at,
-      observedAtMs:observedAt,
-    });
-    if(!cashProof.ok)return cashProof;
+    const leaseIds = leaseIdentity(loaded.row);
+    if (transferred && (startupSha !== transferred.releaseSha || fingerprint !== transferred.keyFingerprint ||
+      digest !== transferred.feeDigest || policyHash !== transferred.policyHash ||
+      loaded.row.credential_id !== transferred.credentialId || loaded.row.cash_micros !== transferred.cashMicros ||
+      loaded.row.reserved_micros !== transferred.reservedMicros || !leaseIds ||
+      leaseIds.financialAccountId !== transferred.financialAccountId ||
+      leaseIds.providerConnectionId !== transferred.providerConnectionId || leaseIds.vaultSecretId !== transferred.vaultSecretId))
+      return {ok:false,reason:"held_bootstrap_scope_changed"};
+    let hasPosition = false;
+    if (!held) {
+      const feeds = await readOwnedKalshiFeeds(material, observedAt, get, options.boundedHistoryReads===true&&(parseReviewedApiSource(sourceUrl)||parseDurableFeeSource(sourceUrl))?{mode:"bounded_history_reads_v1"}:undefined);
+      if (!feeds.ok) return feeds;
+      const requests = await loadRequests(db, input.accountId);
+      const snapshot = emptySnapshot(identity, feeds, requests);
+      if (!("identity" in snapshot)) return snapshot;
+      hasPosition = snapshot.positions.length > 0;
+      // A non-empty history is not permission to spend stale cash.
+      const cashProof=verifiedStartCash({
+        ledgerMicros:loaded.row.cash_micros,
+        exchangeMicros:feeds.cashMicros,
+        reservedMicros:loaded.row.reserved_micros,
+        reconciledAt:loaded.row.reconciled_at,
+        observedAtMs:observedAt,
+      });
+      if(!cashProof.ok)return cashProof;
+    }
     const alternate=parseOwnerFeeSource(sourceUrl);
     const apiSource=parseReviewedApiSource(sourceUrl);
     const ownerV3Source=parseV3FeeSource(sourceUrl);
     const durableSource=parseDurableFeeSource(sourceUrl);
     if(durableSource&&(!isDurableFeeVersion(policyVersion)||formulaVersion!==STANDARD_QUADRATIC_FEE_FORMULA_VERSION))return {ok:false,reason:'durable_fee_policy_identity_invalid'};
-    const durableAtStart=durableSource?await verifyDurableFeeStage(input.userId,input.accountId,sourceUrl,'ENTRY'):null;
-    if(durableSource&&(!durableAtStart?.ok||durableAtStart.sourceDigest!==digest))return {ok:false,reason:'durable_fee_startup_proof_unavailable'};
+    if(held&&!apiSource&&!durableSource)return {ok:false,reason:"held_bootstrap_fee_source_unsupported"};
+    const heldFeeAtStart=transferred?await readHeldProtectiveMarketFee({ownerId:input.userId,accountId:input.accountId,
+      market:transferred.market,sourceUrl,policyVersion,formulaVersion,digest}).catch(()=>null):null;
+    if(held&&!heldFeeAtStart)return {ok:false,reason:"held_bootstrap_protective_fee_unverified"};
+    const durableAtStart=durableSource&&!held?await verifyDurableFeeStage(input.userId,input.accountId,sourceUrl,'ENTRY'):null;
+    if(durableSource&&!held&&(!durableAtStart?.ok||durableAtStart.sourceDigest!==digest))return {ok:false,reason:'durable_fee_startup_proof_unavailable'};
     if(alternate && (policyVersion!==OPERATOR_FEE_SOURCE_POLICY ||
        formulaVersion!==STANDARD_QUADRATIC_FEE_FORMULA_VERSION))
       return {ok:false,reason:"source_policy_identity_invalid"};
@@ -490,9 +670,9 @@ export function createProductionPersonalSession(
       await verifyOwnerFeeSourceStage(input.userId,"STEP_11",sourceUrl):null;
     if(alternate && (!operatorAtStart?.ok || operatorAtStart.identity.digest!==digest))
       return {ok:false,reason:"operator_source_release_unavailable"};
-    const apiAtStart=apiSource?
+    const apiAtStart=apiSource&&!held?
       await verifyReviewedApiFeeSourceStage(input.userId,"STEP_11",sourceUrl):null;
-    if(apiSource && (!apiAtStart?.ok || apiAtStart.identity.grantId!==apiSource.grantId))
+    if(apiSource && !held && (!apiAtStart?.ok || apiAtStart.identity.grantId!==apiSource.grantId))
       return {ok:false,reason:"reviewed_api_source_release_unavailable"};
     // Signed issuer-origin monetary authority is owner-only, not a reused
     // REVIEWED_API_V2 human reviewer identity. Fail closed if expired,
@@ -514,7 +694,8 @@ export function createProductionPersonalSession(
     if(monetaryAtStart && (!monetaryAtStart.ok||
        !monetaryAtStart.monetaryFeeAuthorized||monetaryAtStart.sourceDigest!==digest))
       return {ok:false,reason:monetaryAtStart.ok?"fee_artifact_unverified":monetaryAtStart.reason};
-    const artifact=durableSource&&durableAtStart?.ok?{valid:true,digest,verifiedAt:durableAtStart.verifiedAtMs}:ownerV3Source&&ownerV3AtStart?.ok?
+    const artifact=heldFeeAtStart?{valid:true,digest,verifiedAt:heldFeeAtStart}:
+      durableSource&&durableAtStart?.ok?{valid:true,digest,verifiedAt:durableAtStart.verifiedAtMs}:ownerV3Source&&ownerV3AtStart?.ok?
       {valid:true,digest,verifiedAt:ownerV3AtStart.identity.verifiedAtMs}:
       apiSource && apiAtStart?.ok?
       {valid:true,digest,verifiedAt:apiAtStart.identity.verifiedAtMs}:
@@ -532,30 +713,32 @@ export function createProductionPersonalSession(
     // Existing startup already checked signed cash, current fees and the
     // standing bootstrap grant. Public admission adds verified account
     // linkage without a manually configured customer. No grant is minted.
-    const publicAdmission=publicSelfServiceRequested()&&standingMode
+    const publicAdmission=!held&&publicSelfServiceRequested()&&standingMode
       ?await qualifyPublicIndependentLiveScope(db,directRolloutScope):null;
     if(publicAdmission&&(publicAdmission.keyFingerprint!==fingerprint||publicAdmission.policyHash!==policyHash))
       return {ok:false,reason:"public_live_account_scope_changed"};
     const directAllowed=independentLiveRolloutAllowed(directRolloutScope,process.env,publicAdmission);
     // A known holding requires qualified direct held protection. For an
     // unbound API account, admit only authentic read-only UNKNOWN recovery.
-    if(requireIndependentPaperCutover()&&!directAllowed){
-      if(snapshot.positions.length>0)
+    if(!held&&requireIndependentPaperCutover()&&!directAllowed){
+      if(hasPosition)
         return {ok:false,reason:"existing_position_requires_independent_protection"};
       const unresolved=await readUnresolvedIntentMode((sql,values)=>db.query(sql,values),input.accountId);
       if(!unresolved.ok)return unresolved;
       if(unresolved.mode==="entries")return {ok:false,reason:"production_independent_entry_source_unavailable"};
     }
-    const holderId = `personal-${randomUUID()}`;
-    const leaseIds = leaseIdentity(loaded.row);
+    const drain = !held && publicAdmission && directAllowed && (options.bindCooperativeHeldIncumbent || staging) &&
+      cooperativeHeldReleaseQualified(startupSha) && "connect" in db ? createIncumbentHeldDrain() : null;
+    const holderId = held?.holderId ?? drain?.holderId ?? `personal-${randomUUID()}`;
     if (!leaseIds) return { ok: false, reason: "worker_lease_unavailable" };
-    const claimed = await claimWorkerLease(db, {
+    const claimed = held ? {ok:true as const,fencingToken:held.fencingToken} : await claimWorkerLease(db, {
       ...leaseIds, ownerUserId: input.userId, executionAccountId: input.accountId,
       holderId, fingerprint, now: new Date(observedAt).toISOString(),
       staleBefore: new Date(observedAt - ACCOUNT_WORKER_LEASE_TTL_MS).toISOString(),
     });
     if (!claimed.ok) return claimed;
     const state = dispatchState(input.userId, fingerprint, claimed.fencingToken);
+    if(held){state.armRequested=false;state.entriesAuthorized=false;}
     let feeVerifiedAt = artifact.verifiedAt;
     let feeCheckedAt = observedAt;
     // This short-lived technical release may be renewed while the owner worker
@@ -583,12 +766,17 @@ export function createProductionPersonalSession(
     // Rollout OFF until the replacement has completed signed qualification.
     // The flag is not consent, fee authority or a release approval.
     const selectedBot=directAllowed?await readRuntimeBotChoice(db,input.userId,input.accountId,policyHash,startupSha):CHAMPION_BOT;
-    const directSource=directAllowed
-      ?DirectEntrySource.marketObservation({accountId:input.accountId,ownerId:input.userId,worker:{
-        holderId,fencingToken:String(claimed.fencingToken),credentialFingerprint:fingerprint,releaseSha:startupSha}},
+    const directScope={accountId:input.accountId,ownerId:input.userId,worker:{
+      holderId,fencingToken:String(claimed.fencingToken),credentialFingerprint:fingerprint,releaseSha:startupSha}};
+    const directSource=held && transferred
+      ?DirectEntrySource.heldMarketObservation(directScope,{positionId:transferred.parentId,
+        credentialId:transferred.credentialId,financialAccountId:transferred.financialAccountId,
+        providerConnectionId:transferred.providerConnectionId,vaultSecretId:transferred.vaultSecretId,
+        feeDigest:transferred.feeDigest,policyHash:transferred.policyHash,assertRelease:held.assertRelease})
+      :directAllowed?DirectEntrySource.marketObservation(directScope,
         {policyHash,configuredStakeCents:configuredStake,policyRevision:number(loaded.row.risk_policy_revision),allocationPreset:text(loaded.row.risk_preset_id)},selectedBot):null;
-    const rawOwnedTransport=directSource?createIndependentProductionFetch(()=>finalLedger,undefined,directRolloutScope,publicAdmission):personalProductionFetch;
-    const directRounding=options.directPrecisionSizing===true?createDirectRoundingRuntime(input.accountId,fingerprint,
+    const rawOwnedTransport=directAllowed?createIndependentProductionFetch(()=>finalLedger,undefined,directRolloutScope,publicAdmission):personalProductionFetch;
+    const directRounding=!held&&options.directPrecisionSizing===true?createDirectRoundingRuntime(input.accountId,fingerprint,
       createDirectRoundingOwnedAdapters({query:(sql,values)=>{
         const tx=finalLedger?.currentTransaction();
         return tx?tx.query(sql,values):db.query(sql,values);
@@ -612,6 +800,10 @@ export function createProductionPersonalSession(
     },rawOwnedTransport,timingObserver,timingContext);
     let activeMetadata:MetadataPrefetchAttempt|null=null;
     let heldReadAbort:AbortSignal|null=null;
+    const fillOrderFailures=new WeakMap<Error,OwnedKalshiRead|null>();
+    let acknowledgedGap:{gap:FillOrderGap;entry:AcknowledgedEntry}|null=null;
+    let protectivePreparationControl:AbortController|null=null;
+    let protectivePreparationScope:ProtectivePreparationDeadline|null=null;
     let recoveryAbort:AbortController|null=null;
     const metadataScope=()=>({accountId:input.accountId,ownerId:input.userId,releaseSha:deployedGitSha(),
       holderId,fence:String(state.fencingToken),policyHash});
@@ -628,11 +820,12 @@ export function createProductionPersonalSession(
       now,
       state,
       timingObserver,
-      entriesOpen: () => !protectiveExitPending&&technicalRelease.mayEnter(state.entriesAuthorized, state.accountKill),
+      entriesOpen: () => !held&&!protectiveExitPending&&technicalRelease.mayEnter(state.entriesAuthorized, state.accountKill),
       // This is the only LIVE exit producer. The source selection comes from
       // the unchanged strategy and owned PostgreSQL position, NOT a browser.
       // The signer and lease are captured from this authenticated vault session.
       dispatchProtectiveExit: async selection => {
+        if(held)await held.assertCurrentLease();
         if (process.env.STRATA_PROTECTIVE_EXIT_SIGNED_RELEASE !== "true") {
           state.entriesAuthorized = false;
           throw new Error("protective_exit_release_disabled");
@@ -641,6 +834,9 @@ export function createProductionPersonalSession(
           state.entriesAuthorized = false;
           throw new Error("protective_exit_worker_lease_or_kill_changed");
         }
+        const control=new AbortController();
+        let advisoryPublicRead:object|undefined,initialFeeRead:object|undefined;
+        protectivePreparationControl=control;
         try {
           // Fresh entries are halted as soon as an outbound EXIT intent is
           // prepared. Never initiate a second entry when exit evidence is
@@ -651,18 +847,22 @@ export function createProductionPersonalSession(
           // Financial preparation commits an accountable V13 SELL intent but
           // DOES NOT send an order. It independently rechecks position,
           // strategy, approved policy/fees, book, stake and exit floor.
-          const advisoryPublicRead=directSource&&(apiSource||durableSource)?beginProtectiveAdvisoryPublicRead({
+          const initialReadDeadline=protectivePreparationDeadline(control.signal);
+          protectivePreparationScope=initialReadDeadline;
+          advisoryPublicRead=directSource&&(apiSource||durableSource)?beginProtectiveAdvisoryPublicRead({
             ownerId:input.userId,accountId:input.accountId,market:selection.market,
             holderId,fence:claimed.fencingToken,
-          }):undefined;
-          const initialFeeRead=directSource&&(apiSource||durableSource)?beginIndependentProtectiveInitialFee({
+          },initialReadDeadline.signal):undefined;
+          initialFeeRead=directSource&&(apiSource||durableSource)?beginIndependentProtectiveInitialFee({
             ownerId:input.userId,accountId:input.accountId,market:selection.market,
             holderId,fencingToken:claimed.fencingToken,
-          }):undefined;
+          },initialReadDeadline):undefined;
           const {request} = await session.executor.prepareExitWithCommittedRequest(
             selection.positionId,selection.minimumExitMicros/1_000_000,selection.directHeldId,
-            directSource&&(apiSource||durableSource)?{refreshHeldBeforeIntent:true}:undefined,
+            directSource&&(apiSource||durableSource)?{refreshHeldBeforeIntent:true,deadline:initialReadDeadline}:undefined,
           );
+          protectivePreparationControl=null;
+          protectivePreparationScope=null;
           // Independently refresh depth after COMMIT. Avoid queuing another
           // pool checkout just to recover the request that was just committed.
           const marketDepth=await refreshSealedExitDepth(selection.side,now,
@@ -700,7 +900,7 @@ export function createProductionPersonalSession(
           // Keep a recoverable same-session hold separate from operator STOP
           // or integrity failures. Only the later scoped signed flat pass can clear it.
           technicalRelease.beginReconciliation();
-          if(error instanceof FreshHeldExitNoLongerQualifies){
+          if(error instanceof ProtectivePreparationInterrupted||error instanceof FreshHeldExitNoLongerQualifies){
             // No exit order or reservation was created; next reconciliation
             // owns the hold and may not reopen over a conflict.
             protectiveExitPending=true;
@@ -711,6 +911,13 @@ export function createProductionPersonalSession(
             state.entriesAuthorized = false;
           }
           throw error;
+        } finally {
+          // Cleanup owns only early read-only speculation. It is deliberately
+          // not passed to the committed financial intent, marker, or custody
+          // reconciliation. STOP/KILL can scope their abort only before COMMIT.
+          control.abort();
+          if(protectivePreparationControl===control){protectivePreparationControl=null;protectivePreparationScope=null;}
+          await Promise.allSettled([drainProtectiveAdvisoryPublicRead(advisoryPublicRead),drainIndependentProtectiveInitialFee(initialFeeRead)]);
         }
       },
       // Only the backend-held, authenticated vault signer can read UNKNOWN
@@ -744,7 +951,11 @@ export function createProductionPersonalSession(
         const snapshotTiming=createOwnedSnapshotTiming();let snapshotCompleted=false;
         try {
         const abort=heldReadAbort;
-        const checkRead=()=>{abort?.throwIfAborted();if(abort&&(state.accountKill||state.globalKill))throw Error("held_recovery_read_killed");};
+        const checkRead=()=>{
+          heldOpening?.signal.throwIfAborted();
+          abort?.throwIfAborted();
+          if(abort&&(state.accountKill||state.globalKill))throw Error("held_recovery_read_killed");
+        };
         checkRead();
         // Fail closed throughout each snapshot; eligibility is restored only
         // after reconciliation plus a genuine fresh exact-SHA release check.
@@ -785,10 +996,10 @@ export function createProductionPersonalSession(
           fencingToken: state.fencingToken, fingerprint, now: new Date(now()).toISOString(),
         });
         checkRead();
-        if (!beat.ok) {
+        if (!beat.ok || (held && beat.armRequested)) {
           state.presentedToken = -1;
           state.entriesAuthorized = false;
-          throw new Error(beat.reason);
+          throw new Error(beat.ok?"stale_worker_fence":beat.reason);
         }
         if (!beat.armRequested) {
           workerLeaseReportedDisarmed=true;
@@ -814,14 +1025,23 @@ export function createProductionPersonalSession(
         snapshotTiming.mark("signed_feeds");
         const feedTiming=createOwnedFeedReadTiming(scopedGet,recordOwnedFeedReadTiming);
         let latest: Awaited<ReturnType<typeof readOwnedKalshiFeeds>>;
-        try { latest = await readOwnedKalshiFeeds(material, now(), feedTiming.get, options.boundedHistoryReads===true&&(apiSource||durableSource)&&!heldRecoveryScope&&!abort&&(!proofTx||currentEntry!==null)?{mode:"bounded_history_reads_v1"}:undefined); }
+        try { latest = await readOwnedKalshiFeeds(material, now(), feedTiming.get, (held||options.boundedHistoryReads===true)&&(apiSource||durableSource)&&!heldRecoveryScope&&!abort&&(!proofTx||currentEntry!==null)?{mode:"bounded_history_reads_v1",signal:heldOpening?.signal}:undefined); }
         finally { feedTiming.finish(); }
+        heldOpening?.signal.throwIfAborted();
         if (!latest.ok) throw new Error(latest.reason);
         snapshotTiming.mark("load_requests");
         const requests=await loadRequests(snapshotDb, input.accountId);
+        heldOpening?.signal.throwIfAborted();
         snapshotTiming.mark("snapshot_mapping");
         const proven = emptySnapshot(identity, latest, requests);
-        if (!("identity" in proven)) throw new Error(proven.reason);
+        if (!("identity" in proven)) {
+          const error=new Error(proven.reason);
+          if(historyMappingDiagnostic(proven)?.stage==="fill_order")
+            fillOrderFailures.set(error,held||proofTx?null:latest);
+          throw error;
+        }
+        if(abort&&acknowledgedGap&&!acknowledgedEntryGapResolved(latest,proven,acknowledgedGap.gap,acknowledgedGap.entry))
+          throw Error("acknowledged_entry_history_gap_unverified");
         // Authority remains closed here. Only committed ledger reconciliation
         // or the final transactional account proof can reopen it.
         // Refresh out of band after exposure proof, never delay protective reconciliation.
@@ -830,7 +1050,13 @@ export function createProductionPersonalSession(
         return proven;
         } finally {snapshotTiming.finish(snapshotCompleted);}
       },
-      readMarket: (market,side,context,purpose)=>readOwnedEntryMarket({
+      readMarket: async (market,side,context,purpose)=>{
+        const borrowed=finalLedger?.currentTransaction()??undefined;
+        const deadline=!borrowed&&purpose==="EXIT"&&(apiSource||durableSource)
+          ?protectivePreparationScope??protectivePreparationDeadline():undefined;
+        deadline?.check();
+        try{
+        const evidence=await readOwnedEntryMarket({
         ...(directRounding&&purpose!=="EXIT"&&!heldRecoveryScope?{readDirectRounding:()=>directRounding.read(finalLedger?.currentWireScopeToken()??undefined)}:{}),
         market,side,context,purpose:heldRecoveryScope?"EXIT":purpose,now,apiSource:!!apiSource,durableSource:!!durableSource,activeMetadata,metadataScope,finalPublicMetadata:()=>finalPublicMetadata?.consumeFinalMarket(market),finalDurableMetadata:()=>finalPublicMetadata?.consumeDurableFinalMarket(market),
         verifyFee:async(clock,readMetadata,captureMetadata,prepareMetadata,finalMetadata)=>{
@@ -840,9 +1066,10 @@ export function createProductionPersonalSession(
               // Normal owned EXITs use the same established read-only fee
               // proof as recovery, never the reviewed/durable ENTRY scope.
               if(heldRecoveryScope||(purpose==="EXIT"&&(apiSource||durableSource))){
-                feeVerifiedAt=await readHeldProtectiveMarketFee({ownerId:input.userId,accountId:input.accountId,
-                  market,sourceUrl,policyVersion,formulaVersion,digest},{},finalLedger?.currentTransaction()??undefined);
-                feeCheckedAt=clock;
+                const verifiedAt=await readHeldProtectiveMarketFee({ownerId:input.userId,accountId:input.accountId,
+                  market,sourceUrl,policyVersion,formulaVersion,digest},{deadline},borrowed);
+                deadline?.check();
+                feeVerifiedAt=verifiedAt;feeCheckedAt=clock;
               }else if(apiSource){
                 const checked=await verifyReviewedApiFeeSourceStage(input.userId,"ORDER_ENTRY",
                   sourceUrl,market,{db:finalLedger?.currentTransaction()??undefined,probe:(fetchImpl,clock,ticker)=>
@@ -892,19 +1119,61 @@ export function createProductionPersonalSession(
               }catch(error){feeTiming("rejected",{error,feeVerificationReads:feeReads.snapshot()});throw error;}
 
         },
-        readBook:()=>get(material,`/trade-api/v2/markets/${encodeURIComponent(market)}/orderbook`,"?depth=100"),
-        readPublic:publicKalshiObject,configuredStakeCents:configuredStake,
+        readBook:()=>{
+          const signed=()=>get(material,`/trade-api/v2/markets/${encodeURIComponent(market)}/orderbook`,"?depth=100",
+            undefined,undefined,undefined,deadline?.signal,undefined,deadline&&"connect" in db?boundedProtectiveMemberBudgetQuery(deadline,db):undefined);
+          // Do not detach the quota debit. Its dedicated DB port already
+          // refuses unresolved or late COMMIT before any signed venue GET.
+          return signed();
+        },
+        readPublic:path=>deadline?joinAbortableProtectiveRead(deadline.signal,()=>publicKalshiObject(path,deadline.signal)):publicKalshiObject(path),configuredStakeCents:configuredStake,
         policyVersion,sourceUrl,formulaVersion,artifactDigest:digest,policyHash,
-      }),
+      });
+        deadline?.check();
+        return evidence;
+        }catch(error){deadline?.check();throw error;}
+      },
       fetchImpl: measuredFetch,
     });
     session.worker.readEntryGateBlockReason=()=>describeOwnedEntryGateBlock({
       state,ownerDisarmRequestedLocally,workerLeaseReportedDisarmed,protectiveExitFailureLatched,protectiveExitPending,
       technicalHold:technicalRelease.diagnosticHold(),
     });
+    if (drain) session.worker.runLifecycle = drain.run;
     if(directSource)session.executor.bindIndependentLiveSource(directSource);
     else { session.executor.containLiveEntries(); if(requireIndependentPaperCutover())state.entriesAuthorized=false; }
     finalLedger=session.executor.ledger;
+    if(held && transferred && heldOpening){
+      session.executor.containLiveEntries();
+      session.executor.heldReconcile=(snapshot,revision)=>held.reconcile(session.executor.ledger,snapshot,revision);
+      heldOpening.signal.addEventListener("abort", () => session.worker.stop(), { once: true });
+      try{
+        checkHeldOpening();
+        const admission = await held.prove(material, get, heldOpening.signal, heldOpening.mayStart);
+        checkHeldOpening();
+        await withoutOwnerArmFence(()=>session.worker.startHeldOnly({
+          accountId:transferred.accountId,positionId:transferred.parentId,market:transferred.market,
+          side:transferred.side,initialQuantityHundredths:transferred.quantityHundredths,
+          ...admission,
+          assertCurrentLease:held.assertCurrentLease,
+          reconcileFlatAndRetire:async()=>{
+            await held.retire(await session.exchange.snapshot(identity,now()));
+            session.worker.stop();
+            heldOpening.unregisterRetired(session.worker);
+          },
+        }));
+        checkHeldOpening();
+      }catch(error){
+        session.worker.stop();
+        return {ok:false,reason:error instanceof Error&&/^[a-z0-9_]+$/.test(error.message)
+          ?error.message:"held_bootstrap_unverified"};
+      }
+      return {ok:true,worker:session.worker,state,
+        disarm:action=>{
+          protectivePreparationControl?.abort(new ProtectivePreparationInterrupted(action==="KILL"?"kill":"stop"));
+          return disarmWorkerLease(db,input.userId,input.accountId,action,new Date(now()).toISOString());
+        }};
+    }
     session.executor.overlapFinalAccountSnapshot=!!(apiSource||durableSource)&&options.overlapFinalAccountSnapshot===true;
     // Read-only public bytes may be fetched earlier. Consumption still requires the committed intent.
     session.executor.earlyDirectPublicMetadataPrefetch=Boolean(directSource)&&options.earlyDirectPublicMetadataPrefetch===true;
@@ -952,6 +1221,9 @@ export function createProductionPersonalSession(
       state.armRequested=false;
       technicalRelease.beginReconciliation();
       activeMetadata?.discard();activeMetadata=null;finalPublicMetadata?.discardAll();
+      const initialGapRead=fillOrderFailures.get(error);
+      const gap=initialGapRead?fillOrderGap(initialGapRead):null;
+      if(initialGapRead===null)return false;
       const target=await db.query(`SELECT id FROM public.v13_production_intent
         WHERE account_id=$1 AND kind='ENTRY' AND state='UNKNOWN' AND terminal=false
         AND dispatch_at IS NOT NULL AND EXISTS (SELECT 1 FROM public.v13_production_observation o
@@ -964,6 +1236,7 @@ export function createProductionPersonalSession(
       if(!("connect" in db))return false;
       const hold=await holdUnknownEntryRecovery(db as Pool,scope);
       if(!hold.held||hold.uncertain)return false;
+      if(initialGapRead&&!gap)return false;
       heldRecoveryScope=scope;
       const fence=createUnknownEntryHeldFence(scope);
       // Every later reconciliation (including protective outcome handling) uses
@@ -973,6 +1246,13 @@ export function createProductionPersonalSession(
         snapshot,revision,{...fence,now,deadlineMs:now()+15000});
       recoveryAbort=new AbortController();
       const recover=createBoundedUnknownEntryReadRunner({now,deadlineMs:episodeDeadline,externalSignal:recoveryAbort.signal,
+        retryReadFailure:error=>{
+          if(!(error instanceof Error))return !gap;
+          const read=fillOrderFailures.get(error);
+          return acknowledgedGap
+            ? !!read&&acknowledgedEntryGapStillMissing(read,acknowledgedGap.gap,acknowledgedGap.entry)
+            : read===undefined;
+        },
         authorizeRead:async signal=>{
           signal.throwIfAborted();
           if(state.accountKill||state.globalKill||state.presentedToken!==claimed.fencingToken)
@@ -994,6 +1274,14 @@ export function createProductionPersonalSession(
               scope.providerConnectionId,scope.vaultSecretId,scope.policyHash]);
           signal.throwIfAborted();
           if(rows.rows.length!==1)throw Error("held_recovery_read_scope_changed");
+          if(gap&&initialGapRead){
+            const entry=await readAcknowledgedEntry(db,scope,gap);
+            signal.throwIfAborted();
+            if(!entry||!acknowledgedEntryGapStillMissing(initialGapRead,gap,entry)||
+              (acknowledgedGap&&canonical(entry)!==canonical(acknowledgedGap.entry)))
+              throw Error("acknowledged_entry_history_gap_unverified");
+            acknowledgedGap={gap,entry};
+          }
         },
         read:async signal=>{
           heldReadAbort=signal;
@@ -1011,7 +1299,14 @@ export function createProductionPersonalSession(
       // Never retry ledger failure or an uncertain COMMIT. The held receipt is
       // returned only after native commit and all freshness/fence guards pass.
       await session.executor.ledger.reconcileHeld(result.snapshot.snapshot,result.snapshot.revision,
-        {...fence,now,deadlineMs:episodeDeadline});
+        {...fence,now,deadlineMs:episodeDeadline,lock:async(tx,account)=>{
+          await fence.lock(tx,account);
+          if(acknowledgedGap){
+            const current=await readAcknowledgedEntry(tx,scope,acknowledgedGap.gap);
+            if(!current||canonical(current)!==canonical(acknowledgedGap.entry))
+              throw Error("acknowledged_entry_history_gap_unverified");
+          }
+        }});
       const pending=await readUnresolvedIntentMode((sql,params)=>db.query(sql,params),input.accountId);
       if(!pending.ok||pending.mode!=="entries")return false;
       return true;
@@ -1020,7 +1315,12 @@ export function createProductionPersonalSession(
       const sha=deployedGitSha();
       const scoped=/^[a-f0-9]{40}$/.test(sha);
       subtimings?.mark("grant_history");
-      const hasGrant=scoped?await hasContinuousGrantHistory(db,input.userId,sha):false;
+      // Financial reconciliation already committed. A read-only selector
+      // failure closes entries but must not strand verified held exposure.
+      // Never fall back to legacy or suppress renewal/commit/fence errors.
+      const hasGrant=scoped?await readStandingEntryGrantHistory(technicalRelease,
+        ()=>hasContinuousGrantHistory(db,input.userId,sha)):false;
+      if(hasGrant===null)return;
       let eligible=false;
       let technicalRenewal: "deferred" | "settled" | undefined;
       if(hasGrant){
@@ -1088,13 +1388,118 @@ export function createProductionPersonalSession(
       session.worker.stop();
       return { ok: false, reason: scheduled.reason };
     }
+    const incumbentLease = { ownerId: input.userId, accountId: input.accountId, releaseSha: startupSha,
+      fencingToken: claimed.fencingToken };
+    const stopScheduling = () => {
+      state.entriesAuthorized = false;
+      session.worker.stop();
+    };
     return {
       ok: true,
       worker: session.worker,
       state,
-      disarm: (action) => {if(action==="STOP")ownerDisarmRequestedLocally=true;if(action==="KILL")recoveryAbort?.abort();finalPublicMetadata?.discardAll();return disarmWorkerLease(db, input.userId, input.accountId, action, new Date(now()).toISOString());},
+      incumbent: drain ? {
+        lease: incumbentLease, gate: drain, stopScheduling,
+        async release(mayDrain, transport) {
+          try {
+            const receipt = await drainIncumbentHeldLease(db as Pool, drain, incumbentLease, mayDrain, stopScheduling);
+            if(!mayDrain())return {status:"REFUSED"};
+            const evidence = await captureDrainedHeldHistory(receipt, material, transport);
+            if(!mayDrain())return {status:"REFUSED"};
+            return await transferDrainedHeldLease(db as Pool, receipt, evidence, mayDrain);
+          } catch {
+            return {status:"REFUSED"};
+          }
+        },
+      } : undefined,
+      disarm: (action) => {protectivePreparationControl?.abort(new ProtectivePreparationInterrupted(action==="KILL"?"kill":"stop"));if(action==="STOP")ownerDisarmRequestedLocally=true;if(action==="KILL")recoveryAbort?.abort();finalPublicMetadata?.discardAll();return disarmWorkerLease(db, input.userId, input.accountId, action, new Date(now()).toISOString());},
     };
-  });
+  },(owner,account,action)=>disarmWorkerLease(db,owner,account,action,new Date().toISOString()));
+  const {startTransferred,control,reserveRelease}=supervisor;
+  const refused = { status: "REFUSED" } as const;
+  const loadCoordinatedSigner = async (scope: HeldDrainScope) => {
+    const loaded = await loadSigner(db, scope.ownerId, scope.accountId);
+    if (!loaded.ok || loaded.row.credential_id !== scope.credentialId ||
+        loaded.row.financial_account_id !== scope.financialAccountId ||
+        loaded.row.provider_connection_id !== scope.providerConnectionId ||
+        loaded.row.vault_secret_id !== scope.vaultSecretId) throw Error("held_coordinated_signer_unavailable");
+    const signer = parseSecret(loaded.row.decrypted_secret);
+    if (!signer) throw Error("held_coordinated_signer_unavailable");
+    return signer;
+  };
+  const openCoordinatedHeld = async (request: ReleaseRequest, result: Awaited<ReturnType<HeldCoordinator["accept"]>>,
+      mayContinue: () => boolean, relinquish: () => void): Promise<CoordinatedAcceptResult> => {
+    if (result.status !== "COMMITTED") return result;
+    if (!mayContinue()) return { status: "COMMITTED_CANCELLED", observationId: result.observationId };
+    // Replace the coordination barrier with the opening barrier in the same turn.
+    try {
+      relinquish();
+      const start = await startTransferred(request, () => coordinated?.take(result.capability));
+      return { status: "COMMITTED", observationId: result.observationId, start };
+    } catch {
+      return { status: "COMMITTED_CANCELLED", observationId: result.observationId };
+    }
+  };
+  return {...control,
+    async startTransferredHeld(capability){
+      const coordinatedScope = coordinated?.scope(capability);
+      const scope = staging && (coordinatedScope ?? heldHandoffScope(db, capability));
+      if(!scope)return {ok:false,reason:"held_bootstrap_capability_invalid",workerStarted:false};
+      if(!cooperativeHeldReleaseQualified(scope.releaseSha))
+        return {ok:false,reason:"held_bootstrap_release_unqualified",workerStarted:false};
+      return startTransferred(scope, () => coordinatedScope ? coordinated?.take(capability) : takeHeldHandoff(db,capability));
+    },
+    releaseHeldIncumbent(input) {
+      if(!staging)return Promise.resolve(refused);
+      return reserveRelease<Awaited<ReturnType<IncumbentRelease["release"]>>>(input, "drain", refused,
+        (mayDrain, _relinquish, incumbent) => incumbent?.lease.releaseSha === input.releaseSha
+          ? incumbent.release(mayDrain, staging.transport) : Promise.resolve(refused));
+    },
+    heldHandoffDestinationId: coordinated?.destinationId,
+    async drainCoordinatedHeldIncumbent(authorization) {
+      if(!coordinated)return refused;
+      try {
+        const pinned = coordinated.authorize(authorization);
+        return await reserveRelease<Awaited<ReturnType<HeldCoordinator["drain"]>>>(pinned.request, "drain", refused,
+          (mayDrain, _relinquish, incumbent) => incumbent
+            ? coordinated.drain(pinned, incumbent.gate, incumbent.lease, mayDrain, incumbent.stopScheduling)
+            : Promise.resolve(refused));
+      } catch { return refused; }
+    },
+    async acceptCoordinatedHeld(serializedReceipt) {
+      if(!coordinated)return refused;
+      try {
+        const request = coordinated.inspect(serializedReceipt);
+        return await reserveRelease<CoordinatedAcceptResult>(request, "accept", refused,
+          async (mayTransfer, relinquish) => openCoordinatedHeld(request,
+            await coordinated.accept(serializedReceipt, loadCoordinatedSigner, mayTransfer,
+              staging?.onTransferAcknowledged, staging?.onBootstrapAcknowledged),
+            mayTransfer, relinquish));
+      } catch { return refused; }
+    },
+    async reclaimCoordinatedHeldIncumbent(serializedReceipt, authorization) {
+      if (!coordinated) return refused;
+      try {
+        const pinned = structuredClone(authorization);
+        const request = coordinated.inspectReclaim(serializedReceipt, pinned);
+        return await reserveRelease<CoordinatedAcceptResult>(request, "reclaim", refused,
+          async (mayReclaim, relinquish, incumbent) => incumbent
+            ? openCoordinatedHeld(request, await coordinated.reclaim(serializedReceipt, pinned, incumbent.gate,
+              loadCoordinatedSigner, mayReclaim), mayReclaim, relinquish)
+            : refused);
+      } catch { return refused; }
+    },
+    async recoverCoordinatedHeldTransfer(serializedReceipt, authorization) {
+      if (!coordinated) return refused;
+      try {
+        const pinned = structuredClone(authorization);
+        const request = coordinated.inspectTransferRecovery(serializedReceipt, pinned);
+        return await reserveRelease<CoordinatedAcceptResult>(request, "accept", refused,
+          async (mayRecover, relinquish) => openCoordinatedHeld(request,
+            await coordinated.recoverTransfer(serializedReceipt, pinned, loadCoordinatedSigner, mayRecover), mayRecover, relinquish));
+      } catch { return refused; }
+    },
+  };
 }
 
 export function productionPersonalSession(): PersonalSessionControl {
@@ -1176,7 +1581,7 @@ async function stopOne(
   if(keepManaging){
     running.heldAfterStop=true;
     if(running.worker.onTickFinished!==undefined)
-      running.worker.onTickFinished=running.finalizeWhenFlat??null;
+      running.worker.onTickFinished=running.transferredHeldOnly?null:running.finalizeWhenFlat??null;
   }else{
     running.heldAfterStop=false;
     if(running.worker.onTickFinished!==undefined)running.worker.onTickFinished=null;
@@ -1347,7 +1752,8 @@ export async function disarmWorkerLease(
         ? await client.query(HOLD_LEASE_SQL,[executionAccountId,ownerUserId])
         : await releaseWorkerLease(client,ownerUserId,executionAccountId,false,now);
       if(updated.rows.length!==1)throw Error("stop_lease_commit_unverified");
-      await client.query("COMMIT");
+      const committed=await client.query("COMMIT");
+      if(committed.command!=="COMMIT")throw Error("stop_lease_commit_unverified");
       return {entriesBlocked:true,managingExposure};
     } catch(error) {
       try {await client.query("ROLLBACK");}catch(rollbackError){discard=rollbackError instanceof Error?rollbackError:new Error("stop_rollback_failed");}
@@ -1367,13 +1773,14 @@ async function releaseWorkerLease(
   return db.query(RELEASE_LEASE_SQL, [executionAccountId, ownerUserId, now]);
 }
 
-async function publicKalshiObject(path: string): Promise<unknown> {
+async function publicKalshiObject(path: string,external?:AbortSignal): Promise<unknown> {
+  external?.throwIfAborted();
   let response: Response;
   try {
     response = await fetch(`${PERSONAL_MARKET_METADATA_HOST}${path}`, {
       method: "GET", redirect: "error", cache: "no-store",
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(8_000),
+      signal: external?AbortSignal.any([external,AbortSignal.timeout(8_000)]):AbortSignal.timeout(8_000),
     });
   } catch {
     throw new Error("production_market_metadata_unavailable");

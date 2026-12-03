@@ -1,3 +1,4 @@
+import {joinAbortableProtectiveRead} from "./strata/protectivePreparationDeadline";
 import type {ForwardTestFeeds} from "./forwardTestFeeds";
 export const FORWARD_FEED_DEADLINE_MS=8_000;
 export type FeedAbortCause="none"|"timeout"|"shutdown"|"sibling_failure"|"external_abort";
@@ -28,7 +29,7 @@ export function feedAbortCause(signal?:AbortSignal):FeedAbortCause {
  * Optional deadline injection is for deterministic offline tests only. */
 export async function readForwardCycleFeeds(feeds:ForwardTestFeeds,priorTicker:string|undefined,
  parent?:AbortSignal,deadline:AbortSignal=AbortSignal.timeout(FORWARD_FEED_DEADLINE_MS),
- onFailure?:(failure:ForwardReadFailure)=>void) {
+ onFailure?:(failure:ForwardReadFailure)=>void,protectiveJoin=false) {
  const scope=new AbortController();
  const shutdown=()=>scope.abort(new DOMException("Producer stopped","ForwardFeedShutdown"));
  const timedOut=()=>scope.abort(deadline.reason);
@@ -41,7 +42,7 @@ export async function readForwardCycleFeeds(feeds:ForwardTestFeeds,priorTicker:s
  const read=async<T,>(source:"btc"|"market",run:()=>Promise<T>):Promise<T>=>{
   try{
    scope.signal.throwIfAborted();
-   const value=await run();
+   const value=await (protectiveJoin?joinAbortableProtectiveRead(scope.signal,run):run());
    if(source==="btc")btcPending=false;else marketPending=false;
    return value;
   }catch(error){

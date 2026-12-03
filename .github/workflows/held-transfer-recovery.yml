@@ -1,0 +1,70 @@
+name: Held transfer recovery PostgreSQL fixtures
+on:
+  pull_request:
+    paths:
+      - 'artifacts/api-server/**'
+      - 'lib/**'
+      - 'supabase/migrations/**'
+      - 'sql/**'
+      - 'attached_assets/**'
+      - 'package.json'
+      - 'pnpm*'
+      - '.npmrc'
+      - '.github/workflows/held-transfer-recovery.yml'
+permissions:
+  contents: read
+jobs:
+  isolated-process-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [16, 17]
+        fee: [reviewed, durable]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      - name: Install PostgreSQL binaries
+        env:
+          PG_MAJOR: ${{ matrix.postgres }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates postgresql-common
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl --fail --silent --show-error -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y "postgresql-$PG_MAJOR"
+          echo "/usr/lib/postgresql/$PG_MAJOR/bin" >> "$GITHUB_PATH"
+      - name: Run synthetic exchange fixtures with loopback-only egress
+        env:
+          FIXTURE_FEE_MODE: ${{ matrix.fee }}
+          PG_MAJOR: ${{ matrix.postgres }}
+        run: |
+          postgres --version | grep -E "PostgreSQL\\) $PG_MAJOR\."
+          fixture_home=$(mktemp -d)
+          trap 'rm -rf "$fixture_home"' EXIT
+          mkdir "$fixture_home/tmp"
+          host_net=$(readlink /proc/self/ns/net)
+          # A new network namespace contains only loopback. All PostgreSQL
+          # servers and forked workers inherit it. Refuse to run on setup error.
+          sudo unshare --net --fork -- bash -euc '
+            test "$(readlink /proc/self/ns/net)" != "$1"
+            ip link set lo up
+            test "$(ip -brief link show | awk "{ print \$1 }")" = lo
+            test -z "$(ip route show default)"
+            test -z "$(ip -6 route show default)"
+            exec setpriv --reuid "$2" --regid "$3" --clear-groups --no-new-privs \
+              env -i PATH="$4" HOME="$5" TMPDIR="$5/tmp" TZ=UTC \
+              bash artifacts/api-server/scripts/run-held-transfer-recovery-matrix.sh "$6"
+          ' held-fixtures "$host_net" "$(id -u)" "$(id -g)" "$PATH" "$fixture_home" "$FIXTURE_FEE_MODE"

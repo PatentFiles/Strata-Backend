@@ -1,3 +1,4 @@
+import {ProtectivePreparationInterrupted} from "../strata/protectivePreparationDeadline";
 import {OWNED_GATE_READ_SQL} from './ownedGateRead';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -104,6 +105,34 @@ test('real normal scheduler consumes held flat positions, suppresses renewal and
   assert.equal(f.counts().guardLocks,f.counts().guardFinals);
  }finally{f.worker.stop();}
 });
+test('held handoff waits for scheduling admission and fences its first work before any I/O',async()=>{
+ const f=fixture();
+ Object.defineProperty(f.executor,'independentSourceBound',{value:true});
+ let installed!:()=>void,acknowledge!:()=>void;
+ const timerInstalled=new Promise<void>(resolve=>{installed=resolve;});
+ const admissionReply=new Promise<void>(resolve=>{acknowledge=resolve;});
+ let firstWorkChecks=0;
+ try{
+  const started=f.worker.startHeldOnly({
+   accountId,positionId:'held-position',market:'KXBTC15M-OFFLINE',side:'YES',initialQuantityHundredths:'100',
+   async admitScheduling(schedule){schedule();installed();await admissionReply;},
+   async beginWork(){firstWorkChecks++;throw Error('held_bootstrap_opening_fence_changed');},
+   async assertCurrentLease(){assert.fail('running lease guard cannot admit first work');},
+   async reconcileFlatAndRetire(){assert.fail('fenced startup cannot retire');},
+  });
+  await timerInstalled;
+  await delay(10);
+  assert.equal(firstWorkChecks,0);
+  acknowledge();
+  await started;
+  await until(()=>!f.worker.isScheduled());
+  assert.equal(firstWorkChecks,1);
+  assert.deepEqual(f.calls,[]);
+  assert.equal(f.counts().protectionPolls,0);
+  assert.equal(f.counts().recoveryRefusals,0);
+  assert.deepEqual(f.reports,[Error('held_bootstrap_opening_fence_changed')]);
+ }finally{acknowledge();f.worker.stop();}
+});
 test('strict unbound UNKNOWN recovery cannot adopt a later legacy position',async()=>{
  const f=fixture(true);
  try{
@@ -184,5 +213,26 @@ test('unrelated ordinary worker error retains baseline polling instead of held-o
   assert.equal(f.worker.isScheduled(),true);
   assert(f.reports.some(e=>e instanceof Error&&e.message==='ordinary_transient_error'));
   assert(!f.reports.some(e=>e instanceof Error&&e.message==='unrelated_error_must_not_invoke_recovery'));
+ }finally{f.worker.stop();}
+});
+
+for(const stage of ["deadline","stop","kill"] as const)test(`owned held scheduler honors pre-intent ${stage} without re-entering UNKNOWN adoption`,async()=>{
+ const f=fixture();
+ f.setPoll(async()=>{if(f.counts().protectionPolls===2)throw new ProtectivePreparationInterrupted(stage);});
+ try{
+  await f.worker.start();
+  if(stage==="kill"){
+   await until(()=>!f.worker.isScheduled());
+   const stopped=f.counts();
+   await delay(300);
+   assert.deepEqual(f.counts(),stopped,"no later held tick after KILL");
+  }else{
+   await until(()=>f.counts().protectionPolls>=3);
+   assert.equal(f.worker.isScheduled(),true);
+  }
+  assert.equal(f.counts().recoveryRefusals,0,"the pre-intent cancellation never re-enters UNKNOWN adoption");
+  assert.equal(f.state.entriesAuthorized,false);
+  assert.equal(f.counts().renewals,0);
+  assert.equal(f.counts().entryQueries,0);
  }finally{f.worker.stop();}
 });

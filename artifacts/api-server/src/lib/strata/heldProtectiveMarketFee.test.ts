@@ -77,16 +77,16 @@ test('owned exit preparation binds EXIT and sealed depth recheck is an exact sig
  assert.match(executor,/this\.exchange\.market\(parent\.market, parent\.side, undefined, "EXIT"\)/);
  assert.match(source,/refreshSealedExitDepth\(selection\.side,now,\s*\(\)=>get\(material,`\/trade-api\/v2\/markets\/\$\{encodeURIComponent\(selection\.market\)\}\/orderbook`,"\?depth=100"\)\)/);
  assert.doesNotMatch(source,/session\.executor\.exchange\.market\(selection\.market\s*,\s*selection\.side/);
- assert.match(source,/if\(heldRecoveryScope\|\|\(purpose==="EXIT"&&\(apiSource\|\|durableSource\)\)\)\{\s*feeVerifiedAt=await readHeldProtectiveMarketFee[\s\S]*?\}else if\(apiSource\)\{\s*const checked=await verifyReviewedApiFeeSourceStage/);
+ assert.match(source,/if\(heldRecoveryScope\|\|\(purpose==="EXIT"&&\(apiSource\|\|durableSource\)\)\)\{\s*const verifiedAt=await readHeldProtectiveMarketFee[\s\S]*?\}else if\(apiSource\)\{\s*const checked=await verifyReviewedApiFeeSourceStage/);
 });
 
 // Run the exact bound supervisor callback, but all authority, book and
 // transport effects are spies. In particular there is no signer and no POST.
 const callbackSource=readFileSync('src/lib/strata/personalExecutionSupervisor.ts','utf8');
-const callbackStart=callbackSource.indexOf('readMarket: (market,side,context,purpose)=>');
+const callbackStart=callbackSource.indexOf('readMarket: async (market,side,context,purpose)=>');
 const callbackEnd=callbackSource.indexOf('      fetchImpl: measuredFetch,',callbackStart);
 assert.ok(callbackStart>=0&&callbackEnd>callbackStart);
-const actualMarketCallback=new Function('deps','const {directRounding,heldRecoveryScope,apiSource,durableSource,alternate,ownerV3Source,activeMetadata,metadataScope,finalPublicMetadata,timingObserver,timingContext,beginExecutionStage,createFeeVerificationTiming,readOwnedEntryMarket,readHeldProtectiveMarketFee,verifyReviewedApiFeeSourceStage,verifyDurableFeeStage,finalLedger,input,sourceUrl,policyVersion,formulaVersion,digest,now,configuredStake,policyHash,get,material,publicKalshiObject}=deps;let feeVerifiedAt=0,feeCheckedAt=0;return '+
+const actualMarketCallback=new Function('deps','const {directRounding,heldRecoveryScope,apiSource,durableSource,alternate,ownerV3Source,activeMetadata,metadataScope,finalPublicMetadata,timingObserver,timingContext,beginExecutionStage,createFeeVerificationTiming,readOwnedEntryMarket,readHeldProtectiveMarketFee,verifyReviewedApiFeeSourceStage,verifyDurableFeeStage,finalLedger,input,sourceUrl,policyVersion,formulaVersion,digest,now,configuredStake,policyHash,get,material,publicKalshiObject,protectivePreparationDeadline,protectivePreparationScope,joinAbortableProtectiveRead,boundedProtectiveMemberBudgetQuery,db}=deps;let feeVerifiedAt=0,feeCheckedAt=0;return '+
  callbackSource.slice(callbackStart+'readMarket: '.length,callbackEnd).trim().replace(/,$/,''));
 
 for(const mode of ['reviewed_api','durable'] as const)test('exact owned market reader routes '+mode+' normal EXIT and revocation refusal without ENTRY fallback',async()=>{
@@ -166,7 +166,7 @@ test('normal protective exit uses the committed sealed request with independent 
  // Do not start the held thesis clock during a slow independent quote/fee
  // request. Still rerun the actual held strategy and read its immutable ID
  // in the committed financial transaction.
- assert.match(prepare,/await this\.reconcile\(\);\s*const \[market\]=await Promise\.allSettled\(\[\s*this\.exchange\.market\([^\n]+, "EXIT"\),\s*\]\);\s*const \[held\]=await Promise\.allSettled\(\[\s*direct\.captureHeld/);
+ assert.match(prepare,/await this\.reconcile\(\);\s*deadline\?\.check\(\);\s*const \[market\]=await Promise\.allSettled\(\[\s*this\.exchange\.market\([^\n]+, "EXIT"\),\s*\]\);\s*if\(market.status==="rejected"&&market.reason instanceof ProtectivePreparationInterrupted\)throw market.reason;[\s\S]*?const \[held\]=await Promise\.allSettled\(\[\s*direct\.captureHeld/);
  assert.match(prepare,/held\.value!==directHeldId[\s\S]+direct\.readHeldExact\(tx,intentHeldId!,parentId,this\.now\(\)\)/);
  assert.match(prepare,/this\.now\(\) - book\.observedAtMs <= p\.maxQuoteAgeMs[\s\S]+this\.now\(\) - book\.fee\.verifiedAtMs <= p\.maxFeeEvidenceAgeMs/);
  assert.match(exit,/await session\.executor\.prepareExitWithCommittedRequest[\s\S]+await refreshSealedExitDepth[\s\S]+sealedFinancialProtectiveExitOrder\(selection,request,marketDepth\)[\s\S]+await reserveOwnedEmergencyExitProof[\s\S]+await dispatchReviewedProtectiveExitOnce/);

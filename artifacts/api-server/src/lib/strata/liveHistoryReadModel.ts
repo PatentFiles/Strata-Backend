@@ -97,6 +97,7 @@ WITH accounts AS MATERIALIZED (
    jsonb_build_object(
     'intentId',i.id,'parentIntentId',i.parent_id,'intentKind',i.kind,'intentState',i.state,
     'exchangeOrderId',i.exchange_order_id,'evaluationId',i.evaluation_id,'directSourceId',i.direct_source_id,
+    'dispatchAt',i.dispatch_at,'postAcknowledgment',post.diagnostic,
     'sourceProvenance',CASE WHEN i.direct_source_id IS NOT NULL THEN 'INDEPENDENT_LIVE_SOURCE' ELSE 'HISTORICAL_LEDGER_INTENT' END,
     'side',i.side,'configuredStakeCents',i.decision->>'configuredStakeCents',
     'botId',i.decision->'source'->>'bot_strategy_id',
@@ -132,6 +133,40 @@ WITH accounts AS MATERIALIZED (
   WHERE i.state='BLOCKED' AND o.account_id=i.account_id AND o.kind='PROVEN_NOT_POSTED' AND o.payload->>'id'=i.id
   ORDER BY o.observed_at DESC,o.id DESC LIMIT 1
  ) obs ON true
+ LEFT JOIN LATERAL (
+  -- A transport acknowledgment is not a signed order, fill, or balance receipt.
+  -- Examine all candidate rows (up to two) before validating the single candidate;
+  -- a wrong client ID, duplicate, or contradictory no-send proof cannot be hidden
+  -- by filtering it out first.
+  SELECT jsonb_build_object(
+   'observationId',p.id,'observedAt',p.observed_at,'clientOrderId',i.client_order_id,
+   'acknowledgedOrderId',p.payload->>'acknowledgedOrderId',
+   'outcome','GET_RECONCILIATION_REQUIRED',
+   'wireEvidenceTiming',jsonb_build_object(
+    'originalEvidenceAgeMs',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'originalEvidenceAgeMs')='number'
+     AND p.payload->'wireEvidenceTiming'->>'originalEvidenceAgeMs' ~ '^[0-9]{1,9}$'
+     THEN p.payload->'wireEvidenceTiming'->'originalEvidenceAgeMs' END,
+    'finalBookAgeMs',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'finalBookAgeMs')='number'
+     AND p.payload->'wireEvidenceTiming'->>'finalBookAgeMs' ~ '^[0-9]{1,9}$'
+     THEN p.payload->'wireEvidenceTiming'->'finalBookAgeMs' END
+   )
+  ) AS diagnostic
+  FROM (
+   SELECT evidence.*,count(*) OVER () AS candidate_count
+   FROM (
+    SELECT o.id,o.observed_at,o.kind,o.payload FROM public.v13_production_observation o
+    WHERE o.account_id=i.account_id AND o.kind IN ('POST_ATTEMPT','POST_UNCERTAIN','PROVEN_NOT_POSTED')
+     AND o.payload->>'id'=i.id LIMIT 2
+   ) evidence
+  ) p
+  WHERE p.candidate_count=1 AND p.kind='POST_ATTEMPT'
+   AND p.observed_at>=i.created_at AND i.client_order_id IS NOT NULL
+   AND p.payload->>'clientOrderId'=i.client_order_id
+   AND p.payload->>'outcome'='GET_RECONCILIATION_REQUIRED'
+   AND jsonb_typeof(p.payload->'acknowledgedOrderId')='string'
+   AND p.payload->>'acknowledgedOrderId' ~ '^[A-Za-z0-9._:-]{1,128}$'
+   AND (i.exchange_order_id IS NULL OR i.exchange_order_id=p.payload->>'acknowledgedOrderId')
+ ) post ON true
  LEFT JOIN LATERAL (
   SELECT count(*) FILTER(WHERE e.kind='FILL') AS fill_count,
    sum(e.pnl_micros) FILTER(WHERE e.kind='SETTLEMENT' OR (e.kind='FILL' AND e.payload->>'action'='SELL')) AS net_pnl,

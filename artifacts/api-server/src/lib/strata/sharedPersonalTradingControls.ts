@@ -29,14 +29,25 @@ const boundedHistoryReads=readPublicMetadataPrefetchConfig(process.env.STRATA_BO
 for(const [label,config] of [["strata_final_account_snapshot_overlap_config_invalid",finalAccountSnapshotOverlap],["strata_bounded_history_reads_config_invalid",boundedHistoryReads]] as const){
   if(config.source==="invalid"){try{console.warn(label,{enabled:false});}catch{}}
 }
-export const personalTradingSession = createProductionPersonalSession(pool, {
+const {
+  startTransferredHeld: _startTransferredHeld,
+  releaseHeldIncumbent: _releaseHeldIncumbent,
+  heldHandoffDestinationId: _heldHandoffDestinationId,
+  drainCoordinatedHeldIncumbent: _drainCoordinatedHeldIncumbent,
+  acceptCoordinatedHeld: _acceptCoordinatedHeld,
+  reclaimCoordinatedHeldIncumbent: _reclaimCoordinatedHeldIncumbent,
+  recoverCoordinatedHeldTransfer: _recoverCoordinatedHeldTransfer,
+  ...ownerSession
+} = createProductionPersonalSession(pool, {
   overlapFinalAccountSnapshot:finalAccountSnapshotOverlap.enabled,
   boundedHistoryReads:boundedHistoryReads.enabled,
   publicMetadataPrefetch: publicMetadataPrefetch.enabled,
   finalPublicMetadataPrefetch:finalPublicMetadataPrefetch.enabled,
   earlyDirectPublicMetadataPrefetch:earlyDirectPublicMetadataPrefetch.enabled,
   overlapInitialMarketRead:overlapInitialMarketRead.enabled,
+  bindCooperativeHeldIncumbent:process.env.STRATA_COOPERATIVE_HELD_INCUMBENT_ENABLED==="true",
 });
+export const personalTradingSession = ownerSession;
 export const personalTradingControls = createDatabaseUserScopePort(pool, {
   session: personalTradingSession,
 });
