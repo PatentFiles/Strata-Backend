@@ -1,3 +1,4 @@
+import {isRetiredLegacyOperatorFee,LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED} from "./retiredLegacyOperatorFee";
 import {runtimeAuthSql} from './runtimeAuthRelation';
 import { createHash, randomUUID } from "node:crypto";
 import { V13_CHAMPION_PARAMETER_HASH, V13_ENTRY_POLICY_VERSION } from "@workspace/v13-strategy";
@@ -135,6 +136,13 @@ const COMMISSION_SQL = `
     AND policy_id IS NOT NULL
     AND (fee_artifact_digest IS NULL OR fee_artifact_digest = $4)
     AND (commissioned = false OR commissioning_digest = $3)
+    AND (commissioned = true OR NOT EXISTS (
+      SELECT 1 FROM public.v13_live_money_policy retired_policy
+      WHERE retired_policy.id=v13_production_account.policy_id
+        AND retired_policy.execution_account_id=v13_production_account.id
+        AND (retired_policy.fee_policy_version='operator_attested_fee_source_v1'
+          OR ltrim(retired_policy.fee_source_url) ILIKE 'strata-operator-attested://%')
+    ))
     AND $5::integer BETWEEN 1 AND 999999
     AND ($6::uuid IS NULL OR EXISTS (
       SELECT 1 FROM private.strata_fee_source_grants g
@@ -205,6 +213,13 @@ const COMMISSION_API_SQL = runtimeAuthSql(`
     AND policy_id IS NOT NULL
     AND (fee_artifact_digest IS NULL OR fee_artifact_digest = $4)
     AND (commissioned = false OR commissioning_digest = $3)
+    AND (commissioned = true OR NOT EXISTS (
+      SELECT 1 FROM public.v13_live_money_policy retired_policy
+      WHERE retired_policy.id=v13_production_account.policy_id
+        AND retired_policy.execution_account_id=v13_production_account.id
+        AND (retired_policy.fee_policy_version='operator_attested_fee_source_v1'
+          OR ltrim(retired_policy.fee_source_url) ILIKE 'strata-operator-attested://%')
+    ))
     AND $5::integer BETWEEN 1 AND 999999
     AND ($6::uuid IS NULL OR EXISTS (
       SELECT 1 FROM private.strata_fee_source_grants g
@@ -497,10 +512,11 @@ export async function approveOwnedPolicyForUser(
   const parsed = policyBody(input.body, input.ownerUserId, input.now ?? new Date());
   if (!parsed.ok) return parsed;
   const request = input.body as Record<string,unknown>;
-  const altRequested=request.feeSourceKind==="operator_attested_not_provider";
+  if(request.feeSourceKind==="operator_attested_not_provider")
+    return {ok:false,reason:LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED};
   const apiRequested=request.feeSourceKind==="kalshi_trade_api_fee_policy_v1";
   const ownerVerifiedRequested=request.feeSourceKind==="kalshi_owner_verified_monetary_v1";
-  if(request.feeSourceKind!==undefined&&!altRequested&&!apiRequested&&!ownerVerifiedRequested)
+  if(request.feeSourceKind!==undefined&&!apiRequested&&!ownerVerifiedRequested)
     return {ok:false,reason:"fee_source_mode_not_supported"};
   let feeDigest: {ok:true;digest:string}|{ok:false;reason:string;retryAfterSeconds?:number};
   if(apiRequested){
@@ -513,17 +529,6 @@ export async function approveOwnedPolicyForUser(
     // Canonical reviewed source identity comes ONLY from signed service DB.
     parsed.fee={
       policyVersion:verified.identity.feePolicyVersion,
-      sourceUrl:verified.identity.sourceUrl,
-      formulaVersion:verified.identity.formulaVersion,
-    };
-    parsed.digest=verified.identity.digest;
-    feeDigest={ok:true,digest:verified.identity.digest};
-  }else if(altRequested){
-    const verified=await verifyOwnerFeeSourceStage(input.ownerUserId,"STEP_9");
-    if(!verified.ok)return {ok:false,reason:verified.reason};
-    // Never trust source URL or provenance from an HTTP client.
-    parsed.fee={
-      policyVersion:verified.identity.policyVersion,
       sourceUrl:verified.identity.sourceUrl,
       formulaVersion:verified.identity.formulaVersion,
     };
@@ -775,6 +780,8 @@ export async function commissionOwnedAccount(
   const policy = await db.query(READINESS_SQL, [input.ownerUserId]);
   const row = policy.rows[0];
   const policySource=text(row?.fee_source_url)??"";
+  if(!flag(row?.commissioned)&&isRetiredLegacyOperatorFee(row?.fee_policy_version,policySource))
+    return {ok:false,reason:LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED,blockers:[LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED]};
   const operatorIdentity=parseOwnerFeeSource(policySource);
   const apiIdentity=parseReviewedApiSource(policySource);
   let alternateGrantId:string|null=null;

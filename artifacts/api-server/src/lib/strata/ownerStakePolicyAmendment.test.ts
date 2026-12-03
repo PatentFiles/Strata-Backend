@@ -42,7 +42,7 @@ const policyRow={
  entry_limit_source:old.entryLimitSource,policy_hash:old.policyHash,created_by:old.createdBy,
  approved_by:old.approvedBy,approved_at:old.approvedAt,
 };
-type Scenario={durableFee?:boolean;reviewedV2?:boolean;storedStakeCents?:number;leaseAccountKill?:boolean};
+type Scenario={legacyOperatorFee?:boolean;durableFee?:boolean;reviewedV2?:boolean;storedStakeCents?:number;leaseAccountKill?:boolean};
 function mock(availableMicros="5000000",leaseState:"released"|"owned"|"killed"="released",armRequested=false,accountKill=leaseState==="killed",previousStakePresent=true,reconciledAt=new Date().toISOString(),scenario:Scenario={}) {
  const sqls:string[]=[];
  const policyInsertArgs:unknown[][]=[];
@@ -66,10 +66,10 @@ function mock(availableMicros="5000000",leaseState:"released"|"owned"|"killed"="
    return {rows:[{positions:0,unresolved:0,running:0}]};
   if(sql.includes("SELECT revision FROM public.strata_configured_stake"))return {rows:previousStakePresent?[{revision:1}]:[]};
   if(sql.includes("SELECT * FROM public.v13_live_money_policy")) {
-    if(!scenario.reviewedV2&&!scenario.durableFee)return {rows:[policyRow]};
+    if(!scenario.reviewedV2&&!scenario.durableFee&&!scenario.legacyOperatorFee)return {rows:[policyRow]};
     const current:V13ApprovedLiveMoneyPolicy={...old,
-      feePolicyVersion:scenario.durableFee?"owner_attested_historical_terms_v1":API_POLICY_SIGNED_REVIEW_V1,
-      feeSourceUrl:scenario.durableFee?"strata-durable-owner-fee://test-model":old.feeSourceUrl,
+      feePolicyVersion:scenario.legacyOperatorFee?"operator_attested_fee_source_v1":scenario.durableFee?"owner_attested_historical_terms_v1":API_POLICY_SIGNED_REVIEW_V1,
+      feeSourceUrl:scenario.legacyOperatorFee?"strata-operator-attested://kxbtc15m/legacy":scenario.durableFee?"strata-durable-owner-fee://test-model":old.feeSourceUrl,
       capitalLimitCents:2500,maxEntryStakeCents:500,maxEntryAllInCents:625,
       maxDailyLossCents:1000,maxTotalLossCents:1500,
       policyHash:null};
@@ -341,6 +341,16 @@ test("durable fee policy cannot be downgraded by the legacy stake amendment",asy
  const result=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,1000,1,OWNER_STAKE_POLICY_CONFIRM,
    {presetId:p.id,presetRevision:p.revision,capitalBudgetCents:5000});
  assert.deepEqual(result,{ok:false,reason:"durable_fee_stake_change_requires_versioned_owner_reauthorization"});
+ assert.ok(h.sqls.includes("ROLLBACK"));
+ assert.ok(!h.sqls.some(q=>/^\s*(UPDATE|INSERT|DELETE)\b/i.test(q)));
+});
+
+test("new preset cannot carry the retired legacy mode into a V4 policy",async()=>{
+ const h=mock("50000000","released",false,false,true,new Date().toISOString(),{legacyOperatorFee:true,storedStakeCents:500});
+ const p=TEST_TWENTY_PERCENT_PRESET;
+ const result=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,1000,1,OWNER_STAKE_POLICY_CONFIRM,
+   {presetId:p.id,presetRevision:p.revision,capitalBudgetCents:5000});
+ assert.deepEqual(result,{ok:false,reason:"legacy_operator_fee_activation_retired"});
  assert.ok(h.sqls.includes("ROLLBACK"));
  assert.ok(!h.sqls.some(q=>/^\s*(UPDATE|INSERT|DELETE)\b/i.test(q)));
 });
