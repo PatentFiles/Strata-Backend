@@ -513,13 +513,14 @@ export function createStrataCommissioningRouter(
     }
   });
 
-  router.post("/arm", async (req, res) => {
-    try {
-      const result = await port.arm(req.body?.confirm);
-      res.status(result.status === "ARMED" ? 200 : 409).json(sanitizePublic(result));
-    } catch {
-      res.status(503).json({ error: "Arming is unavailable" });
-    }
+  // Only an authenticated owner flow may arm a personal execution account.
+  router.post("/arm", (_req, res) => {
+    res.status(409).json({
+      status: "BLOCKED",
+      reason: "legacy_global_arm_retired",
+      workerStarted: false,
+      environmentChanged: false,
+    });
   });
 
   router.post("/disarm", async (req, res) => {
