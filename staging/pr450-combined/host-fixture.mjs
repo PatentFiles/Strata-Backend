@@ -129,11 +129,19 @@ export async function createHostedFixture({file,publicKey,mode}){
        }
        const diag={old:orig.boot.containerId,next:b.containerId,last:{id:last?.containerID,code:last?.exitCode,reason:last?.reason},
          cri:{id:ended?.id,state:ended?.state,code:ended?.exitCode,reason:ended?.reason},crashRequested:orig.crashRequested??false};
-       if(!(last?.containerID===orig.boot.containerId&&last.exitCode===137&&ended.id===orig.boot.containerId.slice(13)&&
+       if(!(orig.crashRequested===true&&last?.containerID===orig.boot.containerId&&last.exitCode===137&&ended.id===orig.boot.containerId.slice(13)&&
            ended.state==='CONTAINER_EXITED'&&ended.exitCode===137&&ended.reason!=='OOMKilled')){
          console.error('INDEPENDENT_CRASH_REFUSAL',JSON.stringify(diag));
-         const worker=await kube('logs',found.p.metadata.name,'--previous','--tail=12').catch(()=>'<previous worker log unavailable>');
-         console.error('SYNTHETIC_WORKER_PREVIOUS',worker.split('\n').filter(l=>/Error|Refus|FAIL|at file:|at node:/.test(l)).join('\n').slice(0,2200));
+         // Read the immutable old container's CRI log, not the moving --previous pointer.
+         const logPath=ended?.logPath;
+         const safePath=typeof logPath==='string'&&logPath.startsWith('/var/log/pods/'+namespace+'_')&&
+           /^\/[a-zA-Z0-9._\/-]+\/worker\/[0-9]+\.log$/.test(logPath)&&!logPath.includes('..');
+         const worker=safePath?await call('docker',['exec',node,'tail','-n','36',logPath]).catch(e=>'CRI_LOG_READ_FAILED_'+(e.code??'UNKNOWN')):
+           await kube('logs',found.p.metadata.name,'-c','worker','--previous','--tail=36').catch(e=>'KUBE_LOG_READ_FAILED_'+(e.code??'UNKNOWN'));
+         const redacted=worker.replace(/(postgres(?:ql)?:\/\/)[^\s'"]+/gi,'$1[REDACTED]')
+          .replace(/-----BEGIN[\s\S]*?-----END[^\n]*/g,'[REDACTED]')
+          .replace(/(Bearer|password|token|authorization)\s*[:=]?\s*[^\s'"]+/gi,'$1 [REDACTED]');
+         console.error('SYNTHETIC_WORKER_PREVIOUS',JSON.stringify({safePath,ready:orig.ready??false,lastMessage:orig.lastMessage??null,log:redacted.slice(-4200)}));
          throw Error('Kubelet and CRI did not prove the exact SIGKILL');
        }
        const endedAtMs=Date.parse(ended.finishedAt),startedAtMs=Date.parse(found.runtime.status.startedAt);
@@ -179,7 +187,8 @@ export async function createHostedFixture({file,publicKey,mode}){
      for await(const row of frames){
        const m=JSON.parse(row);
        assert(m.kind==='app'&&m.message?.type);
-       if(m.message.type==='ready'){assert.equal(m.message.pid,1);m.message.pid=slot.pid;}
+       found.lastMessage=m.message.type;
+       if(m.message.type==='ready'){assert.equal(m.message.pid,1);m.message.pid=slot.pid;found.ready=true;}
        slot.emit('message',m.message);
      }
    }catch(e){fatal(e);socket.destroy();}
