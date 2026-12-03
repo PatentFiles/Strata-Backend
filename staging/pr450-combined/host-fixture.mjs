@@ -226,7 +226,7 @@ export async function createHostedFixture({file,publicKey,mode}){
     selector:{matchLabels:{app:'held-fixture'}},strategy:{type:'Recreate'},replicas:1,template:{metadata:{
       labels:{app:'held-fixture'},annotations:{[marker]:'original','strata.example/rehearsal-run':patchNonce}},spec:{
       automountServiceAccountToken:false,terminationGracePeriodSeconds:1,
-      containers:[{name:'worker',image,imagePullPolicy:'Never',command:['/fixture-code/node','/fixture-code/fixture-pod-boot.mjs'],
+      containers:[{name:'worker',image,imagePullPolicy:'Never',workingDir:'/fixture-repo',command:['/fixture-code/node','/fixture-code/fixture-pod-boot.mjs'],
        securityContext:{runAsUser:cfg.uid,runAsGroup:cfg.gid,runAsNonRoot:true,allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,
         capabilities:{drop:['ALL']},seccompProfile:{type:'RuntimeDefault'}},env:[
           {name:'FIXTURE_POD_UID',valueFrom:{fieldRef:{fieldPath:'metadata.uid'}}},
