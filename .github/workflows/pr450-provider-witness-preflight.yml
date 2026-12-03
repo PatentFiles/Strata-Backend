@@ -89,7 +89,7 @@ jobs:
           k() { kubectl --context "kind-$prefix" --request-timeout=10s -n "$ns" "$@"; }
           k create namespace "$ns"
           k create serviceaccount fixture-operator
-          k create role fixture-patch --verb=patch --resource=deployments.apps --resource-name=fixture
+          k create role fixture-patch --verb=get,patch --resource=deployments.apps --resource-name=fixture
           k create rolebinding fixture-patch --role=fixture-patch --serviceaccount="$ns:fixture-operator"
           cat <<MANIFEST | k apply -f -
           apiVersion: networking.k8s.io/v1
