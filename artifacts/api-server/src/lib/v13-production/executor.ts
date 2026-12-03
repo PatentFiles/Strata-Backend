@@ -815,7 +815,8 @@ export class ProductionExecutor {
       if(!accepted)finalBlockGate=failed;
       return accepted;
     };
-    let wireEvidenceTiming:{originalEvidenceAgeMs:number;finalBookAgeMs:number}|undefined;
+    let wireEvidenceTiming:{originalEvidenceAgeMs:number;finalBookAgeMs:number;preSendBestAskMicros?:number;localWireAdmissionAtMs:number}|undefined;
+    let wireAdmissionMonotonicMs:number|undefined;
     let wireScope:Readonly<object>|null=null;
     try {
       await this.ledger.transaction(async (tx, a) => {
@@ -1060,15 +1061,21 @@ export class ProductionExecutor {
                 auditGate(now-book.fee.verifiedAtMs>=0&&now-book.fee.verifiedAtMs<=p.maxFeeEvidenceAgeMs,"fee_evidence_stale_or_invalid")&&
                 auditGate(!!a.reconciled_at&&now-a.reconciled_at.getTime()>=0&&now-a.reconciled_at.getTime()<=15000,"reconciliation_stale_or_invalid"),
                 "production_final_wire_evidence_expired");
-              if(direct&&this.exchange.mode==="LIVE")wireEvidenceTiming={
-                originalEvidenceAgeMs:now-(source as DirectEvaluation).original_oldest_ms,
-                finalBookAgeMs:now-book.observedAtMs,
-              };
               const finalAsk=book.bestAskDollars;
+              const finalAskMicros=typeof finalAsk==="string"&&/^0\.[0-9]{4}$/.test(finalAsk)?Math.round(Number(finalAsk)*1_000_000):undefined;
+              if(direct&&this.exchange.mode==="LIVE"){
+                wireAdmissionMonotonicMs=performance.now();
+                wireEvidenceTiming={
+                  originalEvidenceAgeMs:now-(source as DirectEvaluation).original_oldest_ms,
+                  finalBookAgeMs:now-book.observedAtMs,
+                  preSendBestAskMicros:finalAskMicros,
+                  localWireAdmissionAtMs:now,
+                };
+              }
               wireAdmission("eligible",{sourceAgeMs:age,
                 originalEvidenceAgeMs:direct?now-(source as DirectEvaluation).original_oldest_ms:undefined,
                 finalBookAgeMs:now-book.observedAtMs,
-                finalAskMicros:typeof finalAsk==="string"&&/^0\.[0-9]{4}$/.test(finalAsk)?Math.round(Number(finalAsk)*1_000_000):undefined,
+                finalAskMicros,
                 pinnedLimitMicros:i.request.limitMicros,sourceToDecisionAgeMs:
                 Math.max(...["btc_provider_age_ms","btc_receive_age_ms","market_age_ms"].map(k=>source[k]+age))});
               }catch(error){wireAdmission("rejected",{error,sourceAgeMs:age,sourceToDecisionAgeMs:
@@ -1105,12 +1112,16 @@ export class ProductionExecutor {
         // One full fresh proof at the transport's last asynchronous boundary.
         // Durable authorization locks remain held through signing and sending.
         const response = await (i.kind==="ENTRY"&&feeAuthorityTiming.capture?feeAuthorityTiming.capture.run(()=>withFeeAuthorityTimingPurpose("FINAL_MARKET",()=>this.exchange.submit(i.request,final))):withoutFeeAuthorityTiming(()=>this.exchange.submit(i.request, final)));
+        const acknowledgedOrderId = response?.orderId;
+        // Same-process elapsed timing only. Neither the clock nor the sampled
+        // price is exchange arrival, matching time, or available depth there.
+        const wireToAckMs=wireAdmissionMonotonicMs!==undefined&&typeof acknowledgedOrderId==="string"&&/^[A-Za-z0-9._:-]{1,128}$/.test(acknowledgedOrderId)
+          ?Math.max(0,Math.round(performance.now()-wireAdmissionMonotonicMs)):undefined;
         this.fault("after_post_before_commit");
         await tx.query("UPDATE v13_production_intent SET state='UNKNOWN' WHERE id=$1", [id]);
-        const acknowledgedOrderId = response?.orderId;
         await this.ledger.observe(tx, "POST_ATTEMPT", { id, clientOrderId: i.client_order_id,
           outcome: "GET_RECONCILIATION_REQUIRED",
-          ...(wireEvidenceTiming?{wireEvidenceTiming}:{}),
+          ...(wireEvidenceTiming?{wireEvidenceTiming:{...wireEvidenceTiming,wireToAckMs}}:{}),
           ...(this.exchange.mode === "LIVE" && this.accountOwnerUserId &&
             typeof acknowledgedOrderId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(acknowledgedOrderId)
             ? { acknowledgedOrderId } : {}),
