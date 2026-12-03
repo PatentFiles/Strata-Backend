@@ -23,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
@@ -38,6 +39,43 @@ jobs:
           sudo apt-get install -y postgresql-16
           sudo systemctl stop postgresql
           echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+      - name: Check serial and candidate replay isolation
+        run: |
+          awk '
+            /^      - name:/ {
+              serial = ($0 ~ /Exact serial control/)
+              candidate = ($0 ~ /test the exact candidate/)
+            }
+            /^          node .*post_commit_ab_serial$/ {
+              if (!serial) invalid = 1
+              if ($0 ~ / reviewed\//) serialReviewed++
+              if ($0 ~ / durable\//) serialDurable++
+            }
+            /^          node .*post_commit_ab_candidate$/ {
+              if (!candidate) invalid = 1
+              if ($0 ~ / reviewed\//) candidateReviewed++
+              if ($0 ~ / durable\//) candidateDurable++
+            }
+            END {
+              if (invalid || serialReviewed != 1 || serialDurable != 1 ||
+                  candidateReviewed != 1 || candidateDurable != 1) {
+                print "Expected one matched A/B command per fee mode in each distinct checkout"
+                exit 1
+              }
+            }
+          ' .github/workflows/direct-dispatch-freshness-replay.yml
+      - name: Verify exact candidate checkout and incident runtime
+        working-directory: artifacts/api-server
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          if [ "$HEAD_REF" = staging/protective-seal-reserve-overlap-20261203 ]; then
+            test "$(git hash-object src/lib/strata/personalExecutionSupervisor.ts)" = 2b298dcb009fd2c471ea1ba2ebec9648be2a3332
+            test "$(git hash-object src/lib/strata/ownedProtectiveFinancialIntent.ts)" = 74cda267fed981d768941e375dd01caa9df86a04
+            test "$(git hash-object src/lib/strata/ownerFeeEmergencyExitReserve.ts)" = 96f89eb3231773d908143e44a1e8f343bc14a46e
+          fi
       - name: Reproduce the refusals and test the exact candidate with mock transport
         working-directory: artifacts/api-server
         run: |
@@ -67,10 +105,6 @@ jobs:
           node "$runner" "$replay" reviewed/candidate/post_commit_ab_candidate
           echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_ab_candidate"
           node "$runner" "$replay" durable/candidate/post_commit_ab_candidate
-          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_ab_serial"
-          node "$runner" "$replay" reviewed/candidate/post_commit_ab_serial
-          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_ab_serial"
-          node "$runner" "$replay" durable/candidate/post_commit_ab_serial
           node "$runner" "$replay" durable/serial
           node "$runner" "$replay" durable/candidate
           node "$runner" "$replay" durable/overlap/yes_1523_lock
@@ -101,5 +135,13 @@ jobs:
             cp "artifacts/api-server/$path" "serial-baseline/artifacts/api-server/$path"
           done
           cd serial-baseline/artifacts/api-server
+          test "$(git rev-parse HEAD)" = b9c03d1d8becf05c2d4ca79e00cfff232ff339ef
+          test "$(git hash-object src/lib/strata/personalExecutionSupervisor.ts)" = 2d4517ccea85138c17bd7946200ab15b4e5abd7f
+          test "$(git hash-object src/lib/strata/ownedProtectiveFinancialIntent.ts)" = 31ec368710f461e5be732002fccb5a18d52e5f3f
+          test "$(git hash-object src/lib/strata/ownerFeeEmergencyExitReserve.ts)" = af7ad20fbcdc0b1c1835ac96909725e8023da2e9
           runner=scripts/run-v13-disposable-postgres.mjs
           replay=src/lib/strata/directDispatchTimingReplay.postgres.test.ts
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_ab_serial"
+          node "$runner" "$replay" reviewed/candidate/post_commit_ab_serial
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_ab_serial"
+          node "$runner" "$replay" durable/candidate/post_commit_ab_serial
