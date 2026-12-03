@@ -81,32 +81,20 @@ export async function reserveOwnedEmergencyExitProof(
     // Exact sealed bytes are never changed by either, and neither can
     // begin the locked reservation without the other's success.
     const {window}=independent;
-    // An irreversible refusal ends this attempt immediately. Neither a
-    // slow nor a non-cooperative read can keep the other reader/controller
-    // alive or postpone the financial intent's existing no-send recovery.
-    // Capture first refusal before canceling so sibling aborts cannot mask it.
-    type Refusal={type:"error";error:unknown}|{type:"deny";reason:string};
-    const refused:{first?:Refusal}={};
-    const fail=(refusal:Refusal)=>{
-      if(refused.first)return;
-      try{window.check();}catch(error){refusal={type:"error",error};}
-      refused.first=refusal;
-      window.abandonReads(refusal.type==="deny"?Error(refusal.reason):refusal.error);
-    };
+    // Preserve the original serial depth-first refusal semantics. A
+    // definitive depth rejection ends the read-only advisory promptly. A
+    // signed advisory refusal alone must not mask a concurrent recoverable
+    // book move; depth is still capped by the same original cutoff. Neither
+    // refusal can get as far as checkout, an INSERT, or marker authorization.
     const depth=joinAbortableProtectiveRead(window.signal,independent.verifyDepth).catch(error=>{
-      fail({type:"error",error});throw error;
+      try{window.check();}catch(clockFailure){error=clockFailure;}
+      window.abandonReads(error);
+      throw error;
     });
-    const proof=joinAbortableProtectiveRead(window.signal,()=>inspect(depth)).then(result=>{
-      if(result.diagnosticEligible!==true||result.tradingAuthorized!==false)
-        fail({type:"deny",reason:result.reason});
-      return result;
-    },error=>{fail({type:"error",error});throw error;});
+    const proof=joinAbortableProtectiveRead(window.signal,()=>inspect(depth));
     const [depthResult,inspection]=await Promise.allSettled([depth,proof]);
-    const failure=refused.first;
-    if(failure?.type==="deny")return deny(failure.reason);
-    if(failure?.type==="error")throw failure.error;
-    window.check();
     if(depthResult.status==="rejected")throw depthResult.reason;
+    window.check();
     if(inspection.status==="rejected")throw inspection.reason;
     inspected=inspection.value;
   }else inspected=await inspect();

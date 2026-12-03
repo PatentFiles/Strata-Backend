@@ -184,18 +184,17 @@ test("definitive moved depth cancels a noncooperative signed peer and keeps its 
   assert.equal(x.stats().commit,0);
 });
 
-test("definitive signed refusal cancels noncooperative late depth; retains reason and never enters SQL",async()=>{
-  const depthStarted=deferred(),depthLate=deferred();
-  const x=h({ready:false,onInspect:async()=>{await depthStarted.promise;}});
+test("early integrity refusal never masks a later moved book; preserve the serial recoverable type",async()=>{
+  const depthStarted=deferred(),depthLate=deferred(),inspectReturned=deferred();
+  const x=h({ready:false,onInspect:async()=>{await depthStarted.promise;inspectReturned.resolve();}});
   const window=postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>NOW);
-  const outcome=x.run(undefined,{window,verifyDepth:async()=>{depthStarted.resolve();await depthLate.promise;throw Error("noncooperative late quote");}});
-  try{
-    const denied=await outcome;
-    assert.equal(denied.reason,"exit_unverified");
-    assert.equal(denied.reservationPrepared,false);
-    assert.equal(window.signal.aborted,true);
-    assert.equal(x.stats().connections,0);
-  }finally{depthLate.resolve();}
-  await new Promise(resolve=>setImmediate(resolve)); // Node fails this test on unhandled late rejection.
-  assert.equal(x.stats().inserts,0);
+  const moved=new ProtectiveExitBookMoved();
+  const outcome=x.run(undefined,{window,verifyDepth:async()=>{depthStarted.resolve();await depthLate.promise;throw moved;}});
+  await inspectReturned.promise;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(window.signal.aborted,false,"advisory cannot preempt this bounded depth verdict");
+  depthLate.resolve();
+  await assert.rejects(outcome,error=>error===moved);
+  assert.equal(window.signal.reason,moved);
+  assert.equal(x.stats().connections,0);
 });
