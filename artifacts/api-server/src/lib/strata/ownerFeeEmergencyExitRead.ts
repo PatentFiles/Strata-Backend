@@ -1,3 +1,4 @@
+import {AsyncLocalStorage} from "node:async_hooks";
 import {boundedProtectiveStandaloneSelect} from "./protectivePreparationDeadline";
 import {createHash} from "node:crypto";
 import type {PostCommitProtectiveWindow} from "./ownedProtectiveFinancialIntent";
@@ -32,6 +33,12 @@ type Attempt={ownerId:string;accountId:string;orderHash:string;signer:string;hol
  pending?:ReturnType<typeof readExactEmergencyFeeEvidence>;markerStart?:number;markerPending?:ReturnType<typeof readExactEmergencyFeeEvidence>};
 const attempts=new WeakMap<object,Attempt>();
 type PublicScope=Readonly<{ownerId:string;accountId:string;market:string;holderId:string;fence:number}>;
+// Observation-only phase label. A label never carries fee bytes, an
+// authenticated attempt, an approval or permission to send anything.
+const advisoryPublicPhase=new AsyncLocalStorage<"RESERVE"|"MARK">();
+export function currentProtectiveAdvisoryPublicPhase(){return advisoryPublicPhase.getStore();}
+const readAdvisoryPublicFee=(phase:"RESERVE"|"MARK",ticker:string,signal?:AbortSignal)=>
+  advisoryPublicPhase.run(phase,()=>readExactEmergencyFeeEvidence(ticker,undefined,undefined,signal));
 const pendingAdvisoryReads=new WeakMap<object,ReturnType<typeof readExactEmergencyFeeEvidence>>();
 const captures=new WeakMap<object,{scope:PublicScope;start:number;pending:ReturnType<typeof readExactEmergencyFeeEvidence>}>();
 /** Public read only. No authority or account database lookup occurs until the
@@ -41,7 +48,7 @@ export function beginProtectiveAdvisoryPublicRead(scope:PublicScope,signal?:Abor
  if(UUID.test(scope.ownerId)&&ACCOUNT_ID.test(scope.accountId)&&
  /^KXBTC15M-[A-Za-z0-9-]+$/.test(scope.market)&&
  /^[A-Za-z0-9._:-]{1,128}$/.test(scope.holderId)&&Number.isSafeInteger(scope.fence)&&scope.fence>0){
-  const start=performance.now(), pending=readExactEmergencyFeeEvidence(scope.market,undefined,undefined,signal);
+  const start=performance.now(), pending=readAdvisoryPublicFee("RESERVE",scope.market,signal);
   captures.set(token,{scope:Object.freeze({...scope}),start,pending});
   pendingAdvisoryReads.set(token,pending);
   void pending.catch(()=>undefined);
@@ -100,7 +107,7 @@ export async function inspectProtectiveAdvisoryAttempt(
   const startMarkerFee=()=>{
     reserveDepth?.window.check();
     a.markerStart=performance.now();
-    a.markerPending=readExactEmergencyFeeEvidence(String(order.ticker),undefined,undefined,reserveDepth?.window.signal);
+    a.markerPending=readAdvisoryPublicFee("MARK",String(order.ticker),reserveDepth?.window.signal);
     void a.markerPending.catch(()=>undefined);
   };
   if(!reserveDepth)startMarkerFee();
@@ -121,7 +128,7 @@ export async function inspectProtectiveAdvisoryAttempt(
   const timed=()=>performance.now()-(stage==="MARK"?markerStarted:a.start);
   const invalid={ok:false as const,reason:"emergency_exit_advisory_expired"};
   if(!Number.isFinite(timed())||timed()<0||timed()>3000)return invalid;
-    if(stage==="RESERVE"&&!a.pending)a.pending=readExactEmergencyFeeEvidence(ticker,undefined,undefined,reserveDepth?.window.signal);
+    if(stage==="RESERVE"&&!a.pending)a.pending=readAdvisoryPublicFee("RESERVE",ticker,reserveDepth?.window.signal);
   const pending=stage==="MARK"?a.markerPending:a.pending;
   if(!pending)return invalid;
   const fee=await pending;

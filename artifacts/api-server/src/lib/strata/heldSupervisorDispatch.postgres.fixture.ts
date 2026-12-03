@@ -1,3 +1,4 @@
+import * as protectiveAdvisoryReadHooks from "./ownerFeeEmergencyExitRead";
 import {normalizeLiveDecision,writeLiveDecisionBatch} from '../v13-production/liveDecisionAnalytics';
 import {economicExitNotDischarged} from "./economicExitDischargeScope";
 import {AsyncLocalStorage} from 'node:async_hooks';
@@ -720,7 +721,13 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   originalWarn.apply(console,args);
  };
  const exitNegative=adverse==="post_commit_moved"||adverse==="post_commit_timeout";
- let firstExitClient="",signedLate=false,depthAbortAt=0;
+ let firstExitClient="",signedLate=false,depthAbortAt=0,reservePublicAt=0,reservePublicDoneAt=0;
+ const oldStackLimit=Error.stackTraceLimit;
+ if(serialAB)Error.stackTraceLimit=30;
+ // Namespace lookup stays compatible with the verbatim serial baseline,
+ // where no explicit phase accessor exists.
+ const phaseAccessor=Reflect.get(protectiveAdvisoryReadHooks,"currentProtectiveAdvisoryPublicPhase");
+ const observedPublicPhase=()=>typeof phaseAccessor==="function"?phaseAccessor():undefined;
  const abRequests:Record<string,number>={};
  let exitPreparedAt=0,depthAt=0,balanceAt=0,depthFinishedAt=0,originalOldest=0,exitWireAge=0;
  const sealTransportScope=new AsyncLocalStorage<string>();
@@ -755,9 +762,6 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  if(stalledFee||exitOverlap)ProductionExecutor.prototype.prepareExitWithCommittedRequest=async function(...args){
   if(!preparedAt)preparedAt=performance.now();
   try{
-   // Artificially age only the initial public/advisory capture. This is
-   // before fresh committed held source capture and keeps the real fee TTL.
-   if(feeStale&&!exitPreparedAt)await pause(950);
    const prepared=await originalPrepare.apply(this,args);
    if(exitOverlap){
     exitPrepareCount++;
@@ -1063,10 +1067,25 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
       // Deliberately noncooperative mock: return after both the sibling and
       // signed read deadlines. No late response may resurrect authority.
       await pause(5500);signedLate=true;
-     }else await pause(feeStale?1250:ab?650:150);
+     }else await pause(ab?650:150);
     }
-    if(ab&&depthAt&&!markFeeAt&&path==='/trade-api/v2/series/fee_changes'&&u.searchParams.has("limit")){
-     markFeeAt=Date.now();await pause(750);markFeeDone=Date.now();
+    if(path==='/trade-api/v2/markets/'+successor){
+     const phase=observedPublicPhase();
+     if(phase==="RESERVE"&&!reservePublicAt){
+      reservePublicAt=Date.now();
+      if(feeStale)await pause(3150);
+      reservePublicDoneAt=Date.now();
+     }
+     // The unmodified baseline starts MARK from its synchronous RESERVE
+     // invocation, directly through readExactEmergencyFeeEvidence -> json.
+     // It has no phase accessor. Inspect the actual old call stack on the
+     // first market GET to distinguish that fetch from workers and retries.
+     const stack=serialAB&&!phase&&depthFinishedAt?new Error().stack??"":"";
+     const legacyMarker=stack.includes("readExactEmergencyFeeEvidence")&&
+       stack.includes("inspectProtectiveAdvisoryAttempt")&&!stack.includes("readFees");
+     if(ab&&!markFeeAt&&(phase==="MARK"||legacyMarker)){
+      markFeeAt=Date.now();await pause(750);markFeeDone=Date.now();
+     }
     }
    }
    if(stalledFee&&stalledFee!=="held_deadline"&&qty>0&&!stalledAt&&path.endsWith('/series/fee_changes')&&
@@ -1250,7 +1269,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     ...(exitOverlap?{kalshiGet:fixtureGet}:{})}:{});controls.push(control);
   const started=await control.start({userId:owner,accountId:account,action:'START'});
   assert.equal(started.workerStarted,true,JSON.stringify({started,httpErrors}));
-  const profile=()=>({firstExitClient,activeExitClient,wireExitClient,depthArgumentSignalSeen,depthSignalSeen,signedSignalSeen,exitPrepareCount,exitPreparedAt,depthAt,depthFinishedAt,balanceAt,advisoryGateAt,advisoryGateDoneAt,advisoryGateResult,markFeeAt,markFeeDone,originalOldest,exitWireAge});
+  const profile=()=>({firstExitClient,activeExitClient,wireExitClient,depthArgumentSignalSeen,depthSignalSeen,signedSignalSeen,exitPrepareCount,exitPreparedAt,depthAt,depthFinishedAt,balanceAt,advisoryGateAt,advisoryGateDoneAt,advisoryGateResult,reservePublicAt,reservePublicDoneAt,markFeeAt,markFeeDone,originalOldest,exitWireAge});
   const describe=async()=>({submitted,httpErrors,cash,qty,reads,...(exitOverlap?{protectiveFirstAttempt:profile()}:{}),
    account:(await setup.query("SELECT blocked_reason,cash_micros,reserved_micros FROM public.v13_production_account WHERE id=$1",[account])).rows,
    decisions:(await setup.query("SELECT stage,outcome,reason_code FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at DESC LIMIT 8",[account])).rows,
@@ -1480,7 +1499,11 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.ok((serialAB||(depthArgumentSignalSeen&&depthSignalSeen))&&signedSignalSeen,JSON.stringify(profile()));
    assert.ok(exitWireAge>0&&exitWireAge<=5000,JSON.stringify(profile()));
    assert.equal(wireExitClient===firstExitClient,!serialAB&&!feeStale,JSON.stringify(profile()));
-   if(feeStale)assert.ok(protectiveRefusals.includes("emergency_exit_exact_fee_evidence_unverified"),JSON.stringify({profile:profile(),protectiveRefusals}));
+   if(!serialAB)assert.ok(reservePublicAt>=exitPreparedAt,JSON.stringify(profile()));
+   if(feeStale){
+    assert.ok(reservePublicDoneAt-reservePublicAt>=3000,JSON.stringify(profile()));
+    assert.ok(protectiveRefusals.includes("emergency_exit_exact_fee_evidence_unverified"),JSON.stringify({profile:profile(),protectiveRefusals}));
+   }
    assert.deepEqual(submitted.map(x=>x.reduce),[false,true],"one reduce-only close, no additional entries");
    // Economy fixture intentionally retains one discharged historical
    // UNKNOWN. Preserve and verify it explicitly. All *new* reservations
@@ -1540,6 +1563,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    if(incident||exitOverlap)db.connect=originalConnect as typeof db.connect;
    if(exitOverlap)db.query=originalQuery;
    if(feeStale)console.warn=originalWarn;
+   if(serialAB)Error.stackTraceLimit=oldStackLimit;
    ProductionExecutor.prototype.prepareExitWithCommittedRequest=originalPrepare;
    DirectEntrySource.prototype.captureHeld=originalHeldCapture;
    FinalPublicMetadataPhases.prototype.start=oldPhaseStart;ProductionLedger.prototype.assertFinalWireClock=originalWireClock;
