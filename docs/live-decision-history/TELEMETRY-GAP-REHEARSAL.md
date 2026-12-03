@@ -41,6 +41,34 @@ filesystem spool test, or proof of complete live history.
   `PROVEN_NOT_POSTED` journal's `entryRefusalAudit` and `diagnostic` when
   present rather than guessing from the generic outer fee/quote reason.
 
+## Disposable database restart matrix
+
+The draft also includes a native PG16/17 fixture. It reads a bounded, exact
+owner/account/release window with a restricted staging-only SQL role and RLS.
+It kills PostgreSQL with an uncommitted source and restarts the same disposable
+container. Recovery keeps already committed source, intent, and receipt UUIDs,
+discards uncommitted events, and discovers a late commit with an older timestamp.
+
+The checkpoint is a digest/count of the verified manifest, atomically saved
+with idempotent receipt references in a test-only sink. It is not an event-time
+watermark or a claim of complete history. Re-scan the entire bounded window;
+partition windows or refuse on overflow. If missing dependencies or a changed
+retained UUID invalidate the snapshot, keep the prior checkpoint and do not
+declare success. Real integrations must explicitly scope and verify any linked
+parent outside their window rather than ignoring the dependency.
+
+To run the matrix locally where Docker is installed (no published port, Docker
+network disabled, disposable fixture role only):
+
+```sh
+STRATA_PG_REPLAY_MAJOR=16 node --test artifacts/api-server/scripts/telemetry-replay/postgres-restart-evidence.test.mjs
+STRATA_PG_REPLAY_MAJOR=17 node --test artifacts/api-server/scripts/telemetry-replay/postgres-restart-evidence.test.mjs
+```
+
+Passing that matrix validates the synthetic scope and checkpoint design. It
+does not validate grants on the actual schema, remove the production FK, resolve
+pre-journal durability, or require a production role, slot, runtime or migration.
+
 ## Remaining before #416 can close
 
 1. Establish an independently durable, private telemetry ingress outside order
