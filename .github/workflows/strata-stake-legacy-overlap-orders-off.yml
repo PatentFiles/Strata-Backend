@@ -1,0 +1,57 @@
+name: Isolated stake + retired fee integration
+on:
+  push:
+    branches: ['test/strata-stake-legacy-overlap-orders-off-20261203']
+
+permissions:
+  contents: read
+
+jobs:
+  native-accounting:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [16, 17]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: strata_setup_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d strata_setup_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/strata_setup_ci
+      NODE_ENV: test
+      CI: "true"
+      STRATA_CREDENTIAL_NATIVE_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Immutable historical fee-model stake revision on native PostgreSQL
+        working-directory: artifacts/api-server
+        env:
+          STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED: 'true'
+        run: |
+          pnpm exec esbuild src/lib/strata/ownerDurableStakePolicy.postgres.test.ts --bundle --platform=node --format=cjs --outfile=dist/ownerDurableStakePolicy.postgres.test.cjs --external:pg-native --external:pdfjs-dist --external:pino --external:pino-pretty
+          node --test dist/ownerDurableStakePolicy.postgres.test.cjs
+          pnpm exec esbuild src/lib/strata/ownerStakePolicyAmendment.test.ts src/lib/strata/ownerDurableStakePolicy.test.ts src/lib/strata/cashTransferPolicy.test.ts --bundle --platform=node --format=cjs --outdir=dist/stake-and-cash --out-extension:.js=.cjs --external:pg-native --external:pdfjs-dist --external:pino --external:pino-pretty
+          node --test dist/stake-and-cash/*.test.cjs
