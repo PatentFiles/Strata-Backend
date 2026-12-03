@@ -51,6 +51,7 @@ jobs:
               if s.count(a)!=1: raise AssertionError(f'fixture changed: {a}')
               return s.replace(a,b,1)
           s=mock.read_text()
+          s=replace_once(s,"sha='a'.repeat(40);","sha='e1be91ad26046e6320d8d6050fe5f1db402aaf7f';")
           s=replace_once(s,' cooperative=false){',' cooperative=false, oneFullClose=false){')
           s=replace_once(s,'const filled=posts===1?100:quantity;','const filled=oneFullClose?quantity:posts===1?100:quantity;')
           s=replace_once(s,' expectedProtectivePosts?:0|2;',' expectedProtectivePosts?:0|1|2;\n oneFullClose?:boolean;')
