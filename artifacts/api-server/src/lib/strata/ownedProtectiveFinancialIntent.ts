@@ -24,10 +24,11 @@ export async function refreshSealedExitDepth(
  if(!Number.isSafeInteger(started)||!Number.isSafeInteger(age)||age<0||age>5000)
   throw new ProtectiveExitBookMoved();
  const {yesBids,noBids}=parseKalshiOrderBook(raw);
- // Retain the old two-sided book validation, including positive depth.
- if(![yesBids,noBids].every(levels=>levels.length>0&&levels.every(x=>Number(x.availableContracts)>0)))
-  throw new ProtectiveExitBookMoved();
+ // Both arrays must parse, and any listed level must have positive depth.
+ // An explicitly empty opposite ladder cannot prevent reducing owned risk.
  const bids=side==="YES"?yesBids:noBids;
+ if(bids.length===0||![yesBids,noBids].every(levels=>levels.every(x=>Number(x.availableContracts)>0)))
+  throw new ProtectiveExitBookMoved();
  return {bestBidDollars:bids[0]!.priceDollars,bids};
 }
 /**

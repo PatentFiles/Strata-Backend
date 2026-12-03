@@ -1,6 +1,7 @@
 import {inspectEconomicProtectiveEvidence} from './economicExitProtectiveEvidence';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {captureDurableProtectiveFinalMetadata} from "./durableOwnerFeePolicy";
+import {boundedProtectiveFeeReadDatabase,type protectivePreparationDeadline} from "./protectivePreparationDeadline";
 import {readExactEmergencyFeeEvidence} from "./ownerFeeEmergencyExitMarket";
 import {verifyDurableFeeStage,verifyDurableProtectiveAuthority} from './durableFeeConsumers';
 import {protectiveExitSourceRemainingMs} from "./protectiveExitSourceFreshness";
@@ -497,22 +498,24 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
 }
 type ProtectivePolicy=Awaited<ReturnType<typeof readOwnerV3ProtectiveSource>>;
 type FinalProviderCapture={durable?:object;reviewed?:ReturnType<typeof readExactEmergencyFeeEvidence>;fresh:()=>boolean};
-function protectiveFeeReader(policy:ProtectivePolicy,ownerId:string,accountId:string,releaseSha:string,final?:FinalProviderCapture){
+function protectiveFeeReader(policy:ProtectivePolicy,ownerId:string,accountId:string,releaseSha:string,final?:FinalProviderCapture,deadline?:ReturnType<typeof protectivePreparationDeadline>){
+ const readDb=deadline?boundedProtectiveFeeReadDatabase(deadline,pool):undefined;
  const ownerDurable=policy.mode==='OWNER_DURABLE';
  const ownerV3=policy.mode==='OWNER_V3'||ownerDurable;
  const ownerV3Source=ownerV3?policy.sourceUrl:null;
  const checkFee=(ownerV3
    ?async(_stage:"ORDER_ENTRY",market:string)=>{
-     const evidence=await (ownerDurable?verifyDurableFeeStage(ownerId,accountId,ownerV3Source!,'PROTECTIVE_EXIT',market,undefined,undefined,undefined,final?.durable):verifyOwnerV3ProtectiveFee(ownerId,accountId,ownerV3Source!,market));
+     const evidence=await (ownerDurable?verifyDurableFeeStage(ownerId,accountId,ownerV3Source!,'PROTECTIVE_EXIT',market,undefined,readDb,undefined,final?.durable,deadline?.signal):verifyOwnerV3ProtectiveFee(ownerId,accountId,ownerV3Source!,market));
      if(!evidence.ok)return {ok:false,monetaryFeeAuthorized:false,
        marketTicker:market,verifiedAt:undefined,authorityFingerprint:undefined};
-     const auth=await (ownerDurable?verifyDurableProtectiveAuthority:verifyOwnerV3ProtectiveFeeAuthority)(ownerId,accountId,releaseSha);
+     const auth=await (ownerDurable?verifyDurableProtectiveAuthority:verifyOwnerV3ProtectiveFeeAuthority)(ownerId,accountId,releaseSha,readDb);
+     deadline?.check();
      return {ok:auth.ok,monetaryFeeAuthorized:auth.ok,
        marketTicker:market,verifiedAt:new Date(evidence.verifiedAtMs).toISOString(),
        sourceFresh:ownerDurable&&'sourceFresh' in evidence?evidence.sourceFresh:undefined,
        authorityFingerprint:auth.ok?auth.authorityFingerprint:undefined};
     }
-   :(_stage:"ORDER_ENTRY",market:string)=>verifyReviewedProtectiveExitFee(ownerId,accountId,market,final?.reviewed?{readFee:()=>final.reviewed!}:undefined));
+   :(_stage:"ORDER_ENTRY",market:string)=>verifyReviewedProtectiveExitFee(ownerId,accountId,market,deadline?{db:readDb,signal:deadline.signal}:final?.reviewed?{readFee:()=>final.reviewed!}:undefined));
  return {checkFee,ownerDurable,ownerV3};
 }
 type InitialFeeScope=Readonly<{ownerId:string;accountId:string;market:string;holderId:string;fencingToken:number}>;
@@ -526,20 +529,26 @@ function protectiveDispatchSha():string|null{
 }
 /** Pre-observe only the initial provider/authority read. The one-use, server
  * minted token has no reservation, marker, sign, order or retry capability. */
-export function beginIndependentProtectiveInitialFee(scope:InitialFeeScope):object{
+export function beginIndependentProtectiveInitialFee(scope:InitialFeeScope,deadline?:ReturnType<typeof protectivePreparationDeadline>):object{
  scope=Object.freeze({...scope});
  const token=Object.freeze({});
  const releaseSha=protectiveDispatchSha();
  if(!releaseSha)return token;
  const pending=(async()=>{
-  const policy=await readOwnerV3ProtectiveSource(scope.ownerId,scope.accountId);
+  const policy=await readOwnerV3ProtectiveSource(scope.ownerId,scope.accountId,deadline?boundedProtectiveFeeReadDatabase(deadline,pool):undefined);
+  deadline?.check();
   if(policy.mode==="UNAVAILABLE")throw Error("protective_exit_owner_policy_not_verified");
-  const {checkFee}=protectiveFeeReader(policy,scope.ownerId,scope.accountId,releaseSha);
+  const {checkFee}=protectiveFeeReader(policy,scope.ownerId,scope.accountId,releaseSha,undefined,deadline);
   return {scope,releaseSha,policy,result:await checkFee("ORDER_ENTRY",scope.market)};
  })();
  initialReads.set(token,pending);
  void pending.catch(()=>undefined);
  return token;
+}
+export async function drainIndependentProtectiveInitialFee(token:object|undefined):Promise<void>{
+ if(!token)return;
+ const pending=initialReads.get(token);initialReads.delete(token);
+ if(pending)await Promise.allSettled([pending]);
 }
 export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports={}):Promise<Result>{
  // Test seams must NEVER be reachable from a Railway process, even if

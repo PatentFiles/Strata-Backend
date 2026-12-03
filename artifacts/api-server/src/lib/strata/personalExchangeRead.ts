@@ -410,6 +410,7 @@ function scopedRows(rows: unknown[]): boolean {
 export function ownedMarketEvidence(input: {
   market: string;
   side: "YES" | "NO";
+  purpose?: "ENTRY" | "EXIT";
   bookPayload: unknown;
   seriesPayload: unknown;
   marketPayload: unknown;
@@ -468,8 +469,15 @@ export function ownedMarketEvidence(input: {
     bestAskDollars: bestAsk,
     askLevels: asks,
   });
+  // Entry still requires the opposite ladder. When it is explicitly empty
+  // on EXIT, seed the unchanged conservative fee model from a real owned bid,
+  // not a fabricated ask. Actual exit size, reserve and price remain in the locked plan.
+  const ownedBid = (input.side === "YES" ? book.yesBids : book.noBids)[0];
+  const exitOnlyBook = input.purpose === "EXIT" && bestAsk === null;
+  if (exitOnlyBook) requireProof(ownedBid && Number(ownedBid.availableContracts) > 0, "market_depth_missing");
   const count = plan.ok ? plan.plan.contracts : 1;
-  const limit = plan.ok ? plan.plan.limitPrice : Number(bestAsk);
+  const limit = exitOnlyBook ? Number(ownedBid!.priceDollars) :
+    plan.ok ? plan.plan.limitPrice : Number(bestAsk);
   const side = input.side.toLowerCase() as "yes" | "no";
   const rounding=input.directRounding;
   if(Object.hasOwn(input,"directRounding")&&(!rounding||typeof rounding!=="object"))
@@ -495,6 +503,7 @@ export function ownedMarketEvidence(input: {
     market: input.market,
     side: input.side,
     book,
+    purpose: input.purpose,
     observedAtMs: input.observedAtMs,
     nowMs: input.nowMs,
     maxAgeMs: 15_000,

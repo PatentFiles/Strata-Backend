@@ -7,8 +7,9 @@ export function createBoundedUnknownEntryReadRunner<T>(deps:{
  now:()=>number; deadlineMs?:number; externalSignal?:AbortSignal;
  authorizeRead:(signal:AbortSignal)=>Promise<void>;
  read:(signal:AbortSignal)=>Promise<T>;
+ retryReadFailure?:(error:unknown)=>boolean;
 }){
- const {now:readClock,authorizeRead,read,deadlineMs,externalSignal}=deps;
+ const {now:readClock,authorizeRead,read,deadlineMs,externalSignal,retryReadFailure}=deps;
  let used=false;
  return async function run():Promise<
   {ok:true;snapshot:T;attempts:number;tradingAuthorized:false}|
@@ -44,12 +45,13 @@ export function createBoundedUnknownEntryReadRunner<T>(deps:{
     const beforeRead=readClock();
     if(!Number.isSafeInteger(beforeRead)||beforeRead<lastNow||beforeRead>=deadline)return no('recovery_clock_or_deadline',attempt-1);
     lastNow=beforeRead;
-    const result=await Promise.race([read(controller.signal).then(snapshot=>({snapshot}),()=>({failed:true as const})),timeout]);
+    const result=await Promise.race([read(controller.signal).then(snapshot=>({snapshot}),error=>({error})),timeout]);
     if('timeout' in result)return no('recovery_deadline_transport_abandoned',attempt);
     const completed=readClock();
     if(!Number.isSafeInteger(completed)||completed<lastNow||completed>=deadline)return no('recovery_clock_or_deadline',attempt);
     lastNow=completed;
     if('snapshot' in result)return {ok:true,snapshot:result.snapshot,attempts:attempt,tradingAuthorized:false};
+    if(retryReadFailure&&!retryReadFailure(result.error))return no('recovery_read_refused',attempt);
     // The previous underlying promise settled before retry. No Promise.race
     // timeout ever reaches this branch, so an ignored abort cannot overlap.
    }

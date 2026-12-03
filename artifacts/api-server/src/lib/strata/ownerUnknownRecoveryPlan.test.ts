@@ -17,7 +17,7 @@ function fixture(){
   reservedMicros:'6000000',blockedReason:'personal_exchange_history_unreconciled'};
  const intents=[{id:'synthetic-intent',accountId:h.accountId,createdAtMs:now-100000,
   kind:'ENTRY',state:'UNKNOWN',terminal:false,request,reservedMicros:'6000000',
-  filledHundredths:'0',exchangeOrderId:'synthetic-order'}];
+  filledHundredths:'0',exchangeOrderId:'synthetic-order' as string|null}];
  return {ownerId:owner,confirmation:OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION,nowMs:now,
   heldBefore:h,heldAfter:structuredClone(h),targetIntentId:'synthetic-intent',
   intents,finalIntents:structuredClone(intents),historicalCoverageComplete:true,
@@ -51,6 +51,34 @@ test('synthetic terminal losing 3-NO fill proposes locked ledger accounting, nev
  for(const k of ['ordersSubmitted','workerStarted','tradingAuthorized','riskFreezeCleared',
   'accountingCommitted','reservationsReleased'] as const)assert.equal(r[k],false);
  assert.equal(r.ledgerValidationStillRequired,true);
+});
+function incidentLosingYes():Fixture{
+ const f=fixture();
+ const i=f.intents[0]!;
+ i.exchangeOrderId=null;
+ i.request={...i.request,side:'YES',limitMicros:500000};
+ f.finalIntents=structuredClone(f.intents);
+ f.snapshot.orders[0]!.request=structuredClone(i.request);
+ Object.assign(f.snapshot.fills[0]!,{side:'YES',priceMicros:500000,grossMicros:'1500000',feeMicros:'52500'});
+ Object.assign(f.snapshot.settlements[0]!,{side:'YES',result:'NO'});
+ f.snapshot.cashMicros='23447500';
+ return f;
+}
+test('incident regression: recovered signed losing YES fill despite missing local exchange order ID',()=>{
+ const f=incidentLosingYes(),before=JSON.stringify(f),r=planOwnerUnknownReconciliation(f);
+ assert.equal(r.ok,true,JSON.stringify(r));
+ assert.equal(r.plan?.targetOrderId,'synthetic-order');
+ assert.equal(r.plan?.targetFilledHundredths,'300');
+ assert.equal(BigInt(f.heldBefore.cashMicros)-BigInt(f.snapshot.cashMicros),1552500n);
+ assert.equal(r.accountingCommitted,false);
+ assert.equal(r.reservationsReleased,false);
+ assert.equal(r.tradingAuthorized,false);
+ assert.equal(JSON.stringify(f),before,'planner never writes the receipt or reserve');
+});
+test('incident regression: a fill and settlement alone still cannot attest the missing order row',()=>{
+ const f=incidentLosingYes();
+ f.snapshot.orders=[];
+ deny(f,'unknown_order_absence_is_not_terminal_proof');
 });
 test('same synthetic evidence is deterministic and read-only',()=>{
  const f=fixture();assert.deepEqual(planOwnerUnknownReconciliation(f),planOwnerUnknownReconciliation(f));

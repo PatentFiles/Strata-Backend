@@ -29,3 +29,20 @@ export class TechnicalReleaseEntryGate {
     return this.verified && entriesAuthorized === true && accountKill === false;
   }
 }
+
+
+// This read-only selector determines which authority can admit new entries.
+// Unavailable is distinct from no grant: never fall back to legacy on failure.
+// This does not invalidate signed financial reconciliation that already
+// committed or authorize an exit. Exit admission still rechecks its fences.
+export async function readStandingEntryGrantHistory(
+  gate: Pick<TechnicalReleaseEntryGate, "completeReconciliation">,
+  lookup: () => Promise<boolean>,
+): Promise<boolean | null> {
+  try {
+    return await lookup();
+  } catch {
+    gate.completeReconciliation(false, "technical_release_not_current");
+    return null;
+  }
+}

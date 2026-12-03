@@ -33,9 +33,10 @@ export async function verifyDurableProtectiveAuthority(owner:string,account:stri
  return {ok:true as const,authorityFingerprint:createHash('sha256').update(JSON.stringify(r.rows[0])).digest('hex'),validForMs:5000};
  }catch{return {ok:false as const};}
 }
-export async function verifyDurableFeeStage(owner:string,account:string,source:string,intent:'ENTRY'|'PROTECTIVE_EXIT',ticker?:string,prepareMetadata?:PrefetchedPublicMetadata,borrowedTransaction?:Query,finalMetadata?:DurablePhaseMetadata,protectiveToken?:object){
+export async function verifyDurableFeeStage(owner:string,account:string,source:string,intent:'ENTRY'|'PROTECTIVE_EXIT',ticker?:string,prepareMetadata?:PrefetchedPublicMetadata,borrowedTransaction?:Query,finalMetadata?:DurablePhaseMetadata,protectiveToken?:object,signal?:AbortSignal){
  if(process.env.STRATA_DURABLE_OWNER_FEE_ENABLED!=='true')return {ok:false as const,reason:'durable_fee_feature_disabled'};
  if(!parseDurableFeeSource(source))return {ok:false as const,reason:'durable_source_invalid'};
+ if(signal&&(!ticker||intent!=="PROTECTIVE_EXIT"||prepareMetadata||finalMetadata||protectiveToken))return {ok:false as const,reason:"durable_protective_read_scope_invalid"};
  if(protectiveToken&&(!ticker||intent!=="PROTECTIVE_EXIT"||prepareMetadata||finalMetadata))
   return {ok:false as const,reason:"durable_protective_final_scope_invalid"};
  if(((prepareMetadata||finalMetadata)&&(!ticker||intent!=='ENTRY'))||(prepareMetadata&&finalMetadata))return {ok:false as const,reason:'durable_fee_prefetch_scope_invalid'};
@@ -44,7 +45,7 @@ export async function verifyDurableFeeStage(owner:string,account:string,source:s
  // own caller. This function never begins, commits, releases or retries it.
  const db=borrowedTransaction??pool;
  try{
- if(ticker)return verifyDurableOwnerFeeSource(db,{owner,account,sha:deployedGitSha()},source,ticker,intent,{},prepareMetadata,finalMetadata?{phase:"FINAL_MARKET",handle:finalMetadata}:undefined,protectiveToken);
+ if(ticker)return verifyDurableOwnerFeeSource(db,{owner,account,sha:deployedGitSha()},source,ticker,intent,{},prepareMetadata,finalMetadata?{phase:"FINAL_MARKET",handle:finalMetadata}:undefined,protectiveToken,signal);
  const r=await db.query(`SELECT p.policy_hash FROM public.v13_production_account a
  JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id
  WHERE a.id=$1 AND a.owner_user_id=$2::uuid AND p.fee_source_url=$3 AND p.state='APPROVED'`,[account,owner,source]);

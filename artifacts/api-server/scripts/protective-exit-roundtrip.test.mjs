@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createRequire} from 'node:module';
+import {realpathSync} from 'node:fs';
+import {EventEmitter} from 'node:events';
 import {readFile,writeFile,mkdtemp,mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {createHash,generateKeyPairSync} from 'node:crypto';
@@ -8,7 +10,7 @@ import {runInNewContext} from 'node:vm';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 const argument=name=>{const at=process.argv.indexOf(name);return at<0?undefined:process.argv[at+1];};
-const base=path.resolve(argument('--source-root')??fileURLToPath(new URL('../../../',import.meta.url)));
+const base=realpathSync(path.resolve(argument('--source-root')??fileURLToPath(new URL('../../../',import.meta.url))));
 const out=path.resolve(argument('--out-dir')??await mkdtemp(path.join(tmpdir(),'strata-protective-roundtrip-')));
 await mkdir(out,{recursive:true});
 const lib=base+'/artifacts/api-server/src/lib';
@@ -33,7 +35,9 @@ const stubs={
 stubs['./ownerFeeEmergencyExitRead']=`
  const attempts=new WeakMap();
  export async function inspectOwnedEmergencyExitRead(){return globalThis.fixture.inspect();}
- export function beginProtectiveAdvisoryPublicRead(){return Object.freeze({});}
+ const pendingReads=new WeakSet();
+ export function beginProtectiveAdvisoryPublicRead(){const token=Object.freeze({});pendingReads.add(token);return token;}
+ export async function drainProtectiveAdvisoryPublicRead(token){if(token!==undefined)pendingReads.delete(token);}
  export function createProtectiveFeeAdvisoryAttempt(owner,account,material,order,lease){
   const proof={};attempts.set(proof,{owner,account,material,order:JSON.stringify(order),lease,stage:'RESERVE'});return proof;
  }
@@ -143,12 +147,20 @@ function fixture(value,{api=true,old='false',direct=false}={}){
   if(sql.includes('SELECT a.id')&&sql.includes('FOR SHARE OF a,p,live,c,lease'))return {rows:f.accountFenceClosed?[]:[{id:account}]};
   if(['BEGIN','COMMIT','ROLLBACK'].includes(sql))return {command:sql,rows:[]};
   if(sql.startsWith('SET '))return {command:'SET',rows:[]};
+  if(sql==="SELECT set_config('lock_timeout',$1,true)"){
+   assert.equal(args.length,1); assert.match(args[0],/^[1-9][0-9]*ms$/);
+   return {command:'SELECT',rows:[{set_config:args[0]}]};
+  }
+  if(sql==="SELECT set_config('statement_timeout',$1,true), set_config('idle_in_transaction_session_timeout',$1,true)"){
+   assert.equal(args.length,1); assert.match(args[0],/^[1-9][0-9]*$/);
+   return {command:'SELECT',rows:[{set_config:args[0]}]};
+  }
   if(sql.startsWith('SELECT id FROM public.v13_production_account WHERE id=$1 AND owner_user_id=$2::uuid FOR UPDATE')){ownedRow(args[0],args[1]);return {rows:[{id:args[0]}]};}
   if(sql.includes('AS positions')&&sql.includes('AS unresolved'))return {rows:[{positions:f.stopExposure?1:0,orders:0,unresolved:0}]};
   if(sql.includes('-- account-worker:release')||sql.includes('-- account-worker:hold')||sql.includes('-- account-worker:kill'))return {rows:[{id:account}]};
   throw Error('unexpected_offline_sql:'+sql);
  };
- f.db={query,connect:async()=>{f.sql.push({offlineConnect:true});return {query,release(){f.sql.push({offlineRelease:true});}};}};
+ f.db={query,connect:async()=>{f.sql.push({offlineConnect:true});return Object.assign(new EventEmitter(),{query,release(){f.sql.push({offlineRelease:true});}});}};
  f.signedGet=async(_material,p)=>{assert.equal(p,`/trade-api/v2/markets/${market}/orderbook`);f.books++;return {orderbook_fp:{yes_dollars:[['0.5000','100000']],no_dollars:[['0.5000','100000']]}};};
  f.fetch=async(input,init)=>{if(f.fetchHook){const answer=await f.fetchHook(input,init);if(answer!==undefined)return answer;}const url=String(input);if((init?.method??'GET')!=='GET'){f.orderTransportCalls++;throw Error('offline_order_transport_forbidden');}assert.ok(url.startsWith('https://external-api.kalshi.com/trade-api/v2/'));assert.equal(init?.redirect,'error');const p=url.replace('https://external-api.kalshi.com/trade-api/v2','');assert.ok(p in f.publicPages,'unexpected fixture public path '+p);const call={path:p,at:f.now,signal:init?.signal,index:f.calls.length};f.calls.push(call);f.transportInFlight++;f.maxTransportInFlight=Math.max(f.maxTransportInFlight,f.transportInFlight);try{if(f.pausePublic)await f.pausePublic;return f.respond?await f.respond(call):Response.json(f.publicPages[p]);}finally{f.transportInFlight--;}};
  class ClockDate extends Date{constructor(...a){super(...(a.length?a:[f.now]));}static now(){return f.now;}}
@@ -194,6 +206,7 @@ function installExitFixture(f,spec){
   if(sql.includes('AS legacy_valid'))return rows({grant_id:grant,review_id:'synthetic-fee-review',consent_id:'synthetic-consent',policy_hash:p.policyHash,legacy_valid:true,valid_for_ms:60000});
   if(sql.startsWith('SELECT release_id FROM private.strata_standing_execution_reviews'))return spec.standing?rows({release_id:'standing'}):rows();
   if(sql.startsWith('SELECT r.release_id'))return spec.standing?rows({release_id:'standing'}):rows();
+  if(sql==='SELECT * FROM v13_production_account WHERE id=$1 FOR UPDATE'){assert.deepEqual(Array.from(args),[account]);return rows({...f.row});}
   if(sql.startsWith('SELECT * FROM v13_production_intent WHERE id='))return rows(parent);
   if(sql===f.exports.OWNED_GATE_READ_SQL){
    assert.equal(args[0],account);assert.equal(args[3],owner);

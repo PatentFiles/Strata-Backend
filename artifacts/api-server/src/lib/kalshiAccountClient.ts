@@ -1,4 +1,5 @@
-import {assertMemberBudgetUnsupported, memberReadBudgetEnabled, reserveMemberRead, reserveMemberReadMutation, dispatchMemberRead, type MemberReadTicket} from "./strata/kalshiMemberReadBudget";
+import {joinAbortableProtectiveRead} from "./strata/protectivePreparationDeadline";
+import {assertMemberBudgetUnsupported, memberReadBudgetEnabled, reserveMemberRead, reserveMemberReadMutation, dispatchMemberRead, type MemberReadTicket, type MemberBudgetQuery} from "./strata/kalshiMemberReadBudget";
 import { createReadOnlyRateLimit, emitReadRateLimitDiagnostic, type ReadRateLimitDetails } from "./readOnlyRateLimit";
 import {
   constants as cryptoConstants,
@@ -447,8 +448,13 @@ export async function getScopedKalshiJson(
   rateLimitOwnerId?: string,
   externalSignal?: AbortSignal,
   observeBalanceFetchInvoked?: () => void,
+  protectiveMemberBudgetQuery?:MemberBudgetQuery,
+
 ): Promise<unknown> {
   externalSignal?.throwIfAborted();
+  if(protectiveMemberBudgetQuery&&(!externalSignal||host!=="https://external-api.kalshi.com"||
+    !/^\/trade-api\/v2\/markets\/KXBTC15M-[A-Za-z0-9-]+\/orderbook$/.test(path)||query!=="?depth=100"))
+   throw Error("protective_member_budget_scope_unverified");
   if (!isAllowedGetPath(path) && !SCOPED_GET_ORDER_PATH.test(path)) throw new KalshiApiError("INVALID_RESPONSE");
   if (host !== "https://external-api.kalshi.com" && host !== "https://external-api.demo.kalshi.co") {
     throw new KalshiApiError("INVALID_CREDENTIALS");
@@ -482,14 +488,14 @@ export async function getScopedKalshiJson(
   let memberTicket:MemberReadTicket|null=null;
   if(memberReadBudgetEnabled()){
     if(host!=="https://external-api.kalshi.com")throw Error("kalshi_member_budget_host_unverified");
-    memberTicket=await reserveMemberRead(path,dedicatedSignerFingerprint(creds.keyId,creds.privateKey),undefined,externalSignal,{host,query,ownerId:rateLimitOwnerId});
+    memberTicket=await reserveMemberRead(path,dedicatedSignerFingerprint(creds.keyId,creds.privateKey),protectiveMemberBudgetQuery,externalSignal,{host,query,ownerId:rateLimitOwnerId});
   }
   const timestamp = Date.now().toString();
   const signature = signRequest(creds, "GET", path, timestamp, true);
   let response:Response;
   try {
     response = await dispatchMemberRead(memberTicket,()=>{
-      const request=fetchImpl(`${host}${path}${query}`, {
+      const transport=()=>fetchImpl(`${host}${path}${query}`, {
       method: "GET",
       ...(externalSignal?{signal:externalSignal}:{}),
       cache: "no-store",
@@ -502,6 +508,7 @@ export async function getScopedKalshiJson(
         "KALSHI-ACCESS-TIMESTAMP": timestamp,
       },
       });
+      const request=protectiveMemberBudgetQuery&&externalSignal?joinAbortableProtectiveRead(externalSignal,transport):transport();
       if(path===`${API_PREFIX}/portfolio/balance`&&query==='?subaccount=1&exchange_index=2'&&
         host==='https://external-api.kalshi.com'){
         // The fetch API was invoked; this is not evidence of provider receipt.
@@ -519,7 +526,7 @@ export async function getScopedKalshiJson(
     if (details) emitReadRateLimitDiagnostic(details);
     throw new KalshiApiError("HTTP_ERROR", response.status, details);
   }
-  const result = await response.json() as unknown;
+  const result = await (protectiveMemberBudgetQuery&&externalSignal?joinAbortableProtectiveRead(externalSignal,()=>response.json()):response.json()) as unknown;
   externalSignal?.throwIfAborted();
   attempt.success!();
   return result;

@@ -176,7 +176,7 @@ export async function verifyReviewedProtectiveExitFeeAuthority(
 }
 export async function verifyReviewedProtectiveExitFee(
  ownerId:string,accountId:string,exactTicker:string,
- deps:{db?:DB;readFee?:FeeReader;now?:()=>number;sha?:()=>string}={},
+ deps:{db?:DB;readFee?:FeeReader;signal?:AbortSignal;now?:()=>number;sha?:()=>string}={},
 ):Promise<ProtectiveExitFeeProof>{
  if(!UUID.test(ownerId) || !/^[a-zA-Z0-9._:-]{1,128}$/.test(accountId) ||
     !MARKET.test(exactTicker) || !validateConservativeFeeVectors())
@@ -186,7 +186,7 @@ export async function verifyReviewedProtectiveExitFee(
  const authority=await verifyReviewedProtectiveExitFeeAuthority(ownerId,accountId,(deps.sha??deployedGitSha)(),deps.db??pool);
  if(!authority.ok)return fail(authority.reason);
  let live:Awaited<ReturnType<FeeReader>>;
- try{live=await(deps.readFee??readExactEmergencyFeeEvidence)(exactTicker,deps.now??Date.now);}
+ try{live=await(deps.readFee??readExactEmergencyFeeEvidence)(exactTicker,deps.now??Date.now,undefined,deps.signal);}
  catch{return fail("protective_fee_provider_metadata_unverified");}
  // Anchor before the wall-clock decision/validation work, not after it.
  const completedMonotonic=performance.now();

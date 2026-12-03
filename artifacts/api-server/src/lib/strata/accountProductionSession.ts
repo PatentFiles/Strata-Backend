@@ -79,6 +79,21 @@ export function accountOrderTransmission(
   return { path: ORDER_PATH, body, keyId: material.keyId.trim() };
 }
 
+export async function lockOwnedAccountPolicy(tx: PoolClient, account: Account, ownerUserId: string) {
+  const { rows } = await tx.query(
+    `SELECT p.* FROM v13_live_money_policy p
+     JOIN v13_production_account a ON a.policy_id = p.id AND a.id = p.execution_account_id
+     WHERE p.id = $1 AND a.id = $2 AND a.owner_user_id = $3::uuid AND p.state = 'APPROVED'
+     FOR SHARE OF p`,
+    [account.policy_id, account.id, ownerUserId],
+  );
+  requireProof(rows.length === 1, "production_policy_missing");
+  const policy = decodePolicy(rows[0]!);
+  requireProof(policy.policyHash === computeV13LiveMoneyPolicyHash(policy),
+    "production_policy_revoked_changed_or_ambiguous");
+  return policy;
+}
+
 class OwnedAccountLedger extends ProductionLedger {
   constructor(pool: Pool, accountId: string, readonly ownerUserId: string) {
     super(pool, accountId);
@@ -87,19 +102,8 @@ class OwnedAccountLedger extends ProductionLedger {
     await recoverPreparedOwnedExitIntents(tx,{ownerId:this.ownerUserId,account,intents,snapshot,
       observe:async(kind,value)=>{await this.observe(tx,kind,value);}});
   }
-  override async policy(tx: PoolClient, account: Account) {
-    const { rows } = await tx.query(
-      `SELECT p.* FROM v13_live_money_policy p
-       JOIN v13_production_account a ON a.policy_id = p.id AND a.id = p.execution_account_id
-       WHERE p.id = $1 AND a.id = $2 AND a.owner_user_id = $3::uuid AND p.state = 'APPROVED'
-       FOR SHARE OF p`,
-      [account.policy_id, account.id, this.ownerUserId],
-    );
-    requireProof(rows.length === 1, "production_policy_missing");
-    const policy = decodePolicy(rows[0]!);
-    requireProof(policy.policyHash === computeV13LiveMoneyPolicyHash(policy),
-      "production_policy_revoked_changed_or_ambiguous");
-    return policy;
+  override policy(tx: PoolClient, account: Account) {
+    return lockOwnedAccountPolicy(tx, account, this.ownerUserId);
   }
 }
 
@@ -122,7 +126,7 @@ export class AccountScopedExchange implements Exchange {
     requireProof(/^KXBTC15M[A-Za-z0-9._-]+$/.test(market), "production_market_invalid");
     requireProof(side === "YES" || side === "NO", "production_market_side_invalid");
     const evidence = await this.readMarket(market, side, context, purpose);
-    validateMarketEvidence(evidence);
+    validateMarketEvidence(evidence, purpose);
     return evidence;
   }
   async snapshot(id: Identity, historyFromMs: number): Promise<Snapshot> {

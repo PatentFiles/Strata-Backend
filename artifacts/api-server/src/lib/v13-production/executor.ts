@@ -1,3 +1,4 @@
+import {boundedProtectiveFeeReadDatabase,boundedProtectiveHeldObservationDatabase,ProtectivePreparationInterrupted,type ProtectivePreparationDeadline} from "../strata/protectivePreparationDeadline";
 import {observePrepareRead,PrepareReadCapture} from './prepareReadTiming';
 import {captureEconomicProtectiveEvidence} from '../strata/economicExitProtectiveEvidence';
 import {economicExitFinalityEnabled} from '../strata/economicExitDischargeScope';
@@ -645,7 +646,7 @@ export class ProductionExecutor {
   }
 
   async prepareExit(parentId: string, minimumExitPrice: number, directHeldId?:string,
-      options?:Readonly<{refreshHeldBeforeIntent:true}>): Promise<string> {
+      options?:Readonly<{refreshHeldBeforeIntent:true;deadline?:ProtectivePreparationDeadline}>): Promise<string> {
     return (await this.prepareExitWithCommittedRequest(parentId,minimumExitPrice,directHeldId,options)).id;
   }
 
@@ -653,11 +654,15 @@ export class ProductionExecutor {
   // returned here is the exact request written by that transaction, not an
   // authority token. The signed dispatcher still locks and verifies the row.
   async prepareExitWithCommittedRequest(parentId: string, minimumExitPrice: number, directHeldId?:string,
-      options?:Readonly<{refreshHeldBeforeIntent:true}>): Promise<Readonly<{id:string;request:Readonly<Request>}>> {
+      options?:Readonly<{refreshHeldBeforeIntent:true;deadline?:ProtectivePreparationDeadline}>): Promise<Readonly<{id:string;request:Readonly<Request>}>> {
     const direct=this.#directSource;
     requireProof((direct!==null)=== (directHeldId!==undefined),"direct_held_intent_source_mismatch");
     if(direct)this.assertDirectBinding(direct);
-    const parent = (await this.ledger.pool.query<Intent>("SELECT * FROM v13_production_intent WHERE id=$1 AND account_id=$2", [parentId, this.ledger.accountId])).rows[0];
+    const deadline=options?.deadline;
+    deadline?.check();
+    const lookup=deadline?boundedProtectiveFeeReadDatabase(deadline,this.ledger.pool):this.ledger.pool;
+    const parent = (await lookup.query("SELECT * FROM v13_production_intent WHERE id=$1 AND account_id=$2",
+      [parentId,this.ledger.accountId])).rows[0] as Intent|undefined;
     requireProof(parent?.kind === "ENTRY", "production_exit_parent_missing");
     if(options?.refreshHeldBeforeIntent)
       requireProof(direct&&direct.environment==="LIVE_OBSERVATION"&&this.exchange.mode==="LIVE"&&directHeldId,
@@ -666,14 +671,23 @@ export class ProductionExecutor {
     let intentHeldId=directHeldId;
     if(options?.refreshHeldBeforeIntent){
       requireProof(direct,"direct_held_intent_source_mismatch");
-      // Complete signed account reconciliation first. Overlap the exact
-      // price/fee read with the already-required fresh held evaluation so
-      // the sealed SELL bid does not age through the reconciliation.
+      // Complete signed account reconciliation first, then obtain the exact
+      // SELL price and fees. Sample the held thesis only after that provider
+      // wait; its immutable evidence must remain fresh through the wire.
+      // The independently timestamped SELL quote and fee keep their own,
+      // unchanged checks below. No existing held receipt is refreshed.
       await this.reconcile();
-      const [market,held]=await Promise.allSettled([
+      deadline?.check();
+      const [market]=await Promise.allSettled([
         this.exchange.market(parent.market, parent.side, undefined, "EXIT"),
-        direct.captureHeld(this.ledger.pool,parentId),
       ]);
+      if(market.status==="rejected"&&market.reason instanceof ProtectivePreparationInterrupted)throw market.reason;
+      deadline?.check();
+      const captureDb=deadline?boundedProtectiveHeldObservationDatabase(deadline,this.ledger.pool) as never:this.ledger.pool;
+      const [held]=await Promise.allSettled([
+        direct.captureHeld(captureDb,parentId,deadline?.signal),
+      ]);
+      deadline?.check();
       // An independently verified no-longer-qualifying held signal is a
       // temporary hold even if the overlapping, now-unneeded bid read failed.
       if(held.status==="fulfilled"&&!held.value)throw new FreshHeldExitNoLongerQualifies();
@@ -684,7 +698,9 @@ export class ProductionExecutor {
       book=market.value;
       intentHeldId=held.value;
     }else book=await this.exchange.market(parent.market, parent.side, undefined, "EXIT");
+    deadline?.check();
     return this.ledger.transaction(async (tx, a) => {
+      deadline?.check();
       await this.gate(tx, a, true);
       const p = await this.ledger.policy(tx, a);
       requireProof(a.minimum_exit_micros === Math.round(minimumExitPrice * 1_000_000), "production_exit_floor_not_approved");
@@ -736,6 +752,9 @@ export class ProductionExecutor {
         timeInForce: "IOC", reduceOnly: true, clientOrderId: `v13p-${id}` };
       const decision = { book, plan: plan.plan, minimumExitPrice, policy: p, identity: identity(a), parentId,
         ownedEvaluation: { position: pos, source, ...(direct?{sourceDirectHeldId:source.id}:{sourcePaperEvaluationId:source.id}), decision: ownedDecision } };
+      // Once this INSERT is entered, no cancellation hook or new check
+      // touches the financial transaction or a possible COMMIT ambiguity.
+      deadline?.check();
       await tx.query(`INSERT INTO v13_production_intent(id,account_id,parent_id,kind,market,side,request,decision,
         policy_hash,fee_fingerprint,capability_digest,client_order_id,reserved_micros,exit_fee_micros)
         VALUES($1,$2,$3,'EXIT',$4,$5,$6,$7,$8,$9,$10,$11,0,0)`,
@@ -743,7 +762,7 @@ export class ProductionExecutor {
         p.policyHash, book.fee.fingerprint, digest({ id, request, decision, policyHash: p.policyHash, fee: book.fee.fingerprint }), request.clientOrderId]);
       await this.ledger.persist(tx, a);
       return Object.freeze({id, request:Object.freeze(request)});
-    });
+    },deadline?{lockTimeoutMs:deadline.remaining()}:undefined);
   }
 
   dispatch(id: string): Promise<void> {

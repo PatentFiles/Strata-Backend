@@ -8,6 +8,7 @@ import {createPublicForwardTestFeeds,type ForwardTestFeeds} from "../forwardTest
 import {createCurrentMarketSingleFlight} from "../currentMarketSingleFlight";
 import {createPublicBookReader,type ReadonlyResearchBook} from "../forwardTestOrderbookDepth";
 import {emitDirectEntryRolloverGap,publishHeldRolloverDiagnostics} from "../rolloverStrikeDiagnostics";
+import {joinAbortableProtectiveRead} from "../strata/protectivePreparationDeadline";
 import {ExactMarketExpiredDuringRead,readForwardCycleFeeds,type ForwardReadFailure} from "../forwardFeedReadScope";
 import {assertAuthorizedEntrySourceReference} from "./sourceReference";
 import {WarrenBuffettResearch,type WarrenCandidate} from '../strategies/warrenBuffett';
@@ -27,6 +28,11 @@ const simulationEnvironment=()=>process.env.NODE_ENV==="test"&&!process.env.RAIL
  /^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??"");
 export type DirectWorkerPin=Readonly<{holderId:string;fencingToken:string;credentialFingerprint:string;releaseSha:string}>;
 export type DirectScope=Readonly<{accountId:string;ownerId:string|null;worker?:DirectWorkerPin}>;
+type TransferredPosition=Readonly<{
+ positionId:string;credentialId:string;financialAccountId:string;providerConnectionId:string;
+ vaultSecretId:string;feeDigest:string;policyHash:string;
+ assertRelease:()=>void;
+}>;
 type Environment="LIVE_OBSERVATION"|"SIMULATION";
 export type DirectEvaluation={
  id:string;evaluation_source:"direct_live_v1"|"direct_simulation_v1";execution_environment:Environment;
@@ -66,19 +72,19 @@ export type DirectHeldEvaluation={
  market_ticker:string;side:"YES"|"NO";quantity_hundredths:string;
  strategy_parameter_set_id:string;strategy_parameter_hash:string;
  evaluated_at:string;original_oldest_ms:number;market_close_ms:number;
- btc_price:number;target:number;signed_buffer:number;velocity:number|null;up_offer:number;down_offer:number;
+ btc_price:number;target:number;signed_buffer:number;velocity:number|null;up_offer:number|null;down_offer:number|null;
  feed_freshness:"current";btc_provider_age_ms:number;btc_receive_age_ms:number;market_age_ms:number;
 };
 type HeldReceipt={version:1;account:string;owner:string|null;source:DirectHeldEvaluation;quote:Quote;producerSeal:string};
 
-function top(book:ReadonlyResearchBook,market:string,cycle:number,now:number):Quote {
+function top(book:ReadonlyResearchBook,market:string,cycle:number,now:number,heldSide?:"YES"|"NO"):Quote {
  requireProof(book.ticker===market&&book.source==="KALSHI_PUBLIC_REST"&&book.timestampAuthority==="LOCAL_RECEIPT_ONLY"&&
   time(book.requestStartedAtMs)&&time(book.receivedAtMs)&&time(book.bodyCompletedAtMs)&&
   cycle<=book.requestStartedAtMs&&book.requestStartedAtMs<=book.receivedAtMs&&book.receivedAtMs<=book.bodyCompletedAtMs&&
   book.bodyCompletedAtMs<=now&&now-book.requestStartedAtMs<=AGE&&typeof book.rawResponseDigest==="string"&&HASH.test(book.rawResponseDigest),
   "direct_entry_book_provenance_invalid");
- const bid=(levels:ReadonlyResearchBook["yesBids"])=>{
-  requireProof(Array.isArray(levels)&&levels.length>0&&levels.length<=1000,"direct_entry_book_depth_invalid");
+ const bid=(levels:ReadonlyResearchBook["yesBids"],required:boolean)=>{
+  requireProof(Array.isArray(levels)&&(!required||levels.length>0)&&levels.length<=1000,"direct_entry_book_depth_invalid");
   const seen=new Set<number>();let best=0;
   for(const l of levels){
    requireProof(Number.isSafeInteger(l.priceTicks)&&l.priceTicks>0&&l.priceTicks<10000&&
@@ -88,7 +94,7 @@ function top(book:ReadonlyResearchBook,market:string,cycle:number,now:number):Qu
   }
   return best;
  };
- const yesBid=bid(book.yesBids),noBid=bid(book.noBids);
+ const yesBid=bid(book.yesBids,heldSide!=="NO"),noBid=bid(book.noBids,heldSide!=="YES");
  requireProof(yesBid+noBid<=10000,"direct_entry_book_crossed");
  return {timestampAuthority:"LOCAL_RECEIPT_ONLY",started:book.requestStartedAtMs,headers:book.receivedAtMs,
   completed:book.bodyCompletedAtMs,digest:book.rawResponseDigest,
@@ -163,6 +169,7 @@ export class DirectEntrySource{
  #priceRetryStorage=false;
  #lastReadyMarket:string|null=null;
  #heldPrior:(Prior&{positionId:string})|null=null;#heldPoints:Point[]=[];
+ #transferredPosition:TransferredPosition|null=null;
  #clearHeld(){this.#heldPrior=null;this.#heldPoints=[];}
  private constructor(scope:DirectScope,environment:Environment,private readonly feeds:ForwardTestFeeds,private readonly clock:()=>number,private readonly auditPolicy:LiveDecisionPolicy={}){
   requireProof(typeof scope.accountId==="string"&&scope.accountId.length>0&&scope.accountId.length<=128&&
@@ -187,6 +194,13 @@ export class DirectEntrySource{
    book:createPublicBookReader()},Date.now,auditPolicy);
   source.#selectedBot=botId;source.#warren=botId===WARREN_BOT?new WarrenBuffettResearch():null;
   source.#priceRetryStorage=process.env.STRATA_DIRECT_PRICE_RETRY_V1_SHA===scope.worker.releaseSha;
+  return source;
+ }
+ static heldMarketObservation(scope:DirectScope,position:TransferredPosition){
+  position.assertRelease();
+  const source=this.marketObservation(scope);
+  source.#transferredPosition=Object.freeze({...position});
+  source.#priceRetryStorage=false;
   return source;
  }
  static isolatedSimulation(scope:DirectScope,feeds:ForwardTestFeeds,clock:()=>number){
@@ -249,6 +263,7 @@ export class DirectEntrySource{
   * existing disposable environment. The real HTTP wrapper rejects them. */
  assertExecutorBinding(mode:"LIVE"|"SIMULATION",scope:DirectScope):void{
   requireProof(this.matches(scope),"direct_source_account_mismatch");
+  this.#transferredPosition?.assertRelease();
   if(this.#retryRehearsal)requireProof(mode==="SIMULATION","direct_retry_rehearsal_requires_simulation");
   if(this.#environment==="SIMULATION"){this.assertSimulationBinding(scope);return;}
   requireProof(mode==="LIVE"&&this.#scope.ownerId!==null&&this.#scope.worker&&
@@ -264,6 +279,7 @@ export class DirectEntrySource{
   }else{
    this.assertExecutorBinding("LIVE",this.#scope);
    const pin=this.#scope.worker!;
+   const held=this.#transferredPosition;
    // Same account, credential, holder and fence on every custody read.
    // STOP only closes entries; a still-owned non-killed lease can reduce.
    const r=await db.query("SELECT l.execution_account_id FROM private.kalshi_account_worker_lease l "+
@@ -279,14 +295,22 @@ export class DirectEntrySource{
     // expiry as UNKNOWN. Every other reader still requires a fresh heartbeat.
     "AND a.kill_switch=false AND a.execution_enabled=true "+
     (lockedFinalHeldCustody?"":"AND l.heartbeat_at BETWEEN clock_timestamp()-interval '5 seconds' AND clock_timestamp() ")+
-    "AND c.role='restricted_execution' AND c.revoked_at IS NULL AND c.verified_at IS NOT NULL AND c.verification_reason='credential_verified' FOR SHARE OF l,c",
-    [this.#scope.accountId,this.#scope.ownerId,pin.holderId,pin.fencingToken,pin.credentialFingerprint]);
+    "AND c.role='restricted_execution' AND c.revoked_at IS NULL AND c.verified_at IS NOT NULL AND c.verification_reason='credential_verified' "+
+    (held?"AND NOT l.arm_requested AND l.financial_account_id=$6::uuid AND c.id=$7::uuid AND a.fee_artifact_digest=$8 "+
+     "AND l.provider_connection_id=$9::uuid AND l.vault_secret_id=$10::uuid "+
+     "AND EXISTS (SELECT 1 FROM public.v13_live_money_policy p WHERE p.id=a.policy_id AND p.execution_account_id=a.id "+
+     "AND p.state='APPROVED' AND p.policy_hash=$11) ":"")+
+    "FOR SHARE OF l,c",
+    [this.#scope.accountId,this.#scope.ownerId,pin.holderId,pin.fencingToken,pin.credentialFingerprint,
+     ...(held?[held.financialAccountId,held.credentialId,held.feeDigest,
+      held.providerConnectionId,held.vaultSecretId,held.policyHash]:[])]);
    requireProof(r.rows.length===1&&r.rows[0].execution_account_id===this.#scope.accountId,"direct_live_worker_lease_changed");
   }
  }
  #now(){const n=this.clock();requireProof(time(n)&&n>=this.#lastClock,"direct_entry_clock_regressed");this.#lastClock=n;return n;}
  #seal(bytes:string){return createHmac("sha256",this.#secret).update(bytes,"utf8").digest("hex");}
  async capture(db:Query,signal?:AbortSignal,afterCommit?:(hint:DirectCommittedMetadataSource)=>void):Promise<string|null>{
+  requireProof(!this.#transferredPosition,"held_only_worker_cannot_open_entries");
   if(this.#running)return null;this.#running=true;
   const audit:Pick<LiveDecisionInput,"outcome"|"reasonCode"|"reasonDetail"|"market"|"direction"|"signal"|"sourceId"|"facts">={
    outcome:"ERROR",reasonCode:"live_evaluation_incomplete",facts:{}
@@ -518,13 +542,18 @@ export class DirectEntrySource{
  }
  async captureHeld(db:Query,parentId:string,signal?:AbortSignal):Promise<string|null>{
   this.assertExecutorBinding(this.#environment==="SIMULATION"?"SIMULATION":"LIVE",this.#scope);
+  requireProof(!this.#transferredPosition||parentId===this.#transferredPosition.positionId,"held_only_transferred_position_changed");
   if(this.#running)return null;this.#running=true;
   try{
+   signal?.throwIfAborted();
    await this.#assertDatabase(db);
+   signal?.throwIfAborted();
    const pos=await this.#heldPosition(db,parentId);
+   signal?.throwIfAborted();
    if(!pos||!TICKER.test(pos.market)||!["YES","NO"].includes(pos.side)){this.#clearHeld();return null;}
    const cycle=this.#now(),deadline=AbortSignal.timeout(AGE);
-   const {btc,market}=await readForwardCycleFeeds(this.feeds,pos.market,signal,deadline);
+   const {btc,market}=await readForwardCycleFeeds(this.feeds,pos.market,signal,deadline,undefined,!!signal);
+   signal?.throwIfAborted();
    const now=this.#now(),provider=btc.providerAt.getTime(),received=btc.receivedAt.getTime(),fetched=market.fetchedAt.getTime(),
     open=market.startsAt?.getTime(),close=market.endsAt?.getTime();
    requireProof(market.ticker===pos.market&&time(open)&&time(close)&&close-open===900000&&open<=cycle&&
@@ -546,11 +575,13 @@ export class DirectEntrySource{
    this.#heldPrior={positionId:parentId,ticker:pos.market,target,open,close,point};
    const velocity=observedVelocity(this.#heldPoints);
    requireProof(this.feeds.book,"direct_held_book_missing");
-   const book=await this.feeds.book(pos.market,signal?AbortSignal.any([signal,deadline]):deadline);
+   const bookSignal=signal?AbortSignal.any([signal,deadline]):deadline;
+   const book=signal?await joinAbortableProtectiveRead(bookSignal,()=>this.feeds.book!(pos.market,bookSignal)):
+    await this.feeds.book(pos.market,bookSignal);
    const observed=this.#now();deadline.throwIfAborted();signal?.throwIfAborted();
-   const quote=top(book,pos.market,cycle,observed),oldest=Math.min(cycle,provider,received,fetched,quote.started);
+   const quote=top(book,pos.market,cycle,observed,pos.side as "YES"|"NO"),oldest=Math.min(cycle,provider,received,fetched,quote.started);
    requireProof(observed-oldest<=AGE&&oldest>=open&&observed<close,"direct_held_original_source_expired");
-   const up=(10000-quote.noBid)/10000,down=(10000-quote.yesBid)/10000;
+   const up=quote.noBid?(10000-quote.noBid)/10000:null,down=quote.yesBid?(10000-quote.yesBid)/10000:null;
    // A first held observation cannot infer historical velocity. The approved
    // wrong-side recross rule remains eligible from current evidence alone.
    const input={marketTicker:pos.market,btcPrice:btc.price,target:market.target,previousBuffer:null,velocity,
@@ -569,10 +600,14 @@ export class DirectEntrySource{
    const bytes=JSON.stringify(receipt);
    // The existing financial audit journal holds the exact sealed bytes. JSONB
    // key reordering cannot change the receipt digest because bytes are a string.
+   signal?.throwIfAborted();
    await db.query("INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest) "+
     "VALUES($1,$2,$3,$4,$5)",
     [id,this.#scope.accountId,this.#environment==="SIMULATION"?"DIRECT_HELD_SIMULATION_V1":"DIRECT_HELD_LIVE_V1",JSON.stringify({bytes}),sha(bytes)]);
-   return await this.readHeldExact(db,id,parentId,this.#now())?id:null;
+   signal?.throwIfAborted();
+   const result=await this.readHeldExact(db,id,parentId,this.#now());
+   signal?.throwIfAborted();
+   return result?id:null;
   }catch(e){this.#clearHeld();throw e;}finally{this.#running=false;}
  }
  async readHeldExact(db:Query,id:string,parentId:string,now:number):Promise<DirectHeldEvaluation|null>{
@@ -587,7 +622,7 @@ export class DirectEntrySource{
  }
  async #readHeld(db:Query,id:string,parentId:string,now:number,allowExpired:boolean):Promise<DirectHeldEvaluation|null>{
   this.assertExecutorBinding(this.#environment==="SIMULATION"?"SIMULATION":"LIVE",this.#scope);
-  if(!UUID.test(id)||!time(now))return null;
+  if(!UUID.test(id)||!time(now)||(this.#transferredPosition&&parentId!==this.#transferredPosition.positionId))return null;
   await this.#assertDatabase(db,allowExpired);
   const pos=await this.#heldPosition(db,parentId);
   if(!pos)return null;

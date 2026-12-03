@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import {ExecutionSubtimings,validExecutionSubtimings} from './executionSubtimings';
 import {beginExecutionStage,type StageTiming} from './stageTiming';
 import {ProductionExecutor} from './executor';
+import {readStandingEntryGrantHistory,TechnicalReleaseEntryGate} from '../strata/technicalReleaseEntryGate';
 
 test('subtimings are bounded monotonic groups, not eligibility clock readings',()=>{
  let clock=0;const t=new ExecutionSubtimings(()=>clock);
@@ -61,7 +62,12 @@ const bodyStart=supervisorSource.indexOf(callbackStart);
 const bodyEnd=supervisorSource.indexOf(callbackEnd,bodyStart);
 assert.ok(bodyStart>=0&&bodyEnd>bodyStart,'actual owned callback source boundary must remain explicit');
 const callbackBody=supervisorSource.slice(bodyStart+callbackStart.length,bodyEnd).replace(/};\s*$/,'').replace('let technicalRenewal: \"deferred\" | \"settled\" | undefined;','let technicalRenewal;');
-const actualCallback=new Function('deps',`const {deployedGitSha,hasContinuousGrantHistory,db,input,renewContinuousTechnicalLease,policyHash,state,now,checkContinuousEligibility,verifyProtectiveExitStartupRelease,reconciledFlatEntryEvidence,technicalRelease,holderId,fingerprint,claimed}=deps;let protectiveExitPending=deps.protectiveExitPending===true;const callback=async(snapshot,subtimings,scheduling)=>{${callbackBody}};return Object.assign(callback,{pending:()=>protectiveExitPending});`);
+const actualCallback=new Function('readStandingEntryGrantHistory',`return (deps)=>{
+ const {deployedGitSha,hasContinuousGrantHistory,db,input,renewContinuousTechnicalLease,policyHash,state,now,checkContinuousEligibility,verifyProtectiveExitStartupRelease,reconciledFlatEntryEvidence,technicalRelease,holderId,fingerprint,claimed}=deps;
+ let protectiveExitPending=deps.protectiveExitPending===true;
+ const callback=async(snapshot,subtimings,scheduling)=>{${callbackBody}};
+ return Object.assign(callback,{pending:()=>protectiveExitPending});
+};`)(readStandingEntryGrantHistory);
 for(const scenario of [
  {name:'grant current eligible',grant:true,renewed:true,eligible:true,flat:true,expected:true,order:['history','renew','eligible','flat','complete']},
  {name:'renewal denial skips eligibility but retains flat check',grant:true,renewed:false,eligible:true,flat:true,expected:false,order:['history','renew','flat','complete']},
@@ -81,11 +87,25 @@ for(const scenario of [
  await actualCallback(deps)(snapshot,t);assert.deepEqual(calls,scenario.order);assert.equal(completion,scenario.expected);assert.equal(nowCalls,1);
  assert.equal(t.snapshot(true).length,scenario.grant&&scenario.renewed?4:3);
 });
-test('actual owned callback propagates same history error without later calls',async()=>{
- const failure=Error('standing_scope_invalid');let later=0;
- const callback=actualCallback({deployedGitSha:()=> 'a'.repeat(40),db:{},input:{userId:'owner'},hasContinuousGrantHistory:async()=>{throw failure},
-  technicalRelease:{completeReconciliation:()=>later++},reconciledFlatEntryEvidence:async()=>{later++;return true}});
- await assert.rejects(callback({},new ExecutionSubtimings()),e=>e===failure);assert.equal(later,0);
+test('actual owned callback closes the entry gate on grant history failure and preserves pending protection',async()=>{
+ const calls:string[]=[];
+ const technicalRelease=new TechnicalReleaseEntryGate();
+ technicalRelease.completeReconciliation(true);
+ const state={fencingToken:29,presentedToken:29,entriesAuthorized:true,armRequested:true,globalKill:false,accountKill:false};
+ const callback=actualCallback({protectiveExitPending:true,holderId:'holder',fingerprint:'key',claimed:{fencingToken:29},
+  deployedGitSha:()=> 'a'.repeat(40),db:{connect:()=>{}},input:{userId:'owner',accountId:'acct'},policyHash:'policy',state,now:()=>100,
+  hasContinuousGrantHistory:async()=>{calls.push('history');throw Error('standing_scope_invalid')},
+  renewContinuousTechnicalLease:async()=>{calls.push('renew');return {ok:true}},
+  checkContinuousEligibility:async()=>{calls.push('eligible');return true},
+  verifyProtectiveExitStartupRelease:async()=>{calls.push('legacy');return {ok:true}},
+  reconciledFlatEntryEvidence:async()=>{calls.push('flat');return true},technicalRelease,
+ });
+ const snapshot={observedAtMs:100,cashMicros:'25',authenticated:true,complete:true,unexplainedCashActivity:false};
+ await callback(snapshot,new ExecutionSubtimings());
+ assert.deepEqual(calls,['history']);
+ assert.equal(technicalRelease.mayEnter(state.entriesAuthorized,state.accountKill),false);
+ assert.equal(technicalRelease.diagnosticHold(),'technical_release_not_current');
+ assert.equal(callback.pending(),true);
 });
 
 test('stage subtiming sanitizer snapshots hostile accessors once and never leaks objects',async()=>{

@@ -1,6 +1,7 @@
 import {IndependentWorkerReplay,type IndependentReplayPorts,type IndependentReplayScope} from './independentWorkerReplay';
 import {signalTraceSourceAgeMs} from "./signalTraceSourceAge";
 import {onCommittedForwardSignal,type CommittedForwardSourceHint} from "../forwardTestSignalWake";
+import {ProtectivePreparationInterrupted} from "../strata/protectivePreparationDeadline";
 import { ProductionExecutor } from "./executor";
 import {getEntryRefusalAudit} from "./entryRefusalAudit";
 import {isEntryGateBlockReason,isNewEntryHoldCause,type EntryGateBlockReason} from "./entryGateBlockAudit";
@@ -25,6 +26,16 @@ export function nextSequentialPollDelayMs(intervalMs:number,elapsedMs:number):nu
   return Math.max(250,Math.ceil(intervalMs - Math.max(0,elapsedMs)));
 }
 
+/** Server-internal binding from an acknowledged transfer. Do not bind any
+ * public endpoint until its proof and exclusive transfer are validated. */
+export type HeldOnlyWorkerBinding=Readonly<{
+ accountId:string;positionId:string;market:string;side:"YES"|"NO";
+ initialQuantityHundredths:string;
+ admitScheduling:(schedule:()=>void)=>Promise<void>;
+ beginWork:()=>Promise<void>;
+ assertCurrentLease:()=>Promise<void>;
+ reconcileFlatAndRetire:()=>Promise<void>;
+}>;
 export class ProductionWorker {
   /** Staging-only assembly with no execution, signing, or paper capabilities.
    * Existing production factories do not call this entry point. */
@@ -44,6 +55,9 @@ export class ProductionWorker {
   /** Installed only after a verified STOP retains protective exposure.
    * All trading workers leave it null; it cannot reopen entry authority. */
   onTickFinished:(()=>Promise<void>)|null=null;
+  /** Installed before startup by the owner lease binding. Covers the full
+   * scheduler callback, including recovery and post-wire outcome writes. */
+  runLifecycle: ((work: () => Promise<void>) => Promise<void>) | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private readonly idleWaiters=new Set<()=>void>();
@@ -53,6 +67,8 @@ export class ProductionWorker {
   private lifecycle = 0;
   private starting: Promise<void> | null = null;
   private recoveryOnly = false;
+  private heldOnly:HeldOnlyWorkerBinding|null=null;
+  private heldStartupPending=false;
   private pendingSourceHint:CommittedForwardSourceHint|undefined;
   private mandatoryReconcileActive=false;
   private metadataAttempt:ReturnType<NonNullable<ProductionExecutor["prefetchCommittedPublicMetadata"]>>=null;
@@ -118,6 +134,11 @@ export class ProductionWorker {
     this.running = true;
     const tickLifecycle=this.lifecycle;
     try {
+      if(this.heldOnly){
+        if(this.heldStartupPending)await this.heldOnly.beginWork();
+        else await this.heldOnly.assertCurrentLease();
+        if(this.lifecycle!==tickLifecycle)return;
+      }
       // Resolve or retain UNKNOWN protective exits BEFORE ordinary reconciliation
       // and before any chance of a new entry. Failures stop this tick; never POST.
       await this.recoverProtectiveExits();
@@ -139,12 +160,46 @@ export class ProductionWorker {
       }finally{this.mandatoryReconcileActive=false;this.metadataAttempt?.pause?.();}
       if(renewal?.technicalRenewal === "deferred")this.technicalRenewalDebt=true;
       else if(renewal?.technicalRenewal === "settled")this.technicalRenewalDebt=false;
+      if(this.heldOnly&&this.heldStartupPending){
+        await this.heldOnly.assertCurrentLease();
+        if(this.lifecycle!==tickLifecycle)return;
+        await this.executor.ledger.transaction((tx, a) => this.executor.gate(tx, a, false, null, true));
+        if(this.lifecycle!==tickLifecycle)return;
+        this.heldStartupPending=false;
+      }
       if (this.recoveryOnly) return;
+      if(this.heldOnly&&!this.executor.independentSourceBound)throw Error("held_only_protective_dispatch_unavailable");
       if(this.executor.independentSourceBound){
         // The independent owner source never reads a paper window, evaluation or wake.
         const held=await this.executor.ledger.pool.query("SELECT id,market,side,quantity_hundredths::text FROM v13_production_position WHERE account_id=$1 AND quantity_hundredths>0 ORDER BY id",[this.executor.ledger.accountId]);
         // Entry authorization is not a protective-exit gate. Existing account
         // STOP/kill, reconciliation and reduce-only financial gates still apply.
+        if(this.heldOnly){
+          const scope=this.heldOnly;
+          await scope.assertCurrentLease();
+          if(this.lifecycle!==tickLifecycle)return;
+          if(held.rows.length===0){
+            await scope.reconcileFlatAndRetire();
+            if(this.lifecycle===tickLifecycle)this.stop();
+            return;
+          }
+          const pos=held.rows[0];
+          if(held.rows.length!==1||pos.id!==scope.positionId||pos.market!==scope.market||pos.side!==scope.side||
+             !/^[1-9][0-9]*$/.test(pos.quantity_hundredths)||
+             BigInt(pos.quantity_hundredths)>BigInt(scope.initialQuantityHundredths))
+            throw Error("held_only_transferred_position_changed");
+          const sourceId=await this.executor.captureIndependentExit(pos.id);
+          if(!sourceId||this.lifecycle!==tickLifecycle)return;
+          const account=await this.executor.ledger.readAccount();
+          if(account.minimum_exit_micros===null||!this.dispatchProtectiveExit)
+            throw Error("held_only_protective_dispatch_unavailable");
+          if(this.lifecycle!==tickLifecycle)return;
+          await scope.assertCurrentLease();
+          if(this.lifecycle!==tickLifecycle)return;
+          await this.dispatchProtectiveExit({positionId:pos.id,market:pos.market,side:scope.side,
+            quantityHundredths:pos.quantity_hundredths,minimumExitMicros:account.minimum_exit_micros,directHeldId:sourceId});
+          return; // Never fall through into independent observation or BUY.
+        }
         if(held.rows.length){
           for(const pos of held.rows){
             if(this.lifecycle!==tickLifecycle)return;
@@ -325,8 +380,25 @@ export class ProductionWorker {
       }
     }
   }
-  start(): Promise<void> { return this.beginStart(false); }
-  startRecovery(): Promise<void> { return this.beginStart(true); }
+  start(): Promise<void> {
+    if(this.heldOnly)return Promise.reject(Error("held_only_worker_cannot_open_entries"));
+    return this.beginStart(false);
+  }
+  startRecovery(): Promise<void> {
+    if(this.heldOnly)return Promise.reject(Error("held_only_worker_mode_is_immutable"));
+    return this.beginStart(true);
+  }
+  startHeldOnly(binding:HeldOnlyWorkerBinding):Promise<void>{
+    if(this.heldOnly||this.timer||this.starting||this.running||this.executor.exchange?.mode!=="LIVE"||
+       !this.executor.independentSourceBound||!this.dispatchProtectiveExit||
+       binding.accountId!==this.executor.ledger.accountId||!binding.positionId||
+       !/^KXBTC15M-[A-Za-z0-9-]+$/.test(binding.market)||!["YES","NO"].includes(binding.side)||
+       !/^[1-9][0-9]{0,17}$/.test(binding.initialQuantityHundredths))
+      return Promise.reject(Error("held_only_worker_unqualified"));
+    this.heldOnly=Object.freeze({...binding});
+    this.heldStartupPending=true;
+    return this.beginStart(false);
+  }
   private beginStart(recoveryOnly: boolean): Promise<void> {
     if (this.timer) return Promise.resolve();
     // Repeated START cannot install multiple loops or wake subscriptions. STOP
@@ -334,8 +406,14 @@ export class ProductionWorker {
     if (this.starting) return this.starting;
     const lifecycle = this.lifecycle;
     const current = () => lifecycle === this.lifecycle;
-    const pending = Promise.resolve().then(async () => {
+    const open = async () => {
       if (!current()) return;
+      if (this.heldOnly) {
+        // Reconciliation renews the lease. Keep that work in the first tick
+        // so the bootstrap version survives until the first-work fence.
+        await this.heldOnly.admitScheduling(() => { if (current()) this.schedule(); });
+        return;
+      }
       if (recoveryOnly) {
         await this.executor.ledger.readAccount();
         if (!current()) return;
@@ -360,7 +438,9 @@ export class ProductionWorker {
       if (!current()) return;
       this.recoveryOnly = recoveryOnly;
       this.schedule();
-    }).catch(error => { if (current()) throw error; })
+    };
+    const pending = (this.runLifecycle ? this.runLifecycle(open) : Promise.resolve().then(open))
+      .catch(error => { if (current()) throw error; })
       .finally(() => { if (this.starting === pending) this.starting = null; });
     this.starting = pending;
     return pending;
@@ -370,14 +450,25 @@ export class ProductionWorker {
     const current = () => lifecycle === this.lifecycle;
     this.traceSweepsStopped = false;
     let active=false,pending=false;
-    const loop = async (origin: "normal" | "committed_signal" = "normal") => {
+    const cycle = async (origin: "normal" | "committed_signal") => {
       if (!current() || !this.timer) return;
       active=true;
       this.scheduledTicksInFlight++;
       try {
       const tickStartedAt = Date.now();
-      try { await this.tick(origin); } catch (error) {
+      try {
+        // Held scheduling happens under the admission locks. Join its reply
+        // before any tick can use the separately fenced first-work boundary.
+        if(this.heldStartupPending)await this.starting;
+        if(!current())return;
+        await this.tick(origin);
+      } catch (error) {
         if (!current()) return;
+        if(this.heldStartupPending){
+          this.stop();
+          this.report(error);
+          return;
+        }
         this.report(error);
         if(error instanceof Error && error.message==='personal_exchange_history_unreconciled' &&
           this.executor.exchange?.mode==='LIVE' && this.executor.accountOwnerUserId) {
@@ -389,7 +480,13 @@ export class ProductionWorker {
             reasonDetail:'Signed exchange history could not be reconciled. New entries remain closed; order outcome must be verified.'}); }
           catch { /* telemetry cannot reopen the entry gate or affect recovery */ }
         }
-        if(this.recoverUnreconciledEntry && (this.heldRecoveryActive?.() ||
+        if(error instanceof ProtectivePreparationInterrupted){
+          // This exact refusal happens before any EXIT intent, reservation or
+          // POST. The one-shot UNKNOWN-entry adopter cannot reopen and must
+          // not terminate held protection after a deadline or owner STOP.
+          // KILL still invalidates the active scheduler immediately.
+          if(error.stage==="kill")this.stop();
+        }else if(this.recoverUnreconciledEntry && (this.heldRecoveryActive?.() ||
           (error instanceof Error && error.message === "personal_exchange_history_unreconciled"))){
           try{const recovered=await this.recoverUnreconciledEntry(error);if(current()&&!recovered)this.stop();}
           catch(recoveryError){if(current()){this.report(recoveryError);this.stop();}}
@@ -412,6 +509,15 @@ export class ProductionWorker {
         pending?0:nextSequentialPollDelayMs(this.intervalMs, Date.now()-tickStartedAt));
       pending=false;
       }finally{this.scheduledTicksInFlight--;}
+    };
+    const loop = (origin: "normal" | "committed_signal" = "normal") => {
+      if (!this.runLifecycle) return cycle(origin);
+      return this.runLifecycle(() => cycle(origin)).catch(error => {
+        if (current()) {
+          this.stop();
+          this.report(error);
+        }
+      });
     };
     this.detachWake=(this.independentPaperCutover&&this.executor.exchange?.mode==="LIVE")||this.executor.liveEntryContained||this.executor.independentSourceBound?null:onCommittedForwardSignal((hint)=>{
       if(!current()||!this.timer||this.recoveryOnly)return;

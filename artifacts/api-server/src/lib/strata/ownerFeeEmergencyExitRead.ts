@@ -30,19 +30,26 @@ type Attempt={ownerId:string;accountId:string;orderHash:string;signer:string;hol
  pending?:ReturnType<typeof readExactEmergencyFeeEvidence>;markerStart?:number;markerPending?:ReturnType<typeof readExactEmergencyFeeEvidence>};
 const attempts=new WeakMap<object,Attempt>();
 type PublicScope=Readonly<{ownerId:string;accountId:string;market:string;holderId:string;fence:number}>;
+const pendingAdvisoryReads=new WeakMap<object,ReturnType<typeof readExactEmergencyFeeEvidence>>();
 const captures=new WeakMap<object,{scope:PublicScope;start:number;pending:ReturnType<typeof readExactEmergencyFeeEvidence>}>();
 /** Public read only. No authority or account database lookup occurs until the
  * tightly scoped worker has committed and checked the actual sealed request. */
-export function beginProtectiveAdvisoryPublicRead(scope:PublicScope):object{
+export function beginProtectiveAdvisoryPublicRead(scope:PublicScope,signal?:AbortSignal):object{
  const token=Object.freeze({});
  if(UUID.test(scope.ownerId)&&ACCOUNT_ID.test(scope.accountId)&&
  /^KXBTC15M-[A-Za-z0-9-]+$/.test(scope.market)&&
  /^[A-Za-z0-9._:-]{1,128}$/.test(scope.holderId)&&Number.isSafeInteger(scope.fence)&&scope.fence>0){
-  const start=performance.now(), pending=readExactEmergencyFeeEvidence(scope.market);
+  const start=performance.now(), pending=readExactEmergencyFeeEvidence(scope.market,undefined,undefined,signal);
   captures.set(token,{scope:Object.freeze({...scope}),start,pending});
+  pendingAdvisoryReads.set(token,pending);
   void pending.catch(()=>undefined);
  }
  return token;
+}
+export async function drainProtectiveAdvisoryPublicRead(token:object|undefined):Promise<void>{
+ if(!token)return;
+ const pending=pendingAdvisoryReads.get(token);pendingAdvisoryReads.delete(token);captures.delete(token);
+ if(pending)await Promise.allSettled([pending]);
 }
 const orderHash=(order:EmergencyExitOrder)=>createHash("sha256").update(JSON.stringify(order)).digest("hex");
 export function createProtectiveFeeAdvisoryAttempt(

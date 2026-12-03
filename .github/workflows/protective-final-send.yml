@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'artifacts/api-server/src/lib/strata/**'
+      - 'artifacts/api-server/src/lib/kalshiAccountClient.ts'
       - 'artifacts/api-server/src/lib/v13-production/**'
       - 'lib/v13-strategy/**'
       - 'sql/**'
@@ -52,3 +53,19 @@ jobs:
           NODE_ENV: test
           DATABASE_URL: postgresql://synthetic@127.0.0.1:1/offline
         run: pnpm --filter @workspace/api-server run test:protective-exit-proof
+      - name: Full protective lifecycle with the opposite ladder empty
+        run: pnpm --filter @workspace/api-server run test:one-sided-protective-exit
+      - name: Bounded protective pre-intent reads, STOP, and KILL in both fee modes
+        working-directory: artifacts/api-server
+        run: |
+          set -e
+          for fixture in src/lib/strata/boundedProtective*.postgres.test.ts; do
+            node scripts/run-v13-disposable-postgres.mjs "$fixture"
+          done
+      - name: Cooperative held lease transfer with signed closure in both fee modes
+        working-directory: artifacts/api-server
+        run: |
+          set -e
+          for fixture in src/lib/strata/cooperativeHeldClose{Reviewed,Durable}.postgres.test.ts src/lib/strata/cooperativeHeldConservativeRefusal.postgres.test.ts; do
+            node scripts/run-v13-disposable-postgres.mjs "$fixture"
+          done
