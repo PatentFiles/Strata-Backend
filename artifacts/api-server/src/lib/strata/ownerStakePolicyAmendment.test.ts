@@ -441,7 +441,7 @@ for(const legacyOperatorFee of ["legacy","version_only","v4_alias"] as const){
  test("new preset cannot carry the retired legacy mode into a V4 policy ("+legacyOperatorFee+")",async()=>{
    const h=mock("50000000","released",false,false,true,new Date().toISOString(),{legacyOperatorFee,storedStakeCents:500});
    const p=FULL_BALANCE_ALL_IN_PRESET;
-   const result=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,1500,1,OWNER_STAKE_POLICY_CONFIRM,
+   const result=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,5000,1,OWNER_STAKE_POLICY_CONFIRM,
      {presetId:p.id,presetRevision:p.revision,capitalBudgetCents:5000});
    assert.deepEqual(result,{ok:false,reason:"legacy_operator_fee_activation_retired"});
    assert.ok(h.sqls.includes("ROLLBACK"));
