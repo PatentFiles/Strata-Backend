@@ -26,7 +26,7 @@ a='''          try {
 s=replace(s,a,'''          try {
             await hosted.start();
             const { pid, backendPid, destinationId } = await waitFor(ready.promise);''')
-s=replace(s,'            console.info(JSON.stringify({ mode, scenario, incumbentPid: process.pid, successorPid: pid,','''            await hosted.proof();
+s=replace(s,'            console.info(JSON.stringify({ mode, scenario, incumbentPid: process.pid, successorPid: pid,','''            await hosted.proof({mockProtectivePosts:exchange.summary().posts,newEntryIntents:(await entryIntentIds()).length-seededEntries.length,flat:exchange.summary().quantity===0});
             console.info(JSON.stringify({ mode, scenario, incumbentPid: process.pid, successorPid: pid,''')
 s=replace(s,'            await recovery.quiesce?.();','''            try { await recovery.quiesce?.(); }
             finally { await hosted.close(); }''')
