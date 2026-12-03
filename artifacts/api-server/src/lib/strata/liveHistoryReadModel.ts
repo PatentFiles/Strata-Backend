@@ -149,7 +149,17 @@ WITH accounts AS MATERIALIZED (
     'finalBookAgeMs',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'finalBookAgeMs')='number'
      AND p.payload->'wireEvidenceTiming'->>'finalBookAgeMs' ~ '^[0-9]{1,9}$'
      THEN p.payload->'wireEvidenceTiming'->'finalBookAgeMs' END
-   )
+   ) || jsonb_strip_nulls(jsonb_build_object(
+    'preSendBestAskMicros',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'preSendBestAskMicros')='number'
+     AND p.payload->'wireEvidenceTiming'->>'preSendBestAskMicros' ~ '^[0-9]{1,6}$'
+     THEN p.payload->'wireEvidenceTiming'->'preSendBestAskMicros' END,
+    'localWireAdmissionAtMs',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'localWireAdmissionAtMs')='number'
+     AND p.payload->'wireEvidenceTiming'->>'localWireAdmissionAtMs' ~ '^[0-9]{1,13}$'
+     THEN p.payload->'wireEvidenceTiming'->'localWireAdmissionAtMs' END,
+    'wireToAckMs',CASE WHEN jsonb_typeof(p.payload->'wireEvidenceTiming'->'wireToAckMs')='number'
+     AND p.payload->'wireEvidenceTiming'->>'wireToAckMs' ~ '^[0-9]{1,9}$'
+     THEN p.payload->'wireEvidenceTiming'->'wireToAckMs' END
+   ))
   ) AS diagnostic
   FROM (
    SELECT evidence.*,count(*) OVER () AS candidate_count
