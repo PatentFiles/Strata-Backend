@@ -704,10 +704,12 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline'){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline'){
  let stalledAt=0,abortAt=0,abortName="",failedAttempt="",heldFeeGets=0,cleanupDepthRejected=false,preparedAt=0,lateReadReturned=false;
  const originalPrepare=ProductionExecutor.prototype.prepareExitWithCommittedRequest;
- const exitOverlap=adverse==="post_commit_overlap";
+ const exitOverlap=adverse?.startsWith("post_commit_")===true;
+ const exitNegative=adverse==="post_commit_moved"||adverse==="post_commit_timeout";
+ let firstExitClient="",signedLate=false,depthAbortAt=0;
  let exitPreparedAt=0,depthAt=0,balanceAt=0,depthFinishedAt=0,originalOldest=0,exitWireAge=0;
  let observeBalance!:()=>void;
  const signedBalanceStarted=new Promise<void>(resolve=>{observeBalance=resolve;});
@@ -722,6 +724,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    const prepared=await originalPrepare.apply(this,args);
    if(exitOverlap&&!exitPreparedAt){
     exitPreparedAt=Date.now();
+    firstExitClient=prepared.request.clientOrderId;
     originalOldest=prepared.sealFreshness?.originalOldestMs??0;
    }
    return prepared;
@@ -981,10 +984,31 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      depthAt=Date.now();assert.ok(init?.signal,"post-COMMIT depth has an abort signal");
      await Promise.race([signedBalanceStarted,pause(900)]);
      assert.ok(balanceAt>=exitPreparedAt,"signed RESERVE read starts while independent depth is pending");
-     await pause(650);depthFinishedAt=Date.now();
+     if(adverse==="post_commit_timeout"){
+      const signal=init.signal;
+      if(!signal)throw Error("post-COMMIT seal abort signal missing");
+      await new Promise<void>(resolve=>{
+       const fallback=setTimeout(resolve,6500);
+       const canceled=()=>{clearTimeout(fallback);depthAbortAt=Date.now();resolve();};
+       if(signal.aborted)canceled();else signal.addEventListener("abort",canceled,{once:true});
+      });
+      assert.ok(depthAbortAt,"real protected depth transport must receive expiry, not merely fail after returning");
+      // Synthetic connection reports late success despite cancellation.
+      await pause(200);
+     }else await pause(650);
+     depthFinishedAt=Date.now();
+     if(adverse==="post_commit_moved"){
+      const out=respond({orderbook_fp:{yes_dollars:[["0.0100","100.00"]],no_dollars:[]}});
+      Object.defineProperty(out,'url',{value:u.href});return out;
+     }
     }else if(path==='/trade-api/v2/portfolio/balance'&&!balanceAt){
      assert.ok(init?.signal,"signed RESERVE advisory keeps a scoped signal");
-     balanceAt=Date.now();observeBalance();await pause(1250);
+     balanceAt=Date.now();observeBalance();
+     if(adverse==="post_commit_timeout"){
+      // Deliberately noncooperative mock: return after both the sibling and
+      // signed read deadlines. No late response may resurrect authority.
+      await pause(5500);signedLate=true;
+     }else await pause(1250);
     }
    }
    if(stalledFee&&stalledFee!=="held_deadline"&&qty>0&&!stalledAt&&path.endsWith('/series/fee_changes')&&
@@ -1343,6 +1367,32 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal(submitted.length,2);
    return;
   }
+  if(exitNegative){
+   await until(async()=>adverse==="post_commit_timeout"?depthAbortAt>0:depthFinishedAt>0,describe,9000);
+   assert.ok(firstExitClient&&originalOldest>0&&depthAt>=exitPreparedAt&&balanceAt>=exitPreparedAt);
+   assert.ok(depthAbortAt===0||depthAbortAt-originalOldest<=5150,"allow clock scheduling jitter, not a send-cap extension");
+   const reservationCount=async()=>(await setup.query(
+      "SELECT count(*)::int n FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1 AND client_order_id=$2",
+      [account,firstExitClient])).rows[0].n;
+   assert.equal(await reservationCount(),0);
+   assert.equal(submitted.length,1,"negative held proof must not place an exit or new entry");
+   const stopped=await control.stop({userId:owner,accountId:account,action:"KILL"});
+   assert.deepEqual(stopped,{workerStopped:true,managingExposure:false});
+   if(adverse==="post_commit_timeout")await until(async()=>signedLate,describe,9000);
+   assert.equal(await reservationCount(),0,"settled late peer cannot resurrect a reservation");
+   assert.equal(submitted.length,1);
+   const stoppedLease=(await setup.query("SELECT arm_requested,account_kill FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1",[account])).rows[0];
+   assert.deepEqual(stoppedLease,{arm_requested:false,account_kill:true});
+   console.log("PROTECTIVE_POST_COMMIT_NEGATIVE",JSON.stringify({durable,adverse,depthAbortAt,originalOldest,signedLate}));
+   return;
+  }
+  let entryReadsAtPostCommitStop:number|undefined;
+  if(adverse==="post_commit_stop"){
+   await until(async()=>Boolean(depthAt&&balanceAt),describe,9000);
+   entryReadsAtPostCommitStop=reads;
+   assert.deepEqual(await control.stop({userId:owner,accountId:account,action:"STOP"}),
+     {workerStopped:true,managingExposure:true});
+  }
   const expected=incident?6:2;
   await until(async()=>submitted.length===expected&&Number((await setup.query("SELECT coalesce(sum(quantity_hundredths),0) AS qty FROM public.v13_production_position WHERE account_id=$1",[account])).rows[0].qty)===0,describe,incident?90000:undefined);
   if(exitOverlap){
@@ -1351,6 +1401,11 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.deepEqual(submitted.map(x=>x.reduce),[false,true],"one reduce-only close, no additional entries");
    const rows=(await setup.query("SELECT state FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1",[account])).rows;
    assert.deepEqual(rows,[{state:"RECONCILED"}]);assert.deepEqual(httpErrors,[]);
+   if(entryReadsAtPostCommitStop!==undefined){
+    const lease=(await setup.query("SELECT arm_requested,account_kill FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1",[account])).rows[0];
+    assert.deepEqual(lease,{arm_requested:false,account_kill:false},"STOP alone preserves held risk-reduction authority");
+    await pause(2750);assert.equal(reads,entryReadsAtPostCommitStop,"flat signed close must never reopen STOPped entry reads");
+   }
    console.log("PROTECTIVE_POST_COMMIT_OVERLAP",JSON.stringify({durable,exitWireAge,balanceLeadMs:balanceAt-depthAt}));
   }
   if(incident){
