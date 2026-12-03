@@ -57,7 +57,6 @@ import {
   type Index2AttemptState,
   type SubaccountAttemptState,
   type SubaccountStatus,
-  planArm,
   planCommission,
   planDisarm,
   transportGatesReady,
@@ -65,7 +64,7 @@ import {
   type CommissioningSnapshot,
   type PolicyLimits,
 } from "./commissioning";
-import { armProductionAuthority, disarmProductionAuthority, masterExecutionAllowed } from "./v13MasterGate";
+import { disarmProductionAuthority, masterExecutionAllowed } from "./v13MasterGate";
 import type {
   CommissioningPort, ExchangeCall, Index2GenerationResult, SubaccountCreateResult,
 } from "../../routes/strataCommissioning";
@@ -1517,22 +1516,8 @@ export function createDatabaseCommissioningPort(
           minimum_exit_approved_at = now(), updated_at = now()`, [micros, actor]);
       return { status: "APPROVED", reason: "operator_approved" };
     },
-    async arm(confirmation) {
-      const snapshot = await readCommissioningSnapshot(workerRunning());
-      const decision = planArm(snapshot, confirmation);
-      if (!decision.ok) {
-        return { status: "BLOCKED", reason: decision.reason, workerStarted: false, environmentChanged: false };
-      }
-      const client = await pool.connect();
-      try {
-        const armed = await armProductionAuthority(client);
-        if (!armed.ok) {
-          return { status: "BLOCKED", reason: armed.reason, workerStarted: false, environmentChanged: false };
-        }
-      } finally {
-        client.release();
-      }
-      return { status: "ARMED", reason: decision.reason, workerStarted: false, environmentChanged: false };
+    async arm() {
+      return { status: "BLOCKED", reason: "legacy_global_arm_retired", workerStarted: false, environmentChanged: false };
     },
     async disarm(confirmation) {
       const snapshot = await readCommissioningSnapshot(workerRunning());
