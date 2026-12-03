@@ -212,9 +212,10 @@ export async function createHostedFixture({file,publicKey,mode}){
    proof.deploymentUid=d.metadata.uid;
    started.resolve();
  };
- return {original:originalSlot,replacement:replacementSlot,start:launch,async proof(){
+ return {original:originalSlot,replacement:replacementSlot,start:launch,async proof(close){
+   assert.deepEqual(close,{mockProtectivePosts:1,newEntryIntents:0,flat:true});
    assert(orig&&restart&&replacement&&proof.auditId&&attempts.length===2&&!lastFatal);
-   const result={...proof,result:'EXACT_WORKER_HOSTED_KIND_REPLACEMENT_SINGLE_CLOSE',ordersEnabled:false,
+   const result={...proof,...close,result:'EXACT_WORKER_HOSTED_KIND_REPLACEMENT_SINGLE_CLOSE',ordersEnabled:false,
     original:orig.boot.containerId,restart:restart.boot.containerId,replacement:replacement.boot.containerId,
     observerDbGranted:false,admittedBoots:attempts};
    console.info(JSON.stringify(result));return result;
