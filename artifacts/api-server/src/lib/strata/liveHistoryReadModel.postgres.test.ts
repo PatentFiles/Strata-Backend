@@ -280,7 +280,7 @@ test('transport acknowledgment exposes timing but never guesses a fill, order or
   await pool.query('INSERT INTO public.v13_production_observation VALUES($1,$2,$3,$4,$5)',
    [options.observation??id+'-post',options.account??'account-a',options.kind??'POST_ATTEMPT',
     {id,clientOrderId:options.client??'v13p-'+id,acknowledgedOrderId:options.order??'venue-order',
-     outcome:'GET_RECONCILIATION_REQUIRED',wireEvidenceTiming:{originalEvidenceAgeMs:4326,finalBookAgeMs:1100,preSendBestAskMicros:520000,localWireAdmissionAtMs:Date.parse(dispatch),wireToAckMs:'malformed',venueAckTimestampMs:Date.parse(post),irrelevant:'not exposed'}},
+     outcome:'GET_RECONCILIATION_REQUIRED',wireEvidenceTiming:{originalEvidenceAgeMs:4326,finalBookAgeMs:1100,preSendBestAskMicros:520000,localWireAdmissionAtMs:Date.parse(dispatch),finalAdmissionToAckElapsedMs:'malformed',venueAckTimestampMs:Date.parse(post),irrelevant:'not exposed'}},
     post]);
  }
  await observe('matched');
@@ -320,4 +320,10 @@ test('transport acknowledgment exposes timing but never guesses a fill, order or
  const reconciled=(await readLiveHistory(owner,query)).rows.find(r=>r.row_id==='intent:matched')!;
  assert.equal(reconciled.status,'ORDER_SUBMITTED');
  assert.deepEqual((reconciled.details as Record<string,unknown>).postAcknowledgment,ack,'keep the transport trace after normal ledger update');
+ await pool.query(`UPDATE public.v13_production_observation
+  SET payload=jsonb_set(payload,'{wireEvidenceTiming,finalAdmissionToAckElapsedMs}',to_jsonb(84))
+  WHERE account_id='account-a' AND id='matched-post'`);
+ const withElapsed=(await readLiveHistory(owner,query)).rows.find(r=>r.row_id==='intent:matched')!;
+ const withElapsedAck=(withElapsed.details as Record<string,unknown>).postAcknowledgment as Record<string,unknown>;
+ assert.equal((withElapsedAck.wireEvidenceTiming as Record<string,unknown>).finalAdmissionToAckElapsedMs,84);
 });
