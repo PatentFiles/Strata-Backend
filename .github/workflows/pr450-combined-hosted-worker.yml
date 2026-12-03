@@ -1,0 +1,113 @@
+name: Strata 450 combined hosted recovery rehearsal
+on:
+  push:
+    branches: [staging/pr450-provider-witness-preflight]
+    paths: [.github/workflows/pr450-combined-hosted-worker.yml, 'staging/pr450-combined/**']
+permissions:
+  contents: read
+jobs:
+  combined-kind-rehearsal:
+    if: github.repository == 'PatentFiles/Strata-Backend'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    defaults:
+      run:
+        working-directory: candidate
+    strategy:
+      fail-fast: false
+      matrix:
+        fee: [reviewed, durable]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: staging-tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: e1be91ad26046e6320d8d6050fe5f1db402aaf7f
+          path: candidate
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          package_json_file: candidate/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Prepare pinned application and disposable PostgreSQL runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = e1be91ad26046e6320d8d6050fe5f1db402aaf7f
+          test "$(git rev-parse HEAD^{tree})" = 3af8a9ecfe010e4c8af841fad365aa493be55e1d
+          pnpm install --frozen-lockfile
+          if [[ ! -x /usr/lib/postgresql/16/bin/postgres ]]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-16
+          fi
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - name: Configure the single-fill mock without changing worker code
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          base=Path('artifacts/api-server/src/lib/strata')
+          mock=base/'heldSupervisorDispatch.postgres.fixture.ts'
+          fixture=base/'coordinatedHeldTransferRecovery.process.postgres.test.ts'
+          def replace_once(s,a,b):
+              if s.count(a)!=1: raise AssertionError(f'fixture changed: {a}')
+              return s.replace(a,b,1)
+          s=mock.read_text()
+          s=replace_once(s,"sha='a'.repeat(40);","sha='e1be91ad26046e6320d8d6050fe5f1db402aaf7f';")
+          s=replace_once(s,' cooperative=false){',' cooperative=false, oneFullClose=false){')
+          s=replace_once(s,'const filled=posts===1?100:quantity;','const filled=oneFullClose?quantity:posts===1?100:quantity;')
+          s=replace_once(s,' expectedProtectivePosts?:0|2;',' expectedProtectivePosts?:0|1|2;\n oneFullClose?:boolean;')
+          s=replace_once(s,'  false,undefined,!!options?.cooperativeFeeMode);','  false,undefined,!!options?.cooperativeFeeMode,options?.oneFullClose===true);')
+          mock.write_text(s)
+          s=fixture.read_text()
+          s=replace_once(s,'expectedProtectivePosts: recovers || runsBootstrap ? 2 : 0,','expectedProtectivePosts: 1, oneFullClose: true,')
+          s=replace_once(s,'          assert(incumbent);','''          assert(incumbent);
+                    assert.equal(scenario, 'bootstrap-crash-after-commit');
+                    const entryIntentIds = async () => (await db.query(
+                      "SELECT id FROM public.v13_production_intent WHERE account_id=$1 AND kind='ENTRY' ORDER BY id",
+                      [account])).rows.map(row => row.id);
+                    const seededEntries = await entryIntentIds();
+                    assert.equal(seededEntries.length, 1);''')
+          s=replace_once(s,'              assert.equal(exchange.summary().quantity, 0);','''              assert.equal(exchange.summary().quantity, 0);
+                        assert.equal(exchange.summary().posts, 1);
+                        assert.deepEqual(await entryIntentIds(), seededEntries);
+                        assert(replacement && replacement.pid !== pid && replacement.backendPid !== backendPid);''')
+          s=replace_once(s,'              assert.deepEqual([cash.reserved_micros, cash.cash_micros, cash.blocked_reason], [0, 24_900_000, null]);',
+                         '              assert.deepEqual([cash.reserved_micros, cash.cash_micros, cash.blocked_reason], [0, 24_910_000, null]);')
+          bracket='assert.deepEqual(orders.map(({ count, filled }) => [count, filled]), [[300, 100], [200, 200]]);'
+          assert s.count(bracket)==2
+          s=s.replace(bracket,'assert.deepEqual(orders.map(({ count, filled }) => [count, filled]), [[300, 300]]);',1)
+          uniq='assert.equal(new Set(orders.map(order => order.id)).size, 2);'
+          assert s.count(uniq)==2
+          s=s.replace(uniq,uniq.replace('size, 2','size, 1'),1)
+          target='              assert.equal(recovery.isScheduled(owner, account), false);\n              const final = await readState();'
+          s=replace_once(s,target,target)
+          marker='''                fencing_token: String(BigInt(audit?.payload.nextToken) + 1n), state: "released", arm_requested: false, account_kill: false });'''
+          s=replace_once(s,marker,marker+'''
+                        console.info(JSON.stringify({
+                          result: "EXACT_WORKER_SIGNED_SINGLE_CLOSE_PROCESS_ONLY", mode, mockProtectivePosts: 1,
+                          newEntryIntents: 0, newEntrySubmissions: 0, reserve: cash.reserved_micros,
+                          flat: exchange.summary().quantity === 0, ordersEnabled: false, nativeContainerLifecycle: false,
+                        }));''')
+          fixture.write_text(s)
+          PY
+          expected=$'artifacts/api-server/src/lib/strata/coordinatedHeldTransferRecovery.process.postgres.test.ts\nartifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts'
+          test "$(git diff --name-only)" = "$expected"
+      - name: Join exact worker, private database relay, and independent container evidence
+        shell: bash
+        env:
+          FIXTURE_FEE_MODE: ${{ matrix.fee }}
+        run: |
+          set -euo pipefail
+          tools="$(realpath ../staging-tools/staging/pr450-combined)"
+          python3 "$tools/wire.py"
+          expected=$'artifacts/api-server/scripts/run-v13-disposable-postgres-local-tap.mjs\nartifacts/api-server/src/lib/strata/coordinatedHeldTransferRecovery.process.postgres.test.ts\nartifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts'
+          test "$(git diff --name-only)" = "$expected"
+          bash "$tools/setup.sh"
