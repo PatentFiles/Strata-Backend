@@ -69,8 +69,14 @@ export function makeBootDbRelay({listenHost,upstreamHost,upstreamPort=5432,serve
     current.sockets.add(client);current.sockets.add(remote);
     function end(){current.sockets.delete(client);current.sockets.delete(remote);client.destroy();remote.destroy();}
     client.once('close',end);remote.once('close',end);remote.on('error',end);
-    remote.setTimeout(4000,end);
+    // Bound the dial, not idle PostgreSQL sessions. Recovery deliberately
+    // parks a client between transactions while the supervisor collects evidence.
+    // The independent boot monitor and absolute relay lease still close every socket.
+    const dialDeadline=setTimeout(end,2000);
+    dialDeadline.unref();
+    remote.once('close',()=>clearTimeout(dialDeadline));
     remote.once('connect',()=>{
+      clearTimeout(dialDeadline);
       if (lease!==current || clock()>=current.expiresAtMs) {end();return;}
       client.pipe(remote).pipe(client);client.resume();
     });
