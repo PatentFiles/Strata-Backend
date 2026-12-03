@@ -6,6 +6,11 @@ on:
       - 'artifacts/api-server/src/lib/strata/directDispatchTimingReplay.postgres.test.ts'
       - 'artifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts'
       - 'artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts'
+      - 'artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitReserve.ts'
+      - 'artifacts/api-server/src/lib/strata/ownedProtectiveFinancialIntent.ts'
+      - 'artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitRead.ts'
+      - 'artifacts/api-server/src/lib/strata/protectivePreparationDeadline.ts'
+      - 'artifacts/api-server/scripts/run-v13-disposable-postgres.mjs'
       - 'artifacts/api-server/src/lib/v13-production/executor.ts'
       - 'supabase/migrations/20261127154500_economic_discharge_join_order.sql'
   workflow_dispatch:

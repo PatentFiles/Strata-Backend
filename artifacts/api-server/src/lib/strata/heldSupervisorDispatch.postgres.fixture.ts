@@ -1040,7 +1040,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      depthAt=Date.now();
      depthSignalSeen=!!init?.signal;
      if(adverse==="post_commit_timeout"){
-      const signal=init.signal;
+      const signal=init?.signal;
       if(!signal)throw Error("post-COMMIT seal abort signal missing");
       await new Promise<void>(resolve=>{
        const fallback=setTimeout(resolve,6500);
@@ -1482,9 +1482,18 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal(wireExitClient===firstExitClient,!serialAB&&!feeStale,JSON.stringify(profile()));
    if(feeStale)assert.ok(protectiveRefusals.includes("emergency_exit_exact_fee_evidence_unverified"),JSON.stringify({profile:profile(),protectiveRefusals}));
    assert.deepEqual(submitted.map(x=>x.reduce),[false,true],"one reduce-only close, no additional entries");
-   const rows=(await setup.query("SELECT state FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1",[account])).rows;
-   if(serialAB||feeStale)assert.equal(rows.filter(r=>r.state==="RECONCILED").length,1);
-   else assert.deepEqual(rows,[{state:"RECONCILED"}]);
+   // Economy fixture intentionally retains one discharged historical
+   // UNKNOWN. Preserve and verify it explicitly. All *new* reservations
+   // remain in scope; none may keep an unresolved marker after the close.
+   const rows=(await setup.query(`SELECT r.state,r.client_order_id,coalesce(i.id=$2,false) AS historical
+     FROM private.strata_emergency_exit_reservations r LEFT JOIN public.v13_production_intent i
+       ON i.account_id=r.execution_account_id AND i.client_order_id=r.client_order_id
+     WHERE r.execution_account_id=$1`,[account,retired])).rows;
+   assert.deepEqual(rows.filter(r=>r.historical).map(r=>r.state),["UNKNOWN"],"existing discharged historical row must remain unchanged");
+   const fresh=rows.filter(r=>!r.historical);
+   assert.ok(fresh.every(r=>r.state==="VOID"||r.state==="RECONCILED"),JSON.stringify(fresh));
+   assert.deepEqual(fresh.filter(r=>r.state==="RECONCILED").map(r=>r.client_order_id),[wireExitClient]);
+   if(!serialAB&&!feeStale)assert.equal(fresh.length,1,"normal positive gives only the matching reservation");
    assert.deepEqual(httpErrors,[]);
    if(entryReadsAtPostCommitStop!==undefined){
     const lease=(await setup.query("SELECT arm_requested,account_kill FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1",[account])).rows[0];
