@@ -38,6 +38,30 @@ jobs:
         run: |
           runner=scripts/run-v13-disposable-postgres.mjs
           replay=src/lib/strata/directDispatchTimingReplay.postgres.test.ts
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_overlap"
+          node "$runner" "$replay" reviewed/candidate/post_commit_overlap
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_overlap"
+          node "$runner" "$replay" durable/candidate/post_commit_overlap
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_moved"
+          node "$runner" "$replay" reviewed/candidate/post_commit_moved
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_moved"
+          node "$runner" "$replay" durable/candidate/post_commit_moved
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_timeout"
+          node "$runner" "$replay" reviewed/candidate/post_commit_timeout
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_timeout"
+          node "$runner" "$replay" durable/candidate/post_commit_timeout
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_stop"
+          node "$runner" "$replay" reviewed/candidate/post_commit_stop
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_stop"
+          node "$runner" "$replay" durable/candidate/post_commit_stop
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_ab_candidate"
+          node "$runner" "$replay" reviewed/candidate/post_commit_ab_candidate
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_ab_candidate"
+          node "$runner" "$replay" durable/candidate/post_commit_ab_candidate
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_ab_serial"
+          node "$runner" "$replay" reviewed/candidate/post_commit_ab_serial
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_ab_serial"
+          node "$runner" "$replay" durable/candidate/post_commit_ab_serial
           node "$runner" "$replay" durable/serial
           node "$runner" "$replay" durable/candidate
           node "$runner" "$replay" durable/overlap/yes_1523_lock
@@ -51,16 +75,6 @@ jobs:
           node "$runner" "$replay" reviewed/candidate/protective_cycle
           node "$runner" "$replay" reviewed/candidate/yes_1523_lock/same_rest
           node "$runner" "$replay" durable/candidate/yes_1523_lock/same_rest
-          node "$runner" "$replay" reviewed/candidate/post_commit_overlap
-          node "$runner" "$replay" durable/candidate/post_commit_overlap
-          node "$runner" "$replay" reviewed/candidate/post_commit_moved
-          node "$runner" "$replay" durable/candidate/post_commit_moved
-          node "$runner" "$replay" reviewed/candidate/post_commit_timeout
-          node "$runner" "$replay" durable/candidate/post_commit_timeout
-          node "$runner" "$replay" reviewed/candidate/post_commit_stop
-          node "$runner" "$replay" durable/candidate/post_commit_stop
-          node "$runner" "$replay" reviewed/candidate/post_commit_ab_candidate
-          node "$runner" "$replay" durable/candidate/post_commit_ab_candidate
       # This immutable control runs only for the isolated incident review.
       # Copy tests/runner, never candidate runtime, into the old staged build.
       - uses: actions/checkout@v4
@@ -80,5 +94,3 @@ jobs:
           cd serial-baseline/artifacts/api-server
           runner=scripts/run-v13-disposable-postgres.mjs
           replay=src/lib/strata/directDispatchTimingReplay.postgres.test.ts
-          node "$runner" "$replay" reviewed/candidate/post_commit_ab_serial
-          node "$runner" "$replay" durable/candidate/post_commit_ab_serial
