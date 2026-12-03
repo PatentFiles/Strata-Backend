@@ -33,7 +33,7 @@ jobs:
           trap cleanup EXIT
           export prefix ns tmp
           echo "::notice::Provider lifecycle preflight only. No app worker, exchange, fees, cloud database, or production routes."
-          command -v kind docker kubectl jq python3
+          command -v kind docker kubectl jq python3 curl
           cat >"$tmp/policy.yaml" <<POLICY
           apiVersion: audit.k8s.io/v1
           kind: Policy
@@ -88,9 +88,10 @@ jobs:
           kind load docker-image --name "$prefix" "$PROBE_IMAGE"
           k() { kubectl --context "kind-$prefix" --request-timeout=10s -n "$ns" "$@"; }
           k create namespace "$ns"
-          k create serviceaccount fixture-operator
+          k create namespace pr450-witness
+          kubectl --context "kind-$prefix" -n pr450-witness create serviceaccount fixture-operator
           k create role fixture-patch --verb=get,patch --resource=deployments.apps --resource-name=fixture
-          k create rolebinding fixture-patch --role=fixture-patch --serviceaccount="$ns:fixture-operator"
+          k create rolebinding fixture-patch --role=fixture-patch --serviceaccount="pr450-witness:fixture-operator"
           cat <<MANIFEST | k apply -f -
           apiVersion: networking.k8s.io/v1
           kind: NetworkPolicy
@@ -143,7 +144,20 @@ jobs:
           [[ "$next" =~ ^[0-9a-f]{64}$ && "$next" != "$orig" ]]
           docker exec "$node" crictl inspect "$next" > "$tmp/restart-live.json"
           nonce=$(openssl rand -hex 16)
-          k --as "system:serviceaccount:$ns:fixture-operator" patch deployment fixture --type=merge             -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"strata.example/rehearsal-revision\":\"$nonce\"}}}}}"             -o json > "$tmp/patch-response.json"
+          # Use the directly authenticated short-lived fixture operator, not --as.
+          umask 077
+          read_cfg() { kubectl --context "kind-$prefix" config view --raw --flatten --minify -o json; }
+          server=$(read_cfg | jq -er '.clusters[0].cluster.server')
+          [[ "$server" =~ ^https://127\.0\.0\.1:[0-9]+$ ]]
+          read_cfg | jq -er '.clusters[0].cluster["certificate-authority-data"]' | base64 -d > "$tmp/ca.pem"
+          token=$(kubectl --context "kind-$prefix" -n pr450-witness create token fixture-operator --duration=10m)
+          printf 'header = "Authorization: Bearer %s"\n' "$token" > "$tmp/operator-curl.conf"
+          unset token
+          curl --config "$tmp/operator-curl.conf" --cacert "$tmp/ca.pem" --fail --silent --show-error --max-time 10 \
+            --request PATCH --header 'Content-Type: application/merge-patch+json' \
+            --data "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"strata.example/rehearsal-revision\":\"$nonce\"}}}}}" \
+            "$server/apis/apps/v1/namespaces/$ns/deployments/fixture" > "$tmp/patch-response.json"
+          rm -f "$tmp/operator-curl.conf"
           k rollout status deployment/fixture --timeout=70s
           k get pod -l app=fixture -o json | jq -e --arg nonce "$nonce" '
                 [.items[] | select(.metadata.deletionTimestamp == null and
@@ -170,7 +184,9 @@ jobs:
           patch=json.loads(next(line for line in (p/'observed-audit.jsonl').read_text().splitlines()
              if (row:=json.loads(line)).get('stage')=='ResponseComplete'
              and row.get('verb')=='patch' and row.get('responseStatus',{}).get('code')==200
-             and row.get('impersonatedUser',{}).get('username')=='system:serviceaccount:'+os.environ['ns']+':fixture-operator'
+             and row.get('user',{}).get('username')=='system:serviceaccount:pr450-witness:fixture-operator'
+             and not row.get('impersonatedUser')
+             and row.get('requestURI')=='/apis/apps/v1/namespaces/'+os.environ['ns']+'/deployments/fixture'
              and row.get('responseObject',{}).get('metadata',{}).get('resourceVersion')==response['metadata']['resourceVersion']))
           assert patch['responseObject']['metadata']['uid']==response['metadata']['uid']
           mark='strata.example/rehearsal-revision'
