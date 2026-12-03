@@ -1113,17 +1113,18 @@ export class ProductionExecutor {
         // Durable authorization locks remain held through signing and sending.
         const response = await (i.kind==="ENTRY"&&feeAuthorityTiming.capture?feeAuthorityTiming.capture.run(()=>withFeeAuthorityTimingPurpose("FINAL_MARKET",()=>this.exchange.submit(i.request,final))):withoutFeeAuthorityTiming(()=>this.exchange.submit(i.request, final)));
         const acknowledgedOrderId = response?.orderId;
-        // Same-process elapsed timing only. Neither the clock nor the sampled
-        // price is exchange arrival, matching time, or available depth there.
-        const wireToAckMs=wireAdmissionMonotonicMs!==undefined&&typeof acknowledgedOrderId==="string"&&/^[A-Za-z0-9._:-]{1,128}$/.test(acknowledgedOrderId)
+        // Starts after final freshness admission in the adapter, following
+        // signing and fee verification. Includes remaining synchronous checks,
+        // transport and bounded acknowledgment parse. Not venue or HTTP latency.
+        const finalAdmissionToAckElapsedMs=wireAdmissionMonotonicMs!==undefined&&typeof acknowledgedOrderId==="string"&&/^[A-Za-z0-9._:-]{1,128}$/.test(acknowledgedOrderId)
           ?Math.max(0,Math.round(performance.now()-wireAdmissionMonotonicMs)):undefined;
         this.fault("after_post_before_commit");
         await tx.query("UPDATE v13_production_intent SET state='UNKNOWN' WHERE id=$1", [id]);
         await this.ledger.observe(tx, "POST_ATTEMPT", { id, clientOrderId: i.client_order_id,
           outcome: "GET_RECONCILIATION_REQUIRED",
           ...(wireEvidenceTiming?{wireEvidenceTiming:{
-            ...wireEvidenceTiming,wireToAckMs,
-            venueAckTimestampMs:wireToAckMs!==undefined?response.venueAckTimestampMs:undefined,
+            ...wireEvidenceTiming,finalAdmissionToAckElapsedMs,
+            venueAckTimestampMs:finalAdmissionToAckElapsedMs!==undefined?response.venueAckTimestampMs:undefined,
           }}:{}),
           ...(this.exchange.mode === "LIVE" && this.accountOwnerUserId &&
             typeof acknowledgedOrderId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(acknowledgedOrderId)
