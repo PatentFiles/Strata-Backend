@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { computeV13LiveMoneyPolicyHash, V13_MAX_ENTRY_STAKE_CENTS, type V13ApprovedLiveMoneyPolicy } from "../v13LiveMoneyRisk";
 import { digest as v13Digest } from "../v13-production/types";
-import { STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, type SharedPreset } from "./sharedPresets";
+import { STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, type SharedPreset } from "./sharedPresets";
 import { resolveStrictPresetStake, type StrictPresetSelection } from "./strictPresetStake";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "./dynamicFeeOrderRiskV4";
 import {API_POLICY_SIGNED_REVIEW_V1} from "./apiFeeGrantEligibility";
+import {verifyDurableStakeSource,recordDurableStakeSource,type DurableStakeFeeSnapshot} from "./ownerDurableStakePolicy";
 
 /**
  * Owner-scoped, audited policy amendment when a production stake exceeds the
@@ -179,6 +180,8 @@ export async function amendOwnedStakePolicy(
         preset=STANDARD_PROPORTIONAL_PRESET;
       }else if(presetSelection.presetId===TEST_TWENTY_PERCENT_PRESET_ID){
         preset=TEST_TWENTY_PERCENT_PRESET;
+      }else if(presetSelection.presetId===FULL_BALANCE_ALL_IN_PRESET_ID){
+        preset=FULL_BALANCE_ALL_IN_PRESET;
       }else{
         const named=await tx.query(`SELECT * FROM public.v13_shared_preset
           WHERE id=$1 FOR SHARE`,[presetSelection.presetId]);
@@ -231,13 +234,28 @@ export async function amendOwnedStakePolicy(
     // than downgrade fees or mutate the owner's standing authorization.
     if (old.feePolicyVersion===API_POLICY_SIGNED_REVIEW_V1)
       return reject("reviewed_api_v2_stake_change_requires_versioned_review");
-    // A durable fee review is bound to its exact approved policy. The legacy
-    // amendment path would replace the fee version and revoke release evidence.
-    // Do not write a policy or stake unless a dedicated durable renewal exists.
-    if (old.feePolicyVersion==="owner_attested_historical_terms_v1" ||
-        old.feePolicyVersion==="owner_approved_canonical_terms_v1" ||
-        old.feeSourceUrl?.startsWith("strata-durable-owner-fee://"))
+    // Historical fee terms remain immutable. For an explicitly selected risk
+    // preset, transactionally bind a NEW immutable fee model to the NEW policy
+    // hash, retaining the same verified PDF/formula and original history.
+    // Any new risk needs its own independent exact-build release authority.
+    // Other legacy/durable versions stay disabled until their own migration.
+    let durable:DurableStakeFeeSnapshot|null=null;
+    if(old.feePolicyVersion==="owner_attested_historical_terms_v1"&&
+       old.feeSourceUrl?.startsWith("strata-durable-owner-fee://")){
+      if(!presetSelection||policyConfirmation!==OWNER_STAKE_POLICY_CONFIRM)
+        return reject("durable_fee_owner_preset_and_exact_consent_required");
+      const checked=await verifyDurableStakeSource(tx,{
+       ownerId,accountId,feeSourceUrl:old.feeSourceUrl,policyHash:old.policyHash!,
+       feeVersion:old.feePolicyVersion,feeFormulaVersion:old.feeFormulaVersion??"",
+       accountFeeDigest:asText(a.fee_artifact_digest),
+      });
+      if(!checked.ok)return reject(checked.reason);
+      if(!/^[a-f0-9]{64}$/.test(asText(a.key_fingerprint))) return reject('historical_fee_signer_fingerprint_invalid');
+      durable=checked.model;
+    }else if(old.feePolicyVersion==="owner_approved_canonical_terms_v1"||
+      old.feeSourceUrl?.startsWith("strata-durable-owner-fee://")){
       return reject("durable_fee_stake_change_requires_versioned_owner_reauthorization");
+    }
     // Existing clients may lower a stake inside an already approved policy.
     // Raising the policy limit must NEVER use the legacy preset-less path.
     // Otherwise a bare amount + confirmation could silently bypass a 6% cap.
@@ -255,6 +273,7 @@ export async function amendOwnedStakePolicy(
         old.maxQuoteAgeMs!==target.maxQuoteAgeMs ||
         old.maxFeeEvidenceAgeMs!==target.maxFeeEvidenceAgeMs
       : stakeCents > old.maxEntryStakeCents;
+    let revisedCommissioningDigest:string|null=null;
     if (revisesPolicy) {
     if (policyConfirmation !== OWNER_STAKE_POLICY_CONFIRM) return reject("explicit_owner_risk_policy_consent_required");
     // Existing drafts can occupy the next version: never overwrite or reuse
@@ -277,9 +296,9 @@ export async function amendOwnedStakePolicy(
       // consent. V4 exchange fee authority remains a separate approval.
       // DB-approved policies require nonempty source/formula metadata. Never
       // treat those string fields as the actual signed exchange fee receipt.
-      feePolicyVersion:target?DYNAMIC_FEE_POLICY_VERSION_V4:old.feePolicyVersion,
-      feeSourceUrl:old.feeSourceUrl, // Source reference only; NOT verified V4 fee evidence.
-      feeFormulaVersion:target?DYNAMIC_FEE_POLICY_VERSION_V4:old.feeFormulaVersion,
+      feePolicyVersion:durable?old.feePolicyVersion:target?DYNAMIC_FEE_POLICY_VERSION_V4:old.feePolicyVersion,
+      feeSourceUrl:durable?durable.feeSourceUrl:old.feeSourceUrl,
+      feeFormulaVersion:durable?old.feeFormulaVersion:target?DYNAMIC_FEE_POLICY_VERSION_V4:old.feeFormulaVersion,
       approvedBy: ownerId, approvedAt: when, createdBy: ownerId,
     };
     if(next.maxEntryAllInCents>next.capitalLimitCents) next.capitalLimitCents=next.maxEntryAllInCents;
@@ -309,15 +328,33 @@ export async function amendOwnedStakePolicy(
         next.maxQuoteAgeMs,next.maxFeeEvidenceAgeMs,
         next.feePolicyVersion,next.feeSourceUrl,next.feeFormulaVersion]);
     if(inserted.rows.length!==1)return reject("policy_revision_not_inserted");
+    if(durable){
+      const issued=await recordDurableStakeSource(tx,ownerId,accountId,durable,next.policyHash!);
+      if(!issued.ok)return reject(issued.reason);
+    }
     const amendment={ownerId,accountId,oldPolicyId:old.id,newPolicyId:next.id,
+      previousFeeModelId:durable?.oldModelId??null,newFeeModelId:durable?.newModelId??null,
+      previousFeeSourceDigest:durable?.digest??null,
       previousMaxStakeCents:old.maxEntryStakeCents,newMaxStakeCents:stakeCents,
       policyVersion:next.version,confirmation:OWNER_STAKE_POLICY_CONFIRM,
       presetSelection:presetSelection??null};
     await tx.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
       VALUES($1,$2,'OWNER_STAKE_POLICY_AMENDMENT',$3::jsonb,$4)`,
       [randomUUID(),accountId,JSON.stringify(amendment),v13Digest(amendment)]);
-    const linked=await tx.query(`UPDATE public.v13_production_account SET policy_id=$1,revision=revision+1
-      WHERE id=$2 AND owner_user_id=$3::uuid AND policy_id=$4 RETURNING id`,[next.id,accountId,ownerId,old.id]);
+    // An immutable historical fee model is attached to this account via
+    // the commissioning digest. An updated policy ID requires an updated
+    // digest using that same signed source, signer, and approved policy ID.
+    // This only changes account metadata in the SAME stopped, serializable
+    // owner-authorized stake transaction; it never commissions or starts.
+    const nextCommissioningDigest=durable?createHash("sha256").update(JSON.stringify({
+      accountId,fingerprint:asText(a.key_fingerprint),fee:durable.digest,policyId:next.id
+    })).digest("hex"):null;
+    revisedCommissioningDigest=nextCommissioningDigest;
+    const linked=await tx.query(`UPDATE public.v13_production_account SET policy_id=$1,
+          commissioning_digest=COALESCE($5::text,commissioning_digest),
+          revision=revision+1
+      WHERE id=$2 AND owner_user_id=$3::uuid AND policy_id=$4 RETURNING id`,
+      [next.id,accountId,ownerId,old.id,nextCommissioningDigest]);
     if(linked.rows.length!==1)return reject("policy_revision_link_failed");
     } // Existing smaller stake: retain the approved policy while refreshing owner activation proof.
     // Persist the selected versioned preset beside stake, so refreshes and
@@ -361,7 +398,7 @@ export async function amendOwnedStakePolicy(
        WHERE account_id=$1 AND kind='OWNER_ACTIVATION_REQUEST') AS requested`,[accountId]);
     if(activated.rows[0]?.requested===true) {
       const payload={accountId,policyId:next.id,feeDigest:asText(a.fee_artifact_digest),
-        stakeCents,commissioningDigest:asText(a.commissioning_digest),
+        stakeCents,commissioningDigest:revisedCommissioningDigest??asText(a.commissioning_digest),
         minimumExitMicros:int(a.minimum_exit_micros)};
       await tx.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
         VALUES($1,$2,'OWNER_ACTIVATION_REQUEST',$3::jsonb,$4)`,

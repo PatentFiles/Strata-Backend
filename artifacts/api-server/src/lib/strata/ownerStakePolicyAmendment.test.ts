@@ -1,4 +1,8 @@
 import test from "node:test";
+import {createHash} from "node:crypto";
+import {readFileSync} from "node:fs";
+import {resolve} from "node:path";
+import {HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,HISTORICAL_MODEL_CONFIRM,HISTORICAL_SOURCE_KIND} from "./historicalOwnerFeeBaseline";
 import assert from "node:assert/strict";
 import {computeV13LiveMoneyPolicyHash,type V13ApprovedLiveMoneyPolicy} from "../v13LiveMoneyRisk";
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
@@ -42,17 +46,22 @@ const policyRow={
  entry_limit_source:old.entryLimitSource,policy_hash:old.policyHash,created_by:old.createdBy,
  approved_by:old.approvedBy,approved_at:old.approvedAt,
 };
-type Scenario={durableFee?:boolean;reviewedV2?:boolean;storedStakeCents?:number;leaseAccountKill?:boolean};
+type Scenario={durableFee?:boolean;validDurable?:boolean;reviewedV2?:boolean;storedStakeCents?:number;leaseAccountKill?:boolean};
 function mock(availableMicros="5000000",leaseState:"released"|"owned"|"killed"="released",armRequested=false,accountKill=leaseState==="killed",previousStakePresent=true,reconciledAt=new Date().toISOString(),scenario:Scenario={}) {
  const sqls:string[]=[];
  const policyInsertArgs:unknown[][]=[];
+ const linkedArgs:unknown[][]=[];
+ let durableHash="";
+ const oldModelId="22222222-2222-4222-8222-222222222222";
+ const sourcePdf=scenario.validDurable?readFileSync(resolve(process.cwd(),"../../attached_assets/0_kalshi-fee-schedule_1790474920034.pdf")):Buffer.alloc(0);
  const query=async(sql:string,args:unknown[]=[])=> {
   sqls.push(sql);
   if(sql.startsWith("BEGIN")||sql.startsWith("SET LOCAL")||sql==="ROLLBACK"||sql==="COMMIT")return {rows:[]};
   if(sql.includes("SELECT * FROM public.v13_production_account"))
    return {rows:[{id:ACCOUNT,owner_user_id:OWNER,commissioned:true,cash_precision_verified:true,
-    policy_id:old.id,cash_micros:availableMicros,reserved_micros:"0",
-    reconciled_at:reconciledAt,fee_artifact_digest:"a".repeat(64),commissioning_digest:"b".repeat(64),
+    policy_id:old.id,key_fingerprint:scenario.validDurable?"d".repeat(64):null,
+    cash_micros:availableMicros,reserved_micros:"0",
+    reconciled_at:reconciledAt,fee_artifact_digest:scenario.validDurable?HISTORICAL_BASELINE_SHA256:"a".repeat(64),commissioning_digest:"b".repeat(64),
     minimum_exit_micros:10000,execution_enabled:true,kill_switch:accountKill}]};
   if(sql.includes("SELECT configured_stake_cents,revision,"))
     return {rows:previousStakePresent?[{
@@ -69,11 +78,11 @@ function mock(availableMicros="5000000",leaseState:"released"|"owned"|"killed"="
     if(!scenario.reviewedV2&&!scenario.durableFee)return {rows:[policyRow]};
     const current:V13ApprovedLiveMoneyPolicy={...old,
       feePolicyVersion:scenario.durableFee?"owner_attested_historical_terms_v1":API_POLICY_SIGNED_REVIEW_V1,
-      feeSourceUrl:scenario.durableFee?"strata-durable-owner-fee://test-model":old.feeSourceUrl,
+      feeSourceUrl:scenario.durableFee?(scenario.validDurable?"strata-durable-owner-fee://"+oldModelId:"strata-durable-owner-fee://test-model"):old.feeSourceUrl,
       capitalLimitCents:2500,maxEntryStakeCents:500,maxEntryAllInCents:625,
       maxDailyLossCents:1000,maxTotalLossCents:1500,
       policyHash:null};
-    current.policyHash=computeV13LiveMoneyPolicyHash(current);
+    current.policyHash=computeV13LiveMoneyPolicyHash(current);durableHash=current.policyHash;
     return {rows:[{...policyRow,
       fee_policy_version:current.feePolicyVersion,
       fee_source_url:current.feeSourceUrl,
@@ -84,10 +93,24 @@ function mock(availableMicros="5000000",leaseState:"released"|"owned"|"killed"="
       max_total_loss_cents:current.maxTotalLossCents,
       policy_hash:current.policyHash}]};
   }
+  if(sql.includes("SELECT m.*")&&scenario.validDurable){
+    return {rows:[{model_id:oldModelId,owner_user_id:OWNER,execution_account_id:ACCOUNT,
+      approved_policy_hash:durableHash,release_commit_sha:"a".repeat(40),source_capture_id:null,
+      official_source_digest:HISTORICAL_BASELINE_SHA256,
+      policy_version:"owner_attested_historical_terms_v1",formula_version:"standard-quadratic-0.07-v1",
+      source_kind:HISTORICAL_SOURCE_KIND,historical_baseline_id:HISTORICAL_BASELINE_ID,
+      genuine_source_verified:false,confirmation:HISTORICAL_MODEL_CONFIRM,
+      baseline_digest:HISTORICAL_BASELINE_SHA256,baseline_date:"2026-07-07",
+      baseline_formula:"standard-quadratic-0.07-v1",original_bytes:sourcePdf,
+      entry_revoked:false,known_publication_change:false}]};
+  }
+  if(sql.includes("INSERT INTO private.strata_durable_owner_fee_model"))return {rows:[{id:args[0]}]};
+  if(sql.includes("INSERT INTO private.strata_durable_owner_fee_state"))return {rows:[{id:args[0]}]};
+  if(sql.includes("UPDATE private.strata_durable_owner_fee_state"))return {rows:[{id:args[0]}]};
   if(sql.includes("SELECT COALESCE(MAX(version)"))return {rows:[{last_version:1}]};
   if(sql.includes("UPDATE public.v13_live_money_policy SET state='REVOKED'"))return {rows:[{id:old.id}]};
   if(sql.includes("INSERT INTO public.v13_live_money_policy")){policyInsertArgs.push(args);return {rows:[{id:"new-policy"}]};}
-  if(sql.includes("UPDATE public.v13_production_account SET policy_id"))return {rows:[{id:ACCOUNT}]};
+  if(sql.includes("UPDATE public.v13_production_account SET policy_id")){linkedArgs.push(args);return {rows:[{id:ACCOUNT}]};}
   if(sql.includes("INSERT INTO public.strata_configured_stake"))return {rows:[{revision:2}]};
   if(sql.includes("UPDATE private.strata_owner_sha_approvals"))return {rows:[{approval_id:"revoked-owner-release"}]};
   if(sql.includes("SELECT EXISTS(SELECT 1 FROM public.v13_production_observation"))return {rows:[{requested:false}]};
@@ -95,7 +118,7 @@ function mock(availableMicros="5000000",leaseState:"released"|"owned"|"killed"="
   throw Error("unrecognized query");
  };
  const db={connect:async()=>({query,release(){}})};
- return {db,sqls,policyInsertArgs};
+ return {db,sqls,policyInsertArgs,linkedArgs};
 }
 
 test("a risk-policy increase cannot be authorized by stake amount alone",async()=>{
@@ -116,6 +139,29 @@ test("explicit named risk preset and owner consent atomically version and save w
  assert.equal(h.sqls.some(s=>s.includes("OWNER_STAKE_POLICY_AMENDMENT")),true);
  assert.equal(h.sqls.includes("COMMIT"),true);
  assert.equal(h.sqls.some(s=>/kalshiPost|submitOrder|workerStarted|UPDATE public.live_execution_config/.test(s)),false);
+});
+test("owner can choose the explicit 100% all-in $50 allocation with exactly $50 cash",async()=>{
+ const h=mock("50000000");
+ const approved=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,5000,1,OWNER_STAKE_POLICY_CONFIRM,
+  {presetId:"strata-full-cash-all-in-v1",presetRevision:1,capitalBudgetCents:5000});
+ assert.equal(approved.ok,true,JSON.stringify(approved));
+ assert.ok(h.sqls.includes("COMMIT"));
+ assert.ok(h.sqls.some(q=>q.includes("OWNER_STAKE_POLICY_AMENDMENT")));
+ assert.ok(!h.sqls.some(q=>/submitOrder|workerStarted|UPDATE public.live_execution_config/.test(q)));
+ const inserted=h.policyInsertArgs[0];
+ assert.ok(inserted);
+ assert.equal(inserted[3],5000);
+ assert.equal(inserted[4],5000);
+ assert.equal(inserted[5],5000);
+});
+test("full cash $25k respects same 25k absolute ceiling and refuses $24,999 available",async()=>{
+ const preset={presetId:"strata-full-cash-all-in-v1",presetRevision:1,capitalBudgetCents:2500000};
+ const ok=mock("25000000000");
+ assert.equal((await amendOwnedStakePolicy(ok.db,OWNER,ACCOUNT,2500000,1,OWNER_STAKE_POLICY_CONFIRM,preset)).ok,true);
+ const short=mock("24999000000");
+ const declined=await amendOwnedStakePolicy(short.db,OWNER,ACCOUNT,2500000,1,OWNER_STAKE_POLICY_CONFIRM,preset);
+ assert.equal(declined.ok,false);
+ assert.ok(!short.sqls.some(x=>x.includes("UPDATE public.v13_live_money_policy")));
 });
 test("stake beyond $25,000 is rejected before any DB side effect",async()=>{
  const h=mock();
@@ -335,12 +381,45 @@ test("real reviewed V2 stake increase is refused instead of silently migrating f
 });
 
 
+test("historical fee owner can atomically version immutable source alongside a $50 full-cash stake",async()=>{
+ const saved=process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+ process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED="true";
+ try{
+  const h=mock("50000000","released",false,false,true,new Date().toISOString(),
+    {durableFee:true,validDurable:true,storedStakeCents:500});
+  const outcome=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,5000,1,OWNER_STAKE_POLICY_CONFIRM,
+    {presetId:"strata-full-cash-all-in-v1",presetRevision:1,capitalBudgetCents:5000});
+  assert.equal(outcome.ok,true,JSON.stringify(outcome));
+  assert.ok(h.sqls.includes("COMMIT"));
+  assert.equal(h.sqls.filter(q=>q.includes("INSERT INTO private.strata_durable_owner_fee_model")).length,1);
+  assert.equal(h.sqls.filter(q=>q.includes("INSERT INTO private.strata_durable_owner_fee_state")).length,1);
+  assert.equal(h.sqls.filter(q=>q.includes("UPDATE private.strata_durable_owner_fee_state")).length,1);
+  assert.ok(h.sqls.some(q=>q.includes("OWNER_STAKE_RELEASE_INVALIDATED")));
+  assert.ok(h.sqls.some(q=>q.includes("UPDATE private.strata_owner_sha_approvals")));
+  const values=h.policyInsertArgs[0];
+  assert.equal(values?.[3],5000);assert.equal(values?.[4],5000);assert.equal(values?.[5],5000);
+  assert.equal(values?.[14],"owner_attested_historical_terms_v1");
+  assert.match(String(values?.[15]),/^strata-durable-owner-fee:\/\/[a-f0-9-]{36}$/);
+  assert.equal(values?.[16],"standard-quadratic-0.07-v1");
+  const expectedDigest=createHash("sha256").update(JSON.stringify({
+    accountId:ACCOUNT,fingerprint:"d".repeat(64),
+    fee:HISTORICAL_BASELINE_SHA256,policyId:outcome.policyId
+  })).digest("hex");
+  assert.equal(h.linkedArgs.length,1);
+  assert.equal(h.linkedArgs[0]?.[4],expectedDigest);
+
+  assert.ok(!h.sqls.some(q=>/kalshiPost|submitOrder|workerStarted|UPDATE public.live_execution_config/.test(q)));
+ }finally{
+  if(saved===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+  else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=saved;
+ }
+});
 test("durable fee policy cannot be downgraded by the legacy stake amendment",async()=>{
  const h=mock("50000000","released",false,false,true,new Date().toISOString(),{durableFee:true,storedStakeCents:500});
  const p=TEST_TWENTY_PERCENT_PRESET;
  const result=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,1000,1,OWNER_STAKE_POLICY_CONFIRM,
    {presetId:p.id,presetRevision:p.revision,capitalBudgetCents:5000});
- assert.deepEqual(result,{ok:false,reason:"durable_fee_stake_change_requires_versioned_owner_reauthorization"});
+ assert.deepEqual(result,{ok:false,reason:"historical_fee_model_identity_invalid"});
  assert.ok(h.sqls.includes("ROLLBACK"));
  assert.ok(!h.sqls.some(q=>/^\s*(UPDATE|INSERT|DELETE)\b/i.test(q)));
 });
