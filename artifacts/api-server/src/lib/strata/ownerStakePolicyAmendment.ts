@@ -240,8 +240,9 @@ export async function amendOwnedStakePolicy(
     // Any new risk needs its own independent exact-build release authority.
     // Other legacy/durable versions stay disabled until their own migration.
     let durable:DurableStakeFeeSnapshot|null=null;
-    if(old.feePolicyVersion==="owner_attested_historical_terms_v1"&&
-       old.feeSourceUrl?.startsWith("strata-durable-owner-fee://")){
+    if(old.feePolicyVersion==="owner_attested_historical_terms_v1"){
+      if(!old.feeSourceUrl?.startsWith("strata-durable-owner-fee://"))
+        return reject("historical_fee_model_source_reference_invalid");
       if(!presetSelection||policyConfirmation!==OWNER_STAKE_POLICY_CONFIRM)
         return reject("durable_fee_owner_preset_and_exact_consent_required");
       const checked=await verifyDurableStakeSource(tx,{

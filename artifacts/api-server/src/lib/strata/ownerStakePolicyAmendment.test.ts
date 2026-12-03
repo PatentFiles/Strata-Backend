@@ -46,7 +46,7 @@ const policyRow={
  entry_limit_source:old.entryLimitSource,policy_hash:old.policyHash,created_by:old.createdBy,
  approved_by:old.approvedBy,approved_at:old.approvedAt,
 };
-type Scenario={durableFee?:boolean;validDurable?:boolean;reviewedV2?:boolean;storedStakeCents?:number;leaseAccountKill?:boolean};
+type Scenario={durableFee?:boolean;historicalSourceUrl?:string;validDurable?:boolean;reviewedV2?:boolean;storedStakeCents?:number;leaseAccountKill?:boolean};
 function mock(availableMicros="5000000",leaseState:"released"|"owned"|"killed"="released",armRequested=false,accountKill=leaseState==="killed",previousStakePresent=true,reconciledAt=new Date().toISOString(),scenario:Scenario={}) {
  const sqls:string[]=[];
  const policyInsertArgs:unknown[][]=[];
@@ -78,7 +78,7 @@ function mock(availableMicros="5000000",leaseState:"released"|"owned"|"killed"="
     if(!scenario.reviewedV2&&!scenario.durableFee)return {rows:[policyRow]};
     const current:V13ApprovedLiveMoneyPolicy={...old,
       feePolicyVersion:scenario.durableFee?"owner_attested_historical_terms_v1":API_POLICY_SIGNED_REVIEW_V1,
-      feeSourceUrl:scenario.durableFee?(scenario.validDurable?"strata-durable-owner-fee://"+oldModelId:"strata-durable-owner-fee://test-model"):old.feeSourceUrl,
+      feeSourceUrl:scenario.durableFee?(scenario.historicalSourceUrl??(scenario.validDurable?"strata-durable-owner-fee://"+oldModelId:"strata-durable-owner-fee://test-model")):old.feeSourceUrl,
       capitalLimitCents:2500,maxEntryStakeCents:500,maxEntryAllInCents:625,
       maxDailyLossCents:1000,maxTotalLossCents:1500,
       policyHash:null};
@@ -423,3 +423,16 @@ test("durable fee policy cannot be downgraded by the legacy stake amendment",asy
  assert.ok(h.sqls.includes("ROLLBACK"));
  assert.ok(!h.sqls.some(q=>/^\s*(UPDATE|INSERT|DELETE)\b/i.test(q)));
 });
+
+for(const historicalSourceUrl of ["","https://kalshi.com/docs/kalshi-fee-schedule.pdf"]){
+ test("historical fee amendment fails closed with "+(historicalSourceUrl?"non-model URL":"missing model URL"),async()=>{
+   const h=mock("50000000","released",false,false,true,new Date().toISOString(),
+     {durableFee:true,historicalSourceUrl,storedStakeCents:500});
+   const p=TEST_TWENTY_PERCENT_PRESET;
+   const result=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,1000,1,OWNER_STAKE_POLICY_CONFIRM,
+     {presetId:p.id,presetRevision:p.revision,capitalBudgetCents:5000});
+   assert.deepEqual(result,{ok:false,reason:"historical_fee_model_source_reference_invalid"});
+   assert.ok(h.sqls.includes("ROLLBACK"));
+   assert.ok(!h.sqls.some(q=>/^\s*(UPDATE|INSERT|DELETE)\b/i.test(q)));
+ });
+}
