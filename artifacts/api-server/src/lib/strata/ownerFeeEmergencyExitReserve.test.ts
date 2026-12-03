@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {readFileSync} from "node:fs";
+import {postCommitProtectiveWindow,ProtectiveExitBookMoved,ProtectiveExitPostCommitExpired} from "./ownedProtectiveFinancialIntent";
 import {reserveOwnedEmergencyExitProof} from "./ownerFeeEmergencyExitReserve";
 import type {inspectOwnedEmergencyExitRead} from "./ownerFeeEmergencyExitRead";
 import type {dedicatedSignerFingerprint} from "./commissioning";
@@ -17,9 +18,9 @@ const order:EmergencyExitOrder={
   subaccount:1,exchange_index:2,
 };
 const lease={holderId:"personal-22222222-2222-4222-8222-222222222222",fencingToken:7};
-function h(options:{ready?:boolean;lock?:boolean;insert?:boolean}={}){
+function h(options:{ready?:boolean;lock?:boolean;insert?:boolean;onInspect?:()=>Promise<void>;onCheckout?:()=>Promise<void>;onLock?:()=>void;onInsert?:()=>void}={}){
   let connections=0,inserts=0,commit=0,rollback=0,release=0,checked=0;
-  const inspect=(async()=>{checked++;
+  const inspect=(async()=>{checked++;await options.onInspect?.();
     return options.ready===false?
       {ok:false as const,reason:"exit_unverified",tradingAuthorized:false as const,
        diagnosticEligible:false,needsIndependentApproval:true as const}:
@@ -28,13 +29,14 @@ function h(options:{ready?:boolean;lock?:boolean;insert?:boolean}={}){
        verifiedPositionFp:"3.00",verifiedPositionObservedAtMs:NOW-100,
        needsIndependentApproval:true as const};
   }) as typeof inspectOwnedEmergencyExitRead;
-  const db={connect:async()=>{connections++;return {
+  const db={connect:async()=>{connections++;await options.onCheckout?.();return {
     query:async(sql:string,args?:unknown[])=>{
       if(sql==="BEGIN"||sql.startsWith("SET LOCAL"))return {rows:[]};
       if(sql==="COMMIT"){commit++;return {rows:[]};}
       if(sql==="ROLLBACK"){rollback++;return {rows:[]};}
       if(sql.startsWith("SELECT id FROM public.v13_production_account"))return {rows:[{id:ACCOUNT}]};
       if(sql.includes("FOR UPDATE OF a,w,pos")){
+        options.onLock?.();
         assert.match(sql,/a\.id=\$1::text/);
         assert.match(sql,/i\.account_id=a\.id/);
         assert.match(sql,/pos\.quantity_hundredths >= \$6::bigint/);
@@ -44,7 +46,7 @@ function h(options:{ready?:boolean;lock?:boolean;insert?:boolean}={}){
         return {rows:options.lock===false?[]:[{id:ACCOUNT}]};
       }
       if(sql.includes("INSERT INTO private.strata_emergency_exit_reservations")){
-        inserts++;
+        inserts++;options.onInsert?.();
         assert.match(sql,/ON CONFLICT DO NOTHING/);
         assert.match(sql,/false,'PREPARED'/);
         return {rows:options.insert===false?[]:[{reservation_id:"fake"}]};
@@ -53,9 +55,9 @@ function h(options:{ready?:boolean;lock?:boolean;insert?:boolean}={}){
     },
     release:()=>{release++;},
   };}};
-  const run=(override?:Partial<typeof lease>)=>
+  const run=(override?:Partial<typeof lease>,stage?:Parameters<typeof reserveOwnedEmergencyExitProof>[7])=>
     reserveOwnedEmergencyExitProof(OWNER,ACCOUNT,{keyId:"key",privateKey:"test"},order,
-      {...lease,...override},{inspect,db,signerFingerprint:((()=> "a".repeat(64)) as typeof dedicatedSignerFingerprint),now:()=>NOW});
+      {...lease,...override},{inspect,db,signerFingerprint:((()=> "a".repeat(64)) as typeof dedicatedSignerFingerprint),now:()=>NOW},undefined,stage);
   return {run,stats:()=>({connections,inserts,commit,rollback,release,checked})};
 }
 test("records an advisory-only prepared proof under position and worker locks",async()=>{
@@ -93,4 +95,75 @@ test("migration truly enforces private access and one unresolved exit per accoun
   assert.match(sql,/ALTER TABLE private\.strata_emergency_exit_reservations ENABLE ROW LEVEL SECURITY/);
   assert.match(sql,/REVOKE ALL ON private\.strata_emergency_exit_reservations FROM PUBLIC,anon,authenticated/);
   assert.match(sql,/trading_authorized boolean NOT NULL DEFAULT false CHECK \(trading_authorized=false\)/);
+});
+
+function deferred(){
+  let resolve!:()=>void;
+  const promise=new Promise<void>(settled=>{resolve=settled;});
+  return {promise,resolve};
+}
+
+test("post-COMMIT depth and independently signed reserve proof overlap before one reservation",async()=>{
+  const depthStarted=deferred(),signedStarted=deferred(),depthDone=deferred(),signedDone=deferred();
+  const x=h({onInspect:async()=>{signedStarted.resolve();await signedDone.promise;}});
+  let clock=NOW;
+  const window=postCommitProtectiveWindow({originalOldestMs:NOW-1200,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>clock);
+  const out=x.run(undefined,{window,verifyDepth:async()=>{depthStarted.resolve();await depthDone.promise;}});
+  // This handshake would hang if production tried to complete either read first.
+  try{
+    await Promise.race([Promise.all([depthStarted.promise,signedStarted.promise]),
+      new Promise((_,reject)=>{const timer=setTimeout(()=>reject(Error("proof did not overlap")),250);timer.unref();})]);
+    assert.equal(x.stats().connections,0);
+    clock+=1300;depthDone.resolve();await Promise.resolve();
+    assert.equal(x.stats().connections,0);
+    clock=NOW+2700;signedDone.resolve();
+    assert.ok(1200+1300+2700>5000,"the same work is too old when serialized");
+    assert.equal((await out).reservationPrepared,true);
+    assert.deepEqual(x.stats(),{connections:1,inserts:1,commit:1,rollback:0,release:1,checked:1});
+  }finally{depthDone.resolve();signedDone.resolve();await out.catch(()=>{});}
+});
+
+test("depth failure, missing signed proof and expiry refuse every reservation write",async()=>{
+  const mk=(now:()=>number)=>postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},now);
+  const x=h();
+  await assert.rejects(x.run(undefined,{window:mk(()=>NOW),verifyDepth:async()=>{throw new ProtectiveExitBookMoved();}}),ProtectiveExitBookMoved);
+  assert.equal(x.stats().connections,0);
+  const y=h({ready:false});
+  assert.equal((await y.run(undefined,{window:mk(()=>NOW),verifyDepth:async()=>{}})).reservationPrepared,false);
+  assert.equal(y.stats().connections,0);
+  let clock=NOW;
+  const z=h({onLock:()=>{clock=NOW+5001;}});
+  await assert.rejects(z.run(undefined,{window:mk(()=>clock),verifyDepth:async()=>{}}),ProtectiveExitPostCommitExpired);
+  assert.deepEqual(z.stats(),{connections:1,inserts:0,commit:0,rollback:1,release:1,checked:1});
+});
+
+test("expired checkout releases its late client exactly once with no SQL",async()=>{
+  const started=deferred(),finish=deferred();
+  const x=h({onCheckout:async()=>{started.resolve();await finish.promise;}});
+  const window=postCommitProtectiveWindow({originalOldestMs:NOW-4700,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>NOW);
+  const out=x.run(undefined,{window,verifyDepth:async()=>{}});
+  await started.promise;
+  const keeper=setTimeout(()=>{},500);
+  try{await assert.rejects(out,ProtectiveExitPostCommitExpired);}
+  finally{clearTimeout(keeper);finish.resolve();}
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(x.stats(),{connections:1,inserts:0,commit:0,rollback:0,release:1,checked:1});
+});
+
+test("elapsed clock keeps the original limit when wall time moves backwards",()=>{
+  let wall=NOW+3000,elapsed=100;
+  const w=postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>wall,()=>elapsed);
+  assert.equal(w.remaining(),2001);
+  wall=NOW+1000;elapsed=1600;
+  assert.equal(w.remaining(),501,"wall rollback must not replenish held source time");
+  elapsed=2101;
+  assert.throws(()=>w.check(),ProtectiveExitPostCommitExpired);
+});
+
+test("reservation INSERT that returns after the original cutoff rolls back, never commits",async()=>{
+  let wall=NOW;
+  const x=h({onInsert:()=>{wall=NOW+5001;}});
+  const window=postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>wall);
+  await assert.rejects(x.run(undefined,{window,verifyDepth:async()=>{}}),ProtectiveExitPostCommitExpired);
+  assert.deepEqual(x.stats(),{connections:1,inserts:1,commit:0,rollback:1,release:1,checked:1});
 });

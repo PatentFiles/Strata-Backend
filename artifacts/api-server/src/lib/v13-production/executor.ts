@@ -1,3 +1,4 @@
+import type {ProtectiveSealFreshness} from "../strata/ownedProtectiveFinancialIntent";
 import {boundedProtectiveFeeReadDatabase,boundedProtectiveHeldObservationDatabase,ProtectivePreparationInterrupted,type ProtectivePreparationDeadline} from "../strata/protectivePreparationDeadline";
 import {observePrepareRead,PrepareReadCapture} from './prepareReadTiming';
 import {captureEconomicProtectiveEvidence} from '../strata/economicExitProtectiveEvidence';
@@ -654,7 +655,7 @@ export class ProductionExecutor {
   // returned here is the exact request written by that transaction, not an
   // authority token. The signed dispatcher still locks and verifies the row.
   async prepareExitWithCommittedRequest(parentId: string, minimumExitPrice: number, directHeldId?:string,
-      options?:Readonly<{refreshHeldBeforeIntent:true;deadline?:ProtectivePreparationDeadline}>): Promise<Readonly<{id:string;request:Readonly<Request>}>> {
+      options?:Readonly<{refreshHeldBeforeIntent:true;deadline?:ProtectivePreparationDeadline}>): Promise<Readonly<{id:string;request:Readonly<Request>;sealFreshness?:ProtectiveSealFreshness}>> {
     const direct=this.#directSource;
     requireProof((direct!==null)=== (directHeldId!==undefined),"direct_held_intent_source_mismatch");
     if(direct)this.assertDirectBinding(direct);
@@ -761,7 +762,10 @@ export class ProductionExecutor {
       [id, a.id, parentId, parent.market, parent.side, JSON.stringify(request), JSON.stringify(decision),
         p.policyHash, book.fee.fingerprint, digest({ id, request, decision, policyHash: p.policyHash, fee: book.fee.fingerprint }), request.clientOrderId]);
       await this.ledger.persist(tx, a);
-      return Object.freeze({id, request:Object.freeze(request)});
+      return Object.freeze({id, request:Object.freeze(request), ...(direct?{
+        sealFreshness:Object.freeze({originalOldestMs:source.original_oldest_ms,marketCloseMs:source.market_close_ms,
+          maxQuoteAgeMs:p.maxQuoteAgeMs}),
+      }:{})});
     },deadline?{lockTimeoutMs:deadline.remaining()}:undefined);
   }
 

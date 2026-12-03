@@ -51,3 +51,5 @@ jobs:
           node "$runner" "$replay" reviewed/candidate/protective_cycle
           node "$runner" "$replay" reviewed/candidate/yes_1523_lock/same_rest
           node "$runner" "$replay" durable/candidate/yes_1523_lock/same_rest
+          node "$runner" "$replay" reviewed/candidate/post_commit_overlap
+          node "$runner" "$replay" durable/candidate/post_commit_overlap

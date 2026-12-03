@@ -1,4 +1,6 @@
+import {joinAbortableProtectiveRead} from "./protectivePreparationDeadline";
 import {economicExitNotDischarged} from './economicExitDischargeScope';
+import {ProtectiveExitBookMoved,type PostCommitProtectiveWindow} from "./ownedProtectiveFinancialIntent";
 import {createHash,randomUUID} from "node:crypto";
 import {pool} from "@workspace/db";
 import {dedicatedSignerFingerprint} from "./commissioning";
@@ -32,6 +34,24 @@ const CLIENT=/^v13p-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}
  * needs an authenticated owner context and vault-scoped credential, NOT inputs
  * from an arbitrary HTTP request.
  */
+/** Abandon only a checkout that has not begun a transaction. Release a client
+ * arriving after timeout; never cancel a financial write or COMMIT. */
+function checkoutWhileProtectiveWindowOpen(db:DB,window:PostCommitProtectiveWindow):Promise<Client>{
+  window.check();
+  return new Promise((resolve,reject)=>{
+    let canceled=false;
+    const abort=()=>{canceled=true;try{window.check();}catch(error){reject(error);}};
+    window.signal.addEventListener("abort",abort,{once:true});
+    const detach=()=>window.signal.removeEventListener("abort",abort);
+    void Promise.resolve().then(()=>db.connect()).then(client=>{
+      detach();
+      if(canceled){client.release();return;}
+      resolve(client);
+    },error=>{detach();reject(error);});
+    if(window.signal.aborted)abort();
+  }).catch(error=>{window.check();throw error;}) as Promise<Client>;
+}
+
 export async function reserveOwnedEmergencyExitProof(
   ownerId:string,accountId:string,
   material:{keyId:string;privateKey:string},
@@ -43,15 +63,31 @@ export async function reserveOwnedEmergencyExitProof(
     now?:()=>number;
   }={},
   advisoryAttempt?:object,
+  independent?:Readonly<{window:PostCommitProtectiveWindow; verifyDepth:()=>Promise<void>}>,
 ):Promise<ExitReservationResult>{
   if(!UUID.test(ownerId)||!ACCOUNT.test(accountId)||
      !lease||typeof lease.holderId!=="string"||
      !/^[A-Za-z0-9._:-]{1,128}$/.test(lease.holderId)||
      !Number.isSafeInteger(lease.fencingToken)||lease.fencingToken<1)
     return deny("emergency_exit_lease_unverified");
-  const inspected:EmergencyExitDecision=advisoryAttempt
-    ?await inspectProtectiveAdvisoryAttempt(advisoryAttempt,"RESERVE",ownerId,accountId,material,order,lease)
-    :await (deps.inspect??inspectOwnedEmergencyExitRead)(ownerId,accountId,material,order);
+  const inspect=(depthReady?:Promise<void>):Promise<EmergencyExitDecision>=>advisoryAttempt
+    ?inspectProtectiveAdvisoryAttempt(advisoryAttempt,"RESERVE",ownerId,accountId,material,order,lease,
+      independent&&depthReady?{depthReady,window:independent.window}:undefined)
+    :(deps.inspect??inspectOwnedEmergencyExitRead)(ownerId,accountId,material,order);
+  let inspected:EmergencyExitDecision;
+  if(independent){
+    independent.window.check();
+    // Inspection and independent post-COMMIT depth are read-only peers.
+    // Exact sealed bytes are never changed by either, and neither can
+    // begin the locked reservation without the other's success.
+    const depth=Promise.resolve().then(independent.verifyDepth);
+    const [depthResult,inspection]=await Promise.allSettled([depth,
+      joinAbortableProtectiveRead(independent.window.signal,()=>inspect(depth))]);
+    independent.window.check();
+    if(depthResult.status==="rejected")throw depthResult.reason;
+    if(inspection.status==="rejected")throw inspection.reason;
+    inspected=inspection.value;
+  }else inspected=await inspect();
   if(inspected.diagnosticEligible!==true||inspected.tradingAuthorized!==false)
     return deny(inspected.reason);
   if(typeof order.client_order_id!=="string"||!CLIENT.test(order.client_order_id)||
@@ -87,7 +123,9 @@ export async function reserveOwnedEmergencyExitProof(
   const reservationId=randomUUID();
   let client:Client|null=null,committed=false;
   try{
-    client=await (deps.db??(pool as unknown as DB)).connect();
+    const db=deps.db??(pool as unknown as DB);
+    client=independent?await checkoutWhileProtectiveWindowOpen(db,independent.window):await db.connect();
+    independent?.window.check();
     await client.query("BEGIN");
     await client.query("SET LOCAL lock_timeout='750ms'");
     await client.query("SET LOCAL statement_timeout='5000ms'");
@@ -134,6 +172,7 @@ export async function reserveOwnedEmergencyExitProof(
     if(locked.rows.length!==1)return deny("emergency_exit_worker_or_position_lock_unavailable");
     // UNIQUE(client_order_id) and partial UNIQUE(account,market) prohibit
     // concurrent unresolved reservations across restarts and workers.
+    independent?.window.check();
     const inserted=await client.query(
       "INSERT INTO private.strata_emergency_exit_reservations (" +
       "reservation_id,owner_user_id,execution_account_id,market_ticker," +
@@ -145,12 +184,16 @@ export async function reserveOwnedEmergencyExitProof(
       [reservationId,ownerId,accountId,order.ticker,order.client_order_id,
        side,quantity.toString(),bodyHash,lease.fencingToken,lease.holderId,baseline,observed,orderRequestJson],
     );
+    // An INSERT completed after the source cutoff is still uncommitted
+    // and can safely roll back. Never cancel or retry an issued COMMIT.
+    independent?.window.check();
     if(inserted.rows.length!==1)return deny("emergency_exit_duplicate_or_unresolved_reservation");
     await client.query("COMMIT");committed=true;
     // A committed reservation is NOT an order, nor permission to transmit one.
     return {ok:false,reason:"emergency_exit_reserved_dispatch_still_disabled",
       tradingAuthorized:false,reservationPrepared:true,clientOrderId:order.client_order_id,reservationId};
-  }catch{
+  }catch(error){
+    if(error instanceof ProtectiveExitBookMoved)throw error;
     return deny("emergency_exit_reservation_unavailable");
   }finally{
     if(client){
