@@ -59,3 +59,26 @@ jobs:
           node "$runner" "$replay" durable/candidate/post_commit_timeout
           node "$runner" "$replay" reviewed/candidate/post_commit_stop
           node "$runner" "$replay" durable/candidate/post_commit_stop
+          node "$runner" "$replay" reviewed/candidate/post_commit_ab_candidate
+          node "$runner" "$replay" durable/candidate/post_commit_ab_candidate
+      # This immutable control runs only for the isolated incident review.
+      # Copy tests/runner, never candidate runtime, into the old staged build.
+      - uses: actions/checkout@v4
+        if: github.event.pull_request.head.ref == 'staging/protective-seal-reserve-overlap-20261203'
+        with:
+          ref: b9c03d1d8becf05c2d4ca79e00cfff232ff339ef
+          path: serial-baseline
+          persist-credentials: false
+      - name: Exact serial control with the same delayed MARK and signed exchange fixture
+        if: github.event.pull_request.head.ref == 'staging/protective-seal-reserve-overlap-20261203'
+        run: |
+          test "$(git -C serial-baseline rev-parse HEAD)" = b9c03d1d8becf05c2d4ca79e00cfff232ff339ef
+          pnpm --dir serial-baseline install --frozen-lockfile
+          for path in scripts/run-v13-disposable-postgres.mjs src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts src/lib/strata/directDispatchTimingReplay.postgres.test.ts; do
+            cp "artifacts/api-server/$path" "serial-baseline/artifacts/api-server/$path"
+          done
+          cd serial-baseline/artifacts/api-server
+          runner=scripts/run-v13-disposable-postgres.mjs
+          replay=src/lib/strata/directDispatchTimingReplay.postgres.test.ts
+          node "$runner" "$replay" reviewed/candidate/post_commit_ab_serial
+          node "$runner" "$replay" durable/candidate/post_commit_ab_serial

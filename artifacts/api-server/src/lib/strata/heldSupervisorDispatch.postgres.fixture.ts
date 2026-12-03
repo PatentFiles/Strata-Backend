@@ -704,12 +704,16 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline'){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline'){
  let stalledAt=0,abortAt=0,abortName="",failedAttempt="",heldFeeGets=0,cleanupDepthRejected=false,preparedAt=0,lateReadReturned=false;
  const originalPrepare=ProductionExecutor.prototype.prepareExitWithCommittedRequest;
  const exitOverlap=adverse?.startsWith("post_commit_")===true;
+ const ab=adverse==="post_commit_ab_candidate"||adverse==="post_commit_ab_serial";
+ const serialAB=adverse==="post_commit_ab_serial";
+ let exitPrepareCount=0, markFeeAt=0, markFeeDone=0, latestOldest=0, firstCleanupVisibleAt=0;
  const exitNegative=adverse==="post_commit_moved"||adverse==="post_commit_timeout";
  let firstExitClient="",signedLate=false,depthAbortAt=0;
+ const abRequests:Record<string,number>={};
  let exitPreparedAt=0,depthAt=0,balanceAt=0,depthFinishedAt=0,originalOldest=0,exitWireAge=0;
  let observeBalance!:()=>void;
  const signedBalanceStarted=new Promise<void>(resolve=>{observeBalance=resolve;});
@@ -722,10 +726,15 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   if(!preparedAt)preparedAt=performance.now();
   try{
    const prepared=await originalPrepare.apply(this,args);
-   if(exitOverlap&&!exitPreparedAt){
-    exitPreparedAt=Date.now();
-    firstExitClient=prepared.request.clientOrderId;
-    originalOldest=prepared.sealFreshness?.originalOldestMs??0;
+   if(exitOverlap){
+    exitPrepareCount++;
+    // Read the actual persisted source in both exact A/B builds. Recovery
+    // timestamps and the fresh sealed book timestamp are not source stamps.
+    latestOldest=ab?Number((await setup.query("SELECT decision->'ownedEvaluation'->'source'->>'original_oldest_ms' AS oldest FROM public.v13_production_intent WHERE id=$1",[prepared.id])).rows[0]?.oldest)
+      :prepared.sealFreshness?.originalOldestMs??0;
+    if(!exitPreparedAt){
+     exitPreparedAt=Date.now();firstExitClient=prepared.request.clientOrderId;originalOldest=latestOldest;
+    }
    }
    return prepared;
   }
@@ -917,7 +926,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      if(signal.aborted)onAbort();else signal.addEventListener("abort",onAbort,{once:true});
     });
    }
-   reads++;const stamp=Date.now()-(incident&&qty>0?1550:profiled?(second?1348:1449):0);
+   reads++;const stamp=Date.now()-(incident&&qty>0?1550:ab&&qty>0&&exitPrepareCount===0?1500:profiled?(second?1348:1449):0);
    if(second&&btc>100000&&!providerAt)providerAt=stamp;
    return respond({price:String(btc),time:new Date(stamp).toISOString()});
   }
@@ -960,7 +969,11 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      }
      return respond({order_id:id,client_order_id:b.client_order_id,fill_count:filledFp,remaining_count:'0.00',ts_ms:Date.now()},201);
     }
-    if(exitOverlap&&reducing){exitWireAge=Date.now()-originalOldest;assert.ok(exitWireAge>=0&&exitWireAge<=5000);}
+    if(exitOverlap&&reducing){
+     exitWireAge=Date.now()-latestOldest;
+     assert.ok(exitWireAge>=0&&exitWireAge<=5000);
+     if(ab)assert.equal(b.client_order_id===firstExitClient,!serialAB,"baseline must refuse its first stale receipt and candidate must use the original first receipt");
+    }
     assert.equal(b.side,reducing?'ask':'bid');if(reducing)assert.equal(count,qty);
     const fill=incident&&reducing&&submitted.length<=4?0:count;
     const cents=Math.round(Number(b.price)*100),gross=fill*cents*100,fee=fill?(incident?(reducing?52000:52500):10000):0;
@@ -979,11 +992,15 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     return respond({order_id:id,client_order_id:b.client_order_id,fill_count:fp,remaining_count:(count/100-fill/100).toFixed(2),ts_ms:Date.now()},201);
    }
    assert.equal(method,'GET');
-   if(exitOverlap&&exitPreparedAt&&qty>0&&submitted.length===1){
+   if(exitOverlap&&exitPreparedAt&&qty>0&&submitted.length===1&&exitPrepareCount===1){
+    if(ab)abRequests[path]=(abRequests[path]??0)+1;
     if(path.endsWith('/orderbook')&&!depthAt){
-     depthAt=Date.now();assert.ok(init?.signal,"post-COMMIT depth has an abort signal");
-     await Promise.race([signedBalanceStarted,pause(900)]);
-     assert.ok(balanceAt>=exitPreparedAt,"signed RESERVE read starts while independent depth is pending");
+     depthAt=Date.now();
+     if(!serialAB){
+      assert.ok(init?.signal,"post-COMMIT depth has an abort signal");
+      await Promise.race([signedBalanceStarted,pause(900)]);
+      assert.ok(balanceAt>=exitPreparedAt,"signed RESERVE read starts while independent depth is pending");
+     }
      if(adverse==="post_commit_timeout"){
       const signal=init.signal;
       if(!signal)throw Error("post-COMMIT seal abort signal missing");
@@ -995,7 +1012,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
       assert.ok(depthAbortAt,"real protected depth transport must receive expiry, not merely fail after returning");
       // Synthetic connection reports late success despite cancellation.
       await pause(200);
-     }else await pause(650);
+     }else await pause(ab?1900:650);
      depthFinishedAt=Date.now();
      if(adverse==="post_commit_moved"){
       const out=respond({orderbook_fp:{yes_dollars:[["0.0100","100.00"]],no_dollars:[]}});
@@ -1008,7 +1025,10 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
       // Deliberately noncooperative mock: return after both the sibling and
       // signed read deadlines. No late response may resurrect authority.
       await pause(5500);signedLate=true;
-     }else await pause(1250);
+     }else await pause(ab?1950:1250);
+    }
+    if(ab&&depthAt&&!markFeeAt&&path==='/trade-api/v2/series/fee_changes'&&u.searchParams.has("limit")){
+     markFeeAt=Date.now();await pause(750);markFeeDone=Date.now();
     }
    }
    if(stalledFee&&stalledFee!=="held_deadline"&&qty>0&&!stalledAt&&path.endsWith('/series/fee_changes')&&
@@ -1393,14 +1413,35 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.deepEqual(await control.stop({userId:owner,accountId:account,action:"STOP"}),
      {workerStopped:true,managingExposure:true});
   }
+  const checkFirstABCleanup=serialAB?until(async()=>{
+   if(!firstExitClient)return false;
+   const row=(await setup.query("SELECT state FROM public.v13_production_intent WHERE client_order_id=$1",[firstExitClient])).rows[0];
+   if(row?.state!=="BLOCKED")return false;
+   firstCleanupVisibleAt=Date.now();return true;
+  },describe,14000):undefined;
+  if(checkFirstABCleanup)void checkFirstABCleanup.catch(()=>undefined);
   const expected=incident?6:2;
   await until(async()=>submitted.length===expected&&Number((await setup.query("SELECT coalesce(sum(quantity_hundredths),0) AS qty FROM public.v13_production_position WHERE account_id=$1",[account])).rows[0].qty)===0,describe,incident?90000:undefined);
   if(exitOverlap){
-   assert.ok(exitPreparedAt&&depthAt>=exitPreparedAt&&balanceAt>=exitPreparedAt&&depthFinishedAt>balanceAt);
+   assert.ok(exitPreparedAt&&depthAt>=exitPreparedAt&&balanceAt>=exitPreparedAt);
+   assert.ok(serialAB?depthFinishedAt<=balanceAt:depthFinishedAt>balanceAt);
+   if(checkFirstABCleanup)await checkFirstABCleanup;
+   if(ab){
+    assert.ok(markFeeAt>=depthFinishedAt&&markFeeDone-markFeeAt>=700,"separate delayed MARK public sample after depth was exercised");
+    if(serialAB)assert.ok(firstCleanupVisibleAt-originalOldest>=5000,"reported separately: the first intent cleanup was after expiry");
+    console.log("PROTECTIVE_POST_COMMIT_AB",JSON.stringify({durable,serialAB,originalOldest,
+     firstPreparedAgeMs:exitPreparedAt-originalOldest,depthMs:depthFinishedAt-depthAt,
+     reserveStartAgeMs:balanceAt-originalOldest,markPublicMs:markFeeDone-markFeeAt,
+     firstCleanupVisibleAgeMs:firstCleanupVisibleAt?firstCleanupVisibleAt-originalOldest:null,
+     actualMockWireAgeMs:exitWireAge,attempts:exitPrepareCount,entryCount:submitted.filter(x=>!x.reduce).length,
+     firstAttemptProviderRequests:abRequests}));
+   }
    assert.ok(exitWireAge>0&&exitWireAge<=5000,"actual mock wire uses the original source window");
    assert.deepEqual(submitted.map(x=>x.reduce),[false,true],"one reduce-only close, no additional entries");
    const rows=(await setup.query("SELECT state FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1",[account])).rows;
-   assert.deepEqual(rows,[{state:"RECONCILED"}]);assert.deepEqual(httpErrors,[]);
+   if(serialAB)assert.equal(rows.filter(r=>r.state==="RECONCILED").length,1);
+   else assert.deepEqual(rows,[{state:"RECONCILED"}]);
+   assert.deepEqual(httpErrors,[]);
    if(entryReadsAtPostCommitStop!==undefined){
     const lease=(await setup.query("SELECT arm_requested,account_kill FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1",[account])).rows[0];
     assert.deepEqual(lease,{arm_requested:false,account_kill:false},"STOP alone preserves held risk-reduction authority");
