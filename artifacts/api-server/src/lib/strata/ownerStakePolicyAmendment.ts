@@ -1,3 +1,4 @@
+import {isRetiredLegacyOperatorFee,LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED} from "./retiredLegacyOperatorFee";
 import { randomUUID, createHash } from "node:crypto";
 import { computeV13LiveMoneyPolicyHash, V13_MAX_ENTRY_STAKE_CENTS, type V13ApprovedLiveMoneyPolicy } from "../v13LiveMoneyRisk";
 import { digest as v13Digest } from "../v13-production/types";
@@ -302,6 +303,11 @@ export async function amendOwnedStakePolicy(
       feeFormulaVersion:durable?old.feeFormulaVersion:target?DYNAMIC_FEE_POLICY_VERSION_V4:old.feeFormulaVersion,
       approvedBy: ownerId, approvedAt: when, createdBy: ownerId,
     };
+    // Preserve retirement across a new policy revision, including a V4 label
+    // carrying the original retired provider URL. No writes precede this guard.
+    if(isRetiredLegacyOperatorFee(old.feePolicyVersion,old.feeSourceUrl)||
+       isRetiredLegacyOperatorFee(next.feePolicyVersion,next.feeSourceUrl))
+      return reject(LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED);
     if(next.maxEntryAllInCents>next.capitalLimitCents) next.capitalLimitCents=next.maxEntryAllInCents;
     next.policyHash=computeV13LiveMoneyPolicyHash(next);
     const revoked=await tx.query(`UPDATE public.v13_live_money_policy SET state='REVOKED'

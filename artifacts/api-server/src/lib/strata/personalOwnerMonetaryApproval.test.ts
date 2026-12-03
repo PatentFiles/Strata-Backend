@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { approveOwnedPolicyForUser } from "./personalAccountActivation";
-import { APPROVE_OWNED_POLICY_CONFIRMATION } from "./personalPolicyApproval";
+import { APPROVE_OWNED_POLICY_CONFIRMATION, persistOwnedPolicyApproval } from "./personalPolicyApproval";
 import type { verifyMonetaryFeeContract } from "./monetaryFeeContract";
 
 const USER="11111111-1111-4111-8111-111111111111";
@@ -60,4 +60,24 @@ test("denied monetary source performs no policy mutation despite correct owner c
  assert.equal(outcome.ok,false);
  assert.equal(outcome.reason,"official_fee_schedule_http_429");
  assert.equal(calls,0);
+});
+
+test("fresh Step 9 legacy operator activation is refused before DB, provider or fallback",async()=>{
+ const original=globalThis.fetch; let calls=0;
+ globalThis.fetch=async()=>{calls++;throw Error("no venue transport");};
+ const db={query:async()=>{calls++;throw Error("no DB");},connect:async()=>{calls++;throw Error("no DB");}};
+ try{
+  const outcome=await approveOwnedPolicyForUser(db,{ownerUserId:USER,executionAccountId:ACCOUNT,
+    body:{...policy(),feeSourceKind:"operator_attested_not_provider"},verifyMonetary:good});
+  assert.deepEqual(outcome,{ok:false,reason:"legacy_operator_fee_activation_retired"});assert.equal(calls,0);
+ }finally{globalThis.fetch=original;}
+});
+test("direct policy approval persistence cannot link a new legacy version or aliased source",async()=>{
+ const deniedPort=async()=>{throw Error("must decline before DB transaction");};
+ for(const fee of [{feePolicyVersion:"operator_attested_fee_source_v1"},
+   {feePolicyVersion:"strata_owner_provider_dynamic_fee_v4",feeSourceUrl:"STRATA-OPERATOR-ATTESTED://legacy"}]){
+  const result=await persistOwnedPolicyApproval({query:deniedPort,transaction:deniedPort},
+   {ownerUserId:USER,executionAccountId:ACCOUNT,policy:fee as never});
+  assert.deepEqual(result,{ok:false,reason:"legacy_operator_fee_activation_retired"});
+ }
 });
