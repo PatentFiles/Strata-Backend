@@ -786,6 +786,19 @@ test("fingerprint is recomputed and a private key is not a caller field", () => 
 test("commissioning routes require AAL2 developer or admin and stay read-only", async () => {
   const { privateKey, keys } = await signingKeys();
   const gate = memoryPort(emptySnapshot());
+  let legacyArmCalls = 0;
+  let legacyDisarmCalls = 0;
+  const legacyPort: CommissioningPort = {
+    ...gate.port,
+    arm: async () => {
+      legacyArmCalls++;
+      throw new Error("retired global ARM must never reach the commissioning port");
+    },
+    disarm: async (confirmation) => {
+      legacyDisarmCalls++;
+      return gate.port.disarm(confirmation);
+    },
+  };
   const pem = "-----BEGIN PRIVATE KEY-----\nnot-in-the-response\n-----END PRIVATE KEY-----";
   const app = express();
   app.use(express.json());
@@ -804,7 +817,7 @@ test("commissioning routes require AAL2 developer or admin and stay read-only", 
     phase4State: async () => ({}),
     microLiveState: async () => ({}),
     emergencyStop: async () => ({ killSwitch: "ON" }),
-    commissioning: gate.port,
+    commissioning: legacyPort,
   }));
   const server = await listen(app);
   try {
@@ -815,6 +828,25 @@ test("commissioning routes require AAL2 developer or admin and stay read-only", 
     assert.equal((await call(server.port, "/api/strata/commissioning/status", "GET")).status, 401);
     assert.equal((await call(server.port, "/api/strata/commissioning/status", "GET", aal1)).status, 401);
     assert.equal((await call(server.port, "/api/strata/commissioning/status", "GET", standard)).status, 403);
+    const legacyArmPath = "/api/strata/commissioning/arm";
+    assert.equal((await call(server.port, legacyArmPath, "POST")).status, 401);
+    assert.equal((await call(server.port, legacyArmPath, "POST", aal1)).status, 401);
+    assert.equal((await call(server.port, legacyArmPath, "POST", standard)).status, 403);
+    for (const privilegedToken of [developer, admin]) {
+      const response = await call(server.port, legacyArmPath, "POST", privilegedToken, { confirm: ARM_CONFIRMATION });
+      assert.equal(response.status, 409);
+      assert.deepEqual(response.body, {
+        status: "BLOCKED",
+        reason: "legacy_global_arm_retired",
+        workerStarted: false,
+        environmentChanged: false,
+      });
+    }
+    assert.equal(legacyArmCalls, 0);
+    assert.equal(gate.workerStarts(), 0);
+    assert.equal(gate.accounts().length, 0);
+    await call(server.port, "/api/strata/commissioning/disarm", "POST", developer, { confirm: DISARM_CONFIRMATION });
+    assert.equal(legacyDisarmCalls, 1);
     const status = await call(server.port, "/api/strata/commissioning/status", "GET", developer);
     assert.equal(status.status, 200);
     assert.equal(status.body.readyForCommissioning, false);
