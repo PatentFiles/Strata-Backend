@@ -114,9 +114,28 @@ export async function createHostedFixture({file,publicKey,mode}){
      if(role==='original'&&orig){
        assert(!restart&&orig.boot.podUid===b.podUid&&b.replicaSetUid===orig.boot.replicaSetUid&&
          b.containerId!==orig.boot.containerId&&found.s.restartCount===1);
-       const last=found.s.lastState?.terminated,ended=(await cri(orig.boot.containerId)).status;
-       assert(last?.containerID===orig.boot.containerId&&last.exitCode===137&&ended.id===orig.boot.containerId.slice(13)&&
-         ended.state==='CONTAINER_EXITED'&&ended.exitCode===137&&ended.reason!=='OOMKilled');
+       // Kubelet and CRI can publish the previous exit after the next socket opens.
+       let ended,last;
+       for(let i=0;i<12;i++){
+         const p=(await kpods()).find(p=>p.metadata.uid===b.podUid);
+         const status=p?.status?.containerStatuses?.[0];
+         assert.equal(status?.containerID,b.containerId);
+         last=status.lastState?.terminated;
+         ended=(await cri(orig.boot.containerId)).status;
+         if(last?.containerID===orig.boot.containerId&&last.exitCode===137&&ended.id===orig.boot.containerId.slice(13)&&
+            ended.state==='CONTAINER_EXITED'&&ended.exitCode===137&&ended.reason!=='OOMKilled')break;
+         if(last?.exitCode!==undefined&&last.exitCode!==137)break;
+         await pause(150);
+       }
+       const diag={old:orig.boot.containerId,next:b.containerId,last:{id:last?.containerID,code:last?.exitCode,reason:last?.reason},
+         cri:{id:ended?.id,state:ended?.state,code:ended?.exitCode,reason:ended?.reason},crashRequested:orig.crashRequested??false};
+       if(!(last?.containerID===orig.boot.containerId&&last.exitCode===137&&ended.id===orig.boot.containerId.slice(13)&&
+           ended.state==='CONTAINER_EXITED'&&ended.exitCode===137&&ended.reason!=='OOMKilled')){
+         console.error('INDEPENDENT_CRASH_REFUSAL',JSON.stringify(diag));
+         const worker=await kube('logs',found.p.metadata.name,'--previous','--tail=12').catch(()=>'<previous worker log unavailable>');
+         console.error('SYNTHETIC_WORKER_PREVIOUS',worker.split('\n').filter(l=>/Error|Refus|FAIL|at file:|at node:/.test(l)).join('\n').slice(0,2200));
+         throw Error('Kubelet and CRI did not prove the exact SIGKILL');
+       }
        const endedAtMs=Date.parse(ended.finishedAt),startedAtMs=Date.parse(found.runtime.status.startedAt);
        assert(orig.observedAtMs<=endedAtMs&&endedAtMs<startedAtMs);
        relay.revoke(orig.boot);
@@ -171,6 +190,7 @@ export async function createHostedFixture({file,publicKey,mode}){
    s.signalCode='SIGKILL';s.connected=false;
    if(s===originalSlot&&orig){
      try{
+       orig.crashRequested=true;
        execFileSync(tools.docker,['exec',node,'ctr','-n','k8s.io','tasks','kill','--signal','SIGKILL',orig.boot.containerId.slice(13)],{env,timeout:3500,stdio:'ignore'});
      }catch(e){fatal(e);}
      void observedRestart.promise.then(async()=>{
