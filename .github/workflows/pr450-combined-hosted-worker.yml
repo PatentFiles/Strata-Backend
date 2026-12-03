@@ -110,4 +110,4 @@ jobs:
           python3 "$tools/wire.py"
           expected=$'artifacts/api-server/scripts/run-v13-disposable-postgres-local-tap.mjs\nartifacts/api-server/src/lib/strata/coordinatedHeldTransferRecovery.process.postgres.test.ts\nartifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts'
           test "$(git diff --name-only)" = "$expected"
-          bash "$tools/setup.sh"
+          bash "$tools/setup.sh" "$tools"
