@@ -43,7 +43,7 @@ test("uses Kalshi quarter-hour final-minute average, never generic trailing aver
   assert.ok(compare);
   assert.equal(compare.settlementAuthority,false);
   assert.equal(compare.spreadToStrikeUsd,0.5);
-  assert.equal(compare.coinbaseBasisUsd,3);
+  assert.equal(compare.coinbaseBasisUsd,1.91);
   assert.equal(compare.sourcePriceType,"KALSHI_15M_FINAL_MINUTE_WINDOW_AVERAGE");
 });
 test("Coinbase/BRTI basis never inferred without aligned publisher timestamps",()=>{
@@ -57,7 +57,7 @@ test("Coinbase/BRTI basis never inferred without aligned publisher timestamps",(
  })?.coinbaseBasisUsd,null);
  assert.equal(compareBrtiToKalshiStrike(result.frame,{
   ...m,coinbaseProviderTimestampMs:tick+200,
- })?.coinbaseBasisUsd,3);
+ })?.coinbaseBasisUsd,1.91);
 });
 test("never considers 60-sample window authoritative final Kalshi settlement",()=>{
   const result=parseKalshiBrtiQuarterHourFrame(websocket({ts:quarterClose,count:60,end:quarterClose}),quarterClose+60);
@@ -131,4 +131,17 @@ test("instant BRTI spot is available throughout all 15 minutes, never equivalent
   assert.equal(parseKalshiBrtiQuarterHourFrame(raw,earlier+95).ok,false);
   assert.equal(parseKalshiBrtiInstantFrame(raw,earlier+10_000).ok,false);
   assert.equal(parseKalshiBrtiInstantFrame(websocket({index:"ETHUSD_RTI",ts:earlier}),earlier+95).ok,false);
+});
+
+test("aligned spot basis uses the instantaneous BRTI, not the final-minute mean",()=>{
+  const result=parseKalshiBrtiQuarterHourFrame(websocket({value:"68317.50",mean:"68301.00"}),tick+80);
+  if(!result.ok)throw Error("source fixture");
+  const comparison=compareBrtiToKalshiStrike(result.frame,{
+    ticker:"KXBTC15M-26OCT202030-30",target:68310.75,closeAtMs:quarterClose,
+    coinbaseSpot:68314.25,coinbaseProviderTimestampMs:tick,
+  });
+  assert.ok(comparison);
+  assert.equal(comparison.coinbaseBasisUsd,-3.25);
+  assert.equal(comparison.spreadToStrikeUsd,-9.75);
+  assert.equal(comparison.settlementAuthority,false);
 });
