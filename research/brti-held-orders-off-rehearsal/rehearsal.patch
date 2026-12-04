@@ -469,3 +469,12 @@ index 0000000..61ce478
 + };
 + return {start,stop,nextFrame,counts:()=>({epoch,stopped,reads}),pid:()=>child?.pid??null};
 +}
+diff --git a/artifacts/api-server/tsconfig.json b/artifacts/api-server/tsconfig.json
+--- a/artifacts/api-server/tsconfig.json
++++ b/artifacts/api-server/tsconfig.json
+@@ -3,4 +3,5 @@
+   "compilerOptions": {
+     "incremental": true,
++    "rewriteRelativeImportExtensions": true,
+     "tsBuildInfoFile": ".tsbuildinfo",
+     "outDir": "dist",

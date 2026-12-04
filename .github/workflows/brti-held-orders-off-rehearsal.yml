@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/brti-held-orders-off-rehearsal.yml'
       - 'research/brti-held-orders-off-rehearsal/rehearsal.patch'
+      - 'research/brti-held-orders-off-rehearsal/full-worker-mock.patch'
 permissions:
   contents: read
 jobs:
@@ -40,6 +41,8 @@ jobs:
           git apply --check research/brti-held-orders-off-rehearsal/rehearsal.patch
           git apply research/brti-held-orders-off-rehearsal/rehearsal.patch
           pnpm install --frozen-lockfile
+      - name: Typecheck the applied rehearsal, not only the unchanged checkout
+        run: pnpm run typecheck
       - name: Select native PostgreSQL
         env:
           PG_MAJOR: ${{ matrix.pg }}
@@ -75,6 +78,7 @@ jobs:
           case "$FEE_LANE" in Reviewed|Durable) ;; *) exit 2 ;; esac
           git -C ../.. apply --check research/brti-held-orders-off-rehearsal/full-worker-mock.patch
           git -C ../.. apply research/brti-held-orders-off-rehearsal/full-worker-mock.patch
+          pnpm --dir ../.. run typecheck
           node scripts/run-v13-disposable-postgres-local-tap.mjs src/lib/strata/coordinatedHeldTransferRecovery.process.postgres.test.ts "${FEE_LANE,,}" bootstrap-crash-after-commit
   kalshi-provider-reachability:
     if: github.event_name == 'push' || (github.head_ref == 'research/brti-held-orders-off-rehearsal-20261204' && github.event.pull_request.head.repo.full_name == github.repository)
