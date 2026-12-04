@@ -1,4 +1,5 @@
 /** Streaming counterfactual replay. No HTTP, signer, database or order imports. */
+import {compareStudyCohort} from './cohort';
 import {evaluateV13Strategy} from '@workspace/v13-strategy';
 import {marketStrikeEvidence} from '../../rolloverStrikeDiagnostics';
 import {ChampionWarrenResearch,type ResearchResult} from '../championWarrenResearch';
@@ -8,7 +9,7 @@ import {VARIANTS,WINDOW_MS,SOURCE_MAX_AGE_MS,parseExperiment,parseEvent,parseFee
  digest,integer,label,object,money,reject,TICKER,type CaptureEvent,type Experiment,type FeeTerms,type FeeMode,type Side,type Variant} from './schema';
 
 type Market={ticker:string;target:number|null;openMs:number;closeMs:number;observedAtMs:number;
- firstMetadataAtMs:number;firstBtcAtMs:number|null;lastBtcAtMs:number|null;firstSnapshotAtMs:number|null;
+ firstMetadataAtMs:number;firstBtcAtMs:number|null;lastBtcAtMs:number|null;firstSnapshotAtMs:number|null;lastBookSourceMs:number|null;
  invalid:Set<string>;feeInvalid:Map<FeeMode,Set<string>>;result?:Side;settledAtMs?:number};
 type Btc={price:number;providerAtMs:number;receivedAtMs:number;availableAtMs:number};
 type Position={market:string;side:Side;quantity:number;lane:'C52_C53'|'WARREN_DELAYED';entryAtMs:number;exitIntent:boolean};
@@ -127,7 +128,16 @@ export class MatchedReplay {
    for(const ticker of update.invalidated)this.invalidate(ticker,update.reason??'BOOK_INVALID');
    if(update.reason){this.metrics.sequenceOrBookFailures++;if(!update.invalidated.length)this.invalidateActive(update.reason,e.availableAtMs);}
    if(update.market){const market=this.markets.get(update.market),book=this.books.books.get(update.market);
-    if(market&&book&&market.firstSnapshotAtMs===null)market.firstSnapshotAtMs=book.firstSnapshotAtMs;}
+    if(market&&book){
+     if(market.firstSnapshotAtMs===null)market.firstSnapshotAtMs=book.firstSnapshotAtMs;
+     // A feed that goes silent without an explicit disconnect is still missing evidence.
+     // Post-close updates may not repair a missing tail. Pre-open silence outside the window is immaterial.
+     if(e.availableAtMs<=market.closeMs){
+      if(e.availableAtMs>=market.openMs&&market.lastBookSourceMs!==null&&e.availableAtMs-Math.max(market.openMs,market.lastBookSourceMs)>SOURCE_MAX_AGE_MS)
+       this.invalidate(market.ticker,'BOOK_FRESHNESS_GAP');
+      market.lastBookSourceMs=book.providerAtMs;
+     }
+    }}
    this.retryProtectiveExits(e.availableAtMs);return;
   }
   if(e.kind==='MARKET'){this.marketEvent(e);return;}
@@ -148,7 +158,7 @@ export class MatchedReplay {
   const strike=marketStrikeEvidence(raw),target=strike.valid?strike.value:null;
   let m=this.markets.get(ticker);
   if(!m){m={ticker,target,openMs,closeMs,observedAtMs:e.receivedAtMs,firstMetadataAtMs:e.availableAtMs,
-   firstBtcAtMs:null,lastBtcAtMs:null,firstSnapshotAtMs:this.books.books.get(ticker)?.firstSnapshotAtMs??null,
+   firstBtcAtMs:null,lastBtcAtMs:null,lastBookSourceMs:this.books.books.get(ticker)?.providerAtMs??null,firstSnapshotAtMs:this.books.books.get(ticker)?.firstSnapshotAtMs??null,
    invalid:new Set(this.pendingMarketProblems.get(ticker)),feeInvalid:new Map()};this.markets.set(ticker,m);}
   else {
    if(m.openMs!==openMs||m.closeMs!==closeMs||(m.target!==null&&target!==null&&m.target!==target))this.invalidate(ticker,'MARKET_IDENTITY_CHANGED');
@@ -419,6 +429,7 @@ export class MatchedReplay {
    const reasons=new Set(m.invalid);
    if(m.openMs<this.experiment.captureStartMs||m.closeMs>this.experiment.captureEndMs)reasons.add('PARTIAL_MARKET_WINDOW');
    if(m.firstSnapshotAtMs===null||m.firstSnapshotAtMs>m.openMs)reasons.add('INITIAL_BOOK_HEAD_MISSING');
+   if(m.lastBookSourceMs===null||m.lastBookSourceMs<m.closeMs-SOURCE_MAX_AGE_MS)reasons.add('BOOK_TAIL_MISSING');
    if(m.firstMetadataAtMs>m.openMs+2_000||m.target===null)reasons.add('MARKET_METADATA_HEAD_MISSING');
    if(m.firstBtcAtMs===null||m.firstBtcAtMs>m.openMs+2_000)reasons.add('BTC_HEAD_MISSING');
    if(m.lastBtcAtMs===null||m.lastBtcAtMs<m.closeMs-2_000)reasons.add('BTC_TAIL_MISSING');
@@ -491,7 +502,7 @@ export class MatchedReplay {
     comparisons.push({feeMode:mode,latencyMs,variant:variant.variant,split,
      preregisteredPrimary:variant.variant===this.experiment.primaryVariant,
      observedMarkets:totalForSplit,commonEligibleMarkets:rows.length,excludedMarkets:totalForSplit-rows.length,
-     baselineModeledNetMicros:baselineNet.toString(),candidateModeledNetMicros:candidateNet.toString(),pairedNetDeltaMicros:delta.toString(),
+     baselineModeledNetMicros:rows.length?String(baselineNet):null,candidateModeledNetMicros:rows.length?String(candidateNet):null,pairedNetDeltaMicros:rows.length?String(delta):null,
      addedMarkets:added,displacedChampionMarkets:displaced,displacedChampionAfterWarrenNoFill:displacedAfterNoFill,sharedChampionMarkets:sharedChampion,
      days:days.size,pairedNetByUtcDay:Object.fromEntries([...days].map(([d,n])=>[d,n.toString()])),
      minimumDeclaredSampleMet:rows.length>=minimumMarkets&&days.size>=minimumDays,
@@ -513,7 +524,7 @@ export class MatchedReplay {
     });
     priceRetryComparisons.push({feeMode:mode,latencyMs,split,variant:candidate.variant,
      commonEligibleMarkets:rows.length,excludedMarkets:candidate.markets.filter(c=>c.split===split).length-rows.length,
-     pairedNetDeltaMicros:rows.reduce((net,r)=>net+BigInt(r.deltaMicros),0n).toString(),markets:rows});
+     pairedNetDeltaMicros:rows.length?String(rows.reduce((net,r)=>net+BigInt(r.deltaMicros),0n)):null,markets:rows});
    }
   }
   const releaseBlocks=new Set<string>([
@@ -546,6 +557,7 @@ export class MatchedReplay {
     financialResults:'COUNTERFACTUAL_NOT_REALIZED_PNL',feeProofStatus:'RECORDED_EXPORT_NOT_INDEPENDENTLY_AUTHENTICATED',
     sampleThresholds:'PREREGISTERED_DIAGNOSTICS_NOT_A_STATISTICAL_PROFIT_GUARANTEE',
     partialCoverage:'EXCLUDED_WINDOWS_MAY_CENSOR_CAPITAL_PATH;NOT_A_PORTFOLIO_RETURN'},
+   matchedStudyComparisons:(['REVIEWED','DURABLE'] as const).flatMap(mode=>this.experiment.latencyMs.flatMap(lag=>['DEVELOPMENT','HOLDOUT'].map(split=>compareStudyCohort(laneReports,mode,lag,this.experiment.primaryVariant,split)))),
    missingMarketWindows,coverage,comparisons,priceRetryComparisons,lanes:laneReports};
  }
 }
