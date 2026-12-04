@@ -1,5 +1,5 @@
 diff --git a/artifacts/api-server/src/lib/strata/cooperativeHeldClose.postgres.fixture.ts b/artifacts/api-server/src/lib/strata/cooperativeHeldClose.postgres.fixture.ts
-index 559010a..82abc71 100644
+index 559010a..e3dc7f2 100644
 --- a/artifacts/api-server/src/lib/strata/cooperativeHeldClose.postgres.fixture.ts
 +++ b/artifacts/api-server/src/lib/strata/cooperativeHeldClose.postgres.fixture.ts
 @@ -36,16 +36,17 @@ function intercept(db: Pool, query: (client: PoolClient, sql: string, args?: unk
@@ -7,7 +7,7 @@ index 559010a..82abc71 100644
  }
  
 -export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", refusalsOnly = false) {
-+export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", refusalsOnly = false, btcOutage = false, brtiRehearsal = false) {
++export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", refusalsOnly = false, btcOutage = false, brtiRehearsal: boolean|"process" = false) {
    test(`cooperative held handoff and signed close on native PostgreSQL (${feeMode})`,
    { timeout: 60_000 }, async t => {
      const initial = createIncumbentHeldDrain();
@@ -18,19 +18,26 @@ index 559010a..82abc71 100644
        expectedProtectivePosts: refusalsOnly ? 0 : 2,
        async exercise({ db, owner, account, otherAccount, sha, parentId, material, transport, readState,
 -        replacement, exchange, signedPaths, transportErrors }) {
-+        replacement, exchange, signedPaths, transportErrors, brtiAlerts }) {
++        replacement, exchange, signedPaths, transportErrors, brtiAlerts, brtiReceiver }) {
          const epoch=(await db.query("SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='v13_production_account' AND column_name='owner_control_epoch'")).rows.length;
          if(!epoch)await db.query(readFileSync('../../supabase/migrations/20261125205247_owner_arm_preparation.sql','utf8'));
  
-@@ -470,6 +471,7 @@ export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", re
+@@ -470,6 +471,14 @@ export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", re
            assert.equal(failed.workerStarted,false);
            assert(failed.recoveryCapability);
            assert.equal((await replacement.startTransferredHeld(moved.capability)).workerStarted,false);
-+          if(btcOutage)exchange.mockBTCUnavailable(true);
++          let oldFeedPid:number|null=null;
++          if(brtiReceiver){
++            brtiReceiver.start();oldFeedPid=brtiReceiver.pid();assert(oldFeedPid);
++            await brtiReceiver.nextFrame();
++            await brtiReceiver.stop();
++            assert.equal(brtiReceiver.counts().stopped,1);
++          }
++          if(btcOutage&&!brtiReceiver)exchange.mockBTCUnavailable(true);
            const opened = await replacement.startTransferredHeld(failed.recoveryCapability);
            assert.equal(opened.workerStarted, true, JSON.stringify({opened, transportErrors}));
            assert.ok(signedPaths.length >= before + 7);
-@@ -484,12 +486,40 @@ export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", re
+@@ -484,12 +493,45 @@ export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", re
            const normalStart = await replacement.start({userId:owner,accountId:account,action:"START"});
            assert.equal(normalStart.workerStarted, false);
  
@@ -56,7 +63,12 @@ index 559010a..82abc71 100644
 +            assert.deepEqual(during,[{kind:"ENTRY",state:"TERMINAL"}]);
 +            console.info("HELD_REQUIRED_BTC_OUTAGE",JSON.stringify({feeMode,failedBTCReads:outage.failedBTCReads,
 +              healthyMarketRequests:outage.marketReads-initial.marketReads,authenticatedReads:signedPaths.length-signedBefore,positions:outage.quantity,posts:outage.posts,scheduled:true}));
-+            exchange.mockBTCUnavailable(false);
++            if(brtiReceiver){
++              brtiReceiver.start();
++              assert(brtiReceiver.pid()&&brtiReceiver.pid()!==oldFeedPid);
++              assert.equal(brtiReceiver.counts().epoch,2);
++              console.info("BRTI_RECEIVER_PROCESS_REPLACED",JSON.stringify({feeMode,closedProcesses:1,newEpoch:2,mockFrames:true}));
++            }else exchange.mockBTCUnavailable(false);
 +          }
 +          const deadline = Date.now() + 30_000;
            while (replacement.isScheduled(owner, account) && Date.now() < deadline) await pause(25);
@@ -73,10 +85,18 @@ index 559010a..82abc71 100644
            assert.equal((await currentLease()).state, "released");
            assert.equal((await currentLease()).arm_requested, false);
 diff --git a/artifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts b/artifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts
-index e88bf2f..836bfba 100644
+index e88bf2f..a6cc096 100644
 --- a/artifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts
 +++ b/artifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts
-@@ -191,7 +191,7 @@ function externalFixture(scenario:Scenario,allowFlatRenewal=false,beforeFinalMet
+@@ -34,6 +34,7 @@ import {independentLiveRolloutAllowed,qualifyPublicIndependentLiveScope} from '.
+ import {computeV13LiveMoneyPolicyHash} from '../v13LiveMoneyRisk';
+ import {dedicatedSignerFingerprint} from './commissioning';
+ import {createProductionPersonalSession,type PersonalSessionControl} from './personalExecutionSupervisor';
++import {createMockBrtiProcess} from "./brtiRehearsalPipeProcess";
+ import {activatePaperFreeApiRuntime} from './deployedGitSha';
+ import {PERSONAL_KALSHI_HOST,personalAccountSnapshot,readOwnedKalshiFeeds} from './personalExchangeRead';
+ import {readOwnedSelfServiceScope} from './ownerSelfServiceEligibility';
+@@ -191,7 +192,7 @@ function externalFixture(scenario:Scenario,allowFlatRenewal=false,beforeFinalMet
   let unblock!:()=>void;const ready=new Promise<void>(r=>{unblock=r;});
   let holdFlat=false,flatHeld!:()=>void,revocationDone=false;const flatBarrier=new Promise<void>(r=>{flatHeld=r;});
   let balances=0,posts=0,metadataFailures=0,requests=0;
@@ -85,7 +105,7 @@ index e88bf2f..836bfba 100644
   const submitted:{id:string;count:number;filled:number;sourceAgeMs:number|null}[]=[];
   const postClients=new Set<string>(),orders:Record<string,unknown>[]=[],fills:Record<string,unknown>[]=[];
   const paths:string[]=[];
-@@ -204,8 +204,10 @@ function externalFixture(scenario:Scenario,allowFlatRenewal=false,beforeFinalMet
+@@ -204,8 +205,10 @@ function externalFixture(scenario:Scenario,allowFlatRenewal=false,beforeFinalMet
    const u=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
    const method=init?.method??'GET';
    if(cooperative&&u.origin==='https://api.exchange.coinbase.com'){
@@ -96,7 +116,7 @@ index e88bf2f..836bfba 100644
     return response({price:'100100',time:new Date().toISOString()});
    }
    assert.equal(u.origin,'https://external-api.kalshi.com');
-@@ -279,6 +281,7 @@ function externalFixture(scenario:Scenario,allowFlatRenewal=false,beforeFinalMet
+@@ -279,6 +282,7 @@ function externalFixture(scenario:Scenario,allowFlatRenewal=false,beforeFinalMet
      const unknown=(await db.query("SELECT count(*)::int AS n FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1 AND state='UNKNOWN'",[account])).rows[0].n;
      if(unknown){metadataFailures++;return response({message:'synthetic final public read outage'},503);}
     }
@@ -104,15 +124,16 @@ index e88bf2f..836bfba 100644
     return response({market});
    }
    if(path==='/trade-api/v2/series/KXBTC15M')return response({series:{ticker:'KXBTC15M',exchange_index:2,fee_type:'quadratic',fee_multiplier:'1'}});
-@@ -289,7 +292,16 @@ function externalFixture(scenario:Scenario,allowFlatRenewal=false,beforeFinalMet
+@@ -289,7 +293,17 @@ function externalFixture(scenario:Scenario,allowFlatRenewal=false,beforeFinalMet
   };
   return {transport,holdFlatRead(){holdFlat=true;return flatBarrier;},arm(){phase='armed';},entry(at:number,historyAvailable=false){entryAt=at;cash=23720000;quantity=300;phase='entry';failHistory=!historyAvailable;unblock();},
    mockNextBalanceMismatch(){nextBalanceDelta=10000;},
 -  summary:()=>({balances,posts,quantity,metadataFailures,requests,revocationDone,submitted:[...submitted],paths:paths.slice(-20)})};
 +  mockBTCUnavailable(value:boolean){btcUnavailable=value;},
-+  async nextBrtiFrame(signal?:AbortSignal){
++  async nextBrtiFrame(signal?:AbortSignal,receiver?:ReturnType<typeof createMockBrtiProcess>){
 +   signal?.throwIfAborted();
 +   brtiReads++;
++   if(receiver){try{return await receiver.nextFrame(signal);}catch(e){failedBTCReads++;throw e;}}
 +   if(btcUnavailable){failedBTCReads++;throw Error("synthetic BRTI disconnect");}
 +   const receivedAtMs=Date.now(),source=receivedAtMs-70,value="100100";
 +   return {receivedAtMs,frame:{type:"cfbenchmarks_value_5hz",msg:{index_id:"BRTI",source_ts_ms:source,
@@ -122,44 +143,50 @@ index e88bf2f..836bfba 100644
  }
  async function diagnostics(control:PersonalSessionControl,external:ReturnType<typeof externalFixture>){
   return {scheduled:control.isScheduled(owner,account),external:external.summary(),runtimeQueryFailures:restrictedRuntimeDiagnostics(),
-@@ -306,6 +318,7 @@ export async function runPublicHeldReplacement() {
+@@ -306,6 +320,7 @@ export async function runPublicHeldReplacement() {
  export async function withPublicHeldReplacementFixture(options?:{
   holderId:string;
   cooperativeFeeMode?:'reviewed'|'durable';
-+ useBrtiRehearsal?:boolean;
++ useBrtiRehearsal?:boolean|"process";
   expectedProtectivePosts?:0|2;
   createIncumbent?(db:Pool,transport:typeof fetch,signedGet:typeof getScopedKalshiJson):ReturnType<typeof createProductionPersonalSession>;
   exercise(context:{db:Pool;owner:string;account:string;otherAccount:string;sha:string;parentId:string;
-@@ -313,7 +326,7 @@ export async function withPublicHeldReplacementFixture(options?:{
+@@ -313,7 +328,7 @@ export async function withPublicHeldReplacementFixture(options?:{
    replacement:ReturnType<typeof createProductionPersonalSession>;
    incumbent?:ReturnType<typeof createProductionPersonalSession>;
    exchange:ReturnType<typeof externalFixture>;
 -  signedPaths:readonly string[];transportErrors:readonly string[]}):Promise<void>;
-+  signedPaths:readonly string[];transportErrors:readonly string[];brtiAlerts?:string[]}):Promise<void>;
++  signedPaths:readonly string[];transportErrors:readonly string[];brtiAlerts?:string[];brtiReceiver?:ReturnType<typeof createMockBrtiProcess>}):Promise<void>;
  }) {
   const originalFetch=globalThis.fetch;
   const external=externalFixture(options?.cooperativeFeeMode?'partial_then_flat':'durable_no_send',
-@@ -350,8 +363,10 @@ export async function withPublicHeldReplacementFixture(options?:{
+@@ -350,8 +365,11 @@ export async function withPublicHeldReplacementFixture(options?:{
   const heldScope={ownerId:owner,accountId:account,releaseSha:sha};
   const other={ownerId:randomUUID(),accountId:'other-public-standard',releaseSha:sha};
   const holderId=options?.holderId??'offline-incumbent',fencingToken='7';
 + const brtiAlerts:string[]=[];
++ const brtiReceiver=options?.useBrtiRehearsal==="process"?createMockBrtiProcess():undefined;
   const replacement=createProductionPersonalSession(db,{kalshiGet:signedGet,
 -  ...(options?.cooperativeFeeMode ? {cooperativeHeldHandoffStaging:{transport:offlineFetch}} : {})});
 +  ...(options?.cooperativeFeeMode ? {cooperativeHeldHandoffStaging:{transport:offlineFetch,
-+    ...(options.useBrtiRehearsal?{brti:{nextFrame:external.nextBrtiFrame,onUnavailable:(r:string)=>brtiAlerts.push(r)}}:{})}} : {})});
++    ...(options.useBrtiRehearsal?{brti:{nextFrame:(signal?:AbortSignal)=>external.nextBrtiFrame(signal,brtiReceiver),onUnavailable:(r:string)=>brtiAlerts.push(r)}}:{})}} : {})});
   const controls=createDatabaseUserScopePort(db,{session:replacement});
   let incumbent:ReturnType<typeof createProductionPersonalSession>|undefined;
   try {
-@@ -478,7 +493,7 @@ export async function withPublicHeldReplacementFixture(options?:{
+@@ -478,11 +496,12 @@ export async function withPublicHeldReplacementFixture(options?:{
    }
    assert.deepEqual(await readState(),before);
    if(options)await options.exercise({db,owner,account,otherAccount:other.accountId,sha,parentId:target,
 -   material,transport:offlineFetch,readState,replacement,incumbent,exchange:external,signedPaths,transportErrors});
-+   material,transport:offlineFetch,readState,replacement,incumbent,exchange:external,signedPaths,transportErrors,brtiAlerts});
++   material,transport:offlineFetch,readState,replacement,incumbent,exchange:external,signedPaths,transportErrors,brtiAlerts,brtiReceiver});
    assert.equal(mutations,options?.expectedProtectivePosts??(options?.cooperativeFeeMode?2:0));
    assert.deepEqual(transportErrors,[]);
   } finally {
+   try{
++   await brtiReceiver?.stop();
+    if(incumbent?.isScheduled(owner,account))await incumbent.stop({userId:owner,accountId:account,action:'KILL'});
+    await incumbent?.quiesce?.();
+    if(replacement.isScheduled(owner,account))await replacement.stop({userId:owner,accountId:account,action:'KILL'});
 diff --git a/artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts b/artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts
 index 2b298dc..9d1a916 100644
 --- a/artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts
@@ -254,7 +281,7 @@ index d9ba7a5..74377fd 100644
       (prior.target!==target||prior.open!==open||prior.close!==close))throw Error("direct_held_market_identity_changed");
 diff --git a/artifacts/api-server/src/lib/strata/heldBrtiRehearsal.ts b/artifacts/api-server/src/lib/strata/heldBrtiRehearsal.ts
 new file mode 100644
-index 0000000..7606437
+index 0000000..b5f5fa7
 --- /dev/null
 +++ b/artifacts/api-server/src/lib/strata/heldBrtiRehearsal.ts
 @@ -0,0 +1,35 @@
@@ -273,15 +300,15 @@ index 0000000..7606437
 +    url!==env.DATABASE_URL||env.RAILWAY_ENVIRONMENT_ID||env.RAILWAY_PROJECT_ID||env.RAILWAY_SERVICE_ID)
 +  throw Error("brti_held_rehearsal_requires_disposable_runtime");
 +}
-+export function heldRehearsalBtc(source:HeldBrtiRehearsal):ForwardTestFeeds["btc"]{
++export function heldRehearsalBtc(source:HeldBrtiRehearsal,clock:()=>number=Date.now):ForwardTestFeeds["btc"]{
 + requireDisposableHeldBrti();
 + let lastProvider=0,lastReceived=0;
 + return async signal=>{
 +  signal?.throwIfAborted();
-+  const started=Date.now();
++  const started=clock();
 +  const {frame,receivedAtMs}=await source.nextFrame(signal);
 +  signal?.throwIfAborted();
-+  const now=Date.now();
++  const now=clock();
 +  const parsed=parseKalshiFastBrtiTick(frame,receivedAtMs);
 +  if(!parsed.ok||receivedAtMs<started||receivedAtMs>now||parsed.tick.sourceTimestampMs>receivedAtMs||
 +     now-parsed.tick.sourceTimestampMs>5000||parsed.tick.sourceTimestampMs<=lastProvider||receivedAtMs<=lastReceived)
@@ -295,17 +322,150 @@ index 0000000..7606437
 +}
 diff --git a/artifacts/api-server/src/lib/strata/cooperativeHeldBrtiReviewed.postgres.test.ts b/artifacts/api-server/src/lib/strata/cooperativeHeldBrtiReviewed.postgres.test.ts
 new file mode 100644
-index 0000000..b72f928
+index 0000000..bc123a5
 --- /dev/null
 +++ b/artifacts/api-server/src/lib/strata/cooperativeHeldBrtiReviewed.postgres.test.ts
 @@ -0,0 +1,2 @@
 +import {registerCooperativeHeldClose} from "./cooperativeHeldClose.postgres.fixture";
-+registerCooperativeHeldClose("reviewed",false,true,true);
++registerCooperativeHeldClose("reviewed",false,true,"process");
 diff --git a/artifacts/api-server/src/lib/strata/cooperativeHeldBrtiDurable.postgres.test.ts b/artifacts/api-server/src/lib/strata/cooperativeHeldBrtiDurable.postgres.test.ts
 new file mode 100644
-index 0000000..7efce97
+index 0000000..4ca7d12
 --- /dev/null
 +++ b/artifacts/api-server/src/lib/strata/cooperativeHeldBrtiDurable.postgres.test.ts
 @@ -0,0 +1,2 @@
 +import {registerCooperativeHeldClose} from "./cooperativeHeldClose.postgres.fixture";
-+registerCooperativeHeldClose("durable",false,true,true);
++registerCooperativeHeldClose("durable",false,true,"process");
+diff --git a/artifacts/api-server/src/lib/strata/brtiRehearsalPipe.mts b/artifacts/api-server/src/lib/strata/brtiRehearsalPipe.mts
+new file mode 100644
+index 0000000..2bba43f
+--- /dev/null
++++ b/artifacts/api-server/src/lib/strata/brtiRehearsalPipe.mts
+@@ -0,0 +1,55 @@
++/** Disposable-only pipe consumer for the verified read-only sidecar.
++ * No keys, sockets, order methods or persistent previous-session state. */
++import {parseKalshiFastBrtiTick} from "../cfBenchmarksFastReference.ts";
++type Raw=Record<string,unknown>;
++type Frame={frame:Raw;receivedAtMs:number};
++type Waiter={at:number; resolve:(x:Frame)=>void; reject:(x:Error)=>void; cleanup:()=>void};
++const object=(o:unknown):o is Raw=>o!==null&&typeof o==="object"&&!Array.isArray(o);
++const stamp=(n:unknown):n is number=>typeof n==="number"&&Number.isSafeInteger(n)&&n>0;
++const unavailable=()=>Error("BRTI_UNAVAILABLE");
++export function makeOrdersOffBrtiPipe(ordersEnabled:false, clock:()=>number=Date.now){
++ if(ordersEnabled!==false)throw Error("ORDERS_OFF_REQUIRED");
++ let sid:number|null=null,lastSeq:number|null=null,lastProvider=0,lastReceipt=0;
++ const pending=new Set<Waiter>();
++ function clear(){
++  sid=lastSeq=null;lastProvider=lastReceipt=0;
++  for(const w of pending){w.cleanup();w.reject(unavailable());}
++ }
++ function accept(line:string):boolean{
++  if(line.length>32768){clear();return false;}
++  let x:unknown;try{x=JSON.parse(line);}catch{clear();return false;}
++  if(!object(x)){clear();return false;}
++  if(x.kind==="SESSION"){
++   clear();if(!stamp(x.sid))return false;
++   sid=x.sid;return true;
++  }
++  if(x.kind==="LOST"){clear();return true;}
++  if(x.kind!=="FRAME"||!object(x.frame)||!stamp(x.receivedAtMs)||sid===null||x.frame.sid!==sid){
++   clear();return false;
++  }
++  const seq=x.frame.seq;
++  const now=clock(),p=parseKalshiFastBrtiTick(x.frame,x.receivedAtMs);
++  if(!p.ok||!stamp(seq)||(lastSeq!==null&&seq!==lastSeq+1)||x.receivedAtMs<lastReceipt||
++    x.receivedAtMs>now||now-x.receivedAtMs>5000||p.tick.sourceTimestampMs<=lastProvider||
++    p.tick.sourceTimestampMs>p.tick.upstreamReceivedAtMs||!stamp(x.frame.sending_ts_ms)||
++    p.tick.upstreamReceivedAtMs>x.frame.sending_ts_ms||x.frame.sending_ts_ms>x.receivedAtMs){
++   clear();return false;
++  }
++  lastSeq=seq;lastProvider=p.tick.sourceTimestampMs;lastReceipt=x.receivedAtMs;
++  const fresh={frame:x.frame,receivedAtMs:x.receivedAtMs};
++  for(const w of pending)if(fresh.receivedAtMs>=w.at){w.cleanup();w.resolve(fresh);}
++  return true;
++ }
++ function nextFrame(signal?:AbortSignal,requestedAt=clock()):Promise<Frame>{
++  if(!stamp(requestedAt)||requestedAt>clock()||clock()-requestedAt>1000||sid===null||pending.size>=8||signal?.aborted)return Promise.reject(unavailable());
++  return new Promise((resolve,reject)=>{
++   const cleanup=()=>{pending.delete(w);clearTimeout(timeout);signal?.removeEventListener("abort",fail);};
++   const fail=()=>{cleanup();reject(unavailable());};
++   const w={at:requestedAt,resolve,reject,cleanup};
++   const timeout=setTimeout(fail,1000);timeout.unref?.();
++   pending.add(w);signal?.addEventListener("abort",fail,{once:true});
++   if(signal?.aborted)fail();
++  });
++ }
++ return {accept,nextFrame,close:clear,tradingAuthority:false as const};
++}
+diff --git a/artifacts/api-server/src/lib/strata/brtiRehearsalPipeChild.mjs b/artifacts/api-server/src/lib/strata/brtiRehearsalPipeChild.mjs
+new file mode 100644
+index 0000000..32f3b92
+--- /dev/null
++++ b/artifacts/api-server/src/lib/strata/brtiRehearsalPipeChild.mjs
+@@ -0,0 +1,11 @@
++/** Child process used only by the disposable orders-off fixture. */
++import {makeOrdersOffBrtiPipe} from "./brtiRehearsalPipe.mts";
++const bridge=makeOrdersOffBrtiPipe(false);
++process.on("message",msg=>{
++ if(msg.kind==="ENVELOPE"){
++  bridge.accept(msg.line);
++ }else if(msg.kind==="READ"){
++  bridge.nextFrame(undefined,msg.requestedAt).then(frame=>process.send({id:msg.id,frame}),()=>process.send({id:msg.id,unavailable:true}));
++ }
++});
++process.on("disconnect",()=>{bridge.close();process.exit(0);});
+diff --git a/artifacts/api-server/src/lib/strata/brtiRehearsalPipeProcess.ts b/artifacts/api-server/src/lib/strata/brtiRehearsalPipeProcess.ts
+new file mode 100644
+index 0000000..61ce478
+--- /dev/null
++++ b/artifacts/api-server/src/lib/strata/brtiRehearsalPipeProcess.ts
+@@ -0,0 +1,49 @@
++/** A separate disposable feed receiver; no exchange or credential access. */
++import {fork,type ChildProcess} from "node:child_process";
++import {resolve} from "node:path";
++import {requireDisposableHeldBrti,type HeldBrtiRehearsal} from "./heldBrtiRehearsal";
++type Response={id:number;frame?:{frame:unknown;receivedAtMs:number};unavailable?:true};
++export function createMockBrtiProcess(){
++ requireDisposableHeldBrti();
++ let child:ChildProcess|undefined,seq=0,epoch=0,id=0,stopped=0,reads=0;
++ const available=new Map<number,(x?:Response)=>void>();
++ function drain(){for(const f of available.values())f();available.clear();}
++ function start(){
++  if(child)throw Error("receiver_already_started");
++  seq=0;epoch++;
++  const c=fork(resolve("src/lib/strata/brtiRehearsalPipeChild.mjs"),[],
++   {stdio:["ignore","ignore","ignore","ipc"],execArgv:[],env:{PATH:process.env.PATH,NODE_OPTIONS:process.env.NODE_OPTIONS}});
++  child=c;
++  c.on("message",(r:Response)=>{if(child===c)available.get(r.id)?.(r);});
++  const exited=()=>{if(child===c){child=undefined;drain();}};
++  c.on("error",exited);c.on("exit",exited);
++  c.send({kind:"ENVELOPE",line:JSON.stringify({kind:"SESSION",sid:epoch})});
++ }
++ async function stop(){
++  const c=child;if(!c)return;
++  child=undefined;drain();
++  await new Promise<void>(resolve=>{c.once("exit",()=>{stopped++;resolve();});c.kill("SIGKILL");});
++ }
++ const nextFrame:HeldBrtiRehearsal["nextFrame"]=signal=>{
++  const c=child;
++  if(!c||!c.connected||signal?.aborted)return Promise.reject(Error("BRTI_UNAVAILABLE"));
++  reads++;
++  const request=++id;
++  const now=Date.now(),source=now-70,value="100100";
++  const f={kind:"FRAME",receivedAtMs:now,frame:{type:"cfbenchmarks_value_5hz",sid:epoch,seq:++seq,sending_ts_ms:now-10,
++   msg:{index_id:"BRTI",source_ts_ms:source,received_at:now-30,value_usd:value,
++    data:JSON.stringify({id:"BRTI",type:"value",time:source,value})}}};
++  return new Promise((res,rej)=>{
++   const end=(r?:Response)=>{
++    available.delete(request);clearTimeout(timer);signal?.removeEventListener("abort",abort);
++    if(r?.frame)res(r.frame);else rej(Error("BRTI_UNAVAILABLE"));
++   };
++   const abort=()=>end();
++   const timer=setTimeout(abort,1500);
++   available.set(request,end);signal?.addEventListener("abort",abort,{once:true});
++   c.send({kind:"READ",id:request,requestedAt:now},err=>{if(err)end();});
++   c.send({kind:"ENVELOPE",line:JSON.stringify(f)},err=>{if(err)end();});
++  });
++ };
++ return {start,stop,nextFrame,counts:()=>({epoch,stopped,reads}),pid:()=>child?.pid??null};
++}
