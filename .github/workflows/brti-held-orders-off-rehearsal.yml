@@ -44,11 +44,19 @@ jobs:
         env:
           PG_MAJOR: ${{ matrix.pg }}
         run: |
+          set -euo pipefail
+          case "$PG_MAJOR" in 16|17) ;; *) exit 2 ;; esac
           if [ "$PG_MAJOR" = 17 ]; then
             sudo install -d /usr/share/postgresql-common/pgdg
             key=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
             sudo curl --fail --silent --show-error --location https://www.postgresql.org/media/keys/ACCC4CF8.asc --output "$key"
-            gpg --batch --show-keys --with-colons "$key" | grep -q '^fpr:::::::::B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8:
+            fingerprint="$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" && !found {print $10;found=1}')"
+            test "$fingerprint" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+            printf '%s\n' "deb [signed-by=$key] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/strata-pgdg.list >/dev/null
+          fi
+          sudo apt-get update
+          sudo apt-get install -y "postgresql-$PG_MAJOR"
+          "/usr/lib/postgresql/$PG_MAJOR/bin/postgres" --version | grep -F " $PG_MAJOR."
           sudo systemctl stop postgresql
           echo "/usr/lib/postgresql/$PG_MAJOR/bin" >> "$GITHUB_PATH"
       - name: Test BRTI loss, zero Coinbase fallback, and signed mock held recovery
