@@ -237,3 +237,10 @@ Both shadow lanes retain the same Champion priority, account/cash treatment,
 fee modes and exits, and compare only complete common market windows. No
 simulation result is a live fill or authorizes any deployment to the trading
 worker. Use a new sealed experiment bound to this reviewed source commit.
+
+Follow-up checks for the reconsideration comparison: the two PREPARE lanes now
+invalidate a pending Warren buy if an intermediate BTC observation crosses
+against it, even if the quote and direction recover before the next modeled
+stage. Older baseline lanes remain unchanged. The baseline report separately
+counts a Champion fill missing after a Warren no-fill; this is an observed
+pair difference in replay, not a claim that displacement always harms P&L.

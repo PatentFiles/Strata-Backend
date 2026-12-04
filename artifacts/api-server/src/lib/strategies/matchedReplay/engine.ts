@@ -205,6 +205,21 @@ export class MatchedReplay {
     }
     continue;
    }
+   // A temporarily reversed crossing cannot be recovered just because the
+   // latest tick is on the original side when PREPARE or wire becomes due.
+   // Observe intermediate ticks in the two shadow lanes without running
+   // their classifier or creating another simulated order.
+   if(lane.preparePolicy!=='BASELINE'){
+    const checking=lane.probe?.planned??lane.pending;
+    if(checking?.action==='BUY'&&checking.lane==='WARREN_DELAYED'&&
+      (!continuous||!this.currentObservationFresh(o.nowMs)||o.market!==checking.market||
+       o.openMs!==checking.observation.openMs||o.closeMs!==checking.observation.closeMs||o.target!==checking.observation.target||
+       (checking.side==='yes'?o.btc<=o.target:o.btc>=o.target))){
+     count(this.result(lane,checking.market).reasons,lane.probe?'SHADOW_PREPARE_CROSSING_INVALIDATED':'SHADOW_WIRE_CROSSING_INVALIDATED');
+     lane.probe=null;lane.pending=null;
+     continue;
+    }
+   }
    if(lane.position||lane.pending||lane.probe||o.nowMs>=this.experiment.captureEndMs)continue;
    if(lane.watch){this.reconsider(lane,m,o,continuous);continue;}
    let model=lane.models.get(m.ticker);
@@ -452,7 +467,7 @@ export class MatchedReplay {
    // market cannot disappear from just the candidate's comparison denominator.
    const common=new Set(markets.filter(m=>group.every(l=>l.markets.find(r=>r.market===m.ticker)?.eligible)).map(m=>m.ticker));
    for(const variant of group.filter(l=>l.variant!=='CHAMPION'))for(const split of ['DEVELOPMENT','HOLDOUT']){
-    let baselineNet=0n,candidateNet=0n,added=0,displaced=0,sharedChampion=0;
+    let baselineNet=0n,candidateNet=0n,added=0,displaced=0,displacedAfterNoFill=0,sharedChampion=0;
     const days=new Map<string,bigint>();
     const rows=[];
     for(const candidate of variant.markets){
@@ -465,6 +480,8 @@ export class MatchedReplay {
      if(candidate.lane==='WARREN_DELAYED'&&candidate.entryHundredths>0){
       if(base.entryHundredths===0){added++;attribution='ADDED_MARKET';}
       else {displaced++;attribution='DISPLACED_CHAMPION_OPPORTUNITY';}
+     }else if(candidate.lane==='WARREN_DELAYED'&&candidate.entryHundredths===0&&base.entryHundredths>0){
+      displaced++;displacedAfterNoFill++;attribution='CHAMPION_FILL_ABSENT_AFTER_WARREN_NO_FILL';
      }else if(candidate.lane==='C52_C53'&&candidate.entryHundredths>0&&base.entryHundredths>0){sharedChampion++;attribution='SHARED_CHAMPION';}
      rows.push({market:candidate.market,attribution,baselineNetMicros:a.toString(),candidateNetMicros:b.toString(),pairedDeltaMicros:(b-a).toString()});
     }
@@ -475,7 +492,7 @@ export class MatchedReplay {
      preregisteredPrimary:variant.variant===this.experiment.primaryVariant,
      observedMarkets:totalForSplit,commonEligibleMarkets:rows.length,excludedMarkets:totalForSplit-rows.length,
      baselineModeledNetMicros:baselineNet.toString(),candidateModeledNetMicros:candidateNet.toString(),pairedNetDeltaMicros:delta.toString(),
-     addedMarkets:added,displacedChampionMarkets:displaced,sharedChampionMarkets:sharedChampion,
+     addedMarkets:added,displacedChampionMarkets:displaced,displacedChampionAfterWarrenNoFill:displacedAfterNoFill,sharedChampionMarkets:sharedChampion,
      days:days.size,pairedNetByUtcDay:Object.fromEntries([...days].map(([d,n])=>[d,n.toString()])),
      minimumDeclaredSampleMet:rows.length>=minimumMarkets&&days.size>=minimumDays,
      allObservedMarketsComparable:rows.length===totalForSplit&&rows.length>0,
