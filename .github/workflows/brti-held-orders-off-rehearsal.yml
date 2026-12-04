@@ -2,10 +2,16 @@ name: BRTI held position rehearsal (orders disabled)
 on:
   push:
     branches: [research/brti-held-orders-off-rehearsal-20261204]
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths:
+      - '.github/workflows/brti-held-orders-off-rehearsal.yml'
+      - 'research/brti-held-orders-off-rehearsal/rehearsal.patch'
 permissions:
   contents: read
 jobs:
   held:
+    if: github.event_name == 'push' || (github.head_ref == 'research/brti-held-orders-off-rehearsal-20261204' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -17,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
@@ -26,8 +33,10 @@ jobs:
           node-version: 24.22.1
           cache: pnpm
       - name: Install and verify exact checkout
+        env:
+          EXACT_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
           git apply --check research/brti-held-orders-off-rehearsal/rehearsal.patch
           git apply research/brti-held-orders-off-rehearsal/rehearsal.patch
           pnpm install --frozen-lockfile
