@@ -1,0 +1,48 @@
+name: BRTI held position rehearsal (orders disabled)
+on:
+  push:
+    branches: [research/brti-held-orders-off-rehearsal-20261204]
+permissions:
+  contents: read
+jobs:
+  held:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {pg: 16, lane: Reviewed}
+          - {pg: 17, lane: Durable}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: pnpm
+      - name: Install and verify exact checkout
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git apply --check research/brti-held-orders-off-rehearsal/rehearsal.patch
+          git apply research/brti-held-orders-off-rehearsal/rehearsal.patch
+          pnpm install --frozen-lockfile
+      - name: Select native PostgreSQL
+        env:
+          PG_MAJOR: ${{ matrix.pg }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "postgresql-$PG_MAJOR"
+          sudo systemctl stop postgresql
+          echo "/usr/lib/postgresql/$PG_MAJOR/bin" >> "$GITHUB_PATH"
+      - name: Test BRTI loss, zero Coinbase fallback, and signed mock held recovery
+        working-directory: artifacts/api-server
+        env:
+          FEE_LANE: ${{ matrix.lane }}
+        run: |
+          case "$FEE_LANE" in Reviewed|Durable) ;; *) exit 2 ;; esac
+          node scripts/run-v13-disposable-postgres.mjs "src/lib/strata/cooperativeHeldBrti$FEE_LANE.postgres.test.ts"
