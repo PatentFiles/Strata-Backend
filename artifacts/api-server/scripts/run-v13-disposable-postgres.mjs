@@ -71,6 +71,9 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   MICRO_LIVE_TEST_TIMEOUT_MS: "45000",
   NODE_PATH: join(api, "node_modules"),
   DATABASE_URL: url, V13_DISPOSABLE_DATABASE_URL: url,
+  ...(fullSuite ? {V13_FULL_DISPOSABLE_DATABASE_URL:url} : {}),
+  ...(process.argv[2] === "src/lib/strata/kalshiBalanceQuota.test.ts"
+    ? {V13_BALANCE_QUOTA_NATIVE_FIXTURE_URL:url} : {}),
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };

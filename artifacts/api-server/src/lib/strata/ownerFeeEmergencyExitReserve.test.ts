@@ -235,8 +235,13 @@ const reserveNativeUrl=process.env.V13_DISPOSABLE_DATABASE_URL;
 test("native pg confirms aborted COMMIT and lost acknowledgement cannot produce a prepared receipt",
   {skip:!reserveNativeUrl},async()=>{
   const url=new URL(reserveNativeUrl!);
-  assert.ok(["127.0.0.1","[::1]"].includes(url.hostname)&&
-    /^\/v13_disposable_\d+$/.test(url.pathname),"isolated fixture database required");
+  // The full driver deliberately uses its own fixed loopback database.
+  // Only the disposable runner can opt in to its v13_ci identity.
+  const isolatedSingle=/^\/v13_disposable_\d+$/.test(url.pathname);
+  const isolatedFull=url.hostname==="127.0.0.1"&&url.port==="5432"&&url.pathname==="/v13_ci"&&
+    url.username==="postgres"&&process.env.V13_FULL_DISPOSABLE_DATABASE_URL===reserveNativeUrl;
+  assert.ok(["127.0.0.1","[::1]"].includes(url.hostname)&&process.env.DATABASE_URL===reserveNativeUrl&&
+    (isolatedSingle||isolatedFull),"isolated fixture database required");
   const {Pool}=await import("pg");
   const nativePool=new Pool({connectionString:reserveNativeUrl,max:1});
   try{

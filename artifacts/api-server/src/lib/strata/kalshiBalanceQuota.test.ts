@@ -82,12 +82,15 @@ test("still waits normal slot spacing and retains saturation rejection",async()=
   await assert.rejects(reserveKalshiBalanceReadSlot("key",undefined,(async()=>({rows:[]})) as never,undefined,normal.signal),/kalshi_balance_quota_busy/);
 });
 
-const nativeUrl=process.env.V13_DISPOSABLE_DATABASE_URL;
+// This test deliberately seeds the fused global fallback quota bucket. Do
+// not use the full suite's shared fixture; require its own freshly made DB.
+const nativeUrl=process.env.V13_BALANCE_QUOTA_NATIVE_FIXTURE_URL;
 test("actual bounded signed reader releases its lane after native quota debit without refund or HTTP",
   {skip:!nativeUrl},async()=>{
   const url=new URL(nativeUrl!);
   assert.ok(["127.0.0.1","[::1]"].includes(url.hostname)&&
-    /^\/v13_disposable_\d+$/.test(url.pathname)&&process.env.DATABASE_URL===nativeUrl,"isolated fixture database required");
+    /^\/v13_disposable_\d+$/.test(url.pathname)&&process.env.DATABASE_URL===nativeUrl&&
+    process.env.V13_DISPOSABLE_DATABASE_URL===nativeUrl,"isolated fixture database required");
   const {pool}=await import("@workspace/db");
   await pool.query("CREATE SCHEMA IF NOT EXISTS private");
   await pool.query("CREATE TABLE IF NOT EXISTS private.strata_kalshi_balance_read_slots (budget_key text PRIMARY KEY,next_slot_at timestamptz NOT NULL)");
