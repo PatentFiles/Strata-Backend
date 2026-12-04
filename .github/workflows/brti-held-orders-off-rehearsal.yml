@@ -1,0 +1,94 @@
+name: BRTI held position rehearsal (orders disabled)
+on:
+  push:
+    branches: [research/brti-held-orders-off-rehearsal-20261204]
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths:
+      - '.github/workflows/brti-held-orders-off-rehearsal.yml'
+      - 'research/brti-held-orders-off-rehearsal/rehearsal.patch'
+      - 'research/brti-held-orders-off-rehearsal/full-worker-mock.patch'
+      - 'research/brti-held-orders-off-rehearsal/pipe-safety.test.mjs'
+permissions:
+  contents: read
+jobs:
+  held:
+    if: github.event_name == 'push' || (github.head_ref == 'research/brti-held-orders-off-rehearsal-20261204' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {pg: 16, lane: Reviewed}
+          - {pg: 17, lane: Durable}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: pnpm
+      - name: Install and verify exact checkout
+        env:
+          EXACT_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
+          git apply --check research/brti-held-orders-off-rehearsal/rehearsal.patch
+          git apply research/brti-held-orders-off-rehearsal/rehearsal.patch
+          pnpm install --frozen-lockfile
+      - name: Typecheck the applied rehearsal, not only the unchanged checkout
+        run: pnpm run typecheck
+      - name: Verify feed custody, replay rejection and restart isolation
+        run: node --test research/brti-held-orders-off-rehearsal/pipe-safety.test.mjs
+      - name: Select native PostgreSQL
+        env:
+          PG_MAJOR: ${{ matrix.pg }}
+        run: |
+          set -euo pipefail
+          case "$PG_MAJOR" in 16|17) ;; *) exit 2 ;; esac
+          if [ "$PG_MAJOR" = 17 ]; then
+            sudo install -d /usr/share/postgresql-common/pgdg
+            key=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+            sudo curl --fail --silent --show-error --location https://www.postgresql.org/media/keys/ACCC4CF8.asc --output "$key"
+            fingerprint="$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" && !found {print $10;found=1}')"
+            test "$fingerprint" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+            printf '%s\n' "deb [signed-by=$key] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/strata-pgdg.list >/dev/null
+          fi
+          sudo apt-get update
+          sudo apt-get install -y "postgresql-$PG_MAJOR"
+          "/usr/lib/postgresql/$PG_MAJOR/bin/postgres" --version | grep -F " $PG_MAJOR."
+          sudo systemctl stop postgresql
+          echo "/usr/lib/postgresql/$PG_MAJOR/bin" >> "$GITHUB_PATH"
+      - name: Test BRTI loss, zero Coinbase fallback, and signed mock held recovery
+        working-directory: artifacts/api-server
+        env:
+          FEE_LANE: ${{ matrix.lane }}
+        run: |
+          case "$FEE_LANE" in Reviewed|Durable) ;; *) exit 2 ;; esac
+          node scripts/run-v13-disposable-postgres.mjs "src/lib/strata/cooperativeHeldBrti$FEE_LANE.postgres.test.ts"
+      - name: Replace the full mock trading worker after its bootstrap commits
+        working-directory: artifacts/api-server
+        env:
+          FEE_LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          case "$FEE_LANE" in Reviewed|Durable) ;; *) exit 2 ;; esac
+          git -C ../.. apply --check research/brti-held-orders-off-rehearsal/full-worker-mock.patch
+          git -C ../.. apply research/brti-held-orders-off-rehearsal/full-worker-mock.patch
+          pnpm --dir ../.. run typecheck
+          node scripts/run-v13-disposable-postgres-local-tap.mjs src/lib/strata/coordinatedHeldTransferRecovery.process.postgres.test.ts "${FEE_LANE,,}" bootstrap-crash-after-commit
+  kalshi-provider-reachability:
+    if: github.event_name == 'push' || (github.head_ref == 'research/brti-held-orders-off-rehearsal-20261204' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check public provider HTTPS and WebSocket TLS without credentials
+        run: |
+          curl --request GET --fail --silent --show-error --max-time 8 --output /dev/null --write-out 'public_HTTPS=%{http_code}\n' https://external-api.kalshi.com/trade-api/v2/exchange/status
+          timeout 8 openssl s_client -connect external-api-ws.kalshi.com:443 -servername external-api-ws.kalshi.com -verify_hostname external-api-ws.kalshi.com -verify_return_error -brief </dev/null

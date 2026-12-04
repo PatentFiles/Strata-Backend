@@ -1,0 +1,46 @@
+--- a/artifacts/api-server/src/lib/strata/coordinatedHeldTransferRecovery.process.postgres.test.ts
++++ b/artifacts/api-server/src/lib/strata/coordinatedHeldTransferRecovery.process.postgres.test.ts
+@@ -56,6 +56,13 @@
+   { type: "safety"; ok: boolean } |
+   { type: "result"; status: string; started: boolean; timersInstalled: number; observationId?: string };
+ 
++/** Synthetic feed; the post-restart worker must never receive a cached frame. */
++const brtiMock = { nextFrame: async (signal?:AbortSignal)=>{
++  signal?.throwIfAborted();
++  const receivedAtMs=Date.now(),source=receivedAtMs-65,value="100100";
++  return {receivedAtMs,frame:{type:"cfbenchmarks_value_5hz",msg:{index_id:"BRTI",source_ts_ms:source,
++    received_at:receivedAtMs-30,value_usd:value,data:JSON.stringify({id:"BRTI",type:"value",time:source,value})}}};
++}};
+ function deferred<T>() {
+   let resolve!: (value: T) => void;
+   let reject!: (error: unknown) => void;
+@@ -166,7 +173,7 @@
+     if (rollsBackFirstWork) await client.query("ROLLBACK");
+   });
+   const successor = createProductionPersonalSession(db, { cooperativeHeldHandoffStaging: {
+-    transport, coordinatorPublicKey: createPublicKey(Buffer.from(process.argv[3], "base64").toString("utf8")),
++    transport, brti:brtiMock, coordinatorPublicKey: createPublicKey(Buffer.from(process.argv[3], "base64").toString("utf8")),
+     onTransferAcknowledged(acknowledgment) {
+       transferAcknowledgedAtMs = wallClock();
+       pauseBeforeBootstrap = !commitsBootstrap;
+@@ -349,7 +356,7 @@
+             return altered;
+           };
+           const staging = { transport: unknownOrder || positionMismatch ? mismatchedHistoryTransport : proofTimesOut ? blockedProofTransport : transport,
+-            coordinatorPublicKey: coordinator.publicKey };
++            coordinatorPublicKey: coordinator.publicKey,brti:brtiMock };
+           const recovery = createProductionPersonalSession(recoveryDb, { cooperativeHeldHandoffStaging: staging });
+           const independent = createProductionPersonalSession(db);
+           const independentSafety = createDatabaseUserScopePort(db, { session: independent });
+@@ -725,6 +732,11 @@
+               assert(orders.every(order => order.sourceAgeMs !== null && order.sourceAgeMs < 5000));
+               assert.equal(new Set(orders.map(order => order.id)).size, 2);
+               assert.equal(exchange.summary().quantity, 0);
++              assert.equal(exchange.summary().coinbaseReads, 0);
++              console.info("BRTI_MOCK_FULL_WORKER_CRASH_RECOVERY",JSON.stringify({mode,scenario,
++                distinctReplacementPid:replacement?.pid!==undefined&&replacement.pid!==pid,
++                closeCount:orders.length,quantity:exchange.summary().quantity,
++                maxSourceAgeMs:Math.max(...orders.map(x=>x.sourceAgeMs!)),coinbaseReads:0}));
+               const cash = final.account as { reserved_micros: number; cash_micros: number; blocked_reason: unknown };
+               assert.deepEqual([cash.reserved_micros, cash.cash_micros, cash.blocked_reason], [0, 24_900_000, null]);
+               const intents = final.intents as { kind: string; request: { action: string; reduceOnly: boolean } }[];
