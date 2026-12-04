@@ -66,6 +66,16 @@ jobs:
         run: |
           case "$FEE_LANE" in Reviewed|Durable) ;; *) exit 2 ;; esac
           node scripts/run-v13-disposable-postgres.mjs "src/lib/strata/cooperativeHeldBrti$FEE_LANE.postgres.test.ts"
+      - name: Replace the full mock trading worker after its bootstrap commits
+        working-directory: artifacts/api-server
+        env:
+          FEE_LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          case "$FEE_LANE" in Reviewed|Durable) ;; *) exit 2 ;; esac
+          git -C ../.. apply --check research/brti-held-orders-off-rehearsal/full-worker-mock.patch
+          git -C ../.. apply research/brti-held-orders-off-rehearsal/full-worker-mock.patch
+          node scripts/run-v13-disposable-postgres-local-tap.mjs src/lib/strata/coordinatedHeldTransferRecovery.process.postgres.test.ts "${FEE_LANE,,}" bootstrap-crash-after-commit
   kalshi-provider-reachability:
     if: github.event_name == 'push' || (github.head_ref == 'research/brti-held-orders-off-rehearsal-20261204' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
