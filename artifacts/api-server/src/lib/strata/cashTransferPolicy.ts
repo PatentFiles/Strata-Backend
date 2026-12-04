@@ -5,7 +5,10 @@ import {money,requireProof} from '../v13-production/types';
 export function requiredTradingCapitalCents(stake:unknown):number {
  const n=typeof stake==='number'?stake:typeof stake==='string'&&/^[1-9]\d*$/.test(stake)?Number(stake):NaN;
  requireProof(Number.isSafeInteger(n)&&n>=500&&n<=2_500_000,'transfer_saved_stake_unverified');
- return n*5;
+ // Minimum retained cash is the actual saved stake, not an arbitrary 5x allocation.
+ // Exchange order cost including fees and all outstanding reservations remain
+ // independently protected by pre-trade risk checks and by protectedTransferCash.
+ return n;
 }
 export function protectedTransferCash(input:{stakeCents:unknown;ownerRetainCents:unknown;cashMicros:string;reservedMicros:string}){
  const required=requiredTradingCapitalCents(input.stakeCents),keep=input.ownerRetainCents;

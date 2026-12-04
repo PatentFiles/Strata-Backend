@@ -1,3 +1,4 @@
+import {isRetiredLegacyOperatorFee,LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED} from "./retiredLegacyOperatorFee";
 import {runtimeAuthSql} from './runtimeAuthRelation';
 import { randomUUID } from "node:crypto";
 import {
@@ -384,6 +385,8 @@ export async function persistOwnedPolicyApproval(
     policy: V13ApprovedLiveMoneyPolicy;
   },
 ): Promise<{ ok: true; policyId: string } | { ok: false; reason: string }> {
+  if(isRetiredLegacyOperatorFee(input.policy.feePolicyVersion,input.policy.feeSourceUrl))
+    return {ok:false,reason:LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED};
   if (input.policy.state !== "APPROVED" || input.policy.policyHash !== computeV13LiveMoneyPolicyHash(input.policy)) {
     return { ok: false, reason: "policy_hash_mismatch" };
   }

@@ -102,8 +102,12 @@ test("migration creates empty service-only records; no client grants, approvals 
 test("signed API fee model is rechecked at Step 9, Step 11 and the final order fence without PDF dependency",()=>{
  const owner=read("personalAccountActivation.ts");
  const fence=read("guardedReviewedApiFeeWire.ts");
- const api9=owner.split("if(apiRequested){")[1]?.split("}else if(altRequested)")[0] ?? "";
+ const api9Match=owner.match(/if\(apiRequested\)\{([\s\S]*?)\}\s*else if\(ownerVerifiedRequested\)\{/);
+ assert.ok(api9Match,"Step 9 reviewed-API branch must end before the separate owner monetary branch");
+ const api9=api9Match[1];
  const api11=owner.split("if(apiIdentity){")[1]?.split("}else if(operatorIdentity)")[0] ?? "";
+ // A legacy operator-source selection must be refused, not silently routed to either supported branch.
+ assert.match(owner,/if\(request\.feeSourceKind==="operator_attested_not_provider"\)\s*return \{ok:false,reason:LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED\};[\s\S]*?if\(apiRequested\)\{/);
  assert.match(api9,/verifyReviewedApiFeeSourceStage/);
  assert.match(api11,/verifyReviewedApiFeeSourceStage/);
  assert.doesNotMatch(api9,/verifyMonetaryFeeContract/);

@@ -1,4 +1,4 @@
-import { readKalshiV2OrderAcknowledgment } from "../v13-production/postAcknowledgment";
+import { readKalshiV2OrderAcknowledgment, type KalshiV2OrderAcknowledgment } from "../v13-production/postAcknowledgment";
 import {getOwnedFeeFailureStage} from "./ownedFeeFailureDiagnostic";
 import {logger} from "../logger";
 import type {TimingObserver} from "../v13-production/stageTiming";
@@ -139,7 +139,7 @@ export class AccountScopedExchange implements Exchange {
     if (canonical(snapshot.identity) !== canonical(id)) throw new Error("production_account_mismatch");
     return snapshot;
   }
-  async submit(request: Request, finalCheck: () => Promise<void>): Promise<{ orderId?: string }> {
+  async submit(request: Request, finalCheck: () => Promise<void>): Promise<Partial<KalshiV2OrderAcknowledgment>> {
     if (!request.reduceOnly && (this.state.entriesAuthorized === false ||
       (this.entriesOpen !== null && !this.entriesOpen()))) {
       this.submitAttempts += 1;
@@ -147,8 +147,7 @@ export class AccountScopedExchange implements Exchange {
     }
     this.refuseBeforeWire();
     const response = await this.mutate("POST", ORDER_PATH, JSON.stringify(encodeProductionOrder(request)), finalCheck, !request.reduceOnly);
-    const orderId = await readKalshiV2OrderAcknowledgment(response, request.clientOrderId);
-    return orderId === undefined ? {} : { orderId };
+    return await readKalshiV2OrderAcknowledgment(response, request.clientOrderId) ?? {};
   }
   async cancel(orderId: string, finalCheck: () => Promise<void>): Promise<void> {
     this.refuseBeforeWire();

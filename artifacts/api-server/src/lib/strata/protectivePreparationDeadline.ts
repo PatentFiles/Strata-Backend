@@ -116,3 +116,35 @@ function boundedProtectiveIndependentQuery(deadline:Deadline,db:Pool,completion:
   });
  }};
 }
+
+/** Only for standalone MVCC SELECTs with no transaction and no pool-client
+ * reuse after cancellation. A canceled query destroys its connection;
+ * unlike the generic helper, an ordinary SELECT needs no BEGIN/config/rollback.
+ * Never use this port for a lock-holding read, write, or a quota debit. */
+export function boundedProtectiveStandaloneSelect(deadline:Deadline,db:Pool){
+ return {query:(sql:string,args?:unknown[])=>{
+  if(!/^\s*SELECT\s/i.test(sql)||/\bFOR\s+(?:UPDATE|SHARE|KEY|NO\s+KEY)\b/i.test(sql))
+   return Promise.reject(Error("protective_standalone_select_scope_unverified"));
+  deadline.check();
+  return new Promise<{rows:Record<string,unknown>[]}>((resolve,reject)=>{
+   let client:PoolClient|undefined, complete=false;
+   const done=(error?:unknown,value?:{rows:Record<string,unknown>[]})=>{
+    if(complete)return;
+    complete=true; deadline.signal.removeEventListener("abort",abort);
+    if(client){client.removeListener("error",abortWithError); client.release(error?true:undefined);}
+    if(error)reject(error);else resolve(value!);
+   };
+   const abortWithError=(error:Error)=>done(error);
+   const abort=()=>{try{deadline.check();}catch(error){done(error);}};
+   deadline.signal.addEventListener("abort",abort,{once:true});
+   void (async()=>{
+    const acquired=await db.connect();
+    if(complete){acquired.release();return;}
+    client=acquired; client.on("error",abortWithError); deadline.check();
+    const rows=await client.query(sql,args);
+    deadline.check();
+    done(undefined,rows);
+   })().catch(error=>done(error));
+  });
+ }};
+}

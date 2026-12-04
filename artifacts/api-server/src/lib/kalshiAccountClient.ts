@@ -477,7 +477,7 @@ export async function getScopedKalshiJson(
       host === "https://external-api.kalshi.com" &&
       process.env.NODE_ENV === "production" && fetchImpl === fetch) {
     await reserveKalshiBalanceReadSlot(creds.keyId, rateLimitOwnerId, undefined,
-      dedicatedSignerFingerprint(creds.keyId,creds.privateKey));
+      dedicatedSignerFingerprint(creds.keyId,creds.privateKey),externalSignal);
   }
   externalSignal?.throwIfAborted();
   attempt = scopedReadLimit(fetchImpl).begin(readKey, endpoint);

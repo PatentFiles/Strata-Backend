@@ -7,14 +7,14 @@ const OWNER="11111111-1111-4111-8111-111111111111";
 const FEE="d".repeat(64);
 const fresh=()=>new Date(Date.now()-30_000).toISOString();
 const funded=()=>new Date(Date.now()-90_000).toISOString();
-function sampleDb(initialCashMicros="25000000"){
+function sampleDb(initialCashMicros="25000000",legacy=false){
  const statements:{sql:string;args?:unknown[]}[]=[];
  const ready={
   id:"account-1",subaccount:1,exchange_index:2,
   key_fingerprint:"a".repeat(64),credential_fingerprint:"a".repeat(64),
   policy_id:"policy-1",policy_state:"APPROVED",
-  fee_policy_version:"micro-live-standing-fee-policy-v1",
-  fee_source_url:"https://kalshi.com/docs/kalshi-fee-schedule.pdf",
+  fee_policy_version:legacy?"operator_attested_fee_source_v1":"micro-live-standing-fee-policy-v1",
+  fee_source_url:legacy?"strata-operator-attested://kxbtc15m/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222":"https://kalshi.com/docs/kalshi-fee-schedule.pdf",
   fee_formula_version:"standard-quadratic-0.07-v1",
   configured_stake_cents:150,cash_precision_verified:true,
   cash_micros:"25000000",initial_cash_micros:initialCashMicros,reconciled_at:fresh(),verified_funding_at:funded(),
@@ -82,4 +82,12 @@ test("Step 11 refuses a nonconserving initial basis before fee or commissioning 
   minimumExitMicros:10000,verifyMonetary:async()=>{feeReads++;throw Error("must not read fees");}});
  assert.equal(result.ok,false);assert.equal(result.reason,"cash_not_reconciled");assert.equal(feeReads,0);
  assert.ok(!statements.some(x=>x.sql.includes("personal-activation:commission")));
+});
+
+test("an uncommissioned legacy-policy link is refused without writes or a fallback fee proof",async()=>{
+ const {db,statements}=sampleDb(undefined,true);
+ const result=await commissionOwnedAccount(db,{ownerUserId:OWNER,confirmation:COMMISSION_OWNED_ACCOUNT_CONFIRMATION,
+   feeArtifactDigest:FEE,minimumExitMicros:10000,verifyFee:artifact,verifyMonetary:verifier()});
+ assert.deepEqual(result,{ok:false,reason:"legacy_operator_fee_activation_retired",blockers:["legacy_operator_fee_activation_retired"]});
+ assert.equal(statements.some(s=>/personal-activation:commission/.test(s.sql)),false);
 });
