@@ -8,6 +8,7 @@ on:
       - '.github/workflows/brti-held-orders-off-rehearsal.yml'
       - 'research/brti-held-orders-off-rehearsal/rehearsal.patch'
       - 'research/brti-held-orders-off-rehearsal/full-worker-mock.patch'
+      - 'research/brti-held-orders-off-rehearsal/pipe-safety.test.mjs'
 permissions:
   contents: read
 jobs:
@@ -43,6 +44,8 @@ jobs:
           pnpm install --frozen-lockfile
       - name: Typecheck the applied rehearsal, not only the unchanged checkout
         run: pnpm run typecheck
+      - name: Verify feed custody, replay rejection and restart isolation
+        run: node --test research/brti-held-orders-off-rehearsal/pipe-safety.test.mjs
       - name: Select native PostgreSQL
         env:
           PG_MAJOR: ${{ matrix.pg }}
