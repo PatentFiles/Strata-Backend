@@ -421,9 +421,15 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
   // of the conservative transport budget, sample its ages ONCE more under
   // the locks already acquired. Never replace the strategy observation or
   // re-anchor a stale proof. Every post-sample millisecond is still debited.
-  const beforeSample=monotonicNow();
-  if(input.advisoryAttempt&&Number.isFinite(beforeSample)&&beforeSample>=evidenceStart&&
-     beforeSample-evidenceStart>=Math.min(sourceRemainingMs,remainingMs)){
+  const beforeSample=monotonicNow(),charged=beforeSample-evidenceStart;
+  const currentBudget=Math.min(sourceRemainingMs,remainingMs);
+  // Don't wait for the conservative charge to consume the entire budget.
+  // After a material locked read, leave room for COMMIT and signing by
+  // resampling the same locked proof when at most 250ms remains. A truly
+  // expired original observation is still refused; no monetary or lease
+  // authority is refreshed, and only one resample is allowed.
+  if(input.advisoryAttempt&&Number.isFinite(charged)&&charged>=0&&
+     (charged>=currentBudget||(charged>=250&&currentBudget-charged<=250))){
    operation="locked_intent_read";
    const again=await measure("clock_resample",()=>c!.query("/* protective_final_clock_resample */ "+sql,[sha,input.reservationId,input.ownerId,
      input.accountId,input.order.client_order_id,input.order.ticker,side,units,

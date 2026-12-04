@@ -23,6 +23,7 @@ const identity={ownerId:OWNER,accountId:"owner-execution-2",
 function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boolean;
  marker?:boolean;reject?:boolean;badHistory?:boolean;rawSigned?:boolean;postReadRefusal?:"typed"|"raw";
  finalRows?: "wrong_identity"|"duplicate"|"query_error";
+ resampleAgeMs?:number;lockedReadDelayMs?:number;
  invalidFinalSetup?:boolean;finalCommitRolledBack?:boolean;failPersist?:boolean;missingPersistenceProof?:boolean;failCommit?:boolean;commitDelayMs?:number;reservationAgeMs?:number;heartbeatAgeMs?:number;finalize?:boolean;leaseChanged?:boolean;finalizeFail?:string;secondFeeRejected?:boolean;secondFeeThrows?:boolean;clientOrderId?:string;reservationId?:string;initialPosition?:string;sourceAgeMs?:number;sourceProviderAgeMs?:number;directCustody?:"valid"|"invalid";directCustodyDelayMs?:number;releaseRemainingMs?:unknown;standing?:boolean;revokedStanding?:boolean;realFee?:boolean;count?:string;side?:"ask"|"bid"}={}){
  const clientId=input.clientOrderId??CID,reservationId=input.reservationId??RES,count=input.count??"2.00",side=input.side??"ask";
  const calls:{fee:number;mark:number;post:number;read:number;releases:number;sql:string[]}={
@@ -57,7 +58,9 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
   if(sql==="COMMIT"&&input.failCommit)throw Error("commit_acknowledgement_lost");
   if(sql==="COMMIT")return {rows:[],command:input.finalCommitRolledBack||
    (input.finalizeFail==="rollback_tag"&&calls.sql.some(x=>x.startsWith("INSERT INTO private.strata_protective_exit_local_no_send")))?"ROLLBACK":"COMMIT"};
-  if(sql.startsWith("SELECT r.reservation_id")){
+  const resample=sql.startsWith("/* protective_final_clock_resample */ ");
+  if(sql.startsWith("SELECT r.reservation_id")||resample){
+   if(!resample)monotonic+=input.lockedReadDelayMs??0;
    assert.doesNotMatch(sql,/private\.strata_owner_sha_approvals oa/);
    assert.match(sql,/private\.strata_protective_exit_release v/);
    assert.match(sql,/v\.independent_reviewer_id<>a\.owner_user_id/);
@@ -75,7 +78,7 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
    if(input.finalRows==="query_error")throw Object.assign(Error("synthetic lock timeout"),{code:"55P03"});
    if(input.denyLock)return {rows:[]};
    const row={reservation_id:input.finalRows==="wrong_identity"?"different-reservation":reservationId,reservation_age_ms:input.reservationAgeMs??0,heartbeat_age_ms:input.heartbeatAgeMs??0,
-    max_quote_age_ms:5000,source_age_ms:input.sourceAgeMs??0,
+    max_quote_age_ms:5000,source_age_ms:(resample?input.resampleAgeMs:input.sourceAgeMs)??0,
     release_remaining_ms:'releaseRemainingMs' in input?input.releaseRemainingMs:60000,
     parent_id:'held-parent',owned_evaluation:{...(input.directCustody?{sourceDirectHeldId:'direct-source'}:{sourcePaperEvaluationId:'source'}),source:{id:input.directCustody?'direct-source':'source',market_ticker:MARKET,account_id:identity.accountId,owner_user_id:OWNER,
      ...(input.directCustody?{evaluation_source:"direct_held_live_v1",execution_environment:"LIVE_OBSERVATION",
@@ -89,6 +92,7 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
  },release:()=>{calls.releases++}})};
  const authorityDb={query:async(sql:string)=>({rows:sql.includes('AS standing_history')?[{standing_history:false}]:[{grant_id:RES,legacy_valid:true,valid_for_ms:60000}]})};
  const run=()=>dispatchReviewedProtectiveExitOnce({...identity,reservationId,order:{...o,count,side,client_order_id:clientId},
+   ...(input.resampleAgeMs!==undefined?{advisoryAttempt:{}}:{}),
    ...(input.directCustody?{directHeldSource:{assertExecutorBinding:()=>{},verifyHeldForFinalFence:async()=>{monotonic+=input.directCustodyDelayMs??0;return input.directCustody==='valid';}} as never}:{})},{
    db,monotonicNow:()=>monotonic,verifyFee:(async()=>{
      calls.fee++;
@@ -681,4 +685,19 @@ test("resolved ROLLBACK of a no-send audit preserves UNKNOWN without retry permi
  assert.equal(r.state,"UNKNOWN");assert.equal(r.postAttempted,false);assert.equal(r.mayRetry,false);
  assert.equal(isDurableProtectiveExitNoSend(r,{ownerId:OWNER,accountId:identity.accountId,reservationId:RES}),false);
  assert.equal(h.calls.post,0);
+});
+
+test("near the original cutoff, one exact locked resample avoids charging the old read twice without widening send authority",async()=>{
+ const h=harness({directCustody:"valid",sourceAgeMs:4300,lockedReadDelayMs:520,resampleAgeMs:4400,commitDelayMs:220});
+ const r=await h.run();
+ assert.equal(r.state,"RECONCILED");assert.equal(h.calls.post,1);
+ assert.equal(h.calls.sql.filter(q=>q.startsWith("/* protective_final_clock_resample */ ")).length,1);
+ await h.run();assert.equal(h.calls.post,1,"one-use order ID must not send again");
+});
+test("the bounded final resample never renews truly expired or regressed source evidence",async()=>{
+ for(const [resampleAgeMs, stage] of [[5001,"held_source_expired_before_commit"],[4299,"release_or_source_invalid"]] as const){
+  const h=harness({directCustody:"valid",sourceAgeMs:4300,lockedReadDelayMs:520,resampleAgeMs,commitDelayMs:220,finalize:true});
+  const r=await h.run();assert.equal(r.diagnosticStage,stage);assert.equal(h.calls.post,0);
+  assert.equal(h.calls.sql.filter(q=>q.startsWith("/* protective_final_clock_resample */ ")).length,1);
+ }
 });

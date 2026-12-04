@@ -31,3 +31,19 @@ export function protectiveExitSourceRemainingMs(owned:unknown,maxAge:unknown,age
  }
  return Number.isFinite(remaining)?remaining:null;
 }
+
+export const SEALED_HELD_EXPIRY_BASIS="sealed_held_source_v1";
+/** Can only shorten known-no-send retirement, never authorize a send. */
+export function isSealedHeldExitExpired(
+ owned:unknown,maxAge:unknown,observedAt:unknown,market:string,account:string,owner:string,
+):boolean{
+ if(!owned||typeof owned!=="object"||typeof observedAt!=="number"||!Number.isSafeInteger(observedAt))return false;
+ const o=owned as {sourceDirectHeldId?:unknown;source?:Record<string,unknown>},s=o.source;
+ if(typeof o.sourceDirectHeldId!=="string"||!s||s.evaluation_source!=="direct_held_live_v1"||
+    s.execution_environment!=="LIVE_OBSERVATION"||s.account_id!==account||s.owner_user_id!==owner||
+    typeof s.evaluated_at!=="string")return false;
+ const at=Date.parse(s.evaluated_at);
+ if(!Number.isSafeInteger(at)||at<=0||observedAt<=at)return false;
+ const lifetime=protectiveExitSourceRemainingMs(owned,maxAge,observedAt-at,market);
+ return lifetime!==null&&lifetime<0;
+}

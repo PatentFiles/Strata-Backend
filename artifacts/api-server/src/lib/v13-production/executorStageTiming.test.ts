@@ -1,6 +1,7 @@
 import {PREPARE_ENTRY_CAPACITY_SQL} from './prepareEntryCapacity';
 import test from "node:test";
 import assert from "node:assert/strict";
+import {getPrepareEntryPriceFacts} from "./entryRefusalAudit";
 import {ProductionExecutor} from "./executor";
 import type {StageTiming} from "./stageTiming";
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_LEGACY_ENTRY_POLICY} from "@workspace/v13-strategy";
@@ -89,7 +90,11 @@ test("real prepare path preserves price refusal and records normalized book for 
   }} as never,()=>now);
   executor.gate=async()=>{};
   const events:StageTiming[]=[];executor.timingObserver=e=>{events.push(e);throw Error("observer_failure")};
-  await assert.rejects(executor.prepareEntry("evaluation"),/live_money_best_ask_above_signal_ceiling/);
+  await assert.rejects(executor.prepareEntry("evaluation"),error=>{
+   assert.match((error as Error).message,/^live_money_best_ask_above_signal_ceiling$/);
+   assert.deepEqual(getPrepareEntryPriceFacts(error),{referenceOfferMicros:480000,effectiveCeilingMicros:480000,recheckAskMicros:490000});
+   return true;
+  });
   assert.equal(writes,0);assert.equal(bookReads,1);
   const d=events.find(e=>e.stage==="prepare_entry")!;
   assert.equal(d.reason,"live_money_best_ask_above_signal_ceiling");

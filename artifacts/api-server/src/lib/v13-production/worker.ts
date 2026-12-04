@@ -3,7 +3,7 @@ import {signalTraceSourceAgeMs} from "./signalTraceSourceAge";
 import {onCommittedForwardSignal,type CommittedForwardSourceHint} from "../forwardTestSignalWake";
 import {ProtectivePreparationInterrupted} from "../strata/protectivePreparationDeadline";
 import { ProductionExecutor } from "./executor";
-import {getEntryRefusalAudit} from "./entryRefusalAudit";
+import {getEntryRefusalAudit,getPrepareEntryPriceFacts} from "./entryRefusalAudit";
 import {isEntryGateBlockReason,isNewEntryHoldCause,type EntryGateBlockReason} from "./entryGateBlockAudit";
 import {enqueueLiveDecision,liveAnalyticsFailure} from "./liveDecisionAnalytics";
 import {deployedGitSha,requireIndependentPaperCutover} from "../strata/deployedGitSha";
@@ -235,10 +235,11 @@ export class ProductionWorker {
           }
           const feeStage=getOwnedFeeFailureStage(error);
           const entryRefusalAudit=stage==="DISPATCH"?getEntryRefusalAudit(error):undefined;
+          const preparePriceFacts=stage==="PREPARE"?getPrepareEntryPriceFacts(error):undefined;
           this.enqueueOwnedDecision({accountId:this.executor.ledger.accountId,ownerId:this.executor.accountOwnerUserId,
             botId:this.executor.observedBotId??undefined,releaseSha:deployedGitSha(),observedAtMs:Date.now(),stage,outcome:"BLOCKED",reasonCode,sourceId,
             ...(feeStage?{reasonDetail:feeStage}:{}),
-            ...(newCause?{facts:{entryGateBlockReason:newCause}}:entryRefusalAudit?{facts:{entryRefusalAudit}}:{})});
+            ...(newCause?{facts:{entryGateBlockReason:newCause}}:entryRefusalAudit?{facts:{entryRefusalAudit}}:preparePriceFacts?{facts:preparePriceFacts}:{})});
         };
         if(!this.entriesOpen()||this.lifecycle!==tickLifecycle){
           audit("ENTRY_GATE","production_entries_not_authorized");

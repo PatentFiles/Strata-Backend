@@ -11,3 +11,33 @@ export function recordEntryRefusalAudit(error:unknown,code:EntryRefusalAuditCode
 export function getEntryRefusalAudit(error:unknown):EntryRefusalAuditCode|undefined{
  return error instanceof Error?marks.get(error):undefined;
 }
+
+export const PREPARE_ENTRY_PRICE_REFUSAL = "live_money_best_ask_above_signal_ceiling";
+type PrepareEntryPriceFacts = Readonly<{
+  referenceOfferMicros: number;
+  effectiveCeilingMicros: number;
+  recheckAskMicros: number;
+}>;
+const preparePriceMarks = new WeakMap<Error,PrepareEntryPriceFacts>();
+const validMicros=(n:unknown):n is number => typeof n==="number"&&Number.isSafeInteger(n)&&n>0&&n<1_000_000;
+/** This projection is owner-history telemetry only. Never use it to authorize an order or retry. */
+export function normalizePrepareEntryPriceFacts(input:Readonly<Record<string,unknown>>|undefined):PrepareEntryPriceFacts|undefined{
+  if(!input)return undefined;
+  const {referenceOfferMicros,effectiveCeilingMicros,recheckAskMicros}=input;
+  if(validMicros(referenceOfferMicros)&&validMicros(effectiveCeilingMicros)&&validMicros(recheckAskMicros)&&
+     effectiveCeilingMicros<=referenceOfferMicros&&recheckAskMicros>effectiveCeilingMicros)
+    return Object.freeze({referenceOfferMicros,effectiveCeilingMicros,recheckAskMicros});
+  return undefined;
+}
+export function recordPrepareEntryPriceFacts(error:unknown,price:Readonly<{
+  referenceOffer:number|null;effectiveCeiling:number|null;bestAskDollars:number|null;
+}>|undefined):void{
+  if(!(error instanceof Error)||error.message!==PREPARE_ENTRY_PRICE_REFUSAL||!price)return;
+  const micros=(dollars:number|null)=>dollars===null?null:Math.round(dollars*1_000_000);
+  const facts=normalizePrepareEntryPriceFacts({referenceOfferMicros:micros(price.referenceOffer),
+    effectiveCeilingMicros:micros(price.effectiveCeiling),recheckAskMicros:micros(price.bestAskDollars)});
+  if(facts)preparePriceMarks.set(error,facts);
+}
+export function getPrepareEntryPriceFacts(error:unknown):PrepareEntryPriceFacts|undefined{
+  return error instanceof Error?preparePriceMarks.get(error):undefined;
+}

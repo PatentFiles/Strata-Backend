@@ -1,3 +1,4 @@
+import {isSealedHeldExitExpired,SEALED_HELD_EXPIRY_BASIS} from "./protectiveExitSourceFreshness";
 import {requestQuantityHundredths,formatContractHundredths} from '../v13-production/requestQuantity';
 import { createHash } from "node:crypto";
 import type { PoolClient } from "@workspace/db";
@@ -26,7 +27,9 @@ export async function recoverPreparedOwnedExitIntents(tx: PoolClient, input: {
       intent.capability_digest === digest({ id: intent.id, request: intent.request,
         decision: intent.decision, policyHash: intent.policy_hash, fee: intent.fee_fingerprint }),
       "protective_prepared_expiry_evidence_invalid");
-    if (snapshot.observedAtMs <= at + ttl) continue;
+    const sealedExpiry=snapshot.observedAtMs<=at+ttl&&
+      isSealedHeldExitExpired(owned,ttl,snapshot.observedAtMs,intent.market,account.id,ownerId);
+    if (snapshot.observedAtMs<=at+ttl&&!sealedExpiry) continue;
     requireProof(intent.account_id === account.id && intent.dispatch_at === null &&
       intent.exchange_order_id === null && !intent.terminal && money(intent.filled_hundredths) === 0n &&
       money(intent.reserved_micros) === 0n && money(intent.exit_fee_micros) === 0n &&
@@ -71,6 +74,7 @@ export async function recoverPreparedOwnedExitIntents(tx: PoolClient, input: {
     intent.state="BLOCKED";intent.terminal=true;
     await input.observe("PROVEN_NOT_POSTED",{id:intent.id,reason:"production_prepared_exit_expired",
       reservationId:marker?.reservation_id??null,sourceAtMs:at,maxQuoteAgeMs:ttl,
-      evidenceObservedAtMs:snapshot.observedAtMs,ownedQuantityHundredths:position.quantity_hundredths});
+      evidenceObservedAtMs:snapshot.observedAtMs,ownedQuantityHundredths:position.quantity_hundredths,
+      ...(sealedExpiry?{expiryBasis:SEALED_HELD_EXPIRY_BASIS}:{})});
   }
 }
