@@ -24,4 +24,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --test artifacts/api-server/scripts/telemetry-replay/postgres-durable-ingress.test.mjs
+      - run: node --test artifacts/api-server/scripts/telemetry-replay/postgres-durable-ingress*.test.mjs
