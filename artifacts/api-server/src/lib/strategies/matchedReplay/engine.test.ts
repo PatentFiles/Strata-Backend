@@ -138,3 +138,50 @@ test('sampling cadence never relaxes the five-second final-wire reference cutoff
  const c=row(report,'CHAMPION','REVIEWED',6000);
  assert.equal(c.entryHundredths,0);assert.equal(c.reasons.WIRE_ORIGINAL_EVIDENCE_STALE,1);
 });
+
+function reconsiderFixture(detail: 'recovery'|'ioc'|'recross'|'fee'|'exact_tie'='recovery'){
+ const f=new Fixture({latencyMs:[400]}).head();
+ const ask=(value:string)=>({no_dollars_fp:[[value,'100.00']]});
+ f.cycle(0,-1);f.cycle(1,3);f.cycle(2,10,ask('0.4900')); // 51c signal
+ f.book(OPEN+(detail==='ioc'||detail==='exact_tie'?2250:2100),ask('0.4700')); // 53c recheck
+ f.cycle(3,detail==='recross'?-10:11,ask('0.4800')); // 52c still above original
+ if(detail==='fee')f.fees(OPEN+3500,{entryRatePpm:80000});
+ if(detail==='fee'){
+  f.market(OPEN+4000);f.book(OPEN+4000,ask('0.5000'));f.btc(OPEN+4001,12);
+ }else f.cycle(4,12,ask('0.5000')); // 50c
+ for(let i=5;i<900;i++)f.cycle(i,-2);
+ return replay(f.end());
+}
+test('matched PREPARE split: 51c -> 53c refusal -> 52c watch -> 50c qualified once in both separate fee modes',()=>{
+ const r=reconsiderFixture();
+ assert.equal(r.executionAuthority,'NONE');assert.equal(r.liveRolloutEnabled,false);
+ for(const mode of ['REVIEWED','DURABLE']){
+  const get=(policy:string)=>r.lanes.find(l=>l.preparePolicy===policy&&l.variant==='RETAIN_ALL'&&l.feeMode===mode)!.markets[0]!;
+  assert.equal(get('BASELINE').reasons.IOC_ZERO_VISIBLE_FILL,1);
+  assert.equal(get('CONTROL').reasons.SHADOW_PREPARE_PRICE_ONLY,1);
+  assert.equal(get('CONTROL').attempts,0);
+  assert.equal(get('RECONSIDER').reasons.SHADOW_REQUALIFIED,1);
+  assert.ok(get('RECONSIDER').entryHundredths>0);
+  assert.equal(get('RECONSIDER').entryHundredths,get('RECONSIDER').exitHundredths);
+  const paired=r.priceRetryComparisons.find(c=>c.feeMode===mode&&c.split==='HOLDOUT')!;
+  assert.equal(paired.commonEligibleMarkets,1);assert.equal(paired.markets[0]!.controlFilled,0);
+  assert.ok(paired.markets[0]!.candidateFilled>0);
+ }
+});
+test('actual simulated zero fill at wire does not become a pre-intent watch',()=>{
+ const r=reconsiderFixture('ioc');
+ for(const l of r.lanes.filter(l=>l.preparePolicy==='RECONSIDER')){
+  assert.equal(l.markets[0]!.reasons.IOC_ZERO_VISIBLE_FILL,1);
+  assert.equal(l.markets[0]!.reasons.SHADOW_REQUALIFIED,undefined);
+  assert.equal(l.markets[0]!.entryHundredths,0);
+ }
+});
+test('freshness and fee changes cannot qualify another shadow opportunity',()=>{
+ for(const scenario of ['recross','fee'] as const){
+  const r=reconsiderFixture(scenario);
+  for(const l of r.lanes.filter(l=>l.preparePolicy==='RECONSIDER')){
+   assert.equal(l.markets[0]!.reasons.SHADOW_REQUALIFIED,undefined);
+   assert.equal(l.markets[0]!.entryHundredths,0);
+  }
+ }
+});

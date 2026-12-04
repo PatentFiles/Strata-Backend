@@ -213,3 +213,27 @@ Verified December 3, 2026:
 - https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-ticker
 - https://websockets.readthedocs.io/en/stable/project/changelog.html
 - https://cryptography.io/en/latest/changelog/
+
+## Optional interpretation of the price-reconsideration comparison
+
+The report now includes `priceRetryComparisons`, a separate within-Warren A/B
+on the preregistered primary variant. The earlier Champion comparisons are
+unchanged and do not include these lanes in their denominator. Both added
+lanes model an independent PREPARE event halfway through the fixed
+signal-to-wire scenario latency. This is explicitly a timing assumption, not
+a measured live PREPARE timestamp. An event at the same millisecond is not
+available to PREPARE or dispatch.
+
+The control consumes an above-reference PREPARE refusal without a simulated
+order. The reconsideration lane keeps watching one still-valid crossing
+after that same price-only refusal, then may qualify once using a fresh
+sequence, fresh matching fee evidence and at most the original price.
+Absent or stale evidence, interruption, changed fee terms, recross and loss
+of qualifying momentum close the watch. Attempts that reached the simulated
+wire, including zero or partial fills, are never reconsidered as PREPARE
+refusals. The original freshness clock also bounds the later send.
+
+Both shadow lanes retain the same Champion priority, account/cash treatment,
+fee modes and exits, and compare only complete common market windows. No
+simulation result is a live fill or authorizes any deployment to the trading
+worker. Use a new sealed experiment bound to this reviewed source commit.
