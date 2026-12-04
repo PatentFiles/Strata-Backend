@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash,generateKeyPairSync } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { KalshiApiError,getScopedKalshiJson } from "../kalshiAccountClient";
+import { KalshiApiError } from "../kalshiAccountClient";
+import { historyLaneCredentialKey,inBoundedHistoryReadLane } from "./boundedHistoryReadLane";
+import { getOwnedProductionKalshiJson,readOwnedKalshiFeeds } from "./personalExchangeRead";
 import { BALANCE_IDENTITY_RESERVATION_SQL,reserveKalshiBalanceReadSlot, safeBalanceFailureReason } from "./kalshiBalanceQuota";
 
 test("balance calls from separate keys cannot avoid the shared request bucket",async()=>{
@@ -81,7 +83,7 @@ test("still waits normal slot spacing and retains saturation rejection",async()=
 });
 
 const nativeUrl=process.env.V13_DISPOSABLE_DATABASE_URL;
-test("actual signed balance read cancels after native quota debit without refund or HTTP",
+test("actual bounded signed reader releases its lane after native quota debit without refund or HTTP",
   {skip:!nativeUrl},async()=>{
   const url=new URL(nativeUrl!);
   assert.ok(["127.0.0.1","[::1]"].includes(url.hostname)&&
@@ -103,27 +105,41 @@ test("actual signed balance read cancels after native quota debit without refund
       const seeded=await pool.query("INSERT INTO private.strata_kalshi_balance_read_slots (budget_key,next_slot_at) VALUES ($1,clock_timestamp()+interval '8 seconds') RETURNING next_slot_at",[digest]);
       const original=(seeded.rows[0]!.next_slot_at as Date).getTime();
       const controller=new AbortController(), reason=new DOMException("synthetic signed peer stop","AbortError");
-      const get=getScopedKalshiJson({keyId:owner?"fixture-explicit":"fixture-fused",privateKey},
-        "/trade-api/v2/portfolio/balance","",transport,"https://external-api.kalshi.com",owner,controller.signal);
-      const outcome=get.then(value=>({ok:true,value}),error=>({ok:false,error}));
+      const creds={keyId:owner?"fixture-explicit":"fixture-fused",privateKey};
+      const held=new AbortController();
+      let releaseHeld!:()=>void,heldStarted!:()=>void;
+      const running=new Promise<void>(resolve=>{heldStarted=resolve;});
+      const blocker=inBoundedHistoryReadLane(historyLaneCredentialKey("fixture-unrelated"),held.signal,
+        async()=>{heldStarted();await new Promise<void>(resolve=>{releaseHeld=resolve;});});
+      await running;
+      const get:typeof getOwnedProductionKalshiJson=(material,path,query,fetchImpl,_host,_owner,signal)=>
+        getOwnedProductionKalshiJson(material,path,query,fetchImpl,undefined,owner,signal);
+      const outcome=readOwnedKalshiFeeds(creds,Date.now(),get,{mode:"bounded_history_reads_v1",signal:controller.signal});
       const readDebit=async()=>(await pool.query("SELECT next_slot_at FROM private.strata_kalshi_balance_read_slots WHERE budget_key=$1",[digest])).rows[0]!.next_slot_at.getTime() as number;
+      let sentinel:Promise<string>|undefined;
       try{
         const end=performance.now()+2_000;
         let debit=await readDebit();
         while(debit===original&&performance.now()<end){await delay(10);debit=await readDebit();}
         assert.equal(debit,original+1200,"durable debit committed once before abort");
+        let sentinelStarted=false;
+        sentinel=inBoundedHistoryReadLane(historyLaneCredentialKey(creds.keyId),new AbortController().signal,
+          async()=>{sentinelStarted=true;return "same_credential_lane_available";});
+        await delay(20);
+        assert.equal(sentinelStarted,false,"a queued read cannot start while both real lanes are occupied");
         const started=performance.now();
         controller.abort(reason);
         const timedOut=Symbol("late_signed_read");
-        const result=await Promise.race([outcome,delay(1000,timedOut,{ref:false})]);
-        assert.notEqual(result,timedOut,"GET must settle before the booked quota wait elapses");
-        assert.deepEqual(result,{ok:false,error:reason});
+        const result=await Promise.race([Promise.all([outcome,sentinel]),delay(1000,timedOut,{ref:false})]);
+        assert.deepEqual(result,[{ok:false,reason:"kalshi_read_canceled"},"same_credential_lane_available"],
+          "both the GET and actual lane must settle before the booked quota wait elapses");
         assert.ok(performance.now()-started<1000);
         assert.equal(await readDebit(),debit,"aborted read must not credit quota back");
         assert.equal(sent,0,"no HTTP after aborted quota wait");
       }finally{
         controller.abort(reason);
-        await outcome;
+        releaseHeld();
+        await Promise.allSettled([outcome,blocker,...(sentinel?[sentinel]:[])]);
       }
     }
   }finally{
