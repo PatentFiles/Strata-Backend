@@ -145,3 +145,55 @@ jobs:
           node "$runner" "$replay" reviewed/candidate/post_commit_ab_serial
           echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_ab_serial"
           node "$runner" "$replay" durable/candidate/post_commit_ab_serial
+
+  native-protective-invariants:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'staging/protective-seal-reserve-overlap-20261203'
+    name: Native protective COMMIT and signed lane (PostgreSQL ${{ matrix.postgres }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [16, 17]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install isolated PostgreSQL tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates postgresql-common
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl --fail --silent --show-error -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-${{ matrix.postgres }}
+          sudo systemctl stop postgresql
+          echo "/usr/lib/postgresql/${{ matrix.postgres }}/bin" >> "$GITHUB_PATH"
+      - name: Verify selected PostgreSQL version
+        run: |
+          postgres --version
+          postgres --version | grep -E 'PostgreSQL\) ${{ matrix.postgres }}\.'
+      - name: Exact-head native reservation ACK and signed read semaphore
+        working-directory: artifacts/api-server
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          out="$(mktemp -d)"
+          trap 'rm -rf "$out"' EXIT
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/ownerFeeEmergencyExitReserve.test.ts | tee "$out/reserve.tap"
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/kalshiBalanceQuota.test.ts | tee "$out/lane.tap"
+          grep -E '^([[:space:]]*✔|ok [0-9]+ -) native pg confirms aborted COMMIT and lost acknowledgement.*' "$out/reserve.tap" | grep -Eiv '# SKIP|skipped'
+          grep -E '^([[:space:]]*✔|ok [0-9]+ -) actual bounded signed reader releases its lane after native quota debit.*' "$out/lane.tap" | grep -Eiv '# SKIP|skipped'
