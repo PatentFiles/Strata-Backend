@@ -1,0 +1,29 @@
+name: Disposable telemetry restart evidence
+on:
+  pull_request:
+    paths:
+      - 'artifacts/api-server/scripts/telemetry-replay/postgres-restart-evidence.test.mjs'
+      - 'artifacts/api-server/scripts/telemetry-replay/postgres-account-fk-contention.test.mjs'
+      - '.github/workflows/telemetry-restart-evidence.yml'
+permissions:
+  contents: read
+jobs:
+  isolated-postgres-restart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['16', '17']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify catch-up, RLS, and incomplete evidence after database restart
+        env:
+          STRATA_PG_REPLAY_MAJOR: ${{ matrix.postgres }}
+        run: node --test artifacts/api-server/scripts/telemetry-replay/postgres-restart-evidence.test.mjs artifacts/api-server/scripts/telemetry-replay/postgres-account-fk-contention.test.mjs
