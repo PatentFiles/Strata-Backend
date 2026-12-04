@@ -185,3 +185,103 @@ test('freshness and fee changes cannot qualify another shadow opportunity',()=>{
   }
  }
 });
+
+test('a recross and return before PREPARE cannot open a reconsideration watch in either fee mode',()=>{
+ const f=new Fixture({latencyMs:[400]}).head();
+ const noBid=(n:string)=>({no_dollars_fp:[[n,'100.00']]});
+ f.cycle(0,-1);f.cycle(1,3);f.cycle(2,10,noBid('0.4900'));
+ f.btc(OPEN+2040,-2);f.btc(OPEN+2060,11);f.book(OPEN+2100,noBid('0.4700'));
+ f.cycle(3,12,noBid('0.5000'));
+ for(let i=4;i<900;i++)f.cycle(i,-2);
+ const rows=replay(f.end()).lanes.filter(l=>l.preparePolicy!=='BASELINE');
+ assert.equal(rows.length,4);
+ for(const l of rows){
+  const r=l.markets[0]!;
+  assert.equal(r.reasons.SHADOW_PREPARE_CROSSING_INVALIDATED,1);
+  assert.equal(r.reasons.SHADOW_REQUALIFIED,undefined);
+  assert.equal(r.attempts,0);assert.equal(r.entryHundredths,0);
+ }
+});
+test('a recross and return after PREPARE cannot fill a reconsidered order in either fee mode',()=>{
+ const f=new Fixture({latencyMs:[400]}).head();
+ const noBid=(n:string)=>({no_dollars_fp:[[n,'100.00']]});
+ f.cycle(0,-1);f.cycle(1,3);f.cycle(2,10,noBid('0.4900'));
+ f.book(OPEN+2100,noBid('0.4700'));f.cycle(3,11,noBid('0.5000'));
+ f.btc(OPEN+3250,-2);f.btc(OPEN+3300,11);
+ for(let i=4;i<900;i++)f.cycle(i,-2);
+ for(const l of replay(f.end()).lanes.filter(l=>l.preparePolicy==='RECONSIDER')){
+  const r=l.markets[0]!;
+  assert.equal(r.reasons.SHADOW_REQUALIFIED,1);
+  assert.equal(r.reasons.SHADOW_WIRE_CROSSING_INVALIDATED,1);
+  assert.equal(r.attempts,0);assert.equal(r.entryHundredths,0);
+ }
+});
+test('report shows a missing Champion fill when Warren consumed the market but its IOC got zero fills',()=>{
+ const f=new Fixture({latencyMs:[400]}).head();
+ f.cycle(0,-1);f.cycle(1,3);f.cycle(2,10);
+ f.book(OPEN+2100,{no_dollars_fp:[]});
+ f.cycle(3,-11);
+ for(let i=4;i<900;i++)f.cycle(i,12);
+ const r=replay(f.end());
+ for(const mode of ['REVIEWED','DURABLE']){
+  const c=row(r,'RETAIN_ALL',mode,400),baseline=row(r,'CHAMPION',mode,400);
+  assert.equal(c.entryHundredths,0);
+  assert.equal(c.reasons.IOC_ZERO_VISIBLE_FILL,1);
+  assert.ok(baseline.entryHundredths>0);
+  const comparison=r.comparisons.find(x=>x.variant==='RETAIN_ALL'&&x.feeMode===mode&&x.split==='HOLDOUT')!;
+  assert.equal(comparison.displacedChampionMarkets,1);
+  assert.equal(comparison.displacedChampionAfterWarrenNoFill,1);
+  assert.equal(comparison.markets[0]!.attribution,'CHAMPION_FILL_ABSENT_AFTER_WARREN_NO_FILL');
+ }
+});
+function safetyLane(scenario: 'second-refusal'|'expired-wire'|'prepare-tie'|'book-gap'){
+ const f=new Fixture({latencyMs:[400]}).head();
+ const price=(no:string)=>({no_dollars_fp:[[no,'100.00']]});
+ f.cycle(0,-1);f.cycle(1,3);f.cycle(2,10,price('0.4900'));
+ f.book(OPEN+(scenario==='prepare-tie'?2201:2100),price('0.4700'));
+ if(scenario==='second-refusal') {
+  f.cycle(3,11,price('0.5000'));
+  f.book(OPEN+3100,price('0.4700'));
+  f.cycle(4,12,price('0.5100'));
+ }else if(scenario==='expired-wire') {
+  for(let i=3;i<=6;i++)f.cycle(i,i+8,price('0.4800'));
+  f.market(OPEN+6700);f.fees(OPEN+6700);f.book(OPEN+6700,price('0.5000'));f.btc(OPEN+6701,15);
+ }else if(scenario==='book-gap') {
+  f.cycle(3,11,price('0.4800'));
+  f.add('GAP',OPEN+3500,{reason:'TEST_BOOK_GAP',market:MARKET});f.cycle(4,12,price('0.5000'));
+ }else {
+  f.cycle(3,11,price('0.4800'));f.cycle(4,12,price('0.5000'));
+ }
+ for(let i=scenario==='expired-wire'?7:5;i<900;i++)f.cycle(i,scenario==='expired-wire'&&i===7?15:-2);
+ return replay(f.end()).lanes.filter(l=>l.preparePolicy==='RECONSIDER').map(l=>[l.feeMode,l.markets[0]!] as const);
+}
+test('both fee modes refuse a second reconsideration after the one retry reprices again at PREPARE',()=>{
+ const result=safetyLane('second-refusal');
+ assert.equal(result.length,2);
+ for(const [,r] of result){
+  assert.equal(r.reasons.SHADOW_REQUALIFIED,1);
+  assert.equal(r.reasons.SHADOW_PREPARE_PRICE_ONLY,2);
+  assert.equal(r.attempts,0);assert.equal(r.entryHundredths,0);
+ }
+});
+test('both fee modes enforce the original evidence lifetime at wire after a fresh reconsideration',()=>{
+ for(const [,r] of safetyLane('expired-wire')){
+  assert.equal(r.reasons.SHADOW_REQUALIFIED,1);
+  assert.equal(r.reasons.WIRE_REFERENCE_EXPIRED,1);
+  assert.equal(r.entryHundredths,0);
+ }
+});
+test('both fee modes give PREPARE priority over a quote arriving at the same timestamp',()=>{
+ for(const [,r] of safetyLane('prepare-tie')){
+  assert.equal(r.reasons.SHADOW_PREPARE_PRICE_ONLY,undefined);
+  assert.equal(r.reasons.SHADOW_REQUALIFIED,undefined);
+  assert.equal(r.reasons.IOC_ZERO_VISIBLE_FILL,1);
+  assert.equal(r.entryHundredths,0);
+ }
+});
+test('both fee modes refuse a resnapshot after a captured book gap instead of inferring continuity',()=>{
+ for(const [,r] of safetyLane('book-gap')){
+  assert.equal(r.reasons.SHADOW_REQUALIFIED,undefined);
+  assert.equal(r.entryHundredths,0);assert.equal(r.eligible,false);
+ }
+});
