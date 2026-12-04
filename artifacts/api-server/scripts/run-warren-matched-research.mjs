@@ -9,13 +9,14 @@ import {spawnSync,execFileSync} from 'node:child_process';
 const api=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const root=resolve(api,'../..');
 const mode=process.argv[2];
-if(!['test','replay'].includes(mode))throw Error('Expected test or replay mode');
+if(!['test','replay','exit-study'].includes(mode))throw Error('Expected test or replay mode');
 const temporary=mkdtempSync(join(tmpdir(),'strata-warren-offline-'));
 const entries=mode==='test'?[
  'src/lib/strategies/championWarrenResearch.test.ts',
  'src/lib/strategies/matchedReplay/core.test.ts',
+ 'src/lib/strategies/matchedReplay/exitStudy.test.ts',
  'src/lib/strategies/matchedReplay/engine.test.ts',
-]:['src/lib/strategies/matchedReplay/cli.ts'];
+]:[mode==='exit-study'?'src/lib/strategies/matchedReplay/exitStudyCli.ts':'src/lib/strategies/matchedReplay/cli.ts'];
 const fence=join(temporary,'no-network.cjs');
 writeFileSync(fence,`const deny=()=>{throw Error('OFFLINE_RESEARCH_NETWORK_DENIED')};
 require('node:net').Socket.prototype.connect=deny;

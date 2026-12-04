@@ -6,7 +6,7 @@ import {object,parseExperiment,reject} from './schema';
 const MAX_LINE=2_000_000;
 /** Bounded-memory byte-preserving JSONL reader: hashes ORIGINAL bytes rather
  * than reserialized JSON. No sorting, silent blank lines, or truncated tails. */
-export async function replayJournal(experimentFile:string,captureFile:string){
+export async function replayJournal(experimentFile:string,captureFile:string, afterValidation?:(event:Record<string,unknown>)=>void){
  const experiment=parseExperiment(JSON.parse(readFileSync(experimentFile,'utf8')));
  const replay=new MatchedReplay(experiment),hash=createHash('sha256'),wholeFile=createHash('sha256');
  const decoder=new TextDecoder('utf-8',{fatal:true});
@@ -24,7 +24,7 @@ export async function replayJournal(experimentFile:string,captureFile:string){
     if(payload.captureSha256!==hash.digest('hex')||payload.eventCount!==lines)reject('JOURNAL_DIGEST_OR_COUNT_MISMATCH');
     sealed=true;
    }else hash.update(bytes);
-   wholeFile.update(bytes);replay.push(event);lines++;
+   wholeFile.update(bytes);replay.push(event);afterValidation?.(event);lines++;
   }
   if(pending.length>MAX_LINE)reject('JOURNAL_LINE_TOO_LARGE');
  }
