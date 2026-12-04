@@ -66,3 +66,12 @@ jobs:
         run: |
           case "$FEE_LANE" in Reviewed|Durable) ;; *) exit 2 ;; esac
           node scripts/run-v13-disposable-postgres.mjs "src/lib/strata/cooperativeHeldBrti$FEE_LANE.postgres.test.ts"
+  kalshi-provider-reachability:
+    if: github.event_name == 'push' || (github.head_ref == 'research/brti-held-orders-off-rehearsal-20261204' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check public provider HTTPS and WebSocket TLS without credentials
+        run: |
+          curl --request GET --fail --silent --show-error --max-time 8 --output /dev/null --write-out 'public_HTTPS=%{http_code}\n' https://external-api.kalshi.com/trade-api/v2/exchange/status
+          timeout 8 openssl s_client -connect external-api-ws.kalshi.com:443 -servername external-api-ws.kalshi.com -verify_hostname external-api-ws.kalshi.com -verify_return_error -brief </dev/null
