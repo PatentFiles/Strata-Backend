@@ -37,3 +37,24 @@ test('bounded dispatch audit retains exact no-send codes only, never raw excepti
  }
  assert.equal(normalizeLiveDecision({...input,stage:'OBSERVATION',facts:{entryRefusalAudit:'quote_stale_or_invalid'}})?.facts.entryRefusalAudit,undefined);
 });
+
+test('PREPARE price diagnostics are source-linked and reject partial or out-of-range groups',()=>{
+ const reasonCode='live_money_best_ask_above_signal_ceiling';
+ const input={accountId:'audit-test',ownerId:'11111111-1111-4111-8111-111111111111',
+  releaseSha:'a'.repeat(40),observedAtMs:1234,sourceId:'22222222-2222-4222-8222-222222222222',
+  stage:'PREPARE' as const,outcome:'BLOCKED' as const,reasonCode};
+ const facts={referenceOfferMicros:450000,effectiveCeilingMicros:450000,recheckAskMicros:460000};
+ const clean=normalizeLiveDecision({...input,facts:{...facts,privateProviderValue:'drop'}});
+ for(const [key,value] of Object.entries(facts))assert.equal(clean?.facts[key],value);
+ assert.equal(clean?.facts.privateProviderValue,undefined);
+ for(const variant of [{sourceId:undefined},{sourceId:'invalid'},{stage:'DISPATCH' as const},
+  {outcome:'ERROR' as const},{reasonCode:'production_other_refusal'}]){
+  const row=normalizeLiveDecision({...input,...variant,facts});
+  for(const key of Object.keys(facts))assert.equal(row?.facts[key],undefined);
+ }
+ for(const bad of [{recheckAskMicros:450000},{recheckAskMicros:1_000_000},{effectiveCeilingMicros:450001},
+  {referenceOfferMicros:null},{recheckAskMicros:'460000'}]){
+  const row=normalizeLiveDecision({...input,facts:{...facts,...bad}});
+  for(const key of Object.keys(facts))assert.equal(row?.facts[key],undefined);
+ }
+});

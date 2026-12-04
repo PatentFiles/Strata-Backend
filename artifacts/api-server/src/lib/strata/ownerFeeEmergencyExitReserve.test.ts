@@ -18,7 +18,7 @@ const order:EmergencyExitOrder={
   subaccount:1,exchange_index:2,
 };
 const lease={holderId:"personal-22222222-2222-4222-8222-222222222222",fencingToken:7};
-function h(options:{ready?:boolean;lock?:boolean;insert?:boolean;commitResult?:"rollback"|"unknown"|"missing"|"undefined"|"error";rollbackUnconfirmed?:boolean;onInspect?:()=>Promise<void>;onCheckout?:()=>Promise<void>;onLock?:()=>void;onInsert?:()=>void}={}){
+function h(options:{ready?:boolean;lock?:boolean;insert?:boolean;commitResult?:"rollback"|"unknown"|"missing"|"undefined"|"error";rollbackUnconfirmed?:boolean;onInspect?:()=>Promise<void>;onCheckout?:()=>Promise<void>;onLock?:()=>void;onInsert?:()=>void;onSql?:(sql:string)=>void;setupTags?:string[]}={}){
   let connections=0,inserts=0,commit=0,rollback=0,release=0,checked=0;
   const releaseModes:(Error|boolean|undefined)[]=[];
   const inspect=(async()=>{checked++;await options.onInspect?.();
@@ -32,7 +32,10 @@ function h(options:{ready?:boolean;lock?:boolean;insert?:boolean;commitResult?:"
   }) as typeof inspectOwnedEmergencyExitRead;
   const db={connect:async()=>{connections++;await options.onCheckout?.();return {
     query:async(sql:string,args?:unknown[])=>{
-      if(sql==="BEGIN"||sql.startsWith("SET LOCAL"))return {rows:[]};
+      options.onSql?.(sql);
+      if(sql==="BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='5000ms'"){
+        return (options.setupTags??["BEGIN","SET","SET"]).map(command=>({command,rows:[]})) as never;
+      }
       if(sql==="COMMIT"){
         commit++;
         if(options.commitResult==="error")throw Error("lost_commit_response");
@@ -287,4 +290,47 @@ test("native pg confirms aborted COMMIT and lost acknowledgement cannot produce 
       }finally{if(!released)native.release(true);}
     }
   }finally{await nativePool.end();}
+});
+
+test("one 100ms setup hop preserves the original budget and lock ordering",async()=>{
+  let wall=NOW+4800;
+  const trace:string[]=[];
+  const x=h({onSql:sql=>{
+    if(sql.startsWith("BEGIN")){trace.push("setup");wall+=100;}
+    if(sql.startsWith("SELECT id FROM public.v13_production_account"))trace.push("account");
+    if(sql.includes("FOR UPDATE OF a,w,pos"))trace.push("live-position");
+    if(sql.startsWith("INSERT"))trace.push("insert");
+    if(sql==="COMMIT")trace.push("commit");
+  }});
+  const window=postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>wall);
+  assert.equal((await x.run(undefined,{window,verifyDepth:async()=>{}})).reservationPrepared,true);
+  assert.equal(wall,NOW+4900);
+  assert.ok(4800+3*100>5000,"three setup hops alone would consume the budget");
+  assert.deepEqual(trace,["setup","account","live-position","insert","commit"]);
+});
+
+test("setup crossing 5s rolls back before acquiring any lock",async()=>{
+  let wall=NOW+4999;
+  const trace:string[]=[];
+  const x=h({onSql:sql=>{trace.push(sql);if(sql.startsWith("BEGIN"))wall+=2;}});
+  const window=postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>wall);
+  await assert.rejects(x.run(undefined,{window,verifyDepth:async()=>{}}),ProtectiveExitPostCommitExpired);
+  assert.equal(trace.length,2);
+  assert.equal(trace[1],"ROLLBACK");
+  assert.equal(x.stats().inserts,0);
+  assert.equal(x.stats().commit,0);
+});
+
+test("wrong or incomplete transaction setup tags never reach row locks or INSERT",async()=>{
+  for(const setupTags of [["BEGIN","SET"],["BEGIN","SET","ROLLBACK"],["BEGIN","SET","SET","COMMIT"]]){
+    const trace:string[]=[];
+    const x=h({setupTags,onSql:sql=>trace.push(sql)});
+    const result=await x.run();
+    assert.equal(result.reservationPrepared,false);
+    assert.equal(result.tradingAuthorized,false);
+    assert.equal(trace.length,2);
+    assert.equal(trace[1],"ROLLBACK");
+    assert.equal(x.stats().inserts,0);
+    assert.equal(x.stats().commit,0);
+  }
 });

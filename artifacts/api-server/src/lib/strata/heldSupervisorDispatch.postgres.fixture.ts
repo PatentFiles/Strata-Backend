@@ -1,3 +1,4 @@
+import {logger as incidentLogger} from "../logger";
 import * as protectiveAdvisoryReadHooks from "./ownerFeeEmergencyExitRead";
 import {normalizeLiveDecision,writeLiveDecisionBatch} from '../v13-production/liveDecisionAnalytics';
 import {economicExitNotDischarged} from "./economicExitDischargeScope";
@@ -705,7 +706,18 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline'){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
+  assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
+  const exactStages:string[]=[];
+  const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
+  if(overnight)process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED="true";
+  const warnBeforeOvernight=incidentLogger.warn;
+  if(overnight)incidentLogger.warn=(function(this:unknown,...args:unknown[]){
+   const event=args[0] as {event?:string;phase?:string;stage?:string}|undefined;
+   if(event?.event==="protective_exit_diagnostic"&&event.phase==="final_fence"&&event.stage)exactStages.push(event.stage);
+   return Reflect.apply(warnBeforeOvernight,this,args);
+  }) as typeof incidentLogger.warn;
+ const noIncident=incident==="no_52_45", incidentQuantity=noIncident?200:300;
  let stalledAt=0,abortAt=0,abortName="",failedAttempt="",heldFeeGets=0,cleanupDepthRejected=false,preparedAt=0,lateReadReturned=false;
  const originalPrepare=ProductionExecutor.prototype.prepareExitWithCommittedRequest;
  const exitOverlap=adverse?.startsWith("post_commit_")===true;
@@ -953,21 +965,28 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     if(sample&&sample.economicObservedAtMs!==undefined&&sample.economicAgeAtLockedReadMs===undefined){
      sample.economicAgeAtLockedReadMs=Date.now()-sample.economicObservedAtMs;
      const result=await query.call(c,sql,...as);
+     if(overnight&&[...finalExpired][0]===finalReservationId)
+      await pause(Math.max(0,sample.economicObservedAtMs+5100-Date.now()));
      sample.economicAgeAfterLockedReadMs=Date.now()-sample.economicObservedAtMs;
      return result;
     }
    }
-   if(typeof sql==='string'&&sql.includes('AS source_age_ms')&&sql.includes("r.state='UNKNOWN'")&&finalExpired.size<2){
+   if(typeof sql==='string'&&sql.includes('AS source_age_ms')&&sql.includes("r.state='UNKNOWN'")&&finalExpired.size<(overnight?3:2)){
     const params=as[0] as string[];
     const id=params[1]!;
     if(!finalExpired.has(id)){
      finalExpired.add(id);
      // Synthetic latency at the exact final query. The held BTC proof starts
      // older than the reservation/heartbeat, so only source age must fail.
-     await pause(3850);
+     if(!overnight||finalExpired.size===2)await pause(3850);
+     if(overnight&&finalExpired.size===3){
+      const started=(await query.call(c,'SELECT transaction_timestamp() AS started')).rows[0].started;
+      await setup.query("UPDATE private.kalshi_account_worker_lease SET heartbeat_at=$2::timestamptz-interval '4.9 seconds' WHERE execution_account_id=$1",[account,started]);
+      await query.call(c,"SELECT pg_sleep(0.20)");
+     }
     }
    }
-   if(typeof sql==='string'&&sql.includes('AS source_age_ms')&&sql.includes("r.state='UNKNOWN'")&&finalExpired.size>=2){
+   if(typeof sql==='string'&&sql.includes('AS source_age_ms')&&sql.includes("r.state='UNKNOWN'")&&finalExpired.size>=(overnight?3:2)){
     const params=as[0] as string[];
     if(!finalExpired.has(params[1]!)){
      if(sql.startsWith("/* protective_final_clock_resample */ "))return query.call(c,sql,...as);
@@ -992,7 +1011,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   };
   return c;
  }) as typeof db.connect;
- const at=Date.now();let btc=quoteSwing?100010:profiled&&!second?100010:99990,cash=0,qty=0,reads=0;
+ const at=Date.now();let btc=(quoteSwing||noIncident)?100010:profiled&&!second?100010:99990,cash=0,qty=0,reads=0;
  let priceRefusal=priceRetry,entryBookReads=0;
  const ticker=request.market, orders:Record<string,unknown>[]=[],fills:Record<string,unknown>[]=[];
  const submitted:Array<{id:string;reduce:boolean;count:number}>=[],httpErrors:string[]=[];
@@ -1001,7 +1020,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   status:'active',floor_strike:100000,price_level_structure:'deci_cent',open_time:open,close_time:close,
   expiration_time:close,expected_expiration_time:close,latest_expiration_time:close,
   yes_bid_dollars:'0.5000',yes_ask_dollars:'0.5000',no_bid_dollars:'0.5000',no_ask_dollars:'0.5000'};
- if(incident)Object.assign(market,{yes_ask_dollars:'0.5100',no_bid_dollars:'0.4900'});
+ if(incident)Object.assign(market,noIncident?{yes_bid_dollars:'0.4800',yes_ask_dollars:'0.5300',no_bid_dollars:'0.4700',no_ask_dollars:'0.5200'}:{yes_ask_dollars:'0.5100',no_bid_dollars:'0.4900'});
  if(quoteSwing)Object.assign(market,{price_level_structure:'tapered_deci_cent',price_ranges:[{start:'0.0000',end:'0.1000',step:'0.0010'},{start:'0.1000',end:'0.9000',step:'0.0100'},{start:'0.9000',end:'1.0000',step:'0.0010'}]});
  const held=economicSettlementFixture(at);
  // Keep the new live market distinct from the historical already-settled market.
@@ -1068,11 +1087,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      exitWireAge=wireAt-Number(own?.oldest);
      wireExitClient=b.client_order_id;
     }
-    assert.equal(b.side,reducing?'ask':'bid');if(reducing)assert.equal(count,qty);
-    const fill=incident&&reducing&&submitted.length<=4?0:count;
-    const cents=Math.round(Number(b.price)*100),gross=fill*cents*100,fee=fill?(incident?(reducing?52000:52500):10000):0;
-    if(incident)assert.equal(count,300);
-    if(incident&&fill)assert.equal(cents,reducing?45:51);
+    assert.equal(b.side,noIncident?(reducing?'bid':'ask'):(reducing?'ask':'bid'));if(reducing)assert.equal(count,qty);
+    const fill=incident&&!overnight&&reducing&&submitted.length<=4?0:count;
+    const yesCents=Math.round(Number(b.price)*100),cents=noIncident?100-yesCents:yesCents,gross=fill*cents*100;
+    const fee=fill?(incident?(noIncident?(reducing?34700:35000):(reducing?52000:52500)):10000):0;
+    if(incident)assert.equal(count,incidentQuantity);
+    if(incident&&fill)assert.equal(cents,reducing?45:noIncident?52:51);
     qty+=reducing?-fill:fill;cash+=reducing?gross-fee:-gross-fee;
     submitted.push({id:b.client_order_id,reduce:reducing,count});
     const fp=(fill/100).toFixed(2);
@@ -1082,7 +1102,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     if(fill)fills.push({trade_id:'fill-'+id,order_id:id,ticker:successor,count_fp:fp,
      yes_price_dollars:b.price,no_price_dollars:(1-Number(b.price)).toFixed(4),fee_cost:(fee/1000000).toFixed(6),
      subaccount_number:1,exchange_index:2,created_time:orderTime});
-    if(incident&&reducing)interruptOutcome=true;
+    if(incident&&!overnight&&reducing)interruptOutcome=true;
     return respond({order_id:id,client_order_id:b.client_order_id,fill_count:fp,remaining_count:(count/100-fill/100).toFixed(2),ts_ms:Date.now()},201);
    }
    assert.equal(method,'GET');
@@ -1191,7 +1211,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     trade_id:f.id,order_id:f.orderId,ticker:f.market,count_fp:'3.00',yes_price_dollars:'0.51',no_price_dollars:'0.49',
     fee_cost:'0.052500',created_time:new Date(f.occurredAtMs).toISOString(),subaccount_number:1,exchange_index:2},...fills],cursor:''});
    if(path==='/trade-api/v2/portfolio/positions')return respond({market_positions:submitted.length?[{ticker:successor,
-    position_fp:((quoteSwing?-qty:qty)/100).toFixed(2),subaccount_number:1,exchange_index:2}]:[],cursor:''});
+    position_fp:((quoteSwing||noIncident?-qty:qty)/100).toFixed(2),subaccount_number:1,exchange_index:2}]:[],cursor:''});
    if(path==='/trade-api/v2/portfolio/settlements')return respond({settlements:[held.rawSettlement],cursor:''});
    if(path.endsWith('/orderbook')&&quoteSwing){entryBookReads++;
     const yes=entryBookReads===2?[['0.5200','5800.94'],['0.5100','2198.67']]:
@@ -1203,17 +1223,17 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     const prepared=(await setup.query("SELECT 1 FROM public.v13_production_intent WHERE account_id=$1 AND kind='EXIT' AND state='PREPARED'",[account])).rowCount;
     if(prepared===1){cleanupDepthRejected=true;return respond({},503);}
    }
-   if(incident&&qty>0&&path.endsWith('/orderbook')&&moved.size<2){
+   if(incident&&qty>0&&path.endsWith('/orderbook')&&moved.size<(overnight?3:2)){
     const active=(await setup.query("SELECT id FROM public.v13_production_intent WHERE account_id=$1 AND kind='EXIT' AND state='PREPARED' AND market=$2 LIMIT 1",[account,successor])).rows[0];
-    if(active){moved.add(active.id);if(oneSidedHeld)oneSidedReads++;const resp=respond({orderbook_fp:{yes_dollars:[['0.4400','100.00']],no_dollars:oneSidedHeld?[]:[['0.4900','100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;}
+    if(active){moved.add(active.id);if(overnight)await pause(5100);if(oneSidedHeld)oneSidedReads++;const resp=respond({orderbook_fp:noIncident?{yes_dollars:oneSidedHeld?[]:[['0.4900','100.00']],no_dollars:[['0.4400','100.00']]}:{yes_dollars:[['0.4400','100.00']],no_dollars:oneSidedHeld?[]:[['0.4900','100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;}
    }
-   if(path.endsWith('/orderbook')){entryBookReads++;const noBid=incident?'0.4900':priceRefusal&&entryBookReads>1?'0.4800':'0.5000';const yesBid=incident&&qty>0?'0.4500':'0.5000';if(oneSidedHeld&&qty>0)oneSidedReads++;const resp=respond({orderbook_fp:{yes_dollars:[[yesBid,'100.00']],no_dollars:oneSidedHeld&&qty>0?[]:[[noBid,'100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;}
+   if(path.endsWith('/orderbook')){entryBookReads++;const noBid=incident?'0.4900':priceRefusal&&entryBookReads>1?'0.4800':'0.5000';const yesBid=incident&&qty>0?'0.4500':'0.5000';if(oneSidedHeld&&qty>0)oneSidedReads++;const resp=respond({orderbook_fp:noIncident?{yes_dollars:oneSidedHeld&&qty>0?[]:[['0.4800','100.00']],no_dollars:[[qty>0?'0.4500':'0.4700','100.00']]}:{yes_dollars:[[yesBid,'100.00']],no_dollars:oneSidedHeld&&qty>0?[]:[[noBid,'100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;}
    if(path==='/trade-api/v2/markets')return respond({markets:[market],cursor:''});
    if(path==='/trade-api/v2/markets/'+successor)return respond({market:adverse==='mismatch'&&durations.prepare_entry?{...market,ticker:successor+'-OTHER'}:market});
    if(path==='/trade-api/v2/series/KXBTC15M')return respond({series:{ticker:'KXBTC15M',exchange_index:2,fee_type:'quadratic',fee_multiplier:'1'}});
    if(path==='/trade-api/v2/events/'+market.event_ticker)return respond({event:{event_ticker:market.event_ticker,series_ticker:'KXBTC15M',exchange_index:2,fee_type_override:null,fee_multiplier_override:null}});
    if(path==='/trade-api/v2/series/fee_changes'){
-    if(incident&&qty>0&&finalExpired.size>=2){
+    if(incident&&qty>0&&finalExpired.size>=(overnight?3:2)){
      const start=performance.now();await pause(650);feeTail.push(Math.ceil(performance.now()-start));
     }
     return respond({series_fee_change_arr:[],cursor:''});
@@ -1275,7 +1295,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   }
   await setup.query("UPDATE public.strata_configured_stake SET configured_stake_cents=500,risk_capital_cents=2500 WHERE execution_account_id=$1",[account]);
   await setup.query("UPDATE public.v13_live_money_policy SET entry_policy_version=$2 WHERE id=$1",[policy,V13_ENTRY_POLICY_VERSION]);
-  if(quoteSwing||incident)await setup.query("UPDATE public.v13_live_money_policy SET max_entry_all_in_cents=625,max_daily_loss_cents=625,max_total_loss_cents=625 WHERE id=$1",[policy]);
+  if(quoteSwing||incident)await setup.query("UPDATE public.v13_live_money_policy SET max_entry_all_in_cents=$2,max_daily_loss_cents=$2,max_total_loss_cents=$2 WHERE id=$1",[policy,noIncident?500:625]);
   if(durable)await seedHistoricalDurableFee(setup);
   else {
    policyHash=computeV13LiveMoneyPolicyHash(decodePolicy((await setup.query("SELECT * FROM public.v13_live_money_policy WHERE id=$1",[policy])).rows[0]));
@@ -1328,7 +1348,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    account:(await setup.query("SELECT blocked_reason,cash_micros,reserved_micros FROM public.v13_production_account WHERE id=$1",[account])).rows,
    decisions:(await setup.query("SELECT stage,outcome,reason_code FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at DESC LIMIT 8",[account])).rows,
    intents:(await setup.query('SELECT state,kind FROM public.v13_production_intent WHERE account_id=$1',[account])).rows});
-  await until(async()=>reads>=1,describe);await pause(250);entryBookReads=0;btc=quoteSwing?99990:profiled&&!second?99980:100020;
+  await until(async()=>reads>=1,describe);await pause(250);entryBookReads=0;btc=(quoteSwing||noIncident)?99990:profiled&&!second?99980:100020;
   if(profiled){
    await until(async()=>Boolean(transportReached)||Boolean(recordedFailure)||(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND state='BLOCKED'",[account,successor])).rowCount===1,describe);
    const row=(await setup.query("SELECT oldest_source_at FROM strata_direct_entry_source WHERE account_id=$1 AND market_ticker=$2",[account,successor])).rows[0];
@@ -1413,7 +1433,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal(gross,quoteSwing==='partial'?480000:1460000);
    assert.equal((await setup.query("SELECT cash_micros FROM v13_production_account WHERE id=$1",[account])).rows[0].cash_micros,String(cash));
   }
-  btc=quoteSwing?100020:99980;
+  btc=(quoteSwing||noIncident)?100020:99980;
   if(stalledFee){
    await until(async()=>stalledAt>0,describe);
    const counts=async()=>(await setup.query(`SELECT
@@ -1534,7 +1554,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    firstCleanupVisibleAt=Date.now();return true;
   },describe,14000):undefined;
   if(checkFirstABCleanup)void checkFirstABCleanup.catch(()=>undefined);
-  const expected=incident?6:2;
+  const expected=incident&&!overnight?6:2;
   await until(async()=>submitted.length===expected&&Number((await setup.query("SELECT coalesce(sum(quantity_hundredths),0) AS qty FROM public.v13_production_position WHERE account_id=$1",[account])).rows[0].qty)===0,describe,incident?90000:undefined);
   if(exitOverlap){
    assert.ok(exitPreparedAt&&depthAt>=exitPreparedAt&&balanceAt>=exitPreparedAt);
@@ -1602,9 +1622,35 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    });
    console.log("PROTECTIVE_ONE_SIDED_FINAL_NO_SEND_BY_ATTEMPT",JSON.stringify({durable,exactNoSend}));
    assert.ok(exactNoSend.every(row=>row.rawMockOrders===0),"a local final no-send receipt must never overlap a real mock order ID");
+   if(overnight){
+    assert.equal(moved.size,3);assert.equal(prepared,3);
+    const preparedLocal=(await setup.query(`SELECT (payload->>'id') AS id,payload->'reservationId' AS reservation
+     FROM public.v13_production_observation WHERE account_id=$1 AND kind='PROVEN_NOT_POSTED'
+     AND payload->>'reason'='production_prepared_exit_expired'`,[account])).rows;
+    assert.equal(new Set(preparedLocal.map(r=>r.id)).size,3);
+    assert.ok(preparedLocal.every(r=>r.reservation===null),"all three expired PREPARED states remained unreserved");
+    assert.equal(new Set(submitted.map(r=>r.id)).size,2,"one entry and one reduce-only close use unique client IDs");
+    assert.equal(finalExpired.size,3);assert.equal(final,3);
+    assert.deepEqual(exactStages,["economic_evidence_expired_before_commit","held_source_expired_before_commit","heartbeat_expired_before_commit"]);
+    assert.equal(exits.length,7);
+    assert.equal(exits.filter(x=>x.state==='BLOCKED'&&!x.exchange_order_id).length,6);
+    assert.deepEqual(exits.filter(x=>x.state==='TERMINAL').map(x=>Number(x.filled_hundredths)),[incidentQuantity]);
+    assert.deepEqual(submitted.map(x=>x.reduce),[false,true]);
+    assert.equal(wireTail.length,1);assert.ok(wireTail.every(x=>x.remainingMs>0));
+    assert(exits.every(x=>x.request.action==='SELL'&&x.request.reduceOnly&&(!noIncident||x.request.side==='NO')));
+   if(noIncident){
+    const roundTrip=(await setup.query(`SELECT i.kind, i.side, e.payload->>'priceMicros' AS price,
+      e.payload->>'quantityHundredths' AS quantity, e.pnl_micros::text pnl
+      FROM public.v13_production_event e JOIN public.v13_production_intent i ON i.id=e.intent_id AND i.account_id=e.account_id
+      WHERE e.account_id=$1 AND i.market=$2 AND e.kind='FILL' ORDER BY e.occurred_at`,[account,successor])).rows;
+    assert.deepEqual(roundTrip,[{kind:'ENTRY',side:'NO',price:'520000',quantity:'200',pnl:'0'},
+      {kind:'EXIT',side:'NO',price:'450000',quantity:'200',pnl:'-209700'}]);
+   }
+    console.log("OVERNIGHT_PROTECTIVE_SIX_REPLAY",JSON.stringify({durable,prepared,final,exactStages,mockReduceOrders:1,wireTail}));
+   }else{
    assert.equal(moved.size,2);assert.equal(prepared,2);assert.equal(finalExpired.size,2);assert.equal(final,2);
    assert.equal(exits.length,9);assert.equal(exits.filter(x=>x.state==='BLOCKED'&&!x.exchange_order_id).length,4);
-   assert.deepEqual(exits.filter(x=>x.state==='TERMINAL').map(x=>Number(x.filled_hundredths)),[0,0,0,0,300]);
+   assert.deepEqual(exits.filter(x=>x.state==='TERMINAL').map(x=>Number(x.filled_hundredths)),[0,0,0,0,incidentQuantity]);
    assert.equal(interruptedReads,5);
    assert.equal(wireTail.length,5);
    assert.ok(feeTail.length>=5&&feeTail.every(x=>x>=640),'independent final fee waits exercised');
@@ -1618,13 +1664,14 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal(control.isScheduled(owner,account),true);
    console.log("COMPOUND_PROTECTIVE_REPLAY",JSON.stringify({moved:moved.size,preparedExpiry:prepared,finalExpiry:final,
     exchangeZeroFills:4,fullCloses:1,interruptedReads,ownerEntryReadsResumed:reads>afterCloseReads,mockOrders:submitted.length}));
+   }
   }else {assert.deepEqual(submitted.map(x=>x.reduce),[false,true]);assert.equal(quoteSwing==='partial'?100:submitted[0]!.count,submitted[1]!.count);}
   const stopped=await control.stop({userId:owner,accountId:account,action:'STOP'});assert.deepEqual(stopped,{workerStopped:true,managingExposure:false});
   control=createProductionPersonalSession(db);controls.push(control);
   const restarted=await control.start({userId:owner,accountId:account,action:'START'});
   assert.equal(restarted.workerStarted,true,JSON.stringify({restarted,httpErrors}));
   const observed=reads;await until(async()=>reads>observed,describe);
-  assert.equal(submitted.length,incident?6:2);assert.equal(httpErrors.length,0,JSON.stringify(httpErrors));
+  assert.equal(submitted.length,expected);assert.equal(httpErrors.length,0,JSON.stringify(httpErrors));
   const final=(await setup.query("SELECT cash_micros,reserved_micros,blocked_reason FROM public.v13_production_account WHERE id=$1",[account])).rows[0];
   assert.deepEqual(final,{cash_micros:String(cash),reserved_micros:'0',blocked_reason:null});
    assert.deepEqual((await setup.query("SELECT (SELECT count(*)::int FROM private.strata_economic_settlement_receipt) booked,(SELECT count(*)::int FROM private.strata_economic_exit_discharge) discharged,(SELECT count(*)::int FROM public.v13_production_event WHERE kind='SETTLEMENT') settlement_events")).rows[0],{booked:1,discharged:1,settlement_events:1});
@@ -1632,6 +1679,11 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  }finally{
   try{for(const c of controls)await c.stop({userId:owner,accountId:account,action:'KILL'});}
   finally{
+   if(overnight){
+    incidentLogger.warn=warnBeforeOvernight;
+    if(oldRecoveryDiagnostic===undefined)delete process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
+    else process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED=oldRecoveryDiagnostic;
+   }
    if(incident||exitOverlap)db.connect=originalConnect as typeof db.connect;
    if(exitOverlap)db.query=originalQuery;
    if(feeStale){console.warn=originalWarn;Date.now=economicRawClock;}

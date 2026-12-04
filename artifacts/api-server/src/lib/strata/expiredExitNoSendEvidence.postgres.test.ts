@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {pool} from '@workspace/db';
 import {digest} from '../v13-production/types';
+import {V13_CHAMPION_PARAMETER_SET,V13_CHAMPION_PARAMETER_HASH} from '@workspace/v13-strategy';
 import {recoverPreparedOwnedExitIntents} from './preparedProtectiveExitRecovery';
 import {readNeverPostedReleaseHistory} from './neverPostedReleaseHistory';
 import {inspectOwnerSignedExchangeReleaseProof,OWNER_SIGNED_PROOF_ACCOUNT_SQL} from './ownerSignedExchangeReleaseProof';
@@ -48,7 +49,7 @@ test('expired exit evidence on real PostgreSQL',async t=>{
  // Apply checked-in marker DDL with schema isolation, before synthetic markers exist.
  for(const file of ['strata_emergency_exit_reservation_private.sql','strata_protective_exit_request_snapshot_private.sql'])
   await writer.query(readFileSync(`../../sql/${file}`,'utf8'));
- async function fixture(marker:boolean,fractional:boolean){
+ async function fixture(marker:boolean,fractional:boolean,edge?:{evalMs:number;foreign?:boolean}){
   sequence++;
   const id=`22222222-2222-4222-8222-${String(sequence).padStart(12,'0')}`;
   const reservation=`33333333-3333-4333-8333-${String(sequence).padStart(12,'0')}`;
@@ -60,7 +61,13 @@ test('expired exit evidence on real PostgreSQL',async t=>{
    exchange_order_id:null,dispatch_at:null,cancel_attempted:false,filled_hundredths:'0',reserved_micros:'0',exit_fee_micros:'0',market,side:'YES',
    request:{clientOrderId:`v13p-${id}`,market,side:'YES',action:'SELL',reduceOnly:true,timeInForce:'IOC',limitMicros:500000,
     ...(fractional?{quantityVersion:'EXIT_HUNDREDTHS_V1',quantityHundredths:'150'}:{contracts:3})},
-   decision:{ownedEvaluation:{source:{evaluated_at:new Date(at-10000).toISOString()}},policy:{maxQuoteAgeMs:5000}},
+   decision:{ownedEvaluation:edge?{
+      sourceDirectHeldId:'synthetic-held-'+sequence,
+      source:{id:'synthetic-held-'+sequence,evaluated_at:new Date(edge.evalMs).toISOString(),evaluation_source:'direct_held_live_v1',
+       execution_environment:'LIVE_OBSERVATION',market_ticker:market,feed_freshness:'current',account_id:edge.foreign?'foreign-account':accountId,
+       owner_user_id:owner,strategy_parameter_set_id:V13_CHAMPION_PARAMETER_SET.id,strategy_parameter_hash:V13_CHAMPION_PARAMETER_HASH,
+       original_oldest_ms:edge.evalMs-1500,btc_provider_age_ms:1500,btc_receive_age_ms:0,market_age_ms:0,market_close_ms:at+60000}}
+      :{source:{evaluated_at:new Date(at-10000).toISOString()}},policy:{maxQuoteAgeMs:5000}},
    policy_hash:'synthetic-policy',fee_fingerprint:'synthetic-fee',capability_digest:''};
   exit.capability_digest=digest({id,request:exit.request,decision:exit.decision,policyHash:exit.policy_hash,fee:exit.fee_fingerprint});
   for(const row of [parent,exit]){
@@ -93,6 +100,23 @@ test('expired exit evidence on real PostgreSQL',async t=>{
   if(marker){const row=(await reader.query(markerSql,markerArgs)).rows.find(r=>r.reservation_id===f.reservation);
    assert.equal(row.owner_user_id,owner);assert.equal(typeof row.quantity_hundredths,'string');assert.equal(row.quantity_hundredths,fractional?'150':'300');
    assert.equal(row.state,'VOID');assert.equal(row.trading_authorized,false);assert.match(row.row_revision,/^\d+$/);
+  }
+ });
+ await t.test('authenticated original held cutoff retires locally and verifies canonical receipt before legacy cutoff',async()=>{
+  for(const marker of [false,true]){
+   const f=await fixture(marker,false,{evalMs:at-5000});
+   assert.equal(f.exit.state,'BLOCKED');
+   const receipt=(await reader.query('SELECT payload FROM public.v13_production_observation WHERE id=$1',[f.id])).rows[0].payload;
+   assert.equal(receipt.expiryBasis,'sealed_held_source_v1');
+   assert.equal(receipt.reservationId,marker?f.reservation:null);
+   assert.ok((await history()).neverPosted.some(x=>x.intentId===f.id));
+  }
+ });
+ await t.test('equal cutoff and another account cannot clear a PREPARED intent early',async()=>{
+  for(const edge of [{evalMs:at-4500},{evalMs:at-5000,foreign:true}]){
+   const f=await fixture(false,false,edge);
+   assert.equal(f.exit.state,'PREPARED');
+   assert.equal((await reader.query('SELECT payload FROM public.v13_production_observation WHERE id=$1',[f.id])).rowCount,0);
   }
  });
  await t.test('exact bounded marker query uses client identity index',async()=>{

@@ -1,3 +1,4 @@
+import {isSealedHeldExitExpired,SEALED_HELD_EXPIRY_BASIS} from "./protectiveExitSourceFreshness";
 import {createHash} from 'node:crypto';
 import {canonical,digest,requireProof} from '../v13-production/types';
 import {requestQuantityHundredths,formatContractHundredths} from '../v13-production/requestQuantity';
@@ -37,7 +38,10 @@ export function validateExpiredExitNoSend(i:Row,rows:Row[],observations:Row[],ma
  const ttl=object(d.policy)?d.policy.maxQuoteAgeMs:null;
  requireProof(Number.isSafeInteger(sourceAt)&&sourceAt>0&&Number.isSafeInteger(ttl)&&Number(ttl)>=1&&Number(ttl)<=15000&&
   p.sourceAtMs===sourceAt&&p.maxQuoteAgeMs===ttl&&Number.isSafeInteger(p.evidenceObservedAtMs)&&
-  Number(p.evidenceObservedAtMs)>sourceAt+Number(ttl)&&positive(p.ownedQuantityHundredths)&&
+  (p.expiryBasis===undefined?Number(p.evidenceObservedAtMs)>sourceAt+Number(ttl):
+   p.expiryBasis===SEALED_HELD_EXPIRY_BASIS&&Number(p.evidenceObservedAtMs)<=sourceAt+Number(ttl)&&
+   isSealedHeldExitExpired(d.ownedEvaluation,ttl,p.evidenceObservedAtMs,String(i.market),accountId,ownerId))&&
+  positive(p.ownedQuantityHundredths)&&
   // The position may shrink after preparation. The producer proves no send
   // with positive remaining inventory, not coverage of the original request.
   BigInt(String(p.ownedQuantityHundredths))<=BigInt(String(parent.filled_hundredths)),fail);

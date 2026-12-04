@@ -241,7 +241,11 @@ function installExitFixture(f,spec){
    f.intents.push({id,account_id,parent_id,kind:'EXIT',market,side,request:JSON.parse(request),decision:JSON.parse(decision),policy_hash,fee_fingerprint,capability_digest,client_order_id,state:'PREPARED',terminal:false,exchange_order_id:null,filled_hundredths:'0',reserved_micros:'0',created_at:new Date(f.now),dispatch_at:null});return rows();
   }
   if(sql.startsWith('UPDATE v13_production_account SET cash_micros=')){Object.assign(f.row,{cash_micros:args[1],reserved_micros:args[2],blocked_reason:args[3],revision:String(Number(f.row.revision)+1)});if(args[4])f.row.reconciled_at=args[4];return rows();}
-  if(sql==="BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='12000ms'"){
+  // Both real transaction entry points use fixed, parameter-free setup batches.
+  // Reject other batches; the reserve and final fence have distinct timeouts.
+  if(sql==="BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='5000ms'"||
+     sql==="BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='12000ms'"){
+   assert.equal(args.length,0);
    return ["BEGIN","SET","SET"].map(command=>({command,rows:[]}));
   }
   if(sql.startsWith('SELECT request FROM public.v13_production_intent'))throw Error('redundant_post_commit_exit_lookup');

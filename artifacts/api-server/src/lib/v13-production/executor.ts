@@ -16,7 +16,7 @@ import {getOwnedFeeFailureStage,type OwnedFeeFailureStage} from "../strata/owned
 import {OwnedFeedTimingCapture} from "../strata/ownedFeedReadTiming";
 import type {CommittedForwardSourceHint} from "../forwardTestSignalWake";
 import {ExecutionSubtimings} from "./executionSubtimings";
-import {recordEntryRefusalAudit,type EntryRefusalAuditCode} from "./entryRefusalAudit";
+import {recordEntryRefusalAudit,recordPrepareEntryPriceFacts,type EntryRefusalAuditCode} from "./entryRefusalAudit";
 import {captureFinalComparison,type FinalComparisonDiagnostics} from "./finalComparisonDiagnostics";
 import {entryCashProof,validEntryCashRisk,samePinnedCashModel,pinnedEntryDepthAvailable,type V13EntryCashProof} from "../v13EntryCashRisk";
 import {conservativeExitFeeMicros} from "./fractionalExitFee";
@@ -411,7 +411,9 @@ export class ProductionExecutor {
     const diagnostics: {price?: EntryPriceDiagnostics;sizing?:EntrySizingDiagnostics;subtimings:ExecutionSubtimings;prepareReads?:PrepareReadCapture} = {subtimings:new ExecutionSubtimings(),
       prepareReads:this.timingObserver&&this.#directSource&&this.accountOwnerUserId&&this.exchange.mode==="LIVE"?new PrepareReadCapture():undefined};
     try{const id=await this.prepareEntryMeasured(evaluationId, diagnostics, invocationActive);done("completed",{entryPrice:diagnostics.price,entrySizing:diagnostics.sizing,substageTimings:diagnostics.subtimings.snapshot(true),prepareReadTiming:diagnostics.prepareReads?.snapshot(false)});return id;}
-    catch(error){done("rejected",{error,entryPrice:diagnostics.price,entrySizing:diagnostics.sizing,substageTimings:diagnostics.subtimings.snapshot(false),prepareReadTiming:diagnostics.prepareReads?.snapshot(true)});throw error;}
+    catch(error){
+      recordPrepareEntryPriceFacts(error,diagnostics.price);
+      done("rejected",{error,entryPrice:diagnostics.price,entrySizing:diagnostics.sizing,substageTimings:diagnostics.subtimings.snapshot(false),prepareReadTiming:diagnostics.prepareReads?.snapshot(true)});throw error;}
   }
   private async prepareEntryMeasured(evaluationId: string, diagnostics: {price?: EntryPriceDiagnostics;sizing?:EntrySizingDiagnostics;subtimings:ExecutionSubtimings;prepareReads?:PrepareReadCapture}, invocationActive?:()=>boolean): Promise<string> {
     const subtimings=diagnostics.subtimings;subtimings.mark("source_read_and_validation");

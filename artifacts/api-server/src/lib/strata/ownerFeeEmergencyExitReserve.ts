@@ -136,9 +136,14 @@ export async function reserveOwnedEmergencyExitProof(
     const db=deps.db??(pool as unknown as DB);
     client=independent?await checkoutWhileProtectiveWindowOpen(db,independent.window):await db.connect();
     independent?.window.check();
-    await client.query("BEGIN");
-    await client.query("SET LOCAL lock_timeout='750ms'");
-    await client.query("SET LOCAL statement_timeout='5000ms'");
+    // Fixed commands without parameters use one PostgreSQL simple query.
+    // Require every command tag before taking a row lock.
+    const setup:unknown=await client.query(
+      "BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='5000ms'");
+    if(!Array.isArray(setup)||setup.length!==3||
+       setup[0]?.command!=="BEGIN"||setup[1]?.command!=="SET"||setup[2]?.command!=="SET")
+      throw Error("protective_reserve_transaction_setup_unverified");
+    independent?.window.check();
     // Match ledger reconciliation/dispatch lock order. A stale preparation
     // callback must not create a private marker after financial cleanup.
     const accountLock=await client.query("SELECT id FROM public.v13_production_account WHERE id=$1 AND owner_user_id=$2::uuid FOR UPDATE",[accountId,ownerId]);

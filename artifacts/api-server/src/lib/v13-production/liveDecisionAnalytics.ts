@@ -1,4 +1,4 @@
-import {isEntryRefusalAuditCode} from "./entryRefusalAudit";
+import {isEntryRefusalAuditCode,normalizePrepareEntryPriceFacts,PREPARE_ENTRY_PRICE_REFUSAL} from "./entryRefusalAudit";
 import {isEntryGateBlockReason} from "./entryGateBlockAudit";
 import {BoundedAnalyticsQueue} from './boundedAnalyticsQueue';
 import {randomUUID} from "node:crypto";
@@ -63,7 +63,9 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
     !["OBSERVATION","ENTRY_GATE","PREPARE","DISPATCH"].includes(input.stage)||
     !["PASS","QUALIFIED","BLOCKED","ERROR"].includes(input.outcome)||!code.test(input.reasonCode)||
     (input.botId!==undefined&&!allowedBot(input.botId)))return null;
- const facts:Record<string,unknown>={};
+ const priceFacts=input.stage==="PREPARE"&&input.outcome==="BLOCKED"&&input.reasonCode===PREPARE_ENTRY_PRICE_REFUSAL&&
+  input.sourceId&&UUID.test(input.sourceId)?normalizePrepareEntryPriceFacts(input.facts):undefined;
+ const facts:Record<string,unknown>={...priceFacts};
  for(const [k,v] of Object.entries(input.facts??{})){
   if(k==="entryGateBlockReason"){
    if(input.stage==="ENTRY_GATE"&&input.outcome==="BLOCKED"&&isEntryGateBlockReason(v))facts[k]=v;
