@@ -66,18 +66,3 @@ jobs:
         run: |
           case "$FEE_LANE" in Reviewed|Durable) ;; *) exit 2 ;; esac
           node scripts/run-v13-disposable-postgres.mjs "src/lib/strata/cooperativeHeldBrti$FEE_LANE.postgres.test.ts"
-
-            printf '%s\n' "deb [signed-by=$key] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/strata-pgdg.list >/dev/null
-          fi
-          sudo apt-get update
-          sudo apt-get install -y "postgresql-$PG_MAJOR"
-          "/usr/lib/postgresql/$PG_MAJOR/bin/postgres" --version | grep -E " $PG_MAJOR\\."
-          sudo systemctl stop postgresql
-          echo "/usr/lib/postgresql/$PG_MAJOR/bin" >> "$GITHUB_PATH"
-      - name: Test BRTI loss, zero Coinbase fallback, and signed mock held recovery
-        working-directory: artifacts/api-server
-        env:
-          FEE_LANE: ${{ matrix.lane }}
-        run: |
-          case "$FEE_LANE" in Reviewed|Durable) ;; *) exit 2 ;; esac
-          node scripts/run-v13-disposable-postgres.mjs "src/lib/strata/cooperativeHeldBrti$FEE_LANE.postgres.test.ts"
