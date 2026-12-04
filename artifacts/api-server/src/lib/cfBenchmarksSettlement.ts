@@ -163,7 +163,7 @@ export function compareBrtiToKalshiStrike(
     windowSize:frame.windowSize,
     spreadToStrikeUsd:Math.round((price-market.target)*100)/100,
     coinbaseBasisUsd:aligned&&typeof basis==="number"&&Number.isFinite(basis)&&basis>0
-      ?Math.round((basis-price)*100)/100:null,
+      ?Math.round((basis-Number(frame.currentIndexUsd))*100)/100:null,
     observedAtMs:frame.sourceTimestampMs,
     quarterCloseTimestampMs:frame.quarterCloseTimestampMs,
   };
