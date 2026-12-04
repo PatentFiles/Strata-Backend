@@ -1,0 +1,27 @@
+name: Disposable owner-scoped telemetry ingress
+on:
+  pull_request:
+    paths:
+      - 'artifacts/api-server/scripts/telemetry-replay/postgres-durable-ingress*'
+      - '.github/workflows/telemetry-durable-ingress-qa.yml'
+permissions:
+  contents: read
+jobs:
+  owner-scoped-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['16', '17']
+    env:
+      STRATA_PG_REPLAY_MAJOR: ${{ matrix.postgres }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test artifacts/api-server/scripts/telemetry-replay/postgres-durable-ingress*.test.mjs
