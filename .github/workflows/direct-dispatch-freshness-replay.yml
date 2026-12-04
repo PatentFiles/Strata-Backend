@@ -74,7 +74,7 @@ jobs:
           if [ "$HEAD_REF" = staging/protective-seal-reserve-overlap-20261203 ]; then
             test "$(git hash-object src/lib/strata/personalExecutionSupervisor.ts)" = 2b298dcb009fd2c471ea1ba2ebec9648be2a3332
             test "$(git hash-object src/lib/strata/ownedProtectiveFinancialIntent.ts)" = 74cda267fed981d768941e375dd01caa9df86a04
-            test "$(git hash-object src/lib/strata/ownerFeeEmergencyExitReserve.ts)" = 96f89eb3231773d908143e44a1e8f343bc14a46e
+            test "$(git hash-object src/lib/strata/ownerFeeEmergencyExitReserve.ts)" = 076f1a5e9d91f96b3146630ef8478d247b4f8d42
           fi
       - name: Reproduce the refusals and test the exact candidate with mock transport
         working-directory: artifacts/api-server

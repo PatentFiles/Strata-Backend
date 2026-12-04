@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {readFileSync} from "node:fs";
+import {existsSync,readFileSync} from "node:fs";
 import {postCommitProtectiveWindow,ProtectiveExitBookMoved,ProtectiveExitPostCommitExpired} from "./ownedProtectiveFinancialIntent";
 import {reserveOwnedEmergencyExitProof} from "./ownerFeeEmergencyExitReserve";
 import type {inspectOwnedEmergencyExitRead} from "./ownerFeeEmergencyExitRead";
@@ -18,8 +18,9 @@ const order:EmergencyExitOrder={
   subaccount:1,exchange_index:2,
 };
 const lease={holderId:"personal-22222222-2222-4222-8222-222222222222",fencingToken:7};
-function h(options:{ready?:boolean;lock?:boolean;insert?:boolean;onInspect?:()=>Promise<void>;onCheckout?:()=>Promise<void>;onLock?:()=>void;onInsert?:()=>void}={}){
+function h(options:{ready?:boolean;lock?:boolean;insert?:boolean;commitResult?:"rollback"|"unknown"|"missing"|"undefined"|"error";rollbackUnconfirmed?:boolean;onInspect?:()=>Promise<void>;onCheckout?:()=>Promise<void>;onLock?:()=>void;onInsert?:()=>void}={}){
   let connections=0,inserts=0,commit=0,rollback=0,release=0,checked=0;
+  const releaseModes:(Error|boolean|undefined)[]=[];
   const inspect=(async()=>{checked++;await options.onInspect?.();
     return options.ready===false?
       {ok:false as const,reason:"exit_unverified",tradingAuthorized:false as const,
@@ -32,8 +33,15 @@ function h(options:{ready?:boolean;lock?:boolean;insert?:boolean;onInspect?:()=>
   const db={connect:async()=>{connections++;await options.onCheckout?.();return {
     query:async(sql:string,args?:unknown[])=>{
       if(sql==="BEGIN"||sql.startsWith("SET LOCAL"))return {rows:[]};
-      if(sql==="COMMIT"){commit++;return {rows:[]};}
-      if(sql==="ROLLBACK"){rollback++;return {rows:[]};}
+      if(sql==="COMMIT"){
+        commit++;
+        if(options.commitResult==="error")throw Error("lost_commit_response");
+        if(options.commitResult==="unknown")return {rows:[],command:"UNKNOWN"};
+        if(options.commitResult==="undefined")return undefined as never;
+        if(options.commitResult==="missing")return {rows:[]};
+        return {rows:[],command:options.commitResult==="rollback"?"ROLLBACK":"COMMIT"};
+      }
+      if(sql==="ROLLBACK"){rollback++;return {rows:[],command:options.rollbackUnconfirmed?undefined:"ROLLBACK"};}
       if(sql.startsWith("SELECT id FROM public.v13_production_account"))return {rows:[{id:ACCOUNT}]};
       if(sql.includes("FOR UPDATE OF a,w,pos")){
         options.onLock?.();
@@ -53,12 +61,12 @@ function h(options:{ready?:boolean;lock?:boolean;insert?:boolean;onInspect?:()=>
       }
       throw Error("unexpected_sql");
     },
-    release:()=>{release++;},
+    release:(destroy?:Error|boolean)=>{release++;releaseModes.push(destroy);},
   };}};
   const run=(override?:Partial<typeof lease>,stage?:Parameters<typeof reserveOwnedEmergencyExitProof>[7])=>
     reserveOwnedEmergencyExitProof(OWNER,ACCOUNT,{keyId:"key",privateKey:"test"},order,
       {...lease,...override},{inspect,db,signerFingerprint:((()=> "a".repeat(64)) as typeof dedicatedSignerFingerprint),now:()=>NOW},undefined,stage);
-  return {run,stats:()=>({connections,inserts,commit,rollback,release,checked})};
+  return {run,releaseModes,stats:()=>({connections,inserts,commit,rollback,release,checked})};
 }
 test("records an advisory-only prepared proof under position and worker locks",async()=>{
   const x=h(),res=await x.run();
@@ -67,6 +75,29 @@ test("records an advisory-only prepared proof under position and worker locks",a
   assert.equal(res.reservationPrepared,true);
   assert.equal(res.reason,"emergency_exit_reserved_dispatch_still_disabled");
   assert.deepEqual(x.stats(),{connections:1,inserts:1,commit:1,rollback:0,release:1,checked:1});
+});
+test("COMMIT command tag ROLLBACK never authorizes a reservation",async()=>{
+  const x=h({commitResult:"rollback"});
+  assert.deepEqual(await x.run(),{ok:false,reason:"emergency_exit_reservation_unavailable",
+    tradingAuthorized:false,reservationPrepared:false});
+  assert.deepEqual(x.stats(),{connections:1,inserts:1,commit:1,rollback:0,release:1,checked:1});
+  assert.deepEqual(x.releaseModes,[undefined]);
+});
+for(const commitResult of ["unknown","missing","undefined","error"] as const){
+  test(`ambiguous COMMIT (${commitResult}) discards the client without a further SQL command`,async()=>{
+    const x=h({commitResult});
+    assert.deepEqual(await x.run(),{ok:false,reason:"emergency_exit_reservation_unavailable",
+      tradingAuthorized:false,reservationPrepared:false});
+    assert.deepEqual(x.stats(),{connections:1,inserts:1,commit:1,rollback:0,release:1,checked:1});
+    assert.deepEqual(x.releaseModes,[true]);
+  });
+}
+test("unconfirmed pre-COMMIT cleanup discards the client",async()=>{
+  const x=h({lock:false,rollbackUnconfirmed:true});
+  assert.equal((await x.run()).reservationPrepared,false);
+  assert.equal(x.stats().commit,0);
+  assert.equal(x.stats().rollback,1);
+  assert.deepEqual(x.releaseModes,[true]);
 });
 test("never records without independent verified proof or valid lease",async()=>{
   const unverified=h({ready:false});
@@ -87,7 +118,8 @@ test("missing lock or duplicate reservation denies and rolls back",async()=>{
   }
 });
 test("migration truly enforces private access and one unresolved exit per account-market",()=>{
-  const sql=readFileSync("sql/strata_emergency_exit_reservation_private.sql","utf8");
+  const migration="sql/strata_emergency_exit_reservation_private.sql";
+  const sql=readFileSync(existsSync(migration)?migration:`../../${migration}`,"utf8");
   assert.match(sql,/CREATE UNIQUE INDEX IF NOT EXISTS strata_emergency_exit_single_unresolved_market/);
   assert.match(sql,/ON private\.strata_emergency_exit_reservations\(execution_account_id,market_ticker\)/);
   assert.match(sql,/WHERE state IN \('PREPARED','DISPATCHED','UNKNOWN'\)/);
@@ -197,4 +229,57 @@ test("early integrity refusal never masks a later moved book; preserve the seria
   await assert.rejects(outcome,error=>error===moved);
   assert.equal(window.signal.reason,moved);
   assert.equal(x.stats().connections,0);
+});
+
+const reserveNativeUrl=process.env.V13_DISPOSABLE_DATABASE_URL;
+test("native pg confirms aborted COMMIT and lost acknowledgement cannot produce a prepared receipt",
+  {skip:!reserveNativeUrl},async()=>{
+  const url=new URL(reserveNativeUrl!);
+  assert.ok(["127.0.0.1","[::1]"].includes(url.hostname)&&
+    /^\/v13_disposable_\d+$/.test(url.pathname),"isolated fixture database required");
+  const {Pool}=await import("pg");
+  const nativePool=new Pool({connectionString:reserveNativeUrl,max:1});
+  try{
+    for(const abortClassic of [true,false]){
+      const native=await nativePool.connect();
+      let released=false;
+      try{
+        await native.query("CREATE TEMP TABLE strata_fixture_reserve_commit (id uuid primary key)");
+        let actualTag="",visibleAfterCommit=-1,commits=0,rollbacks=0,discarded=false;
+        const temporaryDB={connect:async()=>({
+          async query(sql:string,args?:unknown[]){
+            if(sql.startsWith("SELECT id")||sql.includes("FOR UPDATE OF a,w,pos"))return {rows:[{id:ACCOUNT}]};
+            if(sql.startsWith("INSERT INTO private.strata_emergency_exit_reservations")){
+              const inserted=await native.query("INSERT INTO strata_fixture_reserve_commit VALUES ($1::uuid) RETURNING id",[args?.[0]]);
+              if(abortClassic)await assert.rejects(native.query("SELECT 1/0"),{code:"22012"});
+              return inserted;
+            }
+            if(sql==="COMMIT"){
+              commits++;
+              const result=await native.query(sql);
+              actualTag=result.command;
+              visibleAfterCommit=(await native.query("SELECT id FROM strata_fixture_reserve_commit")).rows.length;
+              await native.query("DROP TABLE strata_fixture_reserve_commit");
+              if(!abortClassic)throw new Error("synthetic loss of an applied COMMIT response");
+              return result;
+            }
+            if(sql==="ROLLBACK")rollbacks++;
+            return native.query(sql);
+          },
+          release(destroy?:Error|boolean){discarded=destroy===true;released=true;native.release(destroy);},
+        })};
+        const inspect=(async()=>({ok:false,reason:"emergency_exit_candidate_verified_requires_fenced_dispatch",
+          tradingAuthorized:false,diagnosticEligible:true,verifiedPositionFp:"3.00",
+          verifiedPositionObservedAtMs:NOW-100,needsIndependentApproval:true})) as typeof inspectOwnedEmergencyExitRead;
+        const result=await reserveOwnedEmergencyExitProof(OWNER,ACCOUNT,{keyId:"key",privateKey:"test"},order,
+          lease,{inspect,db:temporaryDB,signerFingerprint:()=>"a".repeat(64),now:()=>NOW});
+        assert.deepEqual(result,{ok:false,reason:"emergency_exit_reservation_unavailable",tradingAuthorized:false,reservationPrepared:false});
+        assert.equal(actualTag,abortClassic?"ROLLBACK":"COMMIT");
+        assert.equal(visibleAfterCommit,abortClassic?0:1);
+        assert.equal(commits,1);
+        assert.equal(rollbacks,0);
+        assert.equal(discarded,!abortClassic);
+      }finally{if(!released)native.release(true);}
+    }
+  }finally{await nativePool.end();}
 });

@@ -48,6 +48,11 @@ jobs:
         run: |
           postgres --version
           postgres --version | grep -E 'PostgreSQL\) ${{ matrix.postgres }}\.'
+      - name: Native reservation COMMIT and signed balance wait cancellation
+        working-directory: artifacts/api-server
+        run: |
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/ownerFeeEmergencyExitReserve.test.ts
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/kalshiBalanceQuota.test.ts
       - name: Actual round trip, unit checks and disposable PostgreSQL predicates, locks and rollback
         env:
           NODE_ENV: test

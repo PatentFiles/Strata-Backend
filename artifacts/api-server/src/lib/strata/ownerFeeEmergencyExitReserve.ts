@@ -13,7 +13,7 @@ import type {EmergencyExitOrder,EmergencyExitDecision} from "./ownerFeeEmergency
  * source grant for actual orders. A future independently approved dispatcher
  * must separately revalidate and reconcile a one-time order.
  */
-type Client={query(sql:string,args?:unknown[]):Promise<{rows:Record<string,unknown>[]}>;release():void};
+type Client={query(sql:string,args?:unknown[]):Promise<{rows:Record<string,unknown>[];command?:string}>;release(destroy?:Error|boolean):void};
 type DB={connect():Promise<Client>};
 export type ExitReservationResult={
   ok:false;reason:string;tradingAuthorized:false;reservationPrepared:boolean;
@@ -131,7 +131,7 @@ export async function reserveOwnedEmergencyExitProof(
   // The exact serialized bytes are immutable and are required after a crash.
   const bodyHash=createHash("sha256").update(orderRequestJson).digest("hex");
   const reservationId=randomUUID();
-  let client:Client|null=null,committed=false;
+  let client:Client|null=null,commitIssued=false,discard=false;
   try{
     const db=deps.db??(pool as unknown as DB);
     client=independent?await checkoutWhileProtectiveWindowOpen(db,independent.window):await db.connect();
@@ -198,7 +198,16 @@ export async function reserveOwnedEmergencyExitProof(
     // and can safely roll back. Never cancel or retry an issued COMMIT.
     independent?.window.check();
     if(inserted.rows.length!==1)return deny("emergency_exit_duplicate_or_unresolved_reservation");
-    await client.query("COMMIT");committed=true;
+    commitIssued=true;
+    discard=true;
+    const commit=await client.query("COMMIT");
+    // PostgreSQL answers COMMIT on an already-aborted transaction with a
+    // successful protocol response tagged ROLLBACK. Only COMMIT proves a
+    // durable reservation. For an ambiguous response, discard the connection
+    // without issuing any further transaction command or retrying.
+    if(commit?.command==="ROLLBACK")discard=false;
+    if(commit?.command!=="COMMIT")return deny("emergency_exit_reservation_unavailable");
+    discard=false;
     // A committed reservation is NOT an order, nor permission to transmit one.
     return {ok:false,reason:"emergency_exit_reserved_dispatch_still_disabled",
       tradingAuthorized:false,reservationPrepared:true,clientOrderId:order.client_order_id,reservationId};
@@ -207,8 +216,12 @@ export async function reserveOwnedEmergencyExitProof(
     return deny("emergency_exit_reservation_unavailable");
   }finally{
     if(client){
-      if(!committed){try{await client.query("ROLLBACK");}catch{}}
-      client.release();
+      if(!commitIssued){
+        try{discard=(await client.query("ROLLBACK"))?.command!=="ROLLBACK";}
+        catch{discard=true;}
+      }
+      if(discard)client.release(true);
+      else client.release();
     }
   }
 }
