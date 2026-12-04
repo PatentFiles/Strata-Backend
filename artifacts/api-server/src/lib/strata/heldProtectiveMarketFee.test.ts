@@ -75,7 +75,9 @@ test('owned exit preparation binds EXIT and sealed depth recheck is an exact sig
  const source=readFileSync('src/lib/strata/personalExecutionSupervisor.ts','utf8');
  const executor=readFileSync('src/lib/v13-production/executor.ts','utf8');
  assert.match(executor,/this\.exchange\.market\(parent\.market, parent\.side, undefined, "EXIT"\)/);
- assert.match(source,/refreshSealedExitDepth\(selection\.side,now,\s*\(\)=>get\(material,`\/trade-api\/v2\/markets\/\$\{encodeURIComponent\(selection\.market\)\}\/orderbook`,"\?depth=100"\)\)/);
+ assert.match(source,/const depthPath=\x60\/trade-api\/v2\/markets\/\$\{encodeURIComponent\(selection\.market\)\}\/orderbook\x60/);
+ assert.match(source,/sealedFinancialProtectiveExitOrder\(selection,request,await refreshSealedExitDepth\(selection\.side,now,\s*\(\)=>get\(material,depthPath,"\?depth=100"\)\)\)/);
+ assert.match(source,/window\?\{window,verifyDepth:\(\)=>verifySealedExitDepthWithinWindow\(order,request,now,window,\s*signal=>get\(material,depthPath,"\?depth=100",undefined,undefined,undefined,signal\)\)\}:undefined/);
  assert.doesNotMatch(source,/session\.executor\.exchange\.market\(selection\.market\s*,\s*selection\.side/);
  assert.match(source,/if\(heldRecoveryScope\|\|\(purpose==="EXIT"&&\(apiSource\|\|durableSource\)\)\)\{\s*const verifiedAt=await readHeldProtectiveMarketFee[\s\S]*?\}else if\(apiSource\)\{\s*const checked=await verifyReviewedApiFeeSourceStage/);
 });
@@ -169,8 +171,13 @@ test('normal protective exit uses the committed sealed request with independent 
  assert.match(prepare,/await this\.reconcile\(\);\s*deadline\?\.check\(\);\s*const \[market\]=await Promise\.allSettled\(\[\s*this\.exchange\.market\([^\n]+, "EXIT"\),\s*\]\);\s*if\(market.status==="rejected"&&market.reason instanceof ProtectivePreparationInterrupted\)throw market.reason;[\s\S]*?const \[held\]=await Promise\.allSettled\(\[\s*direct\.captureHeld/);
  assert.match(prepare,/held\.value!==directHeldId[\s\S]+direct\.readHeldExact\(tx,intentHeldId!,parentId,this\.now\(\)\)/);
  assert.match(prepare,/this\.now\(\) - book\.observedAtMs <= p\.maxQuoteAgeMs[\s\S]+this\.now\(\) - book\.fee\.verifiedAtMs <= p\.maxFeeEvidenceAgeMs/);
- assert.match(exit,/await session\.executor\.prepareExitWithCommittedRequest[\s\S]+await refreshSealedExitDepth[\s\S]+sealedFinancialProtectiveExitOrder\(selection,request,marketDepth\)[\s\S]+await reserveOwnedEmergencyExitProof[\s\S]+await dispatchReviewedProtectiveExitOnce/);
- assert.match(prepare,/return this\.ledger\.transaction[\s\S]+INSERT INTO v13_production_intent[\s\S]+JSON\.stringify\(request\)[\s\S]+return Object\.freeze\(\{id, request:Object\.freeze\(request\)\}\)/);
+ const reserve=readFileSync('src/lib/strata/ownerFeeEmergencyExitReserve.ts','utf8');
+ const sealed=readFileSync('src/lib/strata/ownedProtectiveFinancialIntent.ts','utf8');
+ assert.match(exit,/await session\.executor\.prepareExitWithCommittedRequest[\s\S]+postCommitProtectiveWindow\(sealFreshness,now\)[\s\S]+sealFinancialProtectiveExitRequest\(selection,request\)[\s\S]+if\(window\)advisoryPublicRead=beginProtectiveAdvisoryPublicRead\([\s\S]+?\},window\.signal\)[\s\S]+await reserveOwnedEmergencyExitProof\([\s\S]+verifySealedExitDepthWithinWindow\(order,request,now,window/);
+ assert.match(sealed,/refreshSealedExitDepth\(financial\.side,now,\(\)=>joinAbortableProtectiveRead\(window\.signal,\s*\(\)=>read\(window\.signal\)\)[\s\S]+window\.check\(\);\s*assertSealedFinancialProtectiveExitDepth\(order,financial,depth\)/);
+ assert.match(reserve,/const \[depthResult,inspection\]=await Promise\.allSettled\(\[depth,proof\]\);\s*if\(depthResult\.status==="rejected"\)throw depthResult\.reason;\s*window\.check\(\);\s*if\(inspection\.status==="rejected"\)throw inspection\.reason;\s*inspected=inspection\.value;[\s\S]*?if\(inspected\.diagnosticEligible!==true\|\|inspected\.tradingAuthorized!==false\)\s*return deny\(inspected\.reason\);[\s\S]*?await checkoutWhileProtectiveWindowOpen\(db,independent\.window\)[\s\S]*?INSERT INTO private\.strata_emergency_exit_reservations/);
+ assert.match(exit,/if \(!reservation\.reservationPrepared \|\| !reservation\.reservationId\) \{\s*throw new Error\(reservation\.reason\);\s*\}[\s\S]+await dispatchReviewedProtectiveExitOnce\(\{[\s\S]+reservationId: reservation\.reservationId,\s*material, order, lease,/);
+ assert.match(prepare,/return this\.ledger\.transaction[\s\S]+INSERT INTO v13_production_intent[\s\S]+JSON\.stringify\(request\)[\s\S]+return Object\.freeze\(\{id, request:Object\.freeze\(request\),\s*\.\.\.\(direct\?\{\s*sealFreshness:Object\.freeze\(\{originalOldestMs:source\.original_oldest_ms,marketCloseMs:source\.market_close_ms,\s*maxQuoteAgeMs:p\.maxQuoteAgeMs\}\),/);
  assert.match(ledger,/await tx\.query\("COMMIT"\);[^\n]*\n\s*return result;/);
  assert.match(signed,/JOIN public\.v13_production_intent i ON i\.account_id=a\.id AND i\.client_order_id=r\.client_order_id/);
 });

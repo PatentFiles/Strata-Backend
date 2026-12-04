@@ -64,6 +64,6 @@ export interface Exchange {
   readonly mode: "LIVE" | "SIMULATION";
   market(market: string, side: "YES" | "NO", context?:EntryPrepareMarketContext, purpose?:"ENTRY"|"EXIT"): Promise<MarketEvidence>;
   snapshot(identity: Identity, historyFromMs: number): Promise<Snapshot>;
-  submit(request: Request, finalCheck: () => Promise<void>): Promise<{ orderId?: string }>;
+  submit(request: Request, finalCheck: () => Promise<void>): Promise<{ orderId?: string; venueAckTimestampMs?: number }>;
   cancel(orderId: string, finalCheck: () => Promise<void>): Promise<void>;
 }

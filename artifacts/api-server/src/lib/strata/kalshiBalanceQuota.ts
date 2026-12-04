@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as waitForTimer } from "node:timers/promises";
 import { pool } from "@workspace/db";
 
 const MAX_QUEUED_MS = 15_000;
@@ -49,7 +50,9 @@ export async function reserveKalshiBalanceReadSlot(
   ownerUserId?: string,
   query: typeof pool.query = pool.query.bind(pool),
   signerFingerprint?: string|null,
+  signal?: AbortSignal,
 ): Promise<void> {
+  signal?.throwIfAborted();
   if (!keyId.trim()) throw new Error("kalshi_balance_credential_missing");
   if (ownerUserId && !/^[0-9a-f]{8}-[0-9a-f-]{27,}$/.test(ownerUserId))
     throw new Error("kalshi_balance_owner_invalid");
@@ -61,10 +64,15 @@ export async function reserveKalshiBalanceReadSlot(
     ? await query(BALANCE_IDENTITY_RESERVATION_SQL,[signerFingerprint])
     : await query(BALANCE_RESERVATION_SQL,[createHash("sha256").update(
       `strata:kalshi:balance:${ownerUserId?`member:${ownerUserId}`:"member:unmapped-conservative"}:v1`).digest("hex")]);
+  signal?.throwIfAborted();
   const wait=Number(response.rows[0]?.wait_ms);
   if (!Number.isFinite(wait) || wait < -2_000 || wait > MAX_QUEUED_MS)
     throw new Error("kalshi_balance_quota_busy");
-  if (wait > 0) await new Promise<void>(resolve => setTimeout(resolve, Math.ceil(wait)+15));
+  if (wait > 0) {
+    try { await waitForTimer(Math.ceil(wait)+15,undefined,{signal}); }
+    catch (error) { signal?.throwIfAborted(); throw error; }
+  }
+  signal?.throwIfAborted();
 }
 
 /** Diagnostic classification preserves 401/403/429 without secret material. */

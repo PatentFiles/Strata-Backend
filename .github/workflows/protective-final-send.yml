@@ -24,6 +24,9 @@ jobs:
         postgres: [16, 17]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
           version: 9.15.9
@@ -48,6 +51,14 @@ jobs:
         run: |
           postgres --version
           postgres --version | grep -E 'PostgreSQL\) ${{ matrix.postgres }}\.'
+      - name: Native reservation COMMIT and signed balance wait cancellation
+        working-directory: artifacts/api-server
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/ownerFeeEmergencyExitReserve.test.ts
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/kalshiBalanceQuota.test.ts
       - name: Actual round trip, unit checks and disposable PostgreSQL predicates, locks and rollback
         env:
           NODE_ENV: test

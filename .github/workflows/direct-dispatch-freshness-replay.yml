@@ -6,6 +6,11 @@ on:
       - 'artifacts/api-server/src/lib/strata/directDispatchTimingReplay.postgres.test.ts'
       - 'artifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts'
       - 'artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts'
+      - 'artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitReserve.ts'
+      - 'artifacts/api-server/src/lib/strata/ownedProtectiveFinancialIntent.ts'
+      - 'artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitRead.ts'
+      - 'artifacts/api-server/src/lib/strata/protectivePreparationDeadline.ts'
+      - 'artifacts/api-server/scripts/run-v13-disposable-postgres.mjs'
       - 'artifacts/api-server/src/lib/v13-production/executor.ts'
       - 'supabase/migrations/20261127154500_economic_discharge_join_order.sql'
   workflow_dispatch:
@@ -18,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
@@ -33,11 +39,72 @@ jobs:
           sudo apt-get install -y postgresql-16
           sudo systemctl stop postgresql
           echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+      - name: Check serial and candidate replay isolation
+        run: |
+          awk '
+            /^      - name:/ {
+              serial = ($0 ~ /Exact serial control/)
+              candidate = ($0 ~ /test the exact candidate/)
+            }
+            /^          node .*post_commit_ab_serial$/ {
+              if (!serial) invalid = 1
+              if ($0 ~ / reviewed\//) serialReviewed++
+              if ($0 ~ / durable\//) serialDurable++
+            }
+            /^          node .*post_commit_ab_candidate$/ {
+              if (!candidate) invalid = 1
+              if ($0 ~ / reviewed\//) candidateReviewed++
+              if ($0 ~ / durable\//) candidateDurable++
+            }
+            END {
+              if (invalid || serialReviewed != 1 || serialDurable != 1 ||
+                  candidateReviewed != 1 || candidateDurable != 1) {
+                print "Expected one matched A/B command per fee mode in each distinct checkout"
+                exit 1
+              }
+            }
+          ' .github/workflows/direct-dispatch-freshness-replay.yml
+      - name: Verify exact candidate checkout and incident runtime
+        working-directory: artifacts/api-server
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          if [ "$HEAD_REF" = staging/protective-seal-reserve-overlap-20261203 ]; then
+            test "$(git hash-object src/lib/strata/personalExecutionSupervisor.ts)" = 2b298dcb009fd2c471ea1ba2ebec9648be2a3332
+            test "$(git hash-object src/lib/strata/ownedProtectiveFinancialIntent.ts)" = 74cda267fed981d768941e375dd01caa9df86a04
+            test "$(git hash-object src/lib/strata/ownerFeeEmergencyExitReserve.ts)" = 076f1a5e9d91f96b3146630ef8478d247b4f8d42
+          fi
       - name: Reproduce the refusals and test the exact candidate with mock transport
         working-directory: artifacts/api-server
         run: |
           runner=scripts/run-v13-disposable-postgres.mjs
           replay=src/lib/strata/directDispatchTimingReplay.postgres.test.ts
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_overlap"
+          node "$runner" "$replay" reviewed/candidate/post_commit_overlap
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_overlap"
+          node "$runner" "$replay" durable/candidate/post_commit_overlap
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_fee_stale"
+          node "$runner" "$replay" reviewed/candidate/post_commit_fee_stale
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_fee_stale"
+          node "$runner" "$replay" durable/candidate/post_commit_fee_stale
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_moved"
+          node "$runner" "$replay" reviewed/candidate/post_commit_moved
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_moved"
+          node "$runner" "$replay" durable/candidate/post_commit_moved
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_timeout"
+          node "$runner" "$replay" reviewed/candidate/post_commit_timeout
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_timeout"
+          node "$runner" "$replay" durable/candidate/post_commit_timeout
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_stop"
+          node "$runner" "$replay" reviewed/candidate/post_commit_stop
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_stop"
+          node "$runner" "$replay" durable/candidate/post_commit_stop
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_ab_candidate"
+          node "$runner" "$replay" reviewed/candidate/post_commit_ab_candidate
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_ab_candidate"
+          node "$runner" "$replay" durable/candidate/post_commit_ab_candidate
           node "$runner" "$replay" durable/serial
           node "$runner" "$replay" durable/candidate
           node "$runner" "$replay" durable/overlap/yes_1523_lock
@@ -51,3 +118,82 @@ jobs:
           node "$runner" "$replay" reviewed/candidate/protective_cycle
           node "$runner" "$replay" reviewed/candidate/yes_1523_lock/same_rest
           node "$runner" "$replay" durable/candidate/yes_1523_lock/same_rest
+      # This immutable control runs only for the isolated incident review.
+      # Copy tests/runner, never candidate runtime, into the old staged build.
+      - uses: actions/checkout@v4
+        if: github.event.pull_request.head.ref == 'staging/protective-seal-reserve-overlap-20261203'
+        with:
+          ref: b9c03d1d8becf05c2d4ca79e00cfff232ff339ef
+          path: serial-baseline
+          persist-credentials: false
+      - name: Exact serial control with the same delayed MARK and signed exchange fixture
+        if: github.event.pull_request.head.ref == 'staging/protective-seal-reserve-overlap-20261203'
+        run: |
+          test "$(git -C serial-baseline rev-parse HEAD)" = b9c03d1d8becf05c2d4ca79e00cfff232ff339ef
+          pnpm --dir serial-baseline install --frozen-lockfile
+          for path in scripts/run-v13-disposable-postgres.mjs src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts src/lib/strata/directDispatchTimingReplay.postgres.test.ts; do
+            cp "artifacts/api-server/$path" "serial-baseline/artifacts/api-server/$path"
+          done
+          cd serial-baseline/artifacts/api-server
+          test "$(git rev-parse HEAD)" = b9c03d1d8becf05c2d4ca79e00cfff232ff339ef
+          test "$(git hash-object src/lib/strata/personalExecutionSupervisor.ts)" = 2d4517ccea85138c17bd7946200ab15b4e5abd7f
+          test "$(git hash-object src/lib/strata/ownedProtectiveFinancialIntent.ts)" = 31ec368710f461e5be732002fccb5a18d52e5f3f
+          test "$(git hash-object src/lib/strata/ownerFeeEmergencyExitReserve.ts)" = af7ad20fbcdc0b1c1835ac96909725e8023da2e9
+          runner=scripts/run-v13-disposable-postgres.mjs
+          replay=src/lib/strata/directDispatchTimingReplay.postgres.test.ts
+          echo "PROTECTIVE_NATIVE_CASE reviewed/candidate/post_commit_ab_serial"
+          node "$runner" "$replay" reviewed/candidate/post_commit_ab_serial
+          echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_ab_serial"
+          node "$runner" "$replay" durable/candidate/post_commit_ab_serial
+
+  native-protective-invariants:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'staging/protective-seal-reserve-overlap-20261203'
+    name: Native protective COMMIT and signed lane (PostgreSQL ${{ matrix.postgres }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [16, 17]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install isolated PostgreSQL tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates postgresql-common
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl --fail --silent --show-error -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-${{ matrix.postgres }}
+          sudo systemctl stop postgresql
+          echo "/usr/lib/postgresql/${{ matrix.postgres }}/bin" >> "$GITHUB_PATH"
+      - name: Verify selected PostgreSQL version
+        run: |
+          postgres --version
+          postgres --version | grep -E 'PostgreSQL\) ${{ matrix.postgres }}\.'
+      - name: Exact-head native reservation ACK and signed read semaphore
+        working-directory: artifacts/api-server
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          out="$(mktemp -d)"
+          trap 'rm -rf "$out"' EXIT
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/ownerFeeEmergencyExitReserve.test.ts | tee "$out/reserve.tap"
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/kalshiBalanceQuota.test.ts | tee "$out/lane.tap"
+          grep -E '^([[:space:]]*✔|ok [0-9]+ -) native pg confirms aborted COMMIT and lost acknowledgement.*' "$out/reserve.tap" | grep -Eiv '# SKIP|skipped'
+          grep -E '^([[:space:]]*✔|ok [0-9]+ -) actual bounded signed reader releases its lane after native quota debit.*' "$out/lane.tap" | grep -Eiv '# SKIP|skipped'

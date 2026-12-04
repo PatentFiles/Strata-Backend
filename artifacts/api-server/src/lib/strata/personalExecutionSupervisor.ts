@@ -50,7 +50,8 @@ import { verifyMonetaryFeeContract } from "./monetaryFeeContract";
 import { createGuardedMonetaryFeeFetch } from "./guardedMonetaryFeeWire";
 import { readUnresolvedIntentMode } from "./workerUncertainOrderGate";
 import {reconcileOwnedProtectiveExits} from "./ownerFeeEmergencyExitWorkerRecovery";
-import { sealedFinancialProtectiveExitOrder, ProtectiveExitBookMoved, refreshSealedExitDepth } from "./ownedProtectiveFinancialIntent";
+import { sealedFinancialProtectiveExitOrder, sealFinancialProtectiveExitRequest, postCommitProtectiveWindow,
+  verifySealedExitDepthWithinWindow, ProtectiveExitBookMoved, ProtectiveExitPostCommitExpired, refreshSealedExitDepth, type PostCommitProtectiveWindow } from "./ownedProtectiveFinancialIntent";
 import { reserveOwnedEmergencyExitProof } from "./ownerFeeEmergencyExitReserve";
 import { dispatchReviewedProtectiveExitOnce, beginIndependentProtectiveInitialFee,drainIndependentProtectiveInitialFee } from "./ownerFeeEmergencyExitSignedDispatch";
 import { verifyProtectiveExitStartupRelease } from "./protectiveExitStartupRelease";
@@ -835,7 +836,7 @@ export function createProductionPersonalSession(
           throw new Error("protective_exit_worker_lease_or_kill_changed");
         }
         const control=new AbortController();
-        let advisoryPublicRead:object|undefined,initialFeeRead:object|undefined;
+        let advisoryPublicRead:object|undefined,initialFeeRead:object|undefined,reserveWindow:PostCommitProtectiveWindow|undefined;
         protectivePreparationControl=control;
         try {
           // Fresh entries are halted as soon as an outbound EXIT intent is
@@ -849,30 +850,42 @@ export function createProductionPersonalSession(
           // strategy, approved policy/fees, book, stake and exit floor.
           const initialReadDeadline=protectivePreparationDeadline(control.signal);
           protectivePreparationScope=initialReadDeadline;
-          advisoryPublicRead=directSource&&(apiSource||durableSource)?beginProtectiveAdvisoryPublicRead({
-            ownerId:input.userId,accountId:input.accountId,market:selection.market,
-            holderId,fence:claimed.fencingToken,
-          },initialReadDeadline.signal):undefined;
           initialFeeRead=directSource&&(apiSource||durableSource)?beginIndependentProtectiveInitialFee({
             ownerId:input.userId,accountId:input.accountId,market:selection.market,
             holderId,fencingToken:claimed.fencingToken,
           },initialReadDeadline):undefined;
-          const {request} = await session.executor.prepareExitWithCommittedRequest(
+          const {request,sealFreshness} = await session.executor.prepareExitWithCommittedRequest(
             selection.positionId,selection.minimumExitMicros/1_000_000,selection.directHeldId,
             directSource&&(apiSource||durableSource)?{refreshHeldBeforeIntent:true,deadline:initialReadDeadline}:undefined,
           );
           protectivePreparationControl=null;
           protectivePreparationScope=null;
-          // Independently refresh depth after COMMIT. Avoid queuing another
-          // pool checkout just to recover the request that was just committed.
-          const marketDepth=await refreshSealedExitDepth(selection.side,now,
-            ()=>get(material,`/trade-api/v2/markets/${encodeURIComponent(selection.market)}/orderbook`,"?depth=100"));
-          const order=sealedFinancialProtectiveExitOrder(selection,request,marketDepth);
+          // The new read still initiates independently after financial COMMIT.
+          // Start read-only RESERVE history alongside depth; delay locked
+          // reservation until the exact sealed IOC passes both. No new fee
+          // sample, fresh timestamp, or authority is created by overlap.
+          const depthPath=`/trade-api/v2/markets/${encodeURIComponent(selection.market)}/orderbook`;
+          const supportsSealOverlap=!!(directSource&&(apiSource||durableSource));
+          if(supportsSealOverlap&&!sealFreshness)throw new ProtectiveExitPostCommitExpired();
+          const window=supportsSealOverlap&&sealFreshness?postCommitProtectiveWindow(sealFreshness,now):undefined;
+          reserveWindow=window;
+          const order=window?sealFinancialProtectiveExitRequest(selection,request)
+            :sealedFinancialProtectiveExitOrder(selection,request,await refreshSealedExitDepth(selection.side,now,
+              ()=>get(material,depthPath,"?depth=100")));
+          // The separate initial/final fee sample remains bounded before
+          // PREPARED. RESERVE needs its own current 3s market evidence; start
+          // its one public read after COMMIT, alongside depth and history.
+          if(window)advisoryPublicRead=beginProtectiveAdvisoryPublicRead({
+            ownerId:input.userId,accountId:input.accountId,market:selection.market,
+            holderId,fence:claimed.fencingToken,
+          },window.signal);
           const lease = { holderId, fencingToken: claimed.fencingToken };
           const advisoryAttempt=directSource&&(apiSource||durableSource)
             ?createProtectiveFeeAdvisoryAttempt(input.userId,input.accountId,material,order,lease,advisoryPublicRead):undefined;
           const reservation = await reserveOwnedEmergencyExitProof(
             input.userId, input.accountId, material, order, lease, undefined, advisoryAttempt,
+            window?{window,verifyDepth:()=>verifySealedExitDepthWithinWindow(order,request,now,window,
+              signal=>get(material,depthPath,"?depth=100",undefined,undefined,undefined,signal))}:undefined,
           );
           if (!reservation.reservationPrepared || !reservation.reservationId) {
             throw new Error(reservation.reason);
@@ -916,6 +929,9 @@ export function createProductionPersonalSession(
           // not passed to the committed financial intent, marker, or custody
           // reconciliation. STOP/KILL can scope their abort only before COMMIT.
           control.abort();
+          // Read-only scope. No financial reservation, marker, COMMIT, or
+          // signed reconciliation is ever canceled by aborting this scope.
+          reserveWindow?.abandonReads(new Error("protective_reserve_read_cleanup"));
           if(protectivePreparationControl===control){protectivePreparationControl=null;protectivePreparationScope=null;}
           await Promise.allSettled([drainProtectiveAdvisoryPublicRead(advisoryPublicRead),drainIndependentProtectiveInitialFee(initialFeeRead)]);
         }
