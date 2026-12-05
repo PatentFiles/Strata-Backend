@@ -80,5 +80,7 @@ jobs:
             if [[ "$7" = historical-partial-fill ]]; then
               cd artifacts/api-server
               "${run_fixture[@]}" node scripts/run-v13-disposable-postgres.mjs "src/lib/strata/cooperativeHeldClose${6^}.postgres.test.ts"
+            else
+              "${run_fixture[@]}" bash artifacts/api-server/scripts/run-held-claim-reclaim-matrix.sh "$6"
             fi
           ' held-fixtures "$host_net" "$(id -u)" "$(id -g)" "$PATH" "$fixture_home" "$FIXTURE_FEE_MODE" "$FIXTURE_SOURCE" "${cases[@]}"
