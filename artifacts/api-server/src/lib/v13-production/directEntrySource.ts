@@ -4,7 +4,7 @@ import type {CommittedForwardSourceHint} from '../forwardTestSignalWake';
 import {directTargetReadiness} from "./directTargetReadiness";
 import {createHash,createHmac,randomBytes,randomUUID,timingSafeEqual} from "node:crypto";
 import type {Pool,PoolClient} from "@workspace/db";
-import {evaluateV13Strategy,needsV13EntryPrice,V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
+import {evaluateV13Strategy,type V13Input,needsV13EntryPrice,V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
 import {createKalshiForwardMarket,type ForwardTestFeeds} from "../kalshiForwardMarket";
 import {createDecisionBrtiReader} from "../strata/brtiDecisionFeed";
 import {decisionBrtiStatus,isCurrentDecisionBrti,type DecisionBrtiEvent} from "../brtiDecisionEvents";
@@ -37,6 +37,13 @@ type TransferredPosition=Readonly<{
  assertRelease:()=>void;
 }>;
 type Environment="LIVE_OBSERVATION"|"SIMULATION";
+/** Live held observations have no approved emergency classifier. Champion's
+ * ordinary exits remain available only to historical non-BRTI simulations. */
+export function classifyDirectHeldAction(environment:Environment,brti:DecisionBrtiEvent|undefined,input:V13Input){
+ if(environment!=="SIMULATION"||brti!==undefined)return "HOLD";
+ const decision=evaluateV13Strategy(input);
+ return decision.signal==="EXIT"&&decision.positionExitReason?"SIMULATED_EXIT":"HOLD";
+}
 export type DirectEvaluation={
  brti?:DecisionBrtiEvent;
  id:string;evaluation_source:"direct_live_v1"|"direct_simulation_v1";execution_environment:Environment;
@@ -599,12 +606,9 @@ export class DirectEntrySource{
    const quote=top(book,pos.market,cycle,observed,pos.side as "YES"|"NO"),oldest=Math.min(cycle,provider,received,fetched,quote.started);
    requireProof(observed-oldest<=AGE&&oldest>=open&&observed<close,"direct_held_original_source_expired");
    const up=quote.noBid?(10000-quote.noBid)/10000:null,down=quote.yesBid?(10000-quote.yesBid)/10000:null;
-   // A first held observation cannot infer historical velocity. The approved
-   // wrong-side recross rule remains eligible from current evidence alone.
    const input={marketTicker:pos.market,btcPrice:btc.price,target:market.target,previousBuffer:null,velocity,
     upOffer:up,downOffer:down,freshness:"current" as const,position:{status:"open" as const,direction:pos.side==="YES"?"up" as const:"down" as const}};
-   const decision=evaluateV13Strategy(input);
-   if(decision.signal!=="EXIT"||!decision.positionExitReason)return null;
+   if(classifyDirectHeldAction(this.#environment,btc.brti,input)!=="SIMULATED_EXIT")return null;
    const id=randomUUID(),source:DirectHeldEvaluation={id,evaluation_source:this.#environment==="SIMULATION"?"direct_held_simulation_v1":"direct_held_live_v1",execution_environment:this.#environment,
     position_id:parentId,account_id:this.#scope.accountId,owner_user_id:this.#scope.ownerId,worker_pin:this.#scope.worker??null,
     market_ticker:pos.market,side:pos.side,quantity_hundredths:pos.quantity_hundredths,
@@ -665,9 +669,9 @@ export class DirectEntrySource{
     s.feed_freshness!=="current"||!time(s.original_oldest_ms)||!time(s.market_close_ms)||!time(Date.parse(s.evaluated_at))||
     s.original_oldest_ms>Date.parse(s.evaluated_at)||Date.parse(s.evaluated_at)>now||Date.parse(s.evaluated_at)>=s.market_close_ms||
     (!allowExpired&&(now-s.original_oldest_ms>AGE||now>=s.market_close_ms)))return null;
-   const decision=evaluateV13Strategy({marketTicker:s.market_ticker,btcPrice:s.btc_price,target:s.target,previousBuffer:null,
+   const action=classifyDirectHeldAction(this.#environment,s.brti,{marketTicker:s.market_ticker,btcPrice:s.btc_price,target:s.target,previousBuffer:null,
     velocity:s.velocity,upOffer:s.up_offer,downOffer:s.down_offer,freshness:"current",position:{status:"open",direction:s.side==="YES"?"up":"down"}});
-   return decision.signal==="EXIT"&&decision.positionExitReason?Object.freeze(s):null;
+   return action==="SIMULATED_EXIT"?Object.freeze(s):null;
   }catch{return null;}
  }
 

@@ -40,7 +40,8 @@ const recoveryOpeningControl = /^recovery-opening-(stop|kill)$/.test(scenario);
 const proofTimesOut = scenario === "recovery-proof-timeout";
 const commitsBootstrap = scenario === "bootstrapped" || lostBootstrapReply || bootstrapRecovery ||
   delayedBootstrapReply || openingControl || firstWorkControl;
-const recovers = scenario === "crash" || scenario === "hang" || bootstrapCrash || lateOriginal ||
+const holdAfterCrash = scenario === "crash-hold";
+const recovers = holdAfterCrash || scenario === "crash" || scenario === "hang" || bootstrapCrash || lateOriginal ||
   rollsBackFirstWork || delayedReplacementReply;
 const runsBootstrap = delayedBootstrapReply;
 
@@ -219,7 +220,7 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
     try {
       await withPublicHeldReplacementFixture({
         holderId: "offline-post-transfer-recovery", cooperativeFeeMode: mode,
-        expectedProtectivePosts: recovers || runsBootstrap ? 2 : 0,
+        expectedProtectivePosts: holdAfterCrash ? 0 : recovers || runsBootstrap ? 2 : 0,
         createIncumbent(db, transport, kalshiGet) {
           const timer = t.mock.method(globalThis, "setTimeout",
             (callback: (...values: unknown[]) => void, delay?: number, ...args: unknown[]) =>
@@ -352,6 +353,11 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
           };
           const staging = { transport: unknownOrder || positionMismatch ? mismatchedHistoryTransport : proofTimesOut ? blockedProofTransport : transport,
             coordinatorPublicKey: coordinator.publicKey };
+          let consumed=0;
+          if(holdAfterCrash)installDecisionBrtiFixture(async()=>({
+            price:["100100","99950","99960","99970"][Math.min(consumed,3)]!,
+            observed:()=>{consumed++;}
+          }));
           const recovery = createProductionPersonalSession(recoveryDb, { cooperativeHeldHandoffStaging: staging });
           const independent = createProductionPersonalSession(db);
           const independentSafety = createDatabaseUserScopePort(db, { session: independent });
@@ -525,7 +531,7 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
               } finally { Date.now = realNow; }
               assert.equal(await observation(recoveryClaimId), undefined);
             }
-            if (scenario === "crash") {
+            if (scenario === "crash" || holdAfterCrash) {
               assert.deepEqual(await recovery.recoverCoordinatedHeldTransfer(drain.serializedReceipt, command()), { status: "REFUSED" });
               const fastClock = createProductionPersonalSession(db, { cooperativeHeldHandoffStaging: staging });
               const realNow = Date.now;
@@ -714,6 +720,20 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
               }
               assert.equal(audit?.payload.nextToken, String(BigInt(transfer?.payload.nextToken) + 1n));
               assert.equal((await observation(`held-bootstrap:${recoveryId}`))?.kind, bootstrapKind);
+              if(holdAfterCrash){
+                // The fourth delivered read proves three prior held cycles returned.
+                const until=Date.now()+20000;
+                while(consumed<4 && Date.now()<until)await pause(25);
+                assert(consumed>=4,"replacement did not consume four BRTI reads");
+                assert(recovery.isScheduled(owner,account));
+                const state=await readState();
+                assert.deepEqual((state.intents as {kind:string}[]).map(i=>i.kind),["ENTRY"]);
+                assert.equal((state.positions as {quantity_hundredths:number}[])[0]?.quantity_hundredths,300);
+                assert.equal(state.exit_reservations,null);
+                assert(!(state.observations as {kind:string}[]).some(o=>o.kind==="DIRECT_HELD_LIVE_V1"));
+                assert.equal(exchange.summary().posts,0);
+                return;
+              }
               const deadline = Date.now() + 20_000;
               while ((remoteReplacement ? (await lease()).state === "owned" : recovery.isScheduled(owner, account)) &&
                 Date.now() < deadline) {

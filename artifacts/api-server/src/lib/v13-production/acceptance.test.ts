@@ -235,6 +235,25 @@ test("independent market crossing reaches the existing isolated executor without
  const momentum=await restarted.captureHeld(pool,rows[0].id);assert.ok(momentum);
  const momentumSource=await restarted.readHeldExact(pool,momentum,rows[0].id,f.exchange.now);
  assert.equal(momentumSource?.signed_buffer,25);assert.equal(momentumSource?.velocity,-300);
+ const priorExits=(await pool.query("SELECT count(*)::int AS n FROM v13_production_intent WHERE kind='EXIT'")).rows[0].n;
+ const priorHeldReceipts=(await pool.query("SELECT count(*)::int AS n FROM v13_production_observation WHERE kind='DIRECT_HELD_SIMULATION_V1'")).rows[0].n;
+ // Replay an ordinary recross, then momentum on the favorable side, with a
+ // tagged 5 Hz sample. This simulator checks action classification, not feed authentication.
+ const brtiFeeds={...feeds,btc:async()=>{
+  const sample=await feeds.btc();
+  return {...sample,brti:{indexId:"BRTI" as const,source:"KALSHI_CF_BENCHMARKS_5HZ" as const,
+   settlementAuthority:false as const,tradingAuthority:false as const,valueUsd:String(sample.price),
+   sourceTimestampMs:+sample.providerAt,upstreamReceivedAtMs:+sample.receivedAt,receivedAtMs:+sample.receivedAt,
+   generation:"fixture",continuity:0,sid:7,seq:f.exchange.now}};
+ }};
+ const brtiHeld=DirectEntrySource.isolatedSimulation({accountId:"test-account",ownerId:null},brtiFeeds,()=>f.exchange.now);
+ for(const price of [99980,100030,100025]){
+  btc=price;f.exchange.now+=1000;
+  assert.equal(await brtiHeld.captureHeld(pool,rows[0].id),null);
+ }
+ assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_intent WHERE kind='EXIT'")).rows[0].n,priorExits);
+ assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_observation WHERE kind='DIRECT_HELD_SIMULATION_V1'")).rows[0].n,priorHeldReceipts);
+ assert.equal(f.exchange.posts.length,2);
  // A long gap resets momentum instead of deriving a sell from stale samples.
  f.exchange.now+=5001;btc=100020;
  assert.equal(await restarted.captureHeld(pool,rows[0].id),null);
