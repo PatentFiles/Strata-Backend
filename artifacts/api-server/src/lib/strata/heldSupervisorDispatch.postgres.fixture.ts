@@ -703,14 +703,15 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFeed:(connection:ReturnType<typeof installDecisionBrtiFixture>)=>void;verifyReceipt:(event:unknown,oldest:number)=>void}=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
+export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFeed:(connection:ReturnType<typeof installDecisionBrtiFixture>)=>void;verifyReceipt:(event:unknown,oldest:number)=>void}=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_expired"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
   const priceRetry=priceScenario===true;
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
   const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
-  if(overnight)process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED="true";
+  const agedAB=adverse==="post_commit_ab_expired";
+  if(overnight||agedAB)process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED="true";
   const warnBeforeOvernight=incidentLogger.warn;
-  if(overnight)incidentLogger.warn=(function(this:unknown,...args:unknown[]){
+  if(overnight||agedAB)incidentLogger.warn=(function(this:unknown,...args:unknown[]){
    const event=args[0] as {event?:string;phase?:string;stage?:string}|undefined;
    if(event?.event==="protective_exit_diagnostic"&&event.phase==="final_fence"&&event.stage)exactStages.push(event.stage);
    return Reflect.apply(warnBeforeOvernight,this,args);
@@ -719,8 +720,9 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
  let stalledAt=0,abortAt=0,abortName="",failedAttempt="",heldFeeGets=0,cleanupDepthRejected=false,preparedAt=0,lateReadReturned=false;
  const originalPrepare=ProductionExecutor.prototype.prepareExitWithCommittedRequest;
  const exitOverlap=adverse?.startsWith("post_commit_")===true;
- const ab=adverse==="post_commit_ab_candidate"||adverse==="post_commit_ab_serial";
+ const ab=agedAB||adverse==="post_commit_ab_candidate"||adverse==="post_commit_ab_serial";
  const serialAB=adverse==="post_commit_ab_serial";
+ let wireBrtiAgeMs=0,wireReceiveAgeMs=0,firstProviderMs=0;
  let exitPrepareCount=0, markFeeAt=0, markFeeDone=0, latestOldest=0, firstCleanupVisibleAt=0;
  const feeStale=adverse==="post_commit_fee_stale";
  const originalWarn=console.warn,protectiveRefusals:string[]=[];
@@ -803,8 +805,12 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
     // Read the actual persisted source in both exact A/B builds. Recovery
     // timestamps and the fresh sealed book timestamp are not source stamps.
     activeExitClient=prepared.request.clientOrderId;
-    latestOldest=ab?Number((await setup.query("SELECT decision->'ownedEvaluation'->'source'->>'original_oldest_ms' AS oldest FROM public.v13_production_intent WHERE id=$1",[prepared.id])).rows[0]?.oldest)
-      :prepared.sealFreshness?.originalOldestMs??0;
+    latestOldest=prepared.sealFreshness?.originalOldestMs??0;
+    if(ab){
+     const {rows}=await setup.query("SELECT decision->'ownedEvaluation'->'source' AS source FROM public.v13_production_intent WHERE id=$1",[prepared.id]);
+     latestOldest=Number(rows[0].source.original_oldest_ms);
+     if(!serialAB&&!firstProviderMs){firstProviderMs=Number(rows[0].source.brti.sourceTimestampMs);assert.ok(firstProviderMs>0);}
+    }
     if(!exitPreparedAt){
      exitPreparedAt=Date.now();firstExitClient=prepared.request.clientOrderId;originalOldest=latestOldest;
     }
@@ -817,7 +823,7 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
   }
  };
  const stages:Record<string,number>={}, durations:Record<string,number>={};
- let transportReached=0, mockWireCalls=0, recordedFailure="", oneSidedReads=0;
+ let transportReached=0, mockWireCalls=0, recordedFailure="",failureAt=0, oneSidedReads=0;
  const originalTiming=ProductionExecutor.prototype.startTiming, originalGate=ProductionExecutor.prototype.gate;
  const originalProof=ProductionLedger.prototype.finalAccountProof;
  const fetchDescriptor=Object.getOwnPropertyDescriptor(processCommittedPublicMetadata,'fetchImpl')!;
@@ -917,7 +923,7 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
   const original=ProductionExecutor.prototype.startTiming;
   ProductionExecutor.prototype.startTiming=function(stage,context){
    const done=original.call(this,stage,context),start=Date.now();stages[stage]=start;
-   return (outcome,details)=>{durations[stage]=Date.now()-start; if(details?.error instanceof Error)recordedFailure=details.error.message; done(outcome,details);};
+   return (outcome,details)=>{durations[stage]=Date.now()-start; if(details?.error instanceof Error){recordedFailure=details.error.message;failureAt=Date.now();} done(outcome,details);};
   };
  }
  const pad=async(start:number,ms:number)=>{if(start)await pause(Math.max(0,start+ms-Date.now()));};
@@ -1033,12 +1039,19 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
      if(signal.aborted)onAbort();else signal.addEventListener("abort",onAbort,{once:true});
     });
    }
-   reads++;
    // Age the selected tick only for the intentional source-expiry injections.
    // The economic and heartbeat cases have their own independent delayed clocks.
    const ageIncidentTick=incident&&qty>0&&(overnight
     ? moved.size<3||finalExpired.size===1 : finalExpired.size<2);
-   const delayMs=ageIncidentTick?1550:ab&&qty>0&&exitPrepareCount===0?1500:profiled?(second?1348:1449):0;
+   const firstAB=ab&&qty>0&&exitPrepareCount===0;
+   // Both profiles wait for 1.5 s. Only the expiry control holds an already
+   // selected tick; the positive case waits before the publisher observes it.
+   if(firstAB&&!agedAB&&!serialAB)await pause(1500);
+   // Keep acquisition latency on the overall clock. Each replay consumes a new
+   // observation after that wait, before preparing its immutable decision.
+   if(profiled)await pause(second?1348:1449);
+   reads++;
+   const delayMs=ageIncidentTick?1550:firstAB&&(agedAB||serialAB)?1500:0;
    const observed=second&&btc>100000&&!providerAt?(stamp:number)=>{providerAt=stamp;}:undefined;
    return {price:String(btc),delayMs,observed};
  },undefined,typeof priceScenario==="object"?1:0);
@@ -1091,8 +1104,13 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
     }
     if(exitOverlap&&reducing){
      const wireAt=Date.now();
-     const own=(await setup.query("SELECT decision->'ownedEvaluation'->'source'->>'original_oldest_ms' AS oldest FROM public.v13_production_intent WHERE client_order_id=$1",[b.client_order_id])).rows[0];
+     const own=(await setup.query("SELECT decision->'ownedEvaluation'->'source'->>'original_oldest_ms' AS oldest,decision->'ownedEvaluation'->'source'->'brti' AS brti FROM public.v13_production_intent WHERE client_order_id=$1",[b.client_order_id])).rows[0];
      exitWireAge=wireAt-Number(own?.oldest);
+     if(ab&&!serialAB){
+      wireBrtiAgeMs=wireAt-own.brti.sourceTimestampMs;
+      wireReceiveAgeMs=wireAt-own.brti.receivedAtMs;
+      assert.ok(wireReceiveAgeMs>=0&&wireReceiveAgeMs<=wireBrtiAgeMs&&wireBrtiAgeMs<=3000);
+     }
      wireExitClient=b.client_order_id;
     }
     assert.equal(b.side,noIncident?(reducing?'bid':'ask'):(reducing?'ask':'bid'));if(reducing)assert.equal(count,qty);
@@ -1370,13 +1388,17 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
   }
   if(profiled){
    await until(async()=>Boolean(transportReached)||Boolean(recordedFailure)||(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND state='BLOCKED'",[account,successor])).rowCount===1,describe);
-   const row=(await setup.query("SELECT oldest_source_at FROM strata_direct_entry_source WHERE account_id=$1 AND market_ticker=$2",[account,successor])).rows[0];
+   const row=(await setup.query("SELECT oldest_source_at,evidence_bytes::jsonb->'source'->'brti' AS brti FROM strata_direct_entry_source WHERE account_id=$1 AND market_ticker=$2",[account,successor])).rows[0];
    const oldest=new Date(row.oldest_source_at).getTime();
    const expectedWire=(replay==="overlap"||replay==="candidate")&&!adverse||second&&replay==="candidate";
-   await until(async()=>(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND state=$3",[account,successor,expectedWire?'UNKNOWN':'BLOCKED'])).rowCount===1,describe);
+   await until(async()=>(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND (state=$3 OR (terminal AND state='BLOCKED'))",[account,successor,expectedWire?'UNKNOWN':'BLOCKED'])).rowCount===1,describe);
+   const boundary=transportReached||failureAt;
+   const providerAgeMs=boundary-row.brti.sourceTimestampMs,receiveAgeMs=boundary-row.brti.receivedAtMs;
+   if(expectedWire)assert.ok(transportReached>0,"required mock wire refused: "+JSON.stringify({replay,adverse,sameRestOverlap,recordedFailure,providerAgeMs,receiveAgeMs,overallAgeMs:boundary-oldest}));
+   if(transportReached)assert.ok(receiveAgeMs>=0&&receiveAgeMs<=providerAgeMs&&providerAgeMs<=3000);
    await pause(expectedWire?1200:200);
    const intentState=(await setup.query("SELECT state FROM v13_production_intent WHERE account_id=$1 AND market=$2",[account,successor])).rows.map(r=>r.state);
-   console.log('DISPATCH_PROFILE',JSON.stringify({replay,durable,adverse,...(second?{feeReads:feeReads.filter(r=>!transportReached||r.start<=transportReached).map(r=>({start:r.start-oldest,end:r.end-oldest})),gateTimes,transactionTimes:transactionTimes.map(t=>({...t,queries:Object.fromEntries(Object.entries(t.queries).map(([k,x])=>[k,{count:x.count,ms:Math.round(x.ms)}]))})),boundaries:Object.fromEntries(Object.entries(borders).map(([k,v])=>[k,k.endsWith("Ms")?v:v-oldest]))}:{}),mockWireCalls,intentState,recordedFailure,durations,at:Object.fromEntries(Object.entries(stages).map(([k,v])=>[k,v-oldest])),wireAge:transportReached?transportReached-oldest:null,mockHttpErrors:httpErrors.length}));
+   console.log('DISPATCH_PROFILE',JSON.stringify({replay,durable,adverse,providerAgeMs,receiveAgeMs,...(second?{feeReads:feeReads.filter(r=>!transportReached||r.start<=transportReached).map(r=>({start:r.start-oldest,end:r.end-oldest})),gateTimes,transactionTimes:transactionTimes.map(t=>({...t,queries:Object.fromEntries(Object.entries(t.queries).map(([k,x])=>[k,{count:x.count,ms:Math.round(x.ms)}]))})),boundaries:Object.fromEntries(Object.entries(borders).map(([k,v])=>[k,k.endsWith("Ms")?v:v-oldest]))}:{}),mockWireCalls,intentState,recordedFailure,durations,at:Object.fromEntries(Object.entries(stages).map(([k,v])=>[k,v-oldest])),wireAge:transportReached?transportReached-oldest:null,mockHttpErrors:httpErrors.length}));
    if(second&&replay==="candidate"){
     const postPrepare=feeReads.filter(r=>r.start<=transportReached&&(sameRestOverlap?
       r.phase!==undefined:r.start>=stages.prepare_entry!+durations.prepare_entry!));
@@ -1587,12 +1609,12 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
      firstPreparedAgeMs:exitPreparedAt-originalOldest,depthMs:depthFinishedAt-depthAt,
      reserveStartAgeMs:balanceAt-originalOldest,markPublicMs:markFeeDone-markFeeAt,
      firstCleanupVisibleAgeMs:firstCleanupVisibleAt?firstCleanupVisibleAt-originalOldest:null,
-     actualMockWireAgeMs:exitWireAge,attempts:exitPrepareCount,entryCount:submitted.filter(x=>!x.reduce).length,
+     actualMockWireAgeMs:exitWireAge,wireBrtiAgeMs,wireReceiveAgeMs,firstProviderAgeAtMarkDoneMs:serialAB?null:markFeeDone-firstProviderMs,attempts:exitPrepareCount,entryCount:submitted.filter(x=>!x.reduce).length,
      firstAttemptProviderRequests:abRequests}));
    }
    assert.ok((serialAB||(depthArgumentSignalSeen&&depthSignalSeen))&&signedSignalSeen,JSON.stringify(profile()));
    assert.ok(exitWireAge>0&&exitWireAge<=5000,JSON.stringify(profile()));
-   assert.equal(wireExitClient===firstExitClient,!serialAB&&!feeStale,JSON.stringify(profile()));
+   assert.equal(wireExitClient===firstExitClient,!serialAB&&!feeStale&&!agedAB,JSON.stringify(profile()));
    if(!serialAB)assert.ok(reservePublicAt>=exitPreparedAt,JSON.stringify(profile()));
    if(feeStale){
     assert.ok(reservePublicDoneAt-reservePublicAt>=800&&reservePublicAt-reservePublicClockSample>=3100,JSON.stringify(profile()));
@@ -1611,7 +1633,14 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
    const fresh=rows.filter(r=>!r.historical);
    assert.ok(fresh.every(r=>r.state==="VOID"||r.state==="RECONCILED"),JSON.stringify(fresh));
    assert.deepEqual(fresh.filter(r=>r.state==="RECONCILED").map(r=>r.client_order_id),[wireExitClient]);
-   if(!serialAB&&!feeStale){
+   if(agedAB){
+    assert.ok(markFeeDone-firstProviderMs>3000);
+    assert.deepEqual(exactStages,["held_source_expired_before_commit"]);
+    assert.equal(exitPrepareCount,2);
+    assert.deepEqual(fresh.filter(r=>r.state==="VOID").map(r=>r.client_order_id),[firstExitClient]);
+    assert.equal(submitted.some(x=>x.id===firstExitClient),false);
+   }
+   if(!serialAB&&!feeStale&&!agedAB){
     assert.equal(fresh.length,1,"normal positive gives only the matching reservation");
     assert.deepEqual(publicCounts.get(firstExitClient),{reserve:1,mark:1},"one public verification per distinct phase");
    }
@@ -1699,7 +1728,7 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
   try{for(const c of controls)await c.stop({userId:owner,accountId:account,action:'KILL'});}
   finally{
    clearInterval(incidentStream);fixtureFeed();
-   if(overnight){
+   if(overnight||agedAB){
     incidentLogger.warn=warnBeforeOvernight;
     if(oldRecoveryDiagnostic===undefined)delete process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
     else process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED=oldRecoveryDiagnostic;

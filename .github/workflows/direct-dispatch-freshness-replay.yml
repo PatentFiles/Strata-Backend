@@ -124,6 +124,8 @@ jobs:
           node "$runner" "$replay" reviewed/candidate/post_commit_ab_candidate
           echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_ab_candidate"
           node "$runner" "$replay" durable/candidate/post_commit_ab_candidate
+          node "$runner" "$replay" reviewed/candidate/post_commit_ab_expired
+          node "$runner" "$replay" durable/candidate/post_commit_ab_expired
           node "$runner" "$replay" durable/serial
           node "$runner" "$replay" durable/candidate
           node "$runner" "$replay" durable/overlap/yes_1523_lock
