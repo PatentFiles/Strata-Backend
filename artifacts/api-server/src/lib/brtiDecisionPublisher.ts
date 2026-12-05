@@ -30,7 +30,7 @@ const publisherBootedAtMs = Math.floor(performance.timeOrigin);
 const publisherReleaseSha = deployedGitSha();
 let lastEligibleDecisionTick: DecisionBrtiEvent | null = null;
 
-export function readDecisionBrtiPublisherProof() {
+export function readDecisionBrtiDisplaySnapshot() {
   const event = lastEligibleDecisionTick;
   const now = Date.now();
   if (!event || !active?.eligible || event.generation !== active.generation ||
@@ -38,12 +38,18 @@ export function readDecisionBrtiPublisherProof() {
       publisherReleaseSha === DEPLOYED_SHA_RUNTIME_UNAVAILABLE ||
       event.sourceTimestampMs < publisherBootedAtMs || now < event.receivedAtMs ||
       now - event.sourceTimestampMs > MAX_AGE_MS) return null;
-  return {scope:"PRODUCTION_DECISION_PUBLISHER_ONLY", channel:"cfbenchmarks_value_5hz",
+  const proof = {scope:"PRODUCTION_DECISION_PUBLISHER_ONLY", channel:"cfbenchmarks_value_5hz",
     bootId:publisherBootId, bootedAtMs:publisherBootedAtMs, releaseSha:publisherReleaseSha,
     generation:event.generation, continuity:event.continuity, sid:event.sid, seq:event.seq,
     providerAtMs:event.sourceTimestampMs, upstreamAtMs:event.upstreamReceivedAtMs,
     receivedAtMs:event.receivedAtMs, observedAtMs:now, accountWorkerConsumptionProven:false,
     tradingAuthority:false} as const;
+  const {generation, continuity, sid, seq, ...fastIndex} = event;
+  return {fastIndex, proof};
+}
+
+export function readDecisionBrtiPublisherProof() {
+  return readDecisionBrtiDisplaySnapshot()?.proof ?? null;
 }
 
 function invalidate() {
