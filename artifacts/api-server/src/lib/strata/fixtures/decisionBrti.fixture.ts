@@ -11,9 +11,9 @@ export function installDecisionBrtiFixture(sample:(signal?:AbortSignal)=>Promise
  socket.observe({type:"cfbenchmarks_value_5hz_indexlist",id:4,sid,msg:{index_ids:["BRTI"]}},Date.now());
  let seq=0,lastFrameAt=0;
  let latest:Awaited<ReturnType<typeof wait>>;
- const tick=(price:string)=>{
+ const tick=(price:string,forceGap=false)=>{
   const at=Date.now();
-  if(at===lastFrameAt)return;
+  if(at===lastFrameAt&&!forceGap)return;
   lastFrameAt=at;
   const frame={type:"cfbenchmarks_value_5hz",sid,seq:++seq,
    msg:{index_id:"BRTI",source_ts_ms:at-lagMs,received_at:at,value_usd:price,
@@ -37,7 +37,7 @@ export function installDecisionBrtiFixture(sample:(signal?:AbortSignal)=>Promise
  };
  return Object.assign(socket.close,{latest:()=>latest,publish:tick, gap(){
   seq++;
-  tick("100000");
+  tick("100000",true);
  }});
 }
 export const waitForDecisionBrti:typeof wait=(at,signal)=>read(at,signal);
