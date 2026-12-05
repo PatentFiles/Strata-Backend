@@ -217,7 +217,7 @@ export async function prepareOwnerTopup(db:Pool,uid:string,amount:number,deps:De
   const locked=await client.query(`
     SELECT a.id,a.blocked_reason,a.commissioned,a.execution_enabled,a.kill_switch,
       a.cash_precision_verified,a.reserved_micros::text,a.cash_micros::text,
-      (SELECT count(*)::int FROM public.v13_production_intent i WHERE i.account_id=a.id AND i.state NOT IN ('TERMINAL','BLOCKED')) intents,
+      (SELECT count(*)::int FROM public.v13_production_intent i WHERE i.account_id=a.id AND i.state NOT IN ('TERMINAL','BLOCKED')${economicExitNotDischarged("i.account_id","i.client_order_id")}) intents,
       (SELECT count(*)::int FROM public.v13_production_position p WHERE p.account_id=a.id AND p.quantity_hundredths>0) positions,
       (SELECT count(*)::int FROM private.kalshi_account_worker_lease l WHERE l.execution_account_id=a.id AND l.state='owned') workers
     FROM public.v13_production_account a WHERE a.id=$1 AND a.owner_user_id=$2::uuid FOR UPDATE`,
@@ -443,6 +443,7 @@ async function commitFailedShardTopup(db:Pool,uid:string,plan:Row,
       WHERE x.account_id=a.id AND x.quantity_hundredths<>0) positions,
     (SELECT count(*)::int FROM public.v13_production_intent i
       WHERE i.account_id=a.id AND i.state NOT IN ('TERMINAL','BLOCKED')
+       ${economicExitNotDischarged("i.account_id","i.client_order_id")}
       ) intents,
     (SELECT count(*)::int FROM private.kalshi_account_worker_lease w
       WHERE w.execution_account_id=a.id AND w.state='owned') workers
@@ -587,7 +588,8 @@ export async function reconcileOwnerTopup(db:Pool,uid:string,deps:Deps={}):Promi
      (SELECT count(*)::int FROM private.kalshi_account_worker_lease w
        WHERE w.execution_account_id=a.id AND w.state='owned') workers,
      (SELECT count(*)::int FROM public.v13_production_intent i
-       WHERE i.account_id=a.id AND i.state NOT IN ('TERMINAL','BLOCKED')) intents,
+       WHERE i.account_id=a.id AND i.state NOT IN ('TERMINAL','BLOCKED')
+       ${economicExitNotDischarged("i.account_id","i.client_order_id")}) intents,
      (SELECT count(*)::int FROM public.v13_production_position x
        WHERE x.account_id=a.id AND x.quantity_hundredths>0) positions
    FROM public.v13_production_account a WHERE a.id=$1 AND a.owner_user_id=$2::uuid FOR UPDATE`,
