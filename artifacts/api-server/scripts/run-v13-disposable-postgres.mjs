@@ -91,7 +91,7 @@ if(process.argv[2]==='src/lib/strata/qualifiedQuoteSwing.postgres.test.ts'){
 }
 if(process.argv[2]==='src/lib/strata/directDispatchTimingReplay.postgres.test.ts'){
   const scenario=process.argv[3] ?? '';
-  if(!/^(reviewed|durable)\/(serial|overlap|candidate|final_only)(\/(duplicate_latency|wire_expiry|protective_cycle|yes_1523|yes_1523_db|yes_1523_plan|yes_1523_work|yes_1523_lock|mismatch|revoked|wire_fee_deadline|post_exit_resume|post_exit_stop|post_commit_overlap|post_commit_moved|post_commit_timeout|post_commit_stop|post_commit_ab_candidate|post_commit_ab_expired|post_commit_ab_serial|post_commit_fee_stale))?(\/same_rest)?$/.test(scenario))
+  if(!/^(reviewed|durable)\/(serial|overlap|candidate|final_only)(\/(duplicate_latency|wire_expiry|protective_cycle|yes_1523|yes_1523_db|yes_1523_plan|yes_1523_work|yes_1523_lock|yes_1523_lock_bounded|mismatch|revoked|wire_fee_deadline|post_exit_resume|post_exit_stop|post_commit_overlap|post_commit_moved|post_commit_timeout|post_commit_stop|post_commit_ab_candidate|post_commit_ab_expired|post_commit_ab_serial|post_commit_fee_stale))?(\/same_rest)?$/.test(scenario))
     throw Error('Unknown direct dispatch timing scenario');
   env.V13_DIRECT_TIMING_CASE=scenario;
 }

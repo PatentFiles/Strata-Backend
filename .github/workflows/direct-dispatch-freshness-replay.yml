@@ -130,7 +130,9 @@ jobs:
           node "$runner" "$replay" durable/candidate
           node "$runner" "$replay" durable/overlap/yes_1523_lock
           node "$runner" "$replay" durable/candidate/yes_1523_lock
+          node "$runner" "$replay" durable/candidate/yes_1523_lock_bounded
           node "$runner" "$replay" reviewed/candidate/yes_1523_lock
+          node "$runner" "$replay" reviewed/candidate/yes_1523_lock_bounded
           node "$runner" "$replay" durable/candidate/wire_fee_deadline
           node "$runner" "$replay" durable/candidate/wire_expiry
           node "$runner" "$replay" durable/candidate/revoked
@@ -138,7 +140,9 @@ jobs:
           node "$runner" "$replay" durable/candidate/duplicate_latency
           node "$runner" "$replay" reviewed/candidate/protective_cycle
           node "$runner" "$replay" reviewed/candidate/yes_1523_lock/same_rest
+          node "$runner" "$replay" reviewed/candidate/yes_1523_lock_bounded/same_rest
           node "$runner" "$replay" durable/candidate/yes_1523_lock/same_rest
+          node "$runner" "$replay" durable/candidate/yes_1523_lock_bounded/same_rest
       # This immutable control runs only for the isolated incident review.
       # Copy tests/runner, never candidate runtime, into the old staged build.
       - uses: actions/checkout@v4

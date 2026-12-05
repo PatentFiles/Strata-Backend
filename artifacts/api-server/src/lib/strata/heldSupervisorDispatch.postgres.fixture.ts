@@ -1,3 +1,4 @@
+import {decisionBrtiStatus,waitForDecisionBrti as waitForPublisherTick,type DecisionBrtiEvent} from "../brtiDecisionPublisher";
 import {installDecisionBrtiFixture} from "./fixtures/decisionBrti.fixture";
 import {logger as incidentLogger} from "../logger";
 import * as protectiveAdvisoryReadHooks from "./ownerFeeEmergencyExitRead";
@@ -703,7 +704,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFeed:(connection:ReturnType<typeof installDecisionBrtiFixture>)=>void;verifyReceipt:(event:unknown,oldest:number)=>void}=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_expired"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
+export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFeed:(connection:ReturnType<typeof installDecisionBrtiFixture>)=>void;verifyReceipt:(event:unknown,oldest:number)=>void}=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"yes_1523_lock_bounded"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_expired"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
   const priceRetry=priceScenario===true;
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
@@ -830,6 +831,11 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
  const postExit=adverse==="post_exit_resume"||adverse==="post_exit_stop";
  let refuseExitHistory=postExit,blockedExitReads=0;
  const profiled=replay!==undefined&&adverse!=="protective_cycle"&&!postExit&&!exitOverlap;
+ const boundedLock=adverse==="yes_1523_lock_bounded";
+ const rowLock=boundedLock||adverse==="yes_1523_lock";
+ const staleLock=rowLock&&!boundedLock&&replay==="candidate";
+ const finalFeeDelay=boundedLock?250:1124;
+ let sealed:DecisionBrtiEvent|undefined,replacement:DecisionBrtiEvent|undefined,wireClient="";
  const second=adverse?.startsWith("yes_1523")===true;
  let providerAt=0,finalGateFinished=0;
  const originalMarket=AccountScopedExchange.prototype.market,originalDispatch=ProductionExecutor.prototype.dispatch;
@@ -894,15 +900,33 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
     if(second&&stages.prepare_entry){borders[phase+"GateSqlMs"]=(borders[phase+"GateSqlMs"]??0)+sqlMs;}
     if(second&&phase==="final"&&!finalGateFinished&&providerAt){
      // Place the unresolved portion before the private read, at the measured boundary.
-     if(adverse==="yes_1523_lock"){
-      const contender=await setup.connect();await contender.query("BEGIN");
+     if(rowLock){
+      const contender=await setup.connect();
       try{
+       await contender.query("BEGIN");
        await contender.query("SELECT id FROM public.fixture_dispatch_gate_contention WHERE id=1 FOR UPDATE");
-       const start=Date.now(),release=pause(1030).then(()=>contender.query("COMMIT"));
-       try{await args[0].query("SELECT id FROM public.fixture_dispatch_gate_contention WHERE id=1 FOR UPDATE");}
-       finally{await release;}
+       const pid=(await args[0].query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+       const start=Date.now();
+       sealed=fixtureFeed.latest();
+       const blocked=args[0].query("SELECT id FROM public.fixture_dispatch_gate_contention WHERE id=1 FOR UPDATE");
+       try{
+        await until(async()=>(await contender.query("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS waiting",[pid])).rows[0].waiting,async()=>({pid}),2000);
+        await pause(boundedLock?80:Math.max(1030,staleLock?sealed.sourceTimestampMs+3020-Date.now():0));
+        if(staleLock){
+         replacement=await waitForPublisherTick(Date.now());
+         assert.equal(decisionBrtiStatus(sealed),"expired");
+         assert.equal(decisionBrtiStatus(replacement),"current");
+         assert.equal(replacement.generation,sealed.generation);
+         assert.equal(replacement.continuity,sealed.continuity);
+         assert.equal(replacement.sid,sealed.sid);
+         assert.ok(replacement.seq>sealed.seq);
+        }
+       }finally{
+        await contender.query("ROLLBACK");
+        await blocked;
+       }
        borders.injectedRowLockMs=Date.now()-start;
-      }finally{contender.release();}
+      }finally{contender.release(true);}
      }else if(adverse==="yes_1523_db"||adverse==="yes_1523_plan"||adverse==="yes_1523_work"){
       const from=Date.now(),remaining=adverse==="yes_1523_work"?1030:Math.max(0,providerAt+4413-from);
       await args[0].query('SELECT pg_sleep($1)',[remaining/1000]);
@@ -1056,7 +1080,7 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
    return {price:String(btc),delayMs,observed};
  },undefined,typeof priceScenario==="object"?1:0);
  // Model the subscribed feed between worker reads, including long DB and fee waits.
- const incidentStream=incident?setInterval(()=>fixtureFeed.publish(String(btc)),200):undefined;
+ const incidentStream=(incident||rowLock)?setInterval(()=>fixtureFeed.publish(String(btc)),200):undefined;
  if(typeof priceScenario==="object")priceScenario.onFeed(fixtureFeed);
  globalThis.fetch=async(input,init)=>{
   const u=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
@@ -1064,7 +1088,7 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
   try{
    assert.equal(u.origin,'https://external-api.kalshi.com');
    if(method==='POST'){
-    if(profiled){mockWireCalls++;transportReached=Date.now();assert.equal(JSON.parse(String(init?.body)).side,second?'bid':'ask');assert.equal(JSON.parse(String(init?.body)).price,'0.5000');return respond({},503);}
+    if(profiled){wireClient=JSON.parse(String(init?.body)).client_order_id;mockWireCalls++;transportReached=Date.now();assert.equal(JSON.parse(String(init?.body)).side,second?'bid':'ask');assert.equal(JSON.parse(String(init?.body)).price,'0.5000');return respond({},503);}
     assert.equal(path,'/trade-api/v2/portfolio/events/orders');
     const h=new Headers(init?.headers),ts=h.get('KALSHI-ACCESS-TIMESTAMP')!;
     assert.equal(h.get('KALSHI-ACCESS-KEY'),material.keyId);
@@ -1211,7 +1235,7 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
      const start=Date.now();
      // FINAL prefetch may start inside the durable claim, before the dispatch timer.
      const phase=phaseScope.getStore();
-     const began=performance.now(),minimum=second?(phase||durations.prepare_entry?1124:493):665;
+     const began=performance.now(),minimum=second?(phase||durations.prepare_entry?finalFeeDelay:493):665;
      const wireFeeDeadline=adverse==="wire_fee_deadline"&&Boolean(durations.prepare_entry)&&
        feeReads.some(r=>r.start>=stages.prepare_entry!+durations.prepare_entry!);
      const deadline=began+(wireFeeDeadline?3000:minimum);
@@ -1220,7 +1244,7 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
     }
     if(path.endsWith('/orderbook')&&!stages.dispatch)await pad(stages.prepare_entry,second?493:927);
     if(path.endsWith('/portfolio/settlements')&&stages.final_signed_snapshot){
-     await pad(stages.final_signed_snapshot,second?1421:866);
+     await pad(stages.final_signed_snapshot,boundedLock?350:second?1421:866);
      if(second)borders.privateHistoryEnd??=Date.now();
     }
    }
@@ -1347,8 +1371,8 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
    }
    return;
   }
-  if(adverse==="yes_1523_lock")await setup.query("CREATE TABLE public.fixture_dispatch_gate_contention(id int PRIMARY KEY); INSERT INTO public.fixture_dispatch_gate_contention VALUES(1)");
-  if(replay==="candidate"&&(adverse==="yes_1523_plan"||adverse==="yes_1523_work"||adverse==="yes_1523_lock")){
+  if(rowLock)await setup.query("CREATE TABLE public.fixture_dispatch_gate_contention(id int PRIMARY KEY); INSERT INTO public.fixture_dispatch_gate_contention VALUES(1)");
+  if(replay==="candidate"&&(adverse==="yes_1523_plan"||adverse==="yes_1523_work"||rowLock)){
    const key=(await setup.query("SELECT client_order_id FROM private.strata_economic_exit_discharge WHERE execution_account_id=$1",[account])).rows[0].client_order_id;
    const probe=async()=>{const values=[];for(let i=0;i<8;i++){
     const start=performance.now();const r=await setup.query("SELECT private.strata_has_economic_exit_discharge($1,$2) AS ok",[account,key]);assert.equal(r.rows[0].ok,true);values.push(performance.now()-start);
@@ -1390,21 +1414,29 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
    await until(async()=>Boolean(transportReached)||Boolean(recordedFailure)||(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND state='BLOCKED'",[account,successor])).rowCount===1,describe);
    const row=(await setup.query("SELECT oldest_source_at,evidence_bytes::jsonb->'source'->'brti' AS brti FROM strata_direct_entry_source WHERE account_id=$1 AND market_ticker=$2",[account,successor])).rows[0];
    const oldest=new Date(row.oldest_source_at).getTime();
-   const expectedWire=(replay==="overlap"||replay==="candidate")&&!adverse||second&&replay==="candidate";
+   const expectedWire=(replay==="overlap"||replay==="candidate")&&!adverse||second&&replay==="candidate"&&!staleLock;
    await until(async()=>(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND (state=$3 OR (terminal AND state='BLOCKED'))",[account,successor,expectedWire?'UNKNOWN':'BLOCKED'])).rowCount===1,describe);
    const boundary=transportReached||failureAt;
    const providerAgeMs=boundary-row.brti.sourceTimestampMs,receiveAgeMs=boundary-row.brti.receivedAtMs;
+   if(rowLock&&replay==="candidate"){
+    assert.deepEqual(row.brti,sealed,"lock exercised the sealed decision");
+    assert.ok(borders.injectedRowLockMs! >= (boundedLock?80:1030));
+    if(staleLock){
+     assert.ok(replacement&&providerAgeMs>3000);
+     assert.match(recordedFailure,/production_final_source_changed_or_expired|direct_entry_wire_brti_invalid|direct_entry_final_source_expired/);
+    }
+   }
    if(expectedWire)assert.ok(transportReached>0,"required mock wire refused: "+JSON.stringify({replay,adverse,sameRestOverlap,recordedFailure,providerAgeMs,receiveAgeMs,overallAgeMs:boundary-oldest}));
    if(transportReached)assert.ok(receiveAgeMs>=0&&receiveAgeMs<=providerAgeMs&&providerAgeMs<=3000);
    await pause(expectedWire?1200:200);
    const intentState=(await setup.query("SELECT state FROM v13_production_intent WHERE account_id=$1 AND market=$2",[account,successor])).rows.map(r=>r.state);
-   console.log('DISPATCH_PROFILE',JSON.stringify({replay,durable,adverse,providerAgeMs,receiveAgeMs,...(second?{feeReads:feeReads.filter(r=>!transportReached||r.start<=transportReached).map(r=>({start:r.start-oldest,end:r.end-oldest})),gateTimes,transactionTimes:transactionTimes.map(t=>({...t,queries:Object.fromEntries(Object.entries(t.queries).map(([k,x])=>[k,{count:x.count,ms:Math.round(x.ms)}]))})),boundaries:Object.fromEntries(Object.entries(borders).map(([k,v])=>[k,k.endsWith("Ms")?v:v-oldest]))}:{}),mockWireCalls,intentState,recordedFailure,durations,at:Object.fromEntries(Object.entries(stages).map(([k,v])=>[k,v-oldest])),wireAge:transportReached?transportReached-oldest:null,mockHttpErrors:httpErrors.length}));
-   if(second&&replay==="candidate"){
+   console.log('DISPATCH_PROFILE',JSON.stringify({replay,durable,adverse,providerAgeMs,receiveAgeMs,...(rowLock?{sameRestOverlap,sealedSequence:sealed?.seq,replacementSequence:replacement?.seq,overallAgeMs:boundary-oldest}:{}),...(second?{feeReads:feeReads.filter(r=>!transportReached||r.start<=transportReached).map(r=>({start:r.start-oldest,end:r.end-oldest})),gateTimes,transactionTimes:transactionTimes.map(t=>({...t,queries:Object.fromEntries(Object.entries(t.queries).map(([k,x])=>[k,{count:x.count,ms:Math.round(x.ms)}]))})),boundaries:Object.fromEntries(Object.entries(borders).map(([k,v])=>[k,k.endsWith("Ms")?v:v-oldest]))}:{}),mockWireCalls,intentState,recordedFailure,durations,at:Object.fromEntries(Object.entries(stages).map(([k,v])=>[k,v-oldest])),wireAge:transportReached?transportReached-oldest:null,mockHttpErrors:httpErrors.length}));
+   if(second&&replay==="candidate"&&expectedWire){
     const postPrepare=feeReads.filter(r=>r.start<=transportReached&&(sameRestOverlap?
       r.phase!==undefined:r.start>=stages.prepare_entry!+durations.prepare_entry!));
     if(sameRestOverlap)assert.deepEqual(postPrepare.map(r=>r.phase),['FINAL_MARKET','WIRE_FEE']);
     assert.equal(postPrepare.length,2,'one independent raw FINAL and one raw WIRE fee GET');
-    assert.ok(postPrepare.every(r=>r.elapsedMs>=1124),'both raw reads incurred the measured provider latency');
+    assert.ok(postPrepare.every(r=>r.elapsedMs>=finalFeeDelay),'both raw reads incurred the measured provider latency');
     assert.ok(postPrepare[1]!.start>=postPrepare[0]!.end,'WIRE started after its distinct FINAL capture');
    }
    if(adverse==="wire_fee_deadline"){
@@ -1415,10 +1447,13 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
    }
    assert.equal(httpErrors.length,0);assert.equal(mockWireCalls,expectedWire?1:0);
    if(expectedWire){
+    if(boundedLock)assert.deepEqual((await setup.query("SELECT client_order_id FROM v13_production_intent WHERE account_id=$1 AND market=$2",[account,successor])).rows,[{client_order_id:wireClient}]);
     assert.deepEqual(intentState,['UNKNOWN']);assert.ok(transportReached-oldest<=5000&&transportReached>=oldest);
    }else{
     assert.deepEqual(intentState,['BLOCKED']);
-    if(adverse==="wire_expiry"){
+    if(staleLock){
+     assert.deepEqual((await setup.query("SELECT terminal,reserved_micros::text FROM v13_production_intent WHERE account_id=$1 AND market=$2",[account,successor])).rows,[{terminal:true,reserved_micros:"0"}]);
+    }else if(adverse==="wire_expiry"){
      assert.equal(recordedFailure,"direct_entry_wire_brti_invalid");
      assert.ok(providerAgeMs>3000&&boundary-oldest>5000);
      const noSend=await setup.query("SELECT i.terminal,i.reserved_micros::text,o.payload->>'reason' AS reason FROM v13_production_intent i JOIN v13_production_observation o ON o.account_id=i.account_id AND o.payload->>'id'=i.id WHERE i.account_id=$1 AND i.market=$2 AND o.kind='PROVEN_NOT_POSTED'",[account,successor]);
