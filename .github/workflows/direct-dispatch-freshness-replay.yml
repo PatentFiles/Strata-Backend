@@ -103,6 +103,10 @@ jobs:
               node "$runner" "src/lib/strata/boundedProtective${lane}${action}.postgres.test.ts"
             done
           done
+      - name: Verify expired-exit reconciliation and signed-dispatch fences on the current candidate
+        working-directory: artifacts/api-server
+        run: |
+          runner=scripts/run-v13-disposable-postgres.mjs
           node "$runner" src/lib/strata/expiredExitNoSendEvidence.postgres.test.ts
           node "$runner" src/lib/strata/ownerFeeEmergencyExitSignedDispatch.test.ts
       - name: Historical post-commit candidate with mock transport
