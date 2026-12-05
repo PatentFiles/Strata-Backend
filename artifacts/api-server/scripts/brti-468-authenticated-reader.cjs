@@ -101,6 +101,12 @@ async function boot() {
   stage = 'boot_transport_setup';
   const getTransportCounts = installTransportFence();
   stage = 'boot_load_exact_reader';
+  // The production module writes informational entitlement/tick lines to stdout.
+  // This child reserves stdout for exactly one redacted protocol record.
+  console.info = () => {};
+  console.log = () => {};
+  console.warn = () => {};
+  console.error = () => {};
   const reader = require('./reader.cjs');
   const read = reader.createDecisionBrtiReader();
   stage = 'boot_start_authenticated_feed';
@@ -175,7 +181,9 @@ async function run() {
           safeError ? 'child_' + safeError : result.signal ? 'child_terminated' : 'child_unclassified_exit');
       }
       stage = 'run_verify_boot_' + i;
-      const receipt = JSON.parse(result.stdout);
+      const m = /^BRTI_BOOT_RECEIPT:(\{[^\r\n]*\})\n$/.exec(result.stdout);
+      if (!m) refuse('boot_receipt_protocol_mismatch');
+      const receipt = JSON.parse(m[1]);
       if (receipt.releaseSha !== SHA || receipt.readerConsumed !== true ||
           receipt.bootedAtMs < startedAt || receipt.receivedAtMs > exitedAt ||
           (i === 2 && receipt.providerAtMs <= boots[0].exitedAtMs)) refuse('invalid_replacement_boot_evidence');
@@ -199,7 +207,7 @@ async function main() {
   if (process.argv[2] === 'boot') {
     const value = await boot();
     // WebSocket shutdown is asynchronous; flush redacted receipt before bounded exit.
-    await new Promise(resolve => process.stdout.write(JSON.stringify(value)+'\n',resolve));
+    await new Promise(resolve => process.stdout.write('BRTI_BOOT_RECEIPT:'+JSON.stringify(value)+'\n',resolve));
     process.exit(0);
   }
   if (process.argv[2] === 'run') return run();
