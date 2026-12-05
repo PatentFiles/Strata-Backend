@@ -703,7 +703,8 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
+export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFeed:(connection:ReturnType<typeof installDecisionBrtiFixture>)=>void}=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
+  const priceRetry=priceScenario===true;
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
   const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
@@ -1023,7 +1024,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  // Keep the new live market distinct from the historical already-settled market.
  const successor='KXBTC15M-REHEARSAL-SUCCESSOR';market.ticker=successor;market.event_ticker=successor+'-EVENT';
  const respond=(body:unknown,status=200)=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json'}});
- installDecisionBrtiFixture(async signal=>{
+ const fixtureFeed=installDecisionBrtiFixture(async signal=>{
    if(stalledFee==="held_deadline"&&scopedHeldCapture.getStore()&&!stalledAt){
     stalledAt=performance.now();
     assert.ok(signal,"exact held provider obtains the original deadline signal");
@@ -1037,6 +1038,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    const observed=second&&btc>100000&&!providerAt?(stamp:number)=>{providerAt=stamp;}:undefined;
    return {price:String(btc),delayMs,observed};
  });
+ if(typeof priceScenario==="object")priceScenario.onFeed(fixtureFeed);
  globalThis.fetch=async(input,init)=>{
   const u=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
   const path=u.pathname,method=init?.method??'GET';
@@ -1347,6 +1349,13 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    decisions:(await setup.query("SELECT stage,outcome,reason_code FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at DESC LIMIT 8",[account])).rows,
    intents:(await setup.query('SELECT state,kind FROM public.v13_production_intent WHERE account_id=$1',[account])).rows});
   await until(async()=>reads>=1,describe);await pause(250);entryBookReads=0;btc=(quoteSwing||noIncident)?99990:profiled&&!second?99980:100020;
+  if(typeof priceScenario==="object"){
+   const query="SELECT i.state,i.terminal,i.reserved_micros, o.payload->>'reason' AS reason FROM public.v13_production_intent i JOIN public.v13_production_observation o ON o.account_id=i.account_id AND o.payload->>'id'=i.id WHERE i.account_id=$1 AND i.market=$2 AND o.kind='PROVEN_NOT_POSTED'";
+   await until(async()=>(await setup.query(query,[account,successor])).rows.length>0,describe);
+   assert.deepEqual((await setup.query(query,[account,successor])).rows,[{state:"BLOCKED",terminal:true,reserved_micros:"0",reason:"direct_entry_wire_brti_invalid"}]);
+   assert.equal(submitted.length,0);assert.equal(httpErrors.length,0);
+   return;
+  }
   if(profiled){
    await until(async()=>Boolean(transportReached)||Boolean(recordedFailure)||(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND state='BLOCKED'",[account,successor])).rowCount===1,describe);
    const row=(await setup.query("SELECT oldest_source_at FROM strata_direct_entry_source WHERE account_id=$1 AND market_ticker=$2",[account,successor])).rows[0];

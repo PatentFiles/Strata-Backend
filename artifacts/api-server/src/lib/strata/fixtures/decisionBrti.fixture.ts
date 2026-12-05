@@ -30,6 +30,9 @@ export function installDecisionBrtiFixture(sample:(signal?:AbortSignal)=>Promise
   signal?.throwIfAborted();
   return event;
  };
- return socket.close;
+ return Object.assign(socket.close,{gap(){
+  seq++;
+  tick("100000");
+ }});
 }
 export const waitForDecisionBrti:typeof wait=(at,signal)=>read(at,signal);

@@ -171,7 +171,10 @@ function fixture(value,{api=true,old='false',direct=false}={}){
  const allowedModules=new Set(['node:crypto','node:async_hooks','node:buffer','node:path','node:util','node:events']);
  const context={fixture:f,module:{exports:{}},process:{env},console:{warn:(...x)=>f.warnings.push(x),info:(...x)=>f.logs.push(x),log:(...x)=>f.logs.push(x)},Date:ClockDate,performance:{now:()=>f.mono??0},fetch:f.fetch,Response,Request,Headers,URL,URLSearchParams,DOMException,AbortController,AbortSignal:OfflineAbortSignal,ReadableStream,TextDecoder,TextEncoder,Buffer,queueMicrotask,structuredClone,
   setTimeout(fn,ms){const id={unref(){}};f.timers.set(id,{fn,ms});return id;},clearTimeout(id){f.timers.delete(id);},setInterval(){throw Error('real_timer_forbidden');},clearInterval(){throw Error('real_timer_forbidden');},
-  require(name){if(name==='node:crypto'){const real=require(name);return {...real,createSign(...args){const signer=real.createSign(...args),sign=signer.sign.bind(signer);signer.sign=(...a)=>{const result=sign(...a);if(f.afterSign)f.afterSign();return result;};return signer;}};}if(name==='node:perf_hooks')return {performance:{now:()=>f.mono??0}};if(name==='node:fs/promises')return {readFile(){throw Error('runtime_filesystem_forbidden');}};if(!allowedModules.has(name))throw Error('runtime_import_forbidden:'+name);return require(name);}};
+  require(name){if(name==='node:crypto'){const real=require(name);return {...real,createSign(...args){const signer=real.createSign(...args),sign=signer.sign.bind(signer),update=signer.update.bind(signer);
+   let orderPost=false;
+   signer.update=(message,...rest)=>{orderPost=typeof message==="string"&&/^\d+POST\/trade-api\/v2\/portfolio\/events\/orders$/.test(message);return update(message,...rest);};
+   signer.sign=(...a)=>{const result=sign(...a);if(f.afterSign)f.afterSign(orderPost);return result;};return signer;}};}if(name==='node:perf_hooks')return {performance:{now:()=>f.mono??0}};if(name==='node:fs/promises')return {readFile(){throw Error('runtime_filesystem_forbidden');}};if(!allowedModules.has(name))throw Error('runtime_import_forbidden:'+name);return require(name);}};
  context.exports=context.module.exports;runInNewContext(built.outputFiles[0].text,context,{timeout:3000});f.exports=context.module.exports;
  if(direct)f.closeBrti=f.exports.installDecisionBrtiFixture(async()=>({price:f.heldBtc??"99990"}),async()=>{f.now++;});
  f.start=()=>f.exports.personalTradingSession.start({userId:owner,accountId:account,action:'START'});
@@ -267,7 +270,7 @@ function installExitFixture(f,spec){
   if(sql.startsWith('SELECT r.reservation_id'))return r?.state==='PREPARED'?rows({reservation_id:r.reservation_id}):rows();
   if(sql.startsWith("UPDATE private.strata_emergency_exit_reservations SET state='UNKNOWN'")){if(r.state!=='PREPARED')return rows();r.state='UNKNOWN';return rows({reservation_id:r.reservation_id,client_order_id:r.client_order_id});}
   if(sql.startsWith("UPDATE public.v13_production_intent SET state='DISPATCHED'")){intent.state='DISPATCHED';return rows({client_order_id:intent.client_order_id});}
-  if(sql==='COMMIT'&&f.finalPending){f.finalPending=false;f.mono+=spec.commitDelay??0;f.now+=spec.commitDelay??0;return {command:'COMMIT',rows:[]};}
+  if(sql==='COMMIT'&&f.finalPending){f.finalPending=false;f.finalCommitted=true;f.mono+=spec.commitDelay??0;f.now+=spec.commitDelay??0;return {command:'COMMIT',rows:[]};}
   if(sql.startsWith('SELECT execution_account_id FROM private.kalshi_account_worker_lease'))return rows({execution_account_id:account});
   if(sql.startsWith('INSERT INTO private.strata_protective_exit_local_no_send')){f.audits.push(args);return rows({reservation_id:r.reservation_id});}
   if(sql.startsWith("UPDATE public.v13_production_intent SET state='BLOCKED'")){intent.state='BLOCKED';intent.terminal=true;return rows({id:intent.id});}
@@ -283,7 +286,10 @@ function installExitFixture(f,spec){
   if(sql.startsWith('INSERT INTO v13_production_observation')){f.observations.push({kind:args[2],payload:JSON.parse(args[3])});return rows();}
   return undefined;
  };
- f.afterSign=()=>{f.mono+=spec.signDelay??0;f.now+=spec.signDelay??0;};
+ f.afterSign=orderPost=>{if(spec.feedLoss&&orderPost){
+  assert.equal(f.finalCommitted,true);assert.equal(f.intents[1].state,"DISPATCHED");
+  f.lostAfterSigning=true;spec.feedLoss==="gap"?f.closeBrti.gap():f.closeBrti();
+ }f.mono+=spec.signDelay??0;f.now+=spec.signDelay??0;};
  f.fetchHook=async(input,init)=>{
   if(f.direct&&(init?.method??'GET')==='GET'){
    const url=String(input);let data;
@@ -334,7 +340,7 @@ for(const spec of [
  if(!spec.blocked){await assert.rejects(f.openInput.dispatchProtectiveExit(selection));assert.equal(f.posts.length,spec.posts);assert.equal(f.reservations.length,1);}
  // Isolation comes from the VM import allowlist and fake fetch/timers above, not counters.
 });
-for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceAge:4500,signDelay:501,posts:0,blocked:true},{name:'tampered-final-read',tamperFinal:true,posts:0}])await test('independent held producer → actual signed dispatcher: '+spec.name,async()=>{
+for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceAge:4500,signDelay:501,posts:0,blocked:true},{name:'tampered-final-read',tamperFinal:true,posts:0},{name:'BRTI older than three seconds after signing',signDelay:3001,posts:0,blocked:true},...['disconnect','gap'].map(feedLoss=>({name:feedLoss+'-after-signing',feedLoss,posts:0,blocked:true}))])await test('independent held producer → actual signed dispatcher: '+spec.name,async()=>{
  const f=installExitFixture(await start(fixture('false',{direct:true})),spec);
  const directHeldId=await f.bound.executor.captureIndependentExit(parentId);assert.ok(directHeldId,'actual sealed held source');
  const selection={positionId:parentId,market,side:'YES',quantityHundredths:'25',minimumExitMicros:400000,directHeldId};
@@ -345,6 +351,7 @@ for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceA
  assert.deepEqual([...f.directObservations.keys()],[directHeldId,sealed.sourceDirectHeldId]);
  const original=JSON.parse(f.directObservations.get(directHeldId).payload.bytes);
  const refreshed=JSON.parse(f.directObservations.get(sealed.sourceDirectHeldId).payload.bytes);
+ if(spec.feedLoss)assert.equal(f.lostAfterSigning,true);
  assert.equal(original.source.id,directHeldId);
  assert.equal(refreshed.source.id,sealed.sourceDirectHeldId);
  assert.equal(refreshed.source.original_oldest_ms,sealed.source.original_oldest_ms);
