@@ -4,10 +4,12 @@ import {build} from 'esbuild';
 import {createRequire} from 'node:module';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
-import {tmpdir} from 'node:os';
 
 test('route pairs the accepted tick after a database await and drops both fields on a sequence gap',async t=>{
- const dir=mkdtempSync(join(tmpdir(),'brti-reference-'));
+ const dir=mkdtempSync(join(process.cwd(),'.brti-reference-'));
+ const oldDb=process.env.DATABASE_URL;
+ process.env.DATABASE_URL='postgresql://unused@127.0.0.1:1/unused';
+ t.after(()=>{if(oldDb===undefined)delete process.env.DATABASE_URL;else process.env.DATABASE_URL=oldDb;});
  const oldSha=process.env.RAILWAY_GIT_COMMIT_SHA;
  process.env.RAILWAY_GIT_COMMIT_SHA='a'.repeat(40);
  t.after(()=>{rmSync(dir,{recursive:true,force:true});delete globalThis.referenceEngine;
