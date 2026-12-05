@@ -286,7 +286,14 @@ function installExitFixture(f,spec){
   if(sql.startsWith('INSERT INTO v13_production_observation')){f.observations.push({kind:args[2],payload:JSON.parse(args[3])});return rows();}
   return undefined;
  };
- f.afterSign=orderPost=>{if(spec.feedLoss&&orderPost){
+ f.afterSign=orderPost=>{
+  if(orderPost && spec.exactProviderAge){
+   const event=f.intents[1].decision.ownedEvaluation.source.brti;
+   const elapsed=event.sourceTimestampMs+spec.exactProviderAge-f.now;
+   assert.ok(elapsed>=0);
+   f.now+=elapsed;f.mono+=elapsed;
+  }
+  if(spec.feedLoss&&orderPost){
   assert.equal(f.finalCommitted,true);assert.equal(f.intents[1].state,"DISPATCHED");
   f.lostAfterSigning=true;spec.feedLoss==="gap"?f.closeBrti.gap():f.closeBrti();
  }f.mono+=spec.signDelay??0;f.now+=spec.signDelay??0;};
@@ -340,7 +347,7 @@ for(const spec of [
  if(!spec.blocked){await assert.rejects(f.openInput.dispatchProtectiveExit(selection));assert.equal(f.posts.length,spec.posts);assert.equal(f.reservations.length,1);}
  // Isolation comes from the VM import allowlist and fake fetch/timers above, not counters.
 });
-for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceAge:4500,signDelay:501,posts:0,blocked:true},{name:'tampered-final-read',tamperFinal:true,posts:0},{name:'BRTI older than three seconds after signing',signDelay:3001,posts:0,blocked:true},...['disconnect','gap'].map(feedLoss=>({name:feedLoss+'-after-signing',feedLoss,posts:0,blocked:true}))])await test('independent held producer → actual signed dispatcher: '+spec.name,async()=>{
+for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceAge:4500,signDelay:501,posts:0,blocked:true},{name:'tampered-final-read',tamperFinal:true,posts:0},{name:'sealed BRTI exactly 3000 ms after signing',exactProviderAge:3000,posts:1},{name:'sealed BRTI exactly 3001 ms after signing',exactProviderAge:3001,posts:0,blocked:true},...['disconnect','gap'].map(feedLoss=>({name:feedLoss+'-after-signing',feedLoss,posts:0,blocked:true}))])await test('independent held producer → actual signed dispatcher: '+spec.name,async()=>{
  const f=installExitFixture(await start(fixture('false',{direct:true})),spec);
  const directHeldId=await f.bound.executor.captureIndependentExit(parentId);assert.ok(directHeldId,'actual sealed held source');
  const selection={positionId:parentId,market,side:'YES',quantityHundredths:'25',minimumExitMicros:400000,directHeldId};
@@ -351,6 +358,10 @@ for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceA
  assert.deepEqual([...f.directObservations.keys()],[directHeldId,sealed.sourceDirectHeldId]);
  const original=JSON.parse(f.directObservations.get(directHeldId).payload.bytes);
  const refreshed=JSON.parse(f.directObservations.get(sealed.sourceDirectHeldId).payload.bytes);
+ if(spec.exactProviderAge){
+  assert.deepEqual(JSON.parse(JSON.stringify(sealed.source.brti)),refreshed.source.brti);
+  assert.equal(f.now-refreshed.source.brti.sourceTimestampMs,spec.exactProviderAge);
+ }
  if(spec.feedLoss)assert.equal(f.lostAfterSigning,true);
  assert.equal(original.source.id,directHeldId);
  assert.equal(refreshed.source.id,sealed.sourceDirectHeldId);

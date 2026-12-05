@@ -81,6 +81,9 @@ if(process.argv[2]==="scripts/brti-entry-signing.postgres.test.mjs"){
   const lane=process.argv[3];
   if(lane!=="reviewed"&&lane!=="durable")throw Error("invalid BRTI fixture fee mode");
   env.STRATA_FIXTURE_BRTI_FEE=lane;
+  const scenario=process.argv[4]??"disconnect";
+  if(!["disconnect","gap","expired"].includes(scenario))throw Error("invalid BRTI fixture scenario");
+  env.STRATA_FIXTURE_BRTI_CASE=scenario;
 }
 if(process.argv[2]==='src/lib/strata/qualifiedQuoteSwing.postgres.test.ts'){
  if(!['mixed','partial','worse','mixed-reviewed'].includes(process.argv[3]??''))throw Error('invalid offline quote swing scenario');

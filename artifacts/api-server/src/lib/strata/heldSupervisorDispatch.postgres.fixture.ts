@@ -703,7 +703,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFeed:(connection:ReturnType<typeof installDecisionBrtiFixture>)=>void}=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
+export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFeed:(connection:ReturnType<typeof installDecisionBrtiFixture>)=>void;verifyReceipt:(event:unknown,oldest:number)=>void}=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
   const priceRetry=priceScenario===true;
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
@@ -1037,7 +1037,7 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
    const delayMs=incident&&qty>0?1550:ab&&qty>0&&exitPrepareCount===0?1500:profiled?(second?1348:1449):0;
    const observed=second&&btc>100000&&!providerAt?(stamp:number)=>{providerAt=stamp;}:undefined;
    return {price:String(btc),delayMs,observed};
- });
+ },undefined,typeof priceScenario==="object"?1:0);
  if(typeof priceScenario==="object")priceScenario.onFeed(fixtureFeed);
  globalThis.fetch=async(input,init)=>{
   const u=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
@@ -1353,6 +1353,10 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
    const query="SELECT i.state,i.terminal,i.reserved_micros, o.payload->>'reason' AS reason FROM public.v13_production_intent i JOIN public.v13_production_observation o ON o.account_id=i.account_id AND o.payload->>'id'=i.id WHERE i.account_id=$1 AND i.market=$2 AND o.kind='PROVEN_NOT_POSTED'";
    await until(async()=>(await setup.query(query,[account,successor])).rows.length>0,describe);
    assert.deepEqual((await setup.query(query,[account,successor])).rows,[{state:"BLOCKED",terminal:true,reserved_micros:"0",reason:"direct_entry_wire_brti_invalid"}]);
+   const sealed=await setup.query("SELECT s.evidence_bytes::jsonb AS receipt FROM public.strata_direct_entry_source s JOIN public.v13_production_intent i ON i.direct_source_id=s.id AND i.account_id=s.account_id WHERE i.account_id=$1 AND i.market=$2",[account,successor]);
+   assert.equal(sealed.rowCount,1);
+   const {source,oldest}=sealed.rows[0].receipt;
+   priceScenario.verifyReceipt(source.brti,oldest);
    assert.equal(submitted.length,0);assert.equal(httpErrors.length,0);
    return;
   }
