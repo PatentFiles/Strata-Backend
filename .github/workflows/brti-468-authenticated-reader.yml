@@ -1,0 +1,106 @@
+name: BRTI #468 authenticated reader restart (orders disabled)
+on:
+  push:
+    branches: [release/brti-only-worker]
+    paths:
+      - .github/workflows/brti-468-authenticated-reader.yml
+      - artifacts/api-server/scripts/brti-468-authenticated-reader.cjs
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: brti-468-orders-off
+  cancel-in-progress: false
+jobs:
+  authenticated-reader:
+    if: github.repository == 'PatentFiles/Strata-Backend' && github.ref == 'refs/heads/release/brti-only-worker'
+    environment: brti-468-orders-off
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      STRATA_BRTI_CODE_SHA: 88a9dbf06b491ade3db9d2c1d0b798a61e220f30
+    steps:
+      - name: Require verified read-only provider scope
+        env:
+          SCOPE_CONFIRMED: ${{ vars.STRATA_BRTI_READONLY_SCOPE_CONFIRMED }}
+        run: |
+          if [[ "$SCOPE_CONFIRMED" != true ]]; then
+            echo "::error::brti_scope_not_independently_confirmed"
+            exit 1
+          fi
+      - name: Check out reviewed orchestration
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: orchestration
+          persist-credentials: false
+      - name: Check out immutable candidate separately
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 88a9dbf06b491ade3db9d2c1d0b798a61e220f30
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Build the exact reader only, without credentials
+        run: |
+          set -euo pipefail
+          test "$(git -C orchestration rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$STRATA_BRTI_CODE_SHA"
+          test -z "$(git -C candidate status --porcelain)"
+          install -d -m 0755 "$RUNNER_TEMP/brti-probe"
+          install -m 0644 orchestration/artifacts/api-server/scripts/brti-468-authenticated-reader.cjs "$RUNNER_TEMP/brti-probe/run.cjs"
+          cd candidate/artifacts/api-server
+          printf "%s\n" "export {startKalshiBrtiShadowFeed, readKalshiBrtiShadowStatus} from './src/lib/kalshiBrtiShadowStream';" "export {createDecisionBrtiReader} from './src/lib/strata/brtiDecisionFeed';" "export {readDecisionBrtiPublisherProof} from './src/lib/brtiDecisionPublisher';" |
+            npm exec --yes --package=esbuild@0.28.2 -- esbuild --sourcefile=reader.ts --bundle --platform=node --format=cjs --outfile="$RUNNER_TEMP/brti-probe/reader.cjs" --metafile="$RUNNER_TEMP/brti-probe/meta.json"
+          node "$RUNNER_TEMP/brti-probe/run.cjs" verify-bundle "$RUNNER_TEMP/brti-probe/meta.json"
+          git -C "$GITHUB_WORKSPACE/candidate" rev-parse HEAD^{tree} > "$RUNNER_TEMP/brti-probe/candidate-tree"
+      - name: Fence unprivileged probe egress to the market-data host
+        run: |
+          set -euo pipefail
+          host=external-feeds.kalshi.com
+          mapfile -t ips < <(getent ahostsv4 "$host" | awk '{print $1}' | sort -u)
+          (( ${#ips[@]} > 0 && ${#ips[@]} <= 16 ))
+          sudo useradd --create-home --shell /usr/sbin/nologin strata_brti
+          uid="$(id -u strata_brti)"
+          sudo iptables -N STRATA_BRTI_468
+          for ip in "${ips[@]}"; do
+            [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            printf '%s %s\n' "$ip" "$host" | sudo tee -a /etc/hosts >/dev/null
+            sudo iptables -A STRATA_BRTI_468 -p tcp -d "$ip" --dport 443 -j ACCEPT
+          done
+          sudo iptables -A STRATA_BRTI_468 -j REJECT
+          sudo iptables -I OUTPUT 1 -m owner --uid-owner "$uid" -j STRATA_BRTI_468
+          sudo ip6tables -I OUTPUT 1 -m owner --uid-owner "$uid" -j REJECT
+          sudo iptables -C OUTPUT -m owner --uid-owner "$uid" -j STRATA_BRTI_468
+          sudo ip6tables -C OUTPUT -m owner --uid-owner "$uid" -j REJECT
+          # Prove the OS fence refuses traffic, not merely the JS tripwire.
+          if sudo -n -u strata_brti timeout 4 curl --noproxy '*' --insecure --silent 'https://127.0.0.1:443/'; then exit 1; fi
+          install -d -m 0755 "$RUNNER_TEMP/brti-proof"
+          sudo install -d -m 0755 /opt/strata-brti-468
+          for f in run.cjs reader.cjs candidate-tree; do
+            sudo install -m 0644 "$RUNNER_TEMP/brti-probe/$f" "/opt/strata-brti-468/$f"
+          done
+      - name: Verify authenticated exact reader across two fresh process boots
+        env:
+          READER_KEY_ID: ${{ secrets.STRATA_BRTI_READONLY_KEY_ID }}
+          READER_PRIVATE_KEY: ${{ secrets.STRATA_BRTI_READONLY_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$READER_KEY_ID" || -z "$READER_PRIVATE_KEY" ]]; then
+            echo "::error::brti_read_only_signer_unmounted"
+            exit 1
+          fi
+          node_bin="$(command -v node)"
+          printf '%s\0%s\0' "$READER_KEY_ID" "$READER_PRIVATE_KEY" |
+            sudo -n -u strata_brti env -i NODE_NO_WARNINGS=1 "$node_bin" /opt/strata-brti-468/run.cjs run "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" |
+            tee "$RUNNER_TEMP/brti-proof/receipt.json"
+          cat "$RUNNER_TEMP/brti-proof/receipt.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve the redacted reader receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: brti-468-reader-restart-receipt
+          path: ${{ runner.temp }}/brti-proof/receipt.json
+          if-no-files-found: error
+          retention-days: 7
