@@ -73,12 +73,18 @@ test('malformed present dollar prices never fall back to legacy values or rescal
  }
 });
 
-test('public 429 identifies provider and suppresses repeated requests without fabricating fresh data',async()=>{
- let requests=0,wall=NOW,mono=100;
- const api=createPublicForwardTestFeeds(async()=>{requests++;return new Response('',{status:429,headers:{'Retry-After':'60'}})},()=>new Date(wall),()=>mono);
- await assert.rejects(api.btc(),/provider=coinbase.*HTTP 429.*retryAfterMs=60000/);
- wall+=60_000;mono+=5000;
- await assert.rejects(api.btc(),/provider=coinbase.*cooldown.*remainingMs=55000/);
+test('market HTTP cooldown and unavailable BRTI remain independent across quiet cycles', async () => {
+ let requests=0, mono=100;
+ const api=createPublicForwardTestFeeds(async()=>{
+   requests++;
+   return new Response('', {status:429, headers:{'Retry-After':'60'}});
+ },()=>new Date(NOW),()=>mono);
+ await assert.rejects(api.btc(), {message:'brti_decision_unavailable'});
+ assert.equal(requests,0);
+ await assert.rejects(api.market(), /provider=kalshi.*HTTP 429.*retryAfterMs=60000/);
+ mono+=5000;
+ await assert.rejects(api.market(), /provider=kalshi.*cooldown.*remainingMs=55000/);
+ await assert.rejects(api.btc(), {message:'brti_decision_unavailable'});
  assert.equal(requests,1);
 });
 

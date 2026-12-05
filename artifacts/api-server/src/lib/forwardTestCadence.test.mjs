@@ -51,7 +51,7 @@ test('success, throttling, unrelated failures and elapsed boundary close fast la
  const t=900000,missing='Kalshi exact market strike is missing or invalid';
  for(const reason of [null,'Public market feed returned HTTP 429','Public market feed returned HTTP 503',
    'Kalshi market snapshot is missing or stale','Kalshi market ticker is invalid',
-   'Kalshi market end time is missing or invalid','Coinbase BTC feed is missing, malformed, or stale']){
+   'Kalshi market end time is missing or invalid','Authenticated BRTI feed is missing, malformed, or stale']){
   const retry=new BoundaryDiscoveryRecovery();
   assert.equal(retry.periodMs(missing,t),1000);
   assert.equal(retry.periodMs(reason,t+1000),5000);
