@@ -61,7 +61,7 @@ export default function LiveProgressPanel({
 
   const target = kalshiMarket?.target ?? null;
   
-  const isHealthy = !market.marketError && market.coinbaseStatus === 'open' &&
+  const isHealthy = !market.marketError && market.brtiStatus === 'open' &&
     market.marketUpdatedAt !== null && now - market.marketUpdatedAt < 15_000;
   const evalAge = market.lastEvaluationAt ? now - market.lastEvaluationAt : null;
   const isEvaluatingNormally = isHealthy && evalAge !== null && evalAge < 15000;
@@ -77,7 +77,7 @@ export default function LiveProgressPanel({
   const activePosition = market.activePosition;
   const noTradeReason = market.marketError
     ? 'Market feed unavailable — waiting for a fresh Kalshi quote.'
-    : market.coinbaseStatus !== 'open'
+    : market.brtiStatus !== 'open'
       ? 'BTC feed is not live — waiting for a fresh tick.'
       : market.strategy.note || 'Waiting for a qualifying condition.';
 
