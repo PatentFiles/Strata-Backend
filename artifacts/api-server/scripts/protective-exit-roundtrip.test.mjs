@@ -1,6 +1,6 @@
-import {brtiFixturePlugin} from './brti-fixture-build.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {execFileSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {realpathSync} from 'node:fs';
 import {EventEmitter} from 'node:events';
@@ -9,9 +9,19 @@ import {tmpdir} from 'node:os';
 import {createHash,generateKeyPairSync} from 'node:crypto';
 import {runInNewContext} from 'node:vm';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 const argument=name=>{const at=process.argv.indexOf(name);return at<0?undefined:process.argv[at+1];};
 const base=realpathSync(path.resolve(argument('--source-root')??fileURLToPath(new URL('../../../',import.meta.url))));
+// Only an explicitly selected, clean pre-hold source may exercise the old signed-sale assertions.
+const historical=process.argv.includes('--historical-held-sale');
+if(historical){
+ assert.ok(argument('--source-root'),'historical source root required');
+ const git=(...args)=>execFileSync('git',['-C',base,...args],{encoding:'utf8'}).trim();
+ assert.equal(git('rev-parse','HEAD'),'3c204e2d888e16df9f84a6668a6bbd5c46811fce');
+ assert.equal(git('status','--porcelain','--untracked-files=no'),'');
+}
+// Both halves of the synthetic subscription must share the selected source tree.
+const {brtiFixturePlugin}=await import(pathToFileURL(path.join(base,'artifacts/api-server/scripts/brti-fixture-build.mjs')).href);
 const out=path.resolve(argument('--out-dir')??await mkdtemp(path.join(tmpdir(),'strata-protective-roundtrip-')));
 await mkdir(out,{recursive:true});
 const lib=base+'/artifacts/api-server/src/lib';
@@ -357,7 +367,7 @@ for(const spec of [
  if(!spec.blocked){await assert.rejects(f.openInput.dispatchProtectiveExit(selection));assert.equal(f.posts.length,spec.posts);assert.equal(f.reservations.length,1);}
  // Isolation comes from the VM import allowlist and fake fetch/timers above, not counters.
 });
-for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceAge:4500,signDelay:501,posts:0,blocked:true},{name:'tampered-final-read',tamperFinal:true,posts:0},...['intact','disconnect','gap','tamper'].map(agedAtLock=>({name:'expired-at-locked-read-'+agedAtLock,agedAtLock,posts:0,blocked:agedAtLock==='intact',tamperFinal:agedAtLock==='tamper'})),{name:'sealed BRTI exactly 3000 ms after signing',exactProviderAge:3000,posts:1},{name:'sealed BRTI exactly 3001 ms after signing',exactProviderAge:3001,posts:0,blocked:true},...['disconnect','gap'].map(feedLoss=>({name:feedLoss+'-after-signing',feedLoss,posts:0,blocked:true}))])await test('independent held producer → actual signed dispatcher: '+spec.name,async()=>{
+if(historical)for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceAge:4500,signDelay:501,posts:0,blocked:true},{name:'tampered-final-read',tamperFinal:true,posts:0},...['intact','disconnect','gap','tamper'].map(agedAtLock=>({name:'expired-at-locked-read-'+agedAtLock,agedAtLock,posts:0,blocked:agedAtLock==='intact',tamperFinal:agedAtLock==='tamper'})),{name:'sealed BRTI exactly 3000 ms after signing',exactProviderAge:3000,posts:1},{name:'sealed BRTI exactly 3001 ms after signing',exactProviderAge:3001,posts:0,blocked:true},...['disconnect','gap'].map(feedLoss=>({name:feedLoss+'-after-signing',feedLoss,posts:0,blocked:true}))])await test('independent held producer → actual signed dispatcher: '+spec.name,async()=>{
  const f=installExitFixture(await start(fixture('false',{direct:true})),spec);
  const directHeldId=await f.bound.executor.captureIndependentExit(parentId);assert.ok(directHeldId,'actual sealed held source');
  const selection={positionId:parentId,market,side:'YES',quantityHundredths:'25',minimumExitMicros:400000,directHeldId};
@@ -394,7 +404,7 @@ await test('loss of the BRTI subscription refuses held capture and preserves the
  assert.equal(f.posts.length,0);
  assert.equal(f.position.quantity_hundredths,'25');
 });
-await test('a changed market that no longer qualifies at the fresh held check creates no exit',async()=>{
+if(historical)await test('a changed market that no longer qualifies at the fresh held check creates no exit',async()=>{
  const f=installExitFixture(await start(fixture('false',{direct:true})),{});
  const directHeldId=await f.bound.executor.captureIndependentExit(parentId);assert.ok(directHeldId);
  f.heldBtc='100020';f.now+=25;
@@ -402,6 +412,16 @@ await test('a changed market that no longer qualifies at the fresh held check cr
  await assert.rejects(f.openInput.dispatchProtectiveExit(selection),/fresh_held_exit_no_longer_qualifies/);
  assert.equal(f.intents.length,1);assert.equal(f.reservations.length,0);assert.equal(f.posts.length,0);
  assert.deepEqual([...f.directObservations.keys()],[directHeldId]);
+});
+if(!historical)await test('ordinary BRTI recross and adverse momentum preserve owned quantity without issuing a receipt',async()=>{
+ const f=installExitFixture(await start(fixture('false',{direct:true})),{});
+ for(const price of ['100020','99990','99950']){
+  f.heldBtc=price;f.now+=200;
+  assert.equal(await f.bound.executor.captureIndependentExit(parentId),null);
+ }
+ assert.equal(f.directObservations.size,0);assert.equal(f.intents.length,1);
+ assert.equal(f.reservations.length,0);assert.equal(f.posts.length,0);
+ assert.equal(f.position.quantity_hundredths,'25');assert.equal(f.openInput.entriesOpen(),false);
 });
 await writeFile(out+'/stub-boundaries.json',JSON.stringify({namedStubs:Object.keys(stubs),stubUses,scope:'Actual supervisor callback, executor, ledger, reserve, UNKNOWN commit, fee verification, signing, no-send and reconciliation. Startup approvals and advisory inspection eligibility are stubbed; SQL and provider responses are synthetic. VM imports, fetch and timers exclude real networking/scheduling. No PostgreSQL execution or rollback proof.'},null,2)+'\n');
 

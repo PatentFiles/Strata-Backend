@@ -1,0 +1,15 @@
+name: Prepare historical held-sale fixture
+description: Install the isolated pre-hold source and its locked dependencies
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: 3c204e2d888e16df9f84a6668a6bbd5c46811fce
+        path: .held-sale-baseline
+        persist-credentials: false
+    - shell: bash
+      working-directory: .held-sale-baseline
+      run: |
+        test "$(git rev-parse HEAD)" = 3c204e2d888e16df9f84a6668a6bbd5c46811fce
+        pnpm install --frozen-lockfile

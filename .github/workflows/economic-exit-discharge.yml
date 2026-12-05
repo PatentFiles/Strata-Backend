@@ -19,6 +19,7 @@ on:
       - 'supabase/migrations/*economic_settlement*'
       - 'supabase/migrations/*economic_exit_obligation*'
       - '.github/workflows/economic-exit-discharge.yml'
+      - '.github/actions/held-sale-baseline/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,6 +39,7 @@ jobs:
           node-version: '24'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/held-sale-baseline
       - run: pnpm run typecheck
       - name: Offline signed-evidence and authenticated route regressions
         working-directory: artifacts/api-server
@@ -66,7 +68,14 @@ jobs:
         run: pnpm run test:economic-settlement-native && pnpm run test:economic-discharge-native && pnpm run test:economic-recovery-batch-native
       - run: pnpm --filter @workspace/api-server run build
 
-      - name: Full real worker cycle after canonical economic discharge
+      - name: Historical signed sale, discharge and restart
+        working-directory: .held-sale-baseline/artifacts/api-server
+        env:
+          PG_BIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
+        run: |
+          export PATH="$PG_BIN:$PATH"
+          pnpm run test:economic-discharge-cycle
+      - name: Ordinary BRTI hold after canonical economic discharge
         working-directory: artifacts/api-server
         env:
           PG_BIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin

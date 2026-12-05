@@ -704,8 +704,9 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFeed:(connection:ReturnType<typeof installDecisionBrtiFixture>)=>void;verifyReceipt:(event:unknown,oldest:number)=>void}=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"yes_1523_lock_bounded"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_expired"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
-  const priceRetry=priceScenario===true;
+export async function runEconomicDischargeFullCycle(priceScenario:boolean|"ordinary_hold"|"ordinary_hold_price_retry"|{onFeed:(connection:ReturnType<typeof installDecisionBrtiFixture>)=>void;verifyReceipt:(event:unknown,oldest:number)=>void}=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"yes_1523_lock_bounded"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_expired"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
+  const ordinaryHold=priceScenario==="ordinary_hold"||priceScenario==="ordinary_hold_price_retry";
+  const priceRetry=priceScenario===true||priceScenario==="ordinary_hold_price_retry";
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
   const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
@@ -792,6 +793,14 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
   return result;
  };
  const scopedHeldCapture=new AsyncLocalStorage<boolean>();
+ const completedHoldPrices:number[]=[];
+ if(ordinaryHold)DirectEntrySource.prototype.captureHeld=async function(db,id,signal){
+  const price=btc;
+  const result=await originalHeldCapture.call(this,db,id,signal);
+  assert.equal(result,null,"ordinary recross and momentum cannot create a held receipt");
+  if(price===btc)completedHoldPrices.push(price);
+  return result;
+ };
  if(stalledFee==="held_deadline")DirectEntrySource.prototype.captureHeld=function(db,id,signal){
   return scopedHeldCapture.run(!!signal,()=>originalHeldCapture.call(this,db,id,signal));
  };
@@ -1513,6 +1522,33 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
    const gross=fills.reduce((total,x)=>total+Math.round(Number(x.count_fp)*Number(x.no_price_dollars)*1e6),0);
    assert.equal(gross,quoteSwing==='partial'?480000:1460000);
    assert.equal((await setup.query("SELECT cash_micros FROM v13_production_account WHERE id=$1",[account])).rows[0].cash_micros,String(cash));
+  }
+  if(ordinaryHold){
+   const custody=async()=>(await setup.query(`SELECT
+    (SELECT cash_micros::text FROM public.v13_production_account WHERE id=$1) cash,
+    (SELECT reserved_micros::text FROM public.v13_production_account WHERE id=$1) reserve,
+    (SELECT sum(quantity_hundredths)::text FROM public.v13_production_position WHERE account_id=$1 AND market=$2) qty,
+    (SELECT array_agg(id ORDER BY id) FROM public.v13_production_intent WHERE account_id=$1 AND market=$2 AND kind='ENTRY') entries,
+    (SELECT count(*)::int FROM public.v13_production_intent WHERE account_id=$1 AND market=$2 AND kind='EXIT') exits,
+    (SELECT count(*)::int FROM public.v13_production_observation WHERE account_id=$1 AND kind='DIRECT_HELD_LIVE_V1') receipts,
+    (SELECT count(*)::int FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1) reservations`,
+    [account,successor])).rows[0];
+   const before=await custody();
+   assert.equal(before.cash,String(cash));
+   assert.equal(before.qty,String(qty));assert(qty>0&&Number(before.reserve)>0);
+   assert.equal(before.entries.length,1);assert.equal(before.exits,0);assert.equal(before.receipts,0);
+   const bookStart=oneSidedReads;
+   for(const price of [99980,99950]){
+    btc=price;
+    await until(async()=>completedHoldPrices.filter(value=>value===price).length>=2,describe);
+   }
+   if(oneSidedHeld)assert(oneSidedReads>=bookStart+4);
+   assert.deepEqual(await custody(),before);
+   assert.deepEqual(submitted.map(order=>order.reduce),[false]);
+   assert.deepEqual(httpErrors,[]);
+   assert.deepEqual((await setup.query("SELECT (SELECT count(*)::int FROM private.strata_economic_settlement_receipt) booked,(SELECT count(*)::int FROM private.strata_economic_exit_discharge) discharged,(SELECT count(*)::int FROM public.v13_production_event WHERE kind='SETTLEMENT') settlement_events")).rows[0],{booked:1,discharged:1,settlement_events:1});
+   assert.deepEqual((await setup.query("SELECT i.state,m.state AS marker FROM public.v13_production_intent i JOIN private.strata_emergency_exit_reservations m USING(client_order_id) WHERE i.id=$1",[retired])).rows,[{state:'DISPATCHED',marker:'UNKNOWN'}]);
+   return;
   }
   btc=(quoteSwing||noIncident)?100020:99980;
   if(stalledFee){

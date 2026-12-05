@@ -12,6 +12,7 @@ on:
       - 'artifacts/api-server/scripts/run-protective-fee-disposable.mjs'
       - 'artifacts/api-server/package.json'
       - '.github/workflows/protective-final-send.yml'
+      - '.github/actions/held-sale-baseline/**'
 permissions:
   contents: read
 jobs:
@@ -34,6 +35,7 @@ jobs:
         with:
           node-version: 24
       - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/held-sale-baseline
       - run: pnpm run typecheck
       - name: Install isolated PostgreSQL tooling
         run: |
@@ -59,6 +61,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           node scripts/run-v13-disposable-postgres.mjs src/lib/strata/ownerFeeEmergencyExitReserve.test.ts
           node scripts/run-v13-disposable-postgres.mjs src/lib/strata/kalshiBalanceQuota.test.ts
+      - name: Historical sealed held-sale dispatch and post-sign cutoffs
+        working-directory: artifacts/api-server
+        run: node scripts/protective-exit-roundtrip.test.mjs --historical-held-sale --source-root ../../.held-sale-baseline
       - name: Actual round trip, unit checks and disposable PostgreSQL predicates, locks and rollback
         env:
           NODE_ENV: test
@@ -72,10 +77,13 @@ jobs:
               node scripts/run-v13-disposable-postgres.mjs scripts/brti-entry-signing.postgres.test.mjs "$lane" "$scenario" || exit 1
             done
           done
-      - name: Full protective lifecycle with the opposite ladder empty
+      - name: Ordinary BRTI hold with the opposite ladder empty
         run: pnpm --filter @workspace/api-server run test:one-sided-protective-exit
-      - name: Bounded protective pre-intent reads, STOP, and KILL in both fee modes
-        working-directory: artifacts/api-server
+      - name: Historical signed protective lifecycle with the opposite ladder empty
+        working-directory: .held-sale-baseline
+        run: pnpm --filter @workspace/api-server run test:one-sided-protective-exit
+      - name: Historical bounded protective pre-intent reads, STOP, and KILL in both fee modes
+        working-directory: .held-sale-baseline/artifacts/api-server
         run: |
           set -e
           for fixture in src/lib/strata/boundedProtective*.postgres.test.ts; do
