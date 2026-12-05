@@ -1,3 +1,4 @@
+import {installDecisionBrtiFixture} from "./fixtures/decisionBrti.fixture";
 import {logger as incidentLogger} from "../logger";
 import * as protectiveAdvisoryReadHooks from "./ownerFeeEmergencyExitRead";
 import {normalizeLiveDecision,writeLiveDecisionBatch} from '../v13-production/liveDecisionAnalytics';
@@ -203,11 +204,6 @@ function externalFixture(scenario:Scenario,allowFlatRenewal=false,beforeFinalMet
  const transport:typeof fetch=async(input,init)=>{
   const u=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
   const method=init?.method??'GET';
-  if(cooperative&&u.origin==='https://api.exchange.coinbase.com'){
-   assert.equal(method,'GET');
-   assert.equal(u.pathname,'/products/BTC-USD/ticker');
-   return response({price:'100100',time:new Date().toISOString()});
-  }
   assert.equal(u.origin,'https://external-api.kalshi.com');
   const path=u.pathname;requests++;paths.push(method+' '+path);
   assert(paths.length<1000,'unexpected transport loop');
@@ -315,6 +311,7 @@ export async function withPublicHeldReplacementFixture(options?:{
   exchange:ReturnType<typeof externalFixture>;
   signedPaths:readonly string[];transportErrors:readonly string[]}):Promise<void>;
 }) {
+ if(options?.cooperativeFeeMode)installDecisionBrtiFixture(async()=>({price:"100100"}));
  const originalFetch=globalThis.fetch;
  const external=externalFixture(options?.cooperativeFeeMode?'partial_then_flat':'durable_no_send',
   false,undefined,!!options?.cooperativeFeeMode);
@@ -1026,22 +1023,23 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  // Keep the new live market distinct from the historical already-settled market.
  const successor='KXBTC15M-REHEARSAL-SUCCESSOR';market.ticker=successor;market.event_ticker=successor+'-EVENT';
  const respond=(body:unknown,status=200)=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json'}});
- globalThis.fetch=async(input,init)=>{
-  const u=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
-  const path=u.pathname,method=init?.method??'GET';
-  if(u.origin==='https://api.exchange.coinbase.com'&&method==='GET'){
+ installDecisionBrtiFixture(async signal=>{
    if(stalledFee==="held_deadline"&&scopedHeldCapture.getStore()&&!stalledAt){
-    stalledAt=performance.now();const signal=init?.signal;
+    stalledAt=performance.now();
     assert.ok(signal,"exact held provider obtains the original deadline signal");
     await new Promise<void>(resolve=>{
      const onAbort=()=>{abortAt=performance.now();abortName=signal.reason?.name??"";setTimeout(()=>{lateReadReturned=true;resolve();},320);};
      if(signal.aborted)onAbort();else signal.addEventListener("abort",onAbort,{once:true});
     });
    }
-   reads++;const stamp=Date.now()-(incident&&qty>0?1550:ab&&qty>0&&exitPrepareCount===0?1500:profiled?(second?1348:1449):0);
-   if(second&&btc>100000&&!providerAt)providerAt=stamp;
-   return respond({price:String(btc),time:new Date(stamp).toISOString()});
-  }
+   reads++;
+   const delayMs=incident&&qty>0?1550:ab&&qty>0&&exitPrepareCount===0?1500:profiled?(second?1348:1449):0;
+   const observed=second&&btc>100000&&!providerAt?(stamp:number)=>{providerAt=stamp;}:undefined;
+   return {price:String(btc),delayMs,observed};
+ });
+ globalThis.fetch=async(input,init)=>{
+  const u=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
+  const path=u.pathname,method=init?.method??'GET';
   try{
    assert.equal(u.origin,'https://external-api.kalshi.com');
    if(method==='POST'){

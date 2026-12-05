@@ -155,10 +155,7 @@ try {
     run(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["run", "test:v13-safety-all"], { timeout: 1_200_000 });
   } else {
     const testFile = telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
-    run(workspaceBin(api, "esbuild"),
-      [testFile, "--bundle", "--platform=node", "--format=cjs",
-    `--outfile=${root}/acceptance.cjs`, "--external:pg-native", "--external:pdfjs-dist",
-    "--external:pdfjs-dist/*", "--external:pino", "--external:pino-pretty"]);
+    run(process.execPath, ["scripts/brti-fixture-build.mjs",testFile,`${root}/acceptance.cjs`]);
     run(process.execPath, ["--test", "--test-reporter=tap", `${root}/acceptance.cjs`]);
   }
 } finally {

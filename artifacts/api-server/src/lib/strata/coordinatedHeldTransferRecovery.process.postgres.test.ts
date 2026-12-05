@@ -1,3 +1,4 @@
+import {installDecisionBrtiFixture} from "./fixtures/decisionBrti.fixture";
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -130,6 +131,7 @@ async function destinationProcess() {
     Object.defineProperty(response, "url", { value: url });
     return response;
   };
+  installDecisionBrtiFixture(async()=>({price:"100100"}));
   globalThis.fetch = transport;
   const resume = deferred<void>();
   const wallClock = Date.now;
