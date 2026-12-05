@@ -1,3 +1,4 @@
+import {liveEmergencyPolicyBlockReason} from "../v13-production/liveEmergencyPolicy";
 import {ownerArmFence,assertOwnerArmFence,withoutOwnerArmFence} from './ownerArmContext';
 import {armTransaction,type ArmDatabase} from './ownerArmStore';
 import {protectiveRecoveryLivenessStage} from "./protectiveRecoveryLiveness";
@@ -535,6 +536,8 @@ export function createProductionPersonalSession(
   const coordinated = staging?.coordinatorPublicKey && "connect" in db
     ? createCoordinatedHeldHandoff(db, staging.coordinatorPublicKey, staging.transport) : undefined;
   const supervisor = createTradingSupervisor(async (input, heldOpening) => {
+    const emergencyPolicyBlock=liveEmergencyPolicyBlockReason(true);
+    if(emergencyPolicyBlock)return {ok:false,reason:emergencyPolicyBlock};
     const held = heldOpening?.handoff;
     if((input.action==="HELD_HANDOFF")!==!!held || (held && !staging))
       return {ok:false,reason:"held_bootstrap_capability_invalid"};
@@ -1458,6 +1461,8 @@ export function createProductionPersonalSession(
   };
   return {...control,
     async startTransferredHeld(capability){
+      const emergencyPolicyBlock=liveEmergencyPolicyBlockReason(true);
+      if(emergencyPolicyBlock)return {ok:false,reason:emergencyPolicyBlock,workerStarted:false};
       const coordinatedScope = coordinated?.scope(capability);
       const scope = staging && (coordinatedScope ?? heldHandoffScope(db, capability));
       if(!scope)return {ok:false,reason:"held_bootstrap_capability_invalid",workerStarted:false};
@@ -1466,6 +1471,8 @@ export function createProductionPersonalSession(
       return startTransferred(scope, () => coordinatedScope ? coordinated?.take(capability) : takeHeldHandoff(db,capability));
     },
     releaseHeldIncumbent(input) {
+      const emergencyPolicyBlock=liveEmergencyPolicyBlockReason(true);
+      if(emergencyPolicyBlock)return Promise.resolve(refused);
       if(!staging)return Promise.resolve(refused);
       return reserveRelease<Awaited<ReturnType<IncumbentRelease["release"]>>>(input, "drain", refused,
         (mayDrain, _relinquish, incumbent) => incumbent?.lease.releaseSha === input.releaseSha
@@ -1473,6 +1480,8 @@ export function createProductionPersonalSession(
     },
     heldHandoffDestinationId: coordinated?.destinationId,
     async drainCoordinatedHeldIncumbent(authorization) {
+      const emergencyPolicyBlock=liveEmergencyPolicyBlockReason(true);
+      if(emergencyPolicyBlock)return refused;
       if(!coordinated)return refused;
       try {
         const pinned = coordinated.authorize(authorization);
@@ -1483,6 +1492,8 @@ export function createProductionPersonalSession(
       } catch { return refused; }
     },
     async acceptCoordinatedHeld(serializedReceipt) {
+      const emergencyPolicyBlock=liveEmergencyPolicyBlockReason(true);
+      if(emergencyPolicyBlock)return refused;
       if(!coordinated)return refused;
       try {
         const request = coordinated.inspect(serializedReceipt);
@@ -1494,6 +1505,8 @@ export function createProductionPersonalSession(
       } catch { return refused; }
     },
     async reclaimCoordinatedHeldIncumbent(serializedReceipt, authorization) {
+      const emergencyPolicyBlock=liveEmergencyPolicyBlockReason(true);
+      if(emergencyPolicyBlock)return refused;
       if (!coordinated) return refused;
       try {
         const pinned = structuredClone(authorization);
@@ -1506,6 +1519,8 @@ export function createProductionPersonalSession(
       } catch { return refused; }
     },
     async recoverCoordinatedHeldTransfer(serializedReceipt, authorization) {
+      const emergencyPolicyBlock=liveEmergencyPolicyBlockReason(true);
+      if(emergencyPolicyBlock)return refused;
       if (!coordinated) return refused;
       try {
         const pinned = structuredClone(authorization);

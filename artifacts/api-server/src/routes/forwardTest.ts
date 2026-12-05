@@ -1,3 +1,4 @@
+import {readDecisionBrtiPublisherProof} from "../lib/brtiDecisionPublisher";
 import { assertPaperAnalyticsAvailable, paperAnalyticsPaused, PAPER_ANALYTICS_PAUSE_MESSAGE } from "../lib/paperAnalyticsMaintenance";
 import { getAuth } from "@clerk/express";
 import {
@@ -118,7 +119,7 @@ export async function readForwardTestStatus() {
 /**
  * Authenticated read-only CF Benchmarks market-reference diagnostics.
  * Does not return credentials, provide a provider settlement verdict, or
- * change the Coinbase champion's execution threshold.
+ * change any account's execution threshold.
  */
 export async function readForwardTestBrtiReference() {
   const status=readKalshiBrtiShadowStatus();
@@ -135,7 +136,7 @@ export async function readForwardTestBrtiReference() {
         if(status.sourceFresh&&status.lastFrame){
           comparison=compareBrtiToKalshiStrike(status.lastFrame,{
             ticker:window.ticker,target:window.target,
-            closeAtMs:window.endsAt.getTime(),coinbaseSpot:engine?.btcPrice,
+            closeAtMs:window.endsAt.getTime(),
           });
         }
         const tick=status.lastIndex;
@@ -149,11 +150,9 @@ export async function readForwardTestBrtiReference() {
             spotUsd:tick.currentIndexUsd,
             strikeUsd:window.target.toFixed(2),
             spreadToStrikeUsd:Math.round((p-window.target)*100)/100,
-            // Current engine persists Coinbase price but NOT the provider's
-            // source timestamp. Never present an unsynchronized price
-            // difference as an observed, same-instant settlement-index basis.
+            // Legacy response fields retained as explicitly retired; no second spot provider.
             coinbaseBasisUsd:null,
-            coinbaseBasisStatus:"UNVERIFIED_COINBASE_PROVIDER_TIMESTAMP",
+            coinbaseBasisStatus:"LEGACY_SPOT_COMPARISON_RETIRED",
             observedAtMs:tick.sourceTimestampMs,
             settlementAuthority:false,readOnly:true,tradingAuthority:false,
           };
@@ -161,7 +160,7 @@ export async function readForwardTestBrtiReference() {
       }
     }catch{/* No same-market signal/target => no calculated comparison. */}
   }
-  return {...status,comparison,spotComparison,producer:"KALSHI_AUTHENTICATED_CF_BENCHMARKS",
+  return {...status,comparison,spotComparison,decisionPublisherProof:readDecisionBrtiPublisherProof(),producer:"KALSHI_AUTHENTICATED_CF_BENCHMARKS",
     sourceIndex:"BRTI",readOnly:true,paperOnly:true,tradingAuthority:false,
     warning:"Reference only. 1Hz final-minute BRTI is not official settlement. Optional 5Hz index is instant-price research only. Coinbase source time is not persisted, so same-instant basis is unverified. Neither permits trade entry."};
 }

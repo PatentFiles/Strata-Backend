@@ -1,4 +1,5 @@
 import {randomUUID} from "node:crypto";
+import {deployedGitSha, DEPLOYED_SHA_RUNTIME_UNAVAILABLE} from "./strata/deployedGitSha";
 import type {parseKalshiFastBrtiTick, FastBrtiTick} from "./cfBenchmarksFastReference";
 
 export type DecisionBrtiEvent = Readonly<FastBrtiTick & {
@@ -23,10 +24,32 @@ let active: {generation: string; continuity: number; eligible: boolean} | null =
 let lastProviderMs = 0;
 let lastUpstreamMs = 0;
 let lastReceiptMs = 0;
+// Advisory only: this snapshot cannot satisfy a waiter or any order gate.
+const publisherBootId = randomUUID();
+const publisherBootedAtMs = Math.floor(performance.timeOrigin);
+const publisherReleaseSha = deployedGitSha();
+let lastEligibleDecisionTick: DecisionBrtiEvent | null = null;
+
+export function readDecisionBrtiPublisherProof() {
+  const event = lastEligibleDecisionTick;
+  const now = Date.now();
+  if (!event || !active?.eligible || event.generation !== active.generation ||
+      event.continuity !== active.continuity ||
+      publisherReleaseSha === DEPLOYED_SHA_RUNTIME_UNAVAILABLE ||
+      event.sourceTimestampMs < publisherBootedAtMs || now < event.receivedAtMs ||
+      now - event.sourceTimestampMs > MAX_AGE_MS) return null;
+  return {scope:"PRODUCTION_DECISION_PUBLISHER_ONLY", channel:"cfbenchmarks_value_5hz",
+    bootId:publisherBootId, bootedAtMs:publisherBootedAtMs, releaseSha:publisherReleaseSha,
+    generation:event.generation, continuity:event.continuity, sid:event.sid, seq:event.seq,
+    providerAtMs:event.sourceTimestampMs, upstreamAtMs:event.upstreamReceivedAtMs,
+    receivedAtMs:event.receivedAtMs, observedAtMs:now, accountWorkerConsumptionProven:false,
+    tradingAuthority:false} as const;
+}
 
 function invalidate() {
   if (active) active.continuity++;
   delivered.clear();
+  lastEligibleDecisionTick = null;
   for (const waiter of pending) waiter.finish(Error("brti_decision_continuity_lost"));
 }
 
@@ -135,6 +158,7 @@ export function openDecisionBrtiConnection() {
     const event: DecisionBrtiEvent = Object.freeze({...tick, generation: generation.generation,
       continuity: generation.continuity, sid, seq: sequence});
     const now = Date.now();
+    if (now - event.sourceTimestampMs <= MAX_AGE_MS) lastEligibleDecisionTick = event;
     for (const waiter of pending) {
       if (now >= waiter.expires) { waiter.finish(Error("brti_decision_timeout")); continue; }
       if (event.sourceTimestampMs <= waiter.after || now - event.sourceTimestampMs > MAX_AGE_MS) continue;

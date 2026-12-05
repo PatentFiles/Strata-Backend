@@ -1,4 +1,5 @@
 # Strata backend
+> **BRTI-only release candidate (inactive):** The runtime decision source is the authenticated Kalshi 5 Hz BRTI publisher. Historical Coinbase notes below describe retired paths, not a fallback or setup procedure. The separate paper process refuses startup without its own authenticated relay; the API publisher and open-position reconciliation do not grant trading authority. Live starts and routine closes are refused while the emergency rule is unapproved.
 
 Start with the [current source and verification guide](./docs/CURRENT_SOURCE_GUIDE.md).
 

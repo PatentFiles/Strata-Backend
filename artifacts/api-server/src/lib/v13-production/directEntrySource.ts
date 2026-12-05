@@ -1,3 +1,4 @@
+import {liveEmergencyPolicyBlockReason} from "./liveEmergencyPolicy";
 import {directBookDepthAudit} from "./directBookDepthAudit";
 import type {CommittedForwardSourceHint} from '../forwardTestSignalWake';
 import {directTargetReadiness} from "./directTargetReadiness";
@@ -555,6 +556,7 @@ export class DirectEntrySource{
   return r.rows.length===1?r.rows[0]:null;
  }
  async captureHeld(db:Query,parentId:string,signal?:AbortSignal):Promise<string|null>{
+  if(liveEmergencyPolicyBlockReason(this.#environment==="LIVE_OBSERVATION"))return null;
   this.assertExecutorBinding(this.#environment==="SIMULATION"?"SIMULATION":"LIVE",this.#scope);
   requireProof(!this.#transferredPosition||parentId===this.#transferredPosition.positionId,"held_only_transferred_position_changed");
   if(this.#running)return null;this.#running=true;
@@ -640,6 +642,7 @@ export class DirectEntrySource{
   return status==="expired"?"expired":status==="current";
  }
  async #readHeld(db:Query,id:string,parentId:string,now:number,allowExpired:boolean):Promise<DirectHeldEvaluation|null>{
+  if(liveEmergencyPolicyBlockReason(this.#environment==="LIVE_OBSERVATION"))return null;
   this.assertExecutorBinding(this.#environment==="SIMULATION"?"SIMULATION":"LIVE",this.#scope);
   if(!UUID.test(id)||!time(now)||(this.#transferredPosition&&parentId!==this.#transferredPosition.positionId))return null;
   await this.#assertDatabase(db,allowExpired);
