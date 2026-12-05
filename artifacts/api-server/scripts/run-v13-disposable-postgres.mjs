@@ -1,3 +1,4 @@
+import {signedFixtureFence} from "./disposable-signed-fence.mjs";
 import { mkdtempSync, readdirSync, existsSync, rmSync, writeFileSync, appendFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve, delimiter } from "node:path";
@@ -52,17 +53,7 @@ net.Socket.prototype.connect = function(...args) {
   if (!local(host)) throw Error("offline_external_socket_denied");
   return connect.apply(this, args);
 };
-// The signed lifecycle test bundle is usable only in this runner's child,
-// with the original loopback-only socket fence and the exact disposable DB.
-const fencedConnect = net.Socket.prototype.connect;
-module.exports.assertSignedFixture = () => {
-  if (process.argv[1] !== ${JSON.stringify(join(root,"acceptance.cjs"))} ||
-      process.env.DATABASE_URL !== ${JSON.stringify(url)} ||
-      process.env.V13_DISPOSABLE_DATABASE_URL !== process.env.DATABASE_URL ||
-      net.Socket.prototype.connect !== fencedConnect)
-    throw Error("signed_fixture_outside_disposable_runner");
-};
-const realFetch = globalThis.fetch;
+${signedFixtureFence(root,url)}const realFetch = globalThis.fetch;
 globalThis.fetch = (...args) => {
   const u = new URL(typeof args[0] === "string" || args[0] instanceof URL ? args[0] : args[0].url);
   if (!local(u.hostname)) throw Error("offline_external_fetch_denied");

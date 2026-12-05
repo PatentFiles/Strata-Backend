@@ -1,3 +1,4 @@
+import {readFileSync} from "node:fs";
 import {createRequire} from "node:module";
 import {dirname, join, resolve} from "node:path";
 import {build} from "esbuild";
@@ -14,7 +15,26 @@ export const brtiFixturePlugin={name:"disposable-brti",setup(builder){
 // Deliberately absent from the exported general BRTI plugin and shipping build.
 function signedLifecyclePlugin(entry, outfile, fence) {
   const test = /^src\/lib\/strata\/(?:directDispatchTimingReplay|economicDischargeFullCycle|overnightProtectiveSix(?:Durable)?|boundedProtective(?:Reviewed|Durable)(?:Deadline|HeldDeadline|Kill|Stop|Cleanup)|oneSidedProtective(?:Reviewed|Durable)|cooperativeHeld(?:CloseReviewed|CloseDurable|ConservativeRefusal))\.postgres\.test\.ts$/;
-  if (!test.test(entry) && entry !== "scripts/brti-entry-signing.postgres.test.mjs") return [];
+  const additionalEntries = [
+    "scripts/brti-entry-signing.postgres.test.mjs",
+    "src/lib/v13-production/acceptance.test.ts",
+    "src/lib/v13-production/intentTriggerSemantics.postgres.test.ts",
+    "src/lib/strata/personalExecution.integration.test.ts",
+    "src/lib/strata/directPriceRetryFullCycle.postgres.test.ts",
+    "src/lib/strata/coordinatedHeldTransferRecovery.process.postgres.test.ts",
+    "src/lib/strata/heldSupervisorAmbiguous.postgres.test.ts",
+    "src/lib/strata/heldSupervisorDispatch.postgres.test.ts",
+    "src/lib/strata/heldSupervisorNoSend.postgres.test.ts",
+    "src/lib/strata/restrictedCombinedRevocation.postgres.test.ts",
+    "src/lib/strata/restrictedPlatformVault.postgres.test.ts",
+    "src/lib/strata/restrictedCombinedSuccessor.postgres.test.ts",
+    "src/lib/strata/restrictedProtectiveAmbiguous.postgres.test.ts",
+    "src/lib/strata/restrictedProtectiveDispatch.postgres.test.ts",
+    "src/lib/strata/restrictedProtectiveNoSend.postgres.test.ts",
+    "src/lib/strata/walletAccountingAfterDischarge.postgres.test.ts",
+    "src/lib/strata/walletSuccessorRecovery.postgres.test.ts",
+  ];
+  if (!test.test(entry) && !additionalEntries.includes(entry)) return [];
   if (!fence || resolve(outfile) !== join(dirname(fence),"acceptance.cjs") ||
       process.env.NODE_OPTIONS !== "--require="+fence ||
       typeof createRequire(import.meta.url).cache[fence]?.exports.assertSignedFixture !== "function")
@@ -34,6 +54,21 @@ function signedLifecyclePlugin(entry, outfile, fence) {
   }}];
 }
 if(process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url){
+  if(process.argv[2]==="src/lib/paperWorkerProcess.postgres.test.ts"){
+    const [, , , outfile, fence]=process.argv;
+    if(!fence || resolve(outfile)!==join(dirname(fence),"acceptance.cjs") ||
+       process.env.NODE_OPTIONS!=="--require="+fence || !createRequire(import.meta.url).cache[fence]?.exports.assertPaperFixture)
+      throw Error("paper_fixture_requires_disposable_runner");
+    const entry=fileURLToPath(new URL("../src/paperWorkerMain.ts",import.meta.url));
+    const guard='throw new Error("paper_authenticated_brti_relay_unconfigured");';
+    const source=readFileSync(entry,"utf8");
+    if(source.split(guard).length!==2)throw Error("paper_relay_boundary_changed");
+    await build({stdin:{contents:'import {installDecisionBrtiFixture} from "./lib/strata/fixtures/decisionBrti.fixture";\n'+
+      source.replace(guard,`require.cache[${JSON.stringify(fence)}].exports.assertPaperFixture();
+        installDecisionBrtiFixture(async()=>({price:"60000"}));`),
+      loader:"ts",resolveDir:dirname(entry)},outfile:join(dirname(fence),"paper-fixture.cjs"),
+      platform:"node",format:"cjs",bundle:true,plugins:[brtiFixturePlugin],external:["pg-native","pino","pino-pretty","pdfjs-dist"]});
+  }
   await build({entryPoints:[process.argv[2]],outfile:process.argv[3],bundle:true,
     platform:"node",format:"cjs",plugins:[brtiFixturePlugin,...signedLifecyclePlugin(...process.argv.slice(2))],
     external:["pg-native","pdfjs-dist","pdfjs-dist/*","pino","pino-pretty"]});

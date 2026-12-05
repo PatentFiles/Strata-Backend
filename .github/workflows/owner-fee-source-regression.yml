@@ -219,10 +219,8 @@ jobs:
         run: pnpm --filter @workspace/api-server exec esbuild src/lib/strata/ownedProtectiveExitOrder.test.ts --bundle --platform=node --format=cjs --outfile=dist/ownedProtectiveExitOrder.test.cjs
       - name: Test live reduce-only YES/NO exits, liquidity caps and bad evidence
         run: DATABASE_URL=postgresql://test:test@127.0.0.1:5432/unreachable NODE_ENV=test node --test artifacts/api-server/dist/ownedProtectiveExitOrder.test.cjs
-      - name: Bundle worker recovery ordering tests
-        run: pnpm --filter @workspace/api-server exec esbuild src/lib/v13-production/workerProtectiveRecovery.test.ts --bundle --platform=node --format=cjs --outfile=dist/workerProtectiveRecovery.test.cjs
       - name: Verify protected recovery happens before V13 execution
-        run: DATABASE_URL=postgresql://test:test@127.0.0.1:5432/unreachable NODE_ENV=test node --test artifacts/api-server/dist/workerProtectiveRecovery.test.cjs
+        run: node artifacts/api-server/scripts/run-offline-held-worker.mjs workerProtectiveRecovery
       - name: Bundle V13 financial-intent protective exit tests
         run: pnpm --filter @workspace/api-server exec esbuild src/lib/strata/ownedProtectiveFinancialIntent.test.ts --bundle --platform=node --format=cjs --outfile=dist/ownedProtectiveFinancialIntent.test.cjs
       - name: Test sealed financial-intent protective exit pricing

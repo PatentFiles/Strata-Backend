@@ -2670,20 +2670,20 @@ test("timed BTC observations preserve direct stale and future refusals before bo
  const open=Math.floor(f.exchange.now/900000)*900000;
  const now=open+60_000;
  for(const timing of [false,true]){
+  let requests=0;
+  const feed=createPublicForwardTestFeeds(async()=>{requests++;throw Error('unexpected_http_request');},
+   ()=>new Date(now),()=>100,undefined,undefined,timing?{observeDirectBtcTiming:()=>{}}:undefined);
+  await assert.rejects(feed.btc(),{message:'brti_decision_unavailable'});
+  assert.equal(requests,0);
   for(const offset of [-5001,500]){
-   let requests=0,quotes=0;
-   const feed=createPublicForwardTestFeeds(async()=>{
-    requests++;
-    return new Response(JSON.stringify({price:'100001',time:new Date(now+offset).toISOString()}));
-   },()=>new Date(now),()=>100,undefined,undefined,timing?{observeDirectBtcTiming:()=>{}}:undefined);
+   let quotes=0;
    const source=DirectEntrySource.isolatedSimulation({accountId:'test-account',ownerId:null},{
-    btc:feed.btc,
+    btc:async()=>({price:100001,receivedAt:new Date(now),providerAt:new Date(now+offset)}),
     market:async()=>({ticker:'KXBTC15M-TIMING',target:100000,startsAt:new Date(open),endsAt:new Date(open+900000),
      yesBid:.5,noBid:.5,yesAsk:.5,noAsk:.5,yesPrice:.5,noPrice:.5,result:null,status:'active',fetchedAt:new Date(now)}),
     book:async()=>{quotes++;throw Error('unexpected_book_read');},
    },()=>now);
    await assert.rejects(source.capture(pool),/direct_entry_market_or_feed_invalid/);
-   assert.equal(requests,1);
    assert.equal(quotes,0);
   }
  }

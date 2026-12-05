@@ -6,7 +6,7 @@ import {build} from "esbuild";
 const shipping = (await readdir("dist")).filter(name => name.endsWith(".mjs"));
 assert.ok(shipping.includes("index.mjs") && shipping.includes("paperWorkerMain.mjs") &&
   shipping.includes("telemetryArchiveWorkerMain.mjs"));
-const forbidden = /disposable-signed-lifecycle|signed_fixture_outside_disposable_runner|fixture:offline-vm-policy/;
+const forbidden = /disposable-signed-lifecycle|signed_fixture_outside_disposable_runner|fixture:offline-vm-policy|paper_fixture_outside_disposable_runner|snapshot_wiring_external_io_denied|offline_worker_fence_missing|assertOffline\(\)|__snapshotWiringFixture/;
 for (const name of shipping) {
   const code = await readFile("dist/"+name,"utf8");
   assert.doesNotMatch(code, forbidden);
