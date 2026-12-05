@@ -64,17 +64,21 @@ jobs:
           host_net=$(readlink /proc/self/ns/net)
           # A new network namespace contains only loopback. All PostgreSQL
           # servers and forked workers inherit it. Refuse to run on setup error.
+          cases=()
+          if [[ "$FIXTURE_SOURCE" = historical-partial-fill ]]; then
+            cases=(crash bootstrap-delayed-ack)
+          fi
           sudo unshare --net --fork -- bash -euc '
             test "$(readlink /proc/self/ns/net)" != "$1"
             ip link set lo up
             test "$(ip -brief link show | awk "{ print \$1 }")" = lo
             test -z "$(ip route show default)"
             test -z "$(ip -6 route show default)"
-            cases=()
+            run_fixture=(setpriv --reuid "$2" --regid "$3" --clear-groups --no-new-privs
+              env -i PATH="$4" HOME="$5" TMPDIR="$5/tmp" TZ=UTC)
+            "${run_fixture[@]}" bash artifacts/api-server/scripts/run-held-transfer-recovery-matrix.sh "$6" "${@:8}"
             if [[ "$7" = historical-partial-fill ]]; then
-              cases=(crash bootstrap-delayed-ack)
+              cd artifacts/api-server
+              "${run_fixture[@]}" node scripts/run-v13-disposable-postgres.mjs "src/lib/strata/cooperativeHeldClose${6^}.postgres.test.ts"
             fi
-            exec setpriv --reuid "$2" --regid "$3" --clear-groups --no-new-privs \
-              env -i PATH="$4" HOME="$5" TMPDIR="$5/tmp" TZ=UTC \
-              bash artifacts/api-server/scripts/run-held-transfer-recovery-matrix.sh "$6" "${cases[@]}"
-          ' held-fixtures "$host_net" "$(id -u)" "$(id -g)" "$PATH" "$fixture_home" "$FIXTURE_FEE_MODE" "$FIXTURE_SOURCE"
+          ' held-fixtures "$host_net" "$(id -u)" "$(id -g)" "$PATH" "$fixture_home" "$FIXTURE_FEE_MODE" "$FIXTURE_SOURCE" "${cases[@]}"

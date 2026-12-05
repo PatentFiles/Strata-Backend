@@ -81,7 +81,7 @@ jobs:
           for fixture in src/lib/strata/boundedProtective*.postgres.test.ts; do
             node scripts/run-v13-disposable-postgres.mjs "$fixture"
           done
-      - name: Cooperative held lease transfer with signed closure in both fee modes
+      - name: Cooperative held lease transfer with signed custody in both fee modes
         working-directory: artifacts/api-server
         run: |
           set -e
