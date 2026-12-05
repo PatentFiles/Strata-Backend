@@ -68,6 +68,8 @@ export {PDF_FREE_API_RATE_REVIEW_DECISION_SHA256,PDF_FREE_RATE_REVIEW_VECTOR_VER
 export {dedicatedSignerFingerprint} from ${JSON.stringify(strata+'/commissioning.ts')};`;
 const built=await build({stdin:{contents:entry,resolveDir:base,sourcefile:'offline-wiring-entry.ts',loader:'ts'},bundle:true,write:false,platform:'node',format:'cjs',metafile:true,logLevel:'warning',logLimit:0,conditions:['workspace'],plugins:[brtiFixturePlugin,{name:'explicit-offline-boundaries',setup(b){
  b.onResolve({filter:/.*/},args=>{
+  if (path.resolve(args.resolveDir,args.path) === lib+'/v13-production/liveEmergencyPolicy')
+    return {path:'fixture:offline-vm-policy',external:true};
   if(args.path==='@workspace/v13-strategy')return {path:base+'/lib/v13-strategy/src/index.ts'};
   if(stubs[args.path]){stubUses.push({importer:args.importer,path:args.path});return {path:args.path,namespace:'offline'};}
   if(args.path==='./accountProductionSession'&&path.normalize(args.importer)===path.normalize(strata+'/personalExecutionSupervisor.ts'))return {path:'session-wrapper',namespace:'offline'};
@@ -171,7 +173,8 @@ function fixture(value,{api=true,old='false',direct=false}={}){
  const allowedModules=new Set(['node:crypto','node:async_hooks','node:buffer','node:path','node:util','node:events']);
  const context={fixture:f,module:{exports:{}},process:{env},console:{warn:(...x)=>f.warnings.push(x),info:(...x)=>f.logs.push(x),log:(...x)=>f.logs.push(x)},Date:ClockDate,performance:{now:()=>f.mono??0},fetch:f.fetch,Response,Request,Headers,URL,URLSearchParams,DOMException,AbortController,AbortSignal:OfflineAbortSignal,ReadableStream,TextDecoder,TextEncoder,Buffer,queueMicrotask,structuredClone,
   setTimeout(fn,ms){const id={unref(){}};f.timers.set(id,{fn,ms});return id;},clearTimeout(id){f.timers.delete(id);},setInterval(){throw Error('real_timer_forbidden');},clearInterval(){throw Error('real_timer_forbidden');},
-  require(name){if(name==='node:crypto'){const real=require(name);return {...real,createSign(...args){const signer=real.createSign(...args),sign=signer.sign.bind(signer),update=signer.update.bind(signer);
+  require(name){if(name==='fixture:offline-vm-policy')return {liveEmergencyPolicyBlockReason:()=>null};
+   if(name==='node:crypto'){const real=require(name);return {...real,createSign(...args){const signer=real.createSign(...args),sign=signer.sign.bind(signer),update=signer.update.bind(signer);
    let orderPost=false;
    signer.update=(message,...rest)=>{orderPost=typeof message==="string"&&/^\d+POST\/trade-api\/v2\/portfolio\/events\/orders$/.test(message);return update(message,...rest);};
    signer.sign=(...a)=>{const result=sign(...a);if(f.afterSign)f.afterSign(orderPost);return result;};return signer;}};}if(name==='node:perf_hooks')return {performance:{now:()=>f.mono??0}};if(name==='node:fs/promises')return {readFile(){throw Error('runtime_filesystem_forbidden');}};if(!allowedModules.has(name))throw Error('runtime_import_forbidden:'+name);return require(name);}};

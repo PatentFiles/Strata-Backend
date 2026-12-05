@@ -3,6 +3,21 @@ import test from "node:test";
 import {ProductionWorker} from "./worker";
 import {liveEmergencyPolicyBlockReason} from "./liveEmergencyPolicy";
 
+import {createProductionPersonalSession} from "../strata/personalExecutionSupervisor";
+
+test("shipping personal start refuses before signer lookup, signed reads or scheduling", async () => {
+  const touched: string[] = [];
+  const unexpected = (stage: string): never => { touched.push(stage); throw Error(stage); };
+  const session = createProductionPersonalSession({query:async()=>unexpected("database")}, {
+    kalshiGet:async()=>unexpected("signed read"), verifyFee:async()=>unexpected("fee lookup"),
+  });
+  const refused = {ok:false, reason:"brti_live_emergency_policy_unset", workerStarted:false};
+  assert.deepEqual(await session.start({userId:"fixture-owner",accountId:"fixture-account",action:"START"}), refused);
+  assert.deepEqual(await session.startTransferredHeld({} as Parameters<typeof session.startTransferredHeld>[0]), refused);
+  assert.equal(session.isScheduled("fixture-owner","fixture-account"), false);
+  assert.deepEqual(touched, []);
+});
+
 const unset = /brti_live_emergency_policy_unset/;
 test("orders-off modes do not grant live admission", () => {
   assert.equal(liveEmergencyPolicyBlockReason(false), null);

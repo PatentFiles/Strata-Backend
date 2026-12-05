@@ -52,6 +52,16 @@ net.Socket.prototype.connect = function(...args) {
   if (!local(host)) throw Error("offline_external_socket_denied");
   return connect.apply(this, args);
 };
+// The signed lifecycle test bundle is usable only in this runner's child,
+// with the original loopback-only socket fence and the exact disposable DB.
+const fencedConnect = net.Socket.prototype.connect;
+module.exports.assertSignedFixture = () => {
+  if (process.argv[1] !== ${JSON.stringify(join(root,"acceptance.cjs"))} ||
+      process.env.DATABASE_URL !== ${JSON.stringify(url)} ||
+      process.env.V13_DISPOSABLE_DATABASE_URL !== process.env.DATABASE_URL ||
+      net.Socket.prototype.connect !== fencedConnect)
+    throw Error("signed_fixture_outside_disposable_runner");
+};
 const realFetch = globalThis.fetch;
 globalThis.fetch = (...args) => {
   const u = new URL(typeof args[0] === "string" || args[0] instanceof URL ? args[0] : args[0].url);
@@ -141,7 +151,7 @@ try {
     run(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["run", "test:v13-safety-all"], { timeout: 1_200_000 });
   } else {
     const testFile = telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
-    run(process.execPath, ["scripts/brti-fixture-build.mjs",testFile,`${root}/acceptance.cjs`]);
+    run(process.execPath, ["scripts/brti-fixture-build.mjs",testFile,`${root}/acceptance.cjs`,fence]);
     run(process.execPath, ["--test", `${root}/acceptance.cjs`]);
   }
 } finally {

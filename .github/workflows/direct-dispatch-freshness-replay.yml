@@ -16,6 +16,9 @@ on:
       - 'artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitRead.ts'
       - 'artifacts/api-server/src/lib/strata/protectivePreparationDeadline.ts'
       - 'artifacts/api-server/scripts/run-v13-disposable-postgres.mjs'
+      - 'artifacts/api-server/scripts/brti-fixture-build.mjs'
+      - 'artifacts/api-server/scripts/verify-shipping-worker-boundary.mjs'
+      - 'artifacts/api-server/src/lib/v13-production/liveEmergencyPolicy*.ts'
       - 'artifacts/api-server/src/lib/v13-production/executor.ts'
       - 'supabase/migrations/20261127154500_economic_discharge_join_order.sql'
   workflow_dispatch:
@@ -44,6 +47,11 @@ jobs:
           sudo apt-get install -y postgresql-16
           sudo systemctl stop postgresql
           echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+      - name: Verify ordinary shipping refusal and fixture exclusion
+        working-directory: artifacts/api-server
+        env:
+          DATABASE_URL: postgresql://unused@127.0.0.1:1/unused
+        run: pnpm run build && node scripts/verify-shipping-worker-boundary.mjs
       - name: Check serial and candidate replay isolation
         run: |
           awk '
