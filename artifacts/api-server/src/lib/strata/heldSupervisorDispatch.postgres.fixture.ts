@@ -930,8 +930,8 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
  const controls:PersonalSessionControl[]=[];let control:PersonalSessionControl|undefined;
  const moved=new Set<string>(), finalExpired=new Set<string>();
  let interruptOutcome=false, interruptedReads=0;
- const heldTail=new Map<string,{start:number;dbEnd:number;oldest:number;minAgeAtDb:number;dbInjected:number}>();
- const wireTail:Array<{oldestAgeMs:number;remainingMs:number;finalDbMs:number;dbInjectedMs:number}>=[];
+ const heldTail=new Map<string,{start:number;dbEnd:number;oldest:number;minAgeAtDb:number;providerAt:number;receivedAt:number;dbInjected:number}>();
+ const wireTail:Array<{oldestAgeMs:number;remainingMs:number;providerAgeMs:number;receiveAgeMs:number;finalDbMs:number;dbInjectedMs:number}>=[];
  const feeTail:number[]=[];
  const exactTailByReservation=new Map<string,{clientId:string;heldAgeAtFenceMs?:number;heartbeatAgeAtFenceMs?:number;
    economicObservedAtMs?:number;economicAgeAtLockedReadMs?:number;economicAgeAfterLockedReadMs?:number}>();
@@ -994,7 +994,7 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
      const row=result.rows[0], source=row?.owned_evaluation?.source;
      if(source){
       const oldest=Math.min(source.original_oldest_ms,Date.parse(source.evaluated_at)-Math.max(source.btc_provider_age_ms,source.btc_receive_age_ms,source.market_age_ms));
-      heldTail.set(params[4]!,{start,dbEnd,oldest,minAgeAtDb:row.source_age_ms+Date.parse(source.evaluated_at)-oldest,dbInjected:injectedEnd-start});
+      heldTail.set(params[4]!,{start,dbEnd,oldest,providerAt:source.brti.sourceTimestampMs,receivedAt:source.brti.receivedAtMs,minAgeAtDb:row.source_age_ms+Date.parse(source.evaluated_at)-oldest,dbInjected:injectedEnd-start});
       const phase=exactTailByReservation.get(params[1]!);
       if(phase){phase.heldAgeAtFenceMs=row.source_age_ms+Date.parse(source.evaluated_at)-oldest;
        phase.heartbeatAgeAtFenceMs=Number(row.heartbeat_age_ms);}
@@ -1034,10 +1034,16 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
     });
    }
    reads++;
-   const delayMs=incident&&qty>0?1550:ab&&qty>0&&exitPrepareCount===0?1500:profiled?(second?1348:1449):0;
+   // Age the selected tick only for the intentional source-expiry injections.
+   // The economic and heartbeat cases have their own independent delayed clocks.
+   const ageIncidentTick=incident&&qty>0&&(overnight
+    ? moved.size<3||finalExpired.size===1 : finalExpired.size<2);
+   const delayMs=ageIncidentTick?1550:ab&&qty>0&&exitPrepareCount===0?1500:profiled?(second?1348:1449):0;
    const observed=second&&btc>100000&&!providerAt?(stamp:number)=>{providerAt=stamp;}:undefined;
    return {price:String(btc),delayMs,observed};
  },undefined,typeof priceScenario==="object"?1:0);
+ // Model the subscribed feed between worker reads, including long DB and fee waits.
+ const incidentStream=incident?setInterval(()=>fixtureFeed.publish(String(btc)),200):undefined;
  if(typeof priceScenario==="object")priceScenario.onFeed(fixtureFeed);
  globalThis.fetch=async(input,init)=>{
   const u=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
@@ -1059,7 +1065,9 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
      const t=heldTail.get(b.client_order_id);assert.ok(t,'actual final SQL must precede mock wire');
      assert.ok(t.dbInjected>=840,'native PostgreSQL wait must be exercised');
      const age=Math.ceil(Math.max(Date.now()-t.oldest,t.minAgeAtDb+(performance.now()-t.dbEnd)));
-     wireTail.push({oldestAgeMs:age,remainingMs:5000-age,finalDbMs:Math.ceil(t.dbEnd-t.start),dbInjectedMs:Math.ceil(t.dbInjected)});
+     const at=Date.now(),providerAgeMs=at-t.providerAt,receiveAgeMs=at-t.receivedAt;
+     assert.ok(receiveAgeMs>=0&&providerAgeMs>=receiveAgeMs&&providerAgeMs<=3000);
+     wireTail.push({oldestAgeMs:age,remainingMs:5000-age,providerAgeMs,receiveAgeMs,finalDbMs:Math.ceil(t.dbEnd-t.start),dbInjectedMs:Math.ceil(t.dbInjected)});
     }
     if(quoteSwing){
      assert.equal(b.side,reducing?'bid':'ask');
@@ -1690,6 +1698,7 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
  }finally{
   try{for(const c of controls)await c.stop({userId:owner,accountId:account,action:'KILL'});}
   finally{
+   clearInterval(incidentStream);fixtureFeed();
    if(overnight){
     incidentLogger.warn=warnBeforeOvernight;
     if(oldRecoveryDiagnostic===undefined)delete process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;

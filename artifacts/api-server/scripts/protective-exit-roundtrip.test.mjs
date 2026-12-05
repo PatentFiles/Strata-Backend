@@ -265,6 +265,13 @@ function installExitFixture(f,spec){
   if(sql.startsWith('SELECT r.reservation_id')&&sql.includes('AS intent_id'))return r?.state==='UNKNOWN'&&intent.state==='DISPATCHED'?rows({reservation_id:r.reservation_id,intent_id:intent.id}):rows();
   if(sql.startsWith('SELECT r.reservation_id')&&sql.includes('AS reservation_age_ms')){
    assert.equal(intent.state,'DISPATCHED');assert.equal(r.state,'UNKNOWN');assert.equal(intent.request.clientOrderId,r.client_order_id);f.finalPending=true;
+   if(spec.agedAtLock){
+    const tick=intent.decision.ownedEvaluation.source.brti;
+    const elapsed=tick.sourceTimestampMs+3001-f.now;
+    f.now+=elapsed;f.mono+=elapsed;
+    if(spec.agedAtLock==='disconnect')f.closeBrti();
+    if(spec.agedAtLock==='gap')f.closeBrti.gap();
+   }
    return rows({reservation_id:r.reservation_id,reservation_age_ms:0,heartbeat_age_ms:0,parent_id:parentId,owned_evaluation:intent.decision.ownedEvaluation,max_quote_age_ms:policyRow.max_quote_age_ms,source_age_ms:f.now-Date.parse(intent.decision.ownedEvaluation.source.evaluated_at)+(spec.sourceAge??0),release_remaining_ms:spec.standing?null:(spec.releaseMs??60000)});
   }
   if(sql.startsWith('SELECT r.reservation_id'))return r?.state==='PREPARED'?rows({reservation_id:r.reservation_id}):rows();
@@ -347,7 +354,7 @@ for(const spec of [
  if(!spec.blocked){await assert.rejects(f.openInput.dispatchProtectiveExit(selection));assert.equal(f.posts.length,spec.posts);assert.equal(f.reservations.length,1);}
  // Isolation comes from the VM import allowlist and fake fetch/timers above, not counters.
 });
-for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceAge:4500,signDelay:501,posts:0,blocked:true},{name:'tampered-final-read',tamperFinal:true,posts:0},{name:'sealed BRTI exactly 3000 ms after signing',exactProviderAge:3000,posts:1},{name:'sealed BRTI exactly 3001 ms after signing',exactProviderAge:3001,posts:0,blocked:true},...['disconnect','gap'].map(feedLoss=>({name:feedLoss+'-after-signing',feedLoss,posts:0,blocked:true}))])await test('independent held producer → actual signed dispatcher: '+spec.name,async()=>{
+for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceAge:4500,signDelay:501,posts:0,blocked:true},{name:'tampered-final-read',tamperFinal:true,posts:0},...['intact','disconnect','gap','tamper'].map(agedAtLock=>({name:'expired-at-locked-read-'+agedAtLock,agedAtLock,posts:0,blocked:agedAtLock==='intact',tamperFinal:agedAtLock==='tamper'})),{name:'sealed BRTI exactly 3000 ms after signing',exactProviderAge:3000,posts:1},{name:'sealed BRTI exactly 3001 ms after signing',exactProviderAge:3001,posts:0,blocked:true},...['disconnect','gap'].map(feedLoss=>({name:feedLoss+'-after-signing',feedLoss,posts:0,blocked:true}))])await test('independent held producer → actual signed dispatcher: '+spec.name,async()=>{
  const f=installExitFixture(await start(fixture('false',{direct:true})),spec);
  const directHeldId=await f.bound.executor.captureIndependentExit(parentId);assert.ok(directHeldId,'actual sealed held source');
  const selection={positionId:parentId,market,side:'YES',quantityHundredths:'25',minimumExitMicros:400000,directHeldId};
@@ -362,6 +369,7 @@ for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceA
   assert.deepEqual(JSON.parse(JSON.stringify(sealed.source.brti)),refreshed.source.brti);
   assert.equal(f.now-refreshed.source.brti.sourceTimestampMs,spec.exactProviderAge);
  }
+ if(spec.agedAtLock)assert.equal(f.audits.length,spec.agedAtLock==='intact'?1:0);
  if(spec.feedLoss)assert.equal(f.lostAfterSigning,true);
  assert.equal(original.source.id,directHeldId);
  assert.equal(refreshed.source.id,sealed.sourceDirectHeldId);

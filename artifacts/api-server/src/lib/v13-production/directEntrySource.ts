@@ -6,7 +6,7 @@ import type {Pool,PoolClient} from "@workspace/db";
 import {evaluateV13Strategy,needsV13EntryPrice,V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
 import {createKalshiForwardMarket,type ForwardTestFeeds} from "../kalshiForwardMarket";
 import {createDecisionBrtiReader} from "../strata/brtiDecisionFeed";
-import {isCurrentDecisionBrti,type DecisionBrtiEvent} from "../brtiDecisionEvents";
+import {decisionBrtiStatus,isCurrentDecisionBrti,type DecisionBrtiEvent} from "../brtiDecisionEvents";
 import {createCurrentMarketSingleFlight} from "../currentMarketSingleFlight";
 import {createPublicBookReader,type ReadonlyResearchBook} from "../forwardTestOrderbookDepth";
 import {emitDirectEntryRolloverGap,publishHeldRolloverDiagnostics} from "../rolloverStrikeDiagnostics";
@@ -632,9 +632,12 @@ export class DirectEntrySource{
  /** Distinguish authentic expired evidence from corruption at the locked
   * signed-exit fence. Never grants send permission: the caller must enforce
   * the remaining lifetime at the actual transport boundary. */
- async verifyHeldForFinalFence(db:Query,id:string,parentId:string,now:number,expected:unknown):Promise<boolean>{
+ async verifyHeldForFinalFence(db:Query,id:string,parentId:string,now:number,expected:unknown):Promise<boolean|"expired">{
   const source=await this.#readHeld(db,id,parentId,now,true);
-  return source!==null&&canonical(source)===canonical(expected);
+  if(!source||canonical(source)!==canonical(expected))return false;
+  if(this.#environment!=="LIVE_OBSERVATION")return true;
+  const status=source.brti&&decisionBrtiStatus(source.brti);
+  return status==="expired"?"expired":status==="current";
  }
  async #readHeld(db:Query,id:string,parentId:string,now:number,allowExpired:boolean):Promise<DirectHeldEvaluation|null>{
   this.assertExecutorBinding(this.#environment==="SIMULATION"?"SIMULATION":"LIVE",this.#scope);
@@ -649,7 +652,7 @@ export class DirectEntrySource{
   try{
    const receipt=JSON.parse(bytes) as HeldReceipt,{producerSeal,...unsigned}=receipt,s=receipt.source;
    if(!HASH.test(producerSeal)||!timingSafeEqual(Buffer.from(producerSeal,"hex"),Buffer.from(this.#seal(JSON.stringify(unsigned)),"hex")))return null;
-   if(this.#environment==="LIVE_OBSERVATION"&&(!s.brti||!isCurrentDecisionBrti(s.brti)))return null;
+   if(this.#environment==="LIVE_OBSERVATION"&&(!s.brti||(allowExpired?decisionBrtiStatus(s.brti)==="invalid":!isCurrentDecisionBrti(s.brti))))return null;
    if(JSON.stringify(receipt)!==bytes||receipt.version!==1||receipt.account!==this.#scope.accountId||receipt.owner!==this.#scope.ownerId||
     s.id!==id||s.position_id!==parentId||s.account_id!==this.#scope.accountId||s.market_ticker!==pos.market||s.side!==pos.side||
     s.quantity_hundredths!==pos.quantity_hundredths||s.owner_user_id!==this.#scope.ownerId||

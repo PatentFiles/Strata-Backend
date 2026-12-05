@@ -53,14 +53,19 @@ export function waitForDecisionBrti(requestedAtMs: number, signal?: AbortSignal)
   });
 }
 
-export function isCurrentDecisionBrti(event: DecisionBrtiEvent): boolean {
+export function decisionBrtiStatus(event: DecisionBrtiEvent): "invalid" | "expired" | "current" {
   if (!event || !active?.eligible || event.generation !== active.generation ||
-      event.continuity !== active.continuity) return false;
+      event.continuity !== active.continuity) return "invalid";
   const original = delivered.get(event.seq);
-  if (!original) return false;
+  if (!original || !(Object.keys(original) as Array<keyof DecisionBrtiEvent>).every(key => original[key] === event[key]))
+    return "invalid";
   const now = Date.now();
-  if (now < original.receivedAtMs || now - original.sourceTimestampMs > MAX_AGE_MS) return false;
-  return (Object.keys(original) as Array<keyof DecisionBrtiEvent>).every(key => original[key] === event[key]);
+  if (now < original.receivedAtMs) return "invalid";
+  return now - original.sourceTimestampMs > MAX_AGE_MS ? "expired" : "current";
+}
+
+export function isCurrentDecisionBrti(event: DecisionBrtiEvent): boolean {
+  return decisionBrtiStatus(event) === "current";
 }
 
 // The sole caller is the authenticated shadow's open socket. Old socket callbacks

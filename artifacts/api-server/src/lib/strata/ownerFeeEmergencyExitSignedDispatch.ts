@@ -382,9 +382,10 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
    // Valid expiry remains distinguishable from tampering or lost custody.
    const directSource=input.directHeldSource,sourceId=owned.sourceDirectHeldId,parentId=row.parent_id;
    const heldSource=owned.source,heldClock=Math.ceil(Date.parse(owned.source.evaluated_at)+row.source_age_ms);
-   if(!await measure("held_source_custody",()=>directSource.verifyHeldForFinalFence(
-      c as unknown as Pick<PoolClient,"query">,sourceId,parentId,heldClock,heldSource)))
-     return denied("held_source_custody");
+   const custody=await measure("held_source_custody",()=>directSource.verifyHeldForFinalFence(
+      c as unknown as Pick<PoolClient,"query">,sourceId,parentId,heldClock,heldSource));
+   if(custody==="expired")return {attempted:false,receipt:null,expiredBeforeSend:true,diagnosticStage:"held_source_expired_before_commit"};
+   if(custody!==true)return denied("held_source_custody");
    // The locked read verified this exact sealed live receipt. Retain its event
    // across COMMIT and signing; a later tick cannot replace its provenance.
    pinnedBrti=heldSource.brti as DecisionBrtiEvent|undefined;
