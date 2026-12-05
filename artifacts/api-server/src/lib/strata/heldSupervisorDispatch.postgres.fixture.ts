@@ -1418,7 +1418,12 @@ export async function runEconomicDischargeFullCycle(priceScenario:boolean|{onFee
     assert.deepEqual(intentState,['UNKNOWN']);assert.ok(transportReached-oldest<=5000&&transportReached>=oldest);
    }else{
     assert.deepEqual(intentState,['BLOCKED']);
-    assert.match(recordedFailure,/expired|stale|unavailable|unverified|mismatch|market/);
+    if(adverse==="wire_expiry"){
+     assert.equal(recordedFailure,"direct_entry_wire_brti_invalid");
+     assert.ok(providerAgeMs>3000&&boundary-oldest>5000);
+     const noSend=await setup.query("SELECT i.terminal,i.reserved_micros::text,o.payload->>'reason' AS reason FROM v13_production_intent i JOIN v13_production_observation o ON o.account_id=i.account_id AND o.payload->>'id'=i.id WHERE i.account_id=$1 AND i.market=$2 AND o.kind='PROVEN_NOT_POSTED'",[account,successor]);
+     assert.deepEqual(noSend.rows,[{terminal:true,reserved_micros:"0",reason:recordedFailure}]);
+    }else assert.match(recordedFailure,/expired|stale|unavailable|unverified|mismatch|market/);
    }
    return;
   }
