@@ -20,6 +20,10 @@ function signedLifecyclePlugin(entry, outfile, fence) {
     "src/lib/v13-production/acceptance.test.ts",
     "src/lib/v13-production/intentTriggerSemantics.postgres.test.ts",
     "src/lib/strata/personalExecution.integration.test.ts",
+    // These three entry points import and register the personal execution suite.
+    "src/lib/strata/stopApplicationInterleavings.postgres.test.ts",
+    "src/lib/strata/killSafetyControl.postgres.test.ts",
+    "src/lib/strata/poolCheckoutExecutor.integration.test.ts",
     "src/lib/strata/directPriceRetryFullCycle.postgres.test.ts",
     "src/lib/strata/coordinatedHeldTransferRecovery.process.postgres.test.ts",
     "src/lib/strata/heldSupervisorAmbiguous.postgres.test.ts",
