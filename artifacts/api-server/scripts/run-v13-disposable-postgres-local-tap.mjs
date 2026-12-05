@@ -103,7 +103,7 @@ if (process.argv[2] === 'src/lib/strata/coordinatedHeldTransferRecovery.process.
   const mode = process.argv[3] ?? 'reviewed';
   const scenario = process.argv[4] ?? 'crash';
   if (!['reviewed', 'durable'].includes(mode)) throw Error('Unknown coordinated held process fee mode');
-  const existing = /^(crash|crash-hold|hang|bootstrapped|bootstrap-(ack-lost|delayed-ack|crash-after-commit|(opening|first-work)-(stop|kill))|stop|kill|lockout|unknown-order|transfer-ack-lost|replacement-bootstrap-delayed-ack|recovery-(ack-lost-(applied|rollback)|opening-(stop|kill)|proof-timeout))$/;
+  const existing = /^(normal-hold|crash|crash-hold|hang|bootstrapped|bootstrap-(ack-lost|delayed-ack|crash-after-commit|(opening|first-work)-(stop|kill))|stop|kill|lockout|unknown-order|transfer-ack-lost|replacement-bootstrap-delayed-ack|recovery-(ack-lost-(applied|rollback)|opening-(stop|kill)|proof-timeout))$/;
   const bootstrap = /^bootstrap-recovery-(late-original|begun|ack-lost|first-work-ack-lost|first-work-race-(commit|rollback)|takeover-ack-lost-(applied|rollback)|stop|kill|version|unknown-order|position-mismatch)$/;
   if (!existing.test(scenario) && !bootstrap.test(scenario))
     throw Error('Unknown coordinated held transfer recovery scenario');

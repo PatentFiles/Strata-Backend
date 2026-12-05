@@ -10,7 +10,7 @@ shift
 
 cd "$(dirname "$0")/.."
 scenarios=(
-  crash-hold crash hang bootstrapped bootstrap-ack-lost bootstrap-delayed-ack
+  normal-hold crash-hold crash hang bootstrapped bootstrap-ack-lost bootstrap-delayed-ack
   bootstrap-crash-after-commit bootstrap-opening-stop bootstrap-opening-kill
   bootstrap-first-work-stop bootstrap-first-work-kill
   stop kill lockout unknown-order transfer-ack-lost

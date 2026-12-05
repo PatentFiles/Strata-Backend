@@ -1,4 +1,4 @@
-import {installDecisionBrtiFixture} from "./fixtures/decisionBrti.fixture";
+import { installDecisionBrtiFixture } from "./fixtures/decisionBrti.fixture";
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -40,8 +40,8 @@ const recoveryOpeningControl = /^recovery-opening-(stop|kill)$/.test(scenario);
 const proofTimesOut = scenario === "recovery-proof-timeout";
 const commitsBootstrap = scenario === "bootstrapped" || lostBootstrapReply || bootstrapRecovery ||
   delayedBootstrapReply || openingControl || firstWorkControl;
-const holdAfterCrash = scenario === "crash-hold";
-const recovers = holdAfterCrash || scenario === "crash" || scenario === "hang" || bootstrapCrash || lateOriginal ||
+const crash = scenario === "crash" || scenario === "crash-hold";
+const recovers = crash || scenario === "hang" || bootstrapCrash || lateOriginal ||
   rollsBackFirstWork || delayedReplacementReply;
 const runsBootstrap = delayedBootstrapReply;
 
@@ -55,8 +55,20 @@ type DestinationMessage = { type: "exchange"; id: string; url: string; headers: 
   { type: "transfer"; acknowledgment: HeldTransferAcknowledgment } | { type: "paused" } |
   { type: "bootstrap-committed"; committedByMs: number } | { type: "bootstrap-ack"; acknowledgment: HeldBootstrapAcknowledgment } |
   { type: "work-committed" } | { type: "work-commit-pending"; backendPid: number } | { type: "first-work"; scheduled: boolean } |
-  { type: "safety"; ok: boolean } |
+  { type: "held-read" } | { type: "safety"; ok: boolean } |
   { type: "result"; status: string; started: boolean; timersInstalled: number; observationId?: string };
+
+// First read is across the strike for a NO position, followed by three
+// readings below it with upward momentum. Count delivery at the actual reader.
+function observeHeldReads(onRead: () => void = () => {}) {
+  let count = 0;
+  const prices = ["100100", "99950", "99960", "99970"];
+  installDecisionBrtiFixture(async () => ({
+    price: prices[Math.min(count, prices.length - 1)]!,
+    observed: () => { count++; onRead(); },
+  }));
+  return () => count;
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -132,7 +144,7 @@ async function destinationProcess() {
     Object.defineProperty(response, "url", { value: url });
     return response;
   };
-  installDecisionBrtiFixture(async()=>({price:"100100"}));
+  observeHeldReads(() => send({ type: "held-read" }));
   globalThis.fetch = transport;
   const resume = deferred<void>();
   const wallClock = Date.now;
@@ -216,15 +228,18 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
     const signed = <T>(purpose: string, request: T) => ({ request,
       signature: sign(null, Buffer.from(canonical([purpose, request])), coordinator.privateKey).toString("base64url") });
     const timeout = globalThis.setTimeout;
+    const incumbentFirstWork = deferred<void>();
     let restoreTimer = () => {};
     try {
       await withPublicHeldReplacementFixture({
         holderId: "offline-post-transfer-recovery", cooperativeFeeMode: mode,
-        expectedProtectivePosts: holdAfterCrash ? 0 : recovers || runsBootstrap ? 2 : 0,
+        expectedProtectivePosts: 0,
         createIncumbent(db, transport, kalshiGet) {
           const timer = t.mock.method(globalThis, "setTimeout",
             (callback: (...values: unknown[]) => void, delay?: number, ...args: unknown[]) =>
-              timeout(callback, callback.name === "loop" && delay === 0 ? 60_000 : delay, ...args));
+              callback.name === "loop" && delay === 0 && scenario === "normal-hold"
+                ? timeout(() => { void incumbentFirstWork.promise.then(() => callback(...args)); }, 0)
+                : timeout(callback, callback.name === "loop" && delay === 0 ? 60_000 : delay, ...args));
           restoreTimer = () => { timer.mock.restore(); restoreTimer = () => {}; };
           return createProductionPersonalSession(db, { kalshiGet, cooperativeHeldHandoffStaging: {
             transport, coordinatorPublicKey: coordinator.publicKey,
@@ -232,6 +247,30 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
         },
         async exercise({ db, owner, account, otherAccount, sha, incumbent, transport, exchange, readState, signedPaths }) {
           assert(incumbent);
+          const heldBefore = await readState();
+          const localReads = observeHeldReads();
+          async function assertHeldAfterReads(reads: () => number, minimum = 4) {
+            const until = Date.now() + 20_000;
+            while (reads() < minimum && Date.now() < until) await pause(25);
+            assert(reads() >= minimum, `expected ${minimum} delivered BRTI reads, got ${reads()}`);
+            const state = await readState();
+            assert.deepEqual(state.intents, heldBefore.intents, "only the original terminal entry");
+            assert.deepEqual(state.positions, heldBefore.positions, "three contracts and original basis");
+            assert.deepEqual(state.events, heldBefore.events, "only the original fill");
+            const cash = state.account as { cash_micros: number; reserved_micros: number };
+            assert.deepEqual([cash.cash_micros, cash.reserved_micros], [23_720_000, 3_000_000]);
+            assert.equal(state.exit_reservations, null);
+            assert(!(state.observations as { kind: string }[]).some(o => o.kind === "DIRECT_HELD_LIVE_V1"));
+            assert.equal(exchange.summary().quantity, 300);
+            assert.equal(exchange.summary().posts, 0);
+          }
+          if (scenario === "normal-hold") {
+            restoreTimer();
+            incumbentFirstWork.resolve();
+            await assertHeldAfterReads(localReads);
+            assert(incumbent.isScheduled(owner, account));
+            return;
+          }
           const publicKey = Buffer.from(coordinator.publicKey.export({ type: "spki", format: "pem" })).toString("base64");
           const child = fork(process.argv[1]!, ["--destination", publicKey], { execArgv: [] });
           const exited = once(child, "exit");
@@ -256,11 +295,14 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
             exited.then(([code, signal]) => assert.fail(`destination exited early (${code}, ${signal})`))]);
           let acknowledgments = 0;
           let activationAcknowledgments = 0;
+          let childHeldReads = 0;
+          let replacementHeldReads = 0;
           let childReads = 0;
           let replacementReads = 0;
           let replacementRecoveryId: string | undefined;
           const send = (message: ParentMessage) => child.send(message);
           child.on("message", (message: DestinationMessage) => {
+            if (message.type === "held-read") childHeldReads++;
             if (message.type === "ready") ready.resolve(message);
             if (message.type === "transfer") { acknowledgments++; acknowledged.resolve(message.acknowledgment); }
             if (message.type === "bootstrap-ack") { activationAcknowledgments++; activationAcknowledged.resolve(message.acknowledgment); }
@@ -286,6 +328,7 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
           const observation = async (id: string) => (await db.query(`SELECT kind,digest,payload
             FROM public.v13_production_observation WHERE id=$1 AND account_id=$2`, [id, account])).rows[0];
           remoteReplacement?.on("message", (message: DestinationMessage) => {
+            if (message.type === "held-read") replacementHeldReads++;
             if (message.type === "ready") replacementReady.resolve(message);
             if (message.type === "result") replacementResult.resolve(message);
             if (message.type === "bootstrap-committed") replacementBootstrapped.resolve(message.committedByMs);
@@ -353,11 +396,6 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
           };
           const staging = { transport: unknownOrder || positionMismatch ? mismatchedHistoryTransport : proofTimesOut ? blockedProofTransport : transport,
             coordinatorPublicKey: coordinator.publicKey };
-          let consumed=0;
-          if(holdAfterCrash)installDecisionBrtiFixture(async()=>({
-            price:["100100","99950","99960","99970"][Math.min(consumed,3)]!,
-            observed:()=>{consumed++;}
-          }));
           const recovery = createProductionPersonalSession(recoveryDb, { cooperativeHeldHandoffStaging: staging });
           const independent = createProductionPersonalSession(db);
           const independentSafety = createDatabaseUserScopePort(db, { session: independent });
@@ -531,7 +569,7 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
               } finally { Date.now = realNow; }
               assert.equal(await observation(recoveryClaimId), undefined);
             }
-            if (scenario === "crash" || holdAfterCrash) {
+            if (crash) {
               assert.deepEqual(await recovery.recoverCoordinatedHeldTransfer(drain.serializedReceipt, command()), { status: "REFUSED" });
               const fastClock = createProductionPersonalSession(db, { cooperativeHeldHandoffStaging: staging });
               const realNow = Date.now;
@@ -720,42 +758,13 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
               }
               assert.equal(audit?.payload.nextToken, String(BigInt(transfer?.payload.nextToken) + 1n));
               assert.equal((await observation(`held-bootstrap:${recoveryId}`))?.kind, bootstrapKind);
-              if(holdAfterCrash){
-                // The fourth delivered read proves three prior held cycles returned.
-                const until=Date.now()+20000;
-                while(consumed<4 && Date.now()<until)await pause(25);
-                assert(consumed>=4,"replacement did not consume four BRTI reads");
-                assert(recovery.isScheduled(owner,account));
-                const state=await readState();
-                assert.deepEqual((state.intents as {kind:string}[]).map(i=>i.kind),["ENTRY"]);
-                assert.equal((state.positions as {quantity_hundredths:number}[])[0]?.quantity_hundredths,300);
-                assert.equal(state.exit_reservations,null);
-                assert(!(state.observations as {kind:string}[]).some(o=>o.kind==="DIRECT_HELD_LIVE_V1"));
-                assert.equal(exchange.summary().posts,0);
-                return;
-              }
-              const deadline = Date.now() + 20_000;
-              while ((remoteReplacement ? (await lease()).state === "owned" : recovery.isScheduled(owner, account)) &&
-                Date.now() < deadline) {
-                if (remoteReplacement) await waitForReplacement(pause(25));
-                else await pause(25);
-              }
-              assert.equal(recovery.isScheduled(owner, account), false);
-              const final = await readState();
-              const orders = exchange.summary().submitted;
-              assert.deepEqual(orders.map(({ count, filled }) => [count, filled]), [[300, 100], [200, 200]]);
-              assert(orders.every(order => order.sourceAgeMs !== null && order.sourceAgeMs < 5000));
-              assert.equal(new Set(orders.map(order => order.id)).size, 2);
-              assert.equal(exchange.summary().quantity, 0);
-              const cash = final.account as { reserved_micros: number; cash_micros: number; blocked_reason: unknown };
-              assert.deepEqual([cash.reserved_micros, cash.cash_micros, cash.blocked_reason], [0, 24_900_000, null]);
-              const intents = final.intents as { kind: string; request: { action: string; reduceOnly: boolean } }[];
-              assert.equal(intents.filter(intent => intent.kind === "ENTRY").length, 1);
-              assert(intents.filter(intent => intent.kind === "EXIT").every(intent => intent.request.action === "SELL" && intent.request.reduceOnly));
-              const { version, ...released } = await lease();
-              assert.notEqual(version, transfer?.payload.nextLeaseVersion);
-              assert.deepEqual(released, { holder_id: audit?.payload.holderId,
-                fencing_token: String(BigInt(audit?.payload.nextToken) + 1n), state: "released", arm_requested: false, account_kill: false });
+              await assertHeldAfterReads(remoteReplacement ? () => replacementHeldReads : localReads);
+              const retained = await lease();
+              assert.equal(retained.state, "owned");
+              assert.equal(retained.holder_id, audit?.payload.holderId);
+              assert.equal(retained.fencing_token, audit?.payload.nextToken);
+              assert.equal(retained.arm_requested, false);
+              assert.equal(retained.account_kill, false);
             } else if (lostTakeoverReply) {
               assert.deepEqual(recovered, { status: "COMMIT_UNKNOWN", observationId: recoveryId });
               assert(await observation(recoveryClaimId));
@@ -785,7 +794,7 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
               if (!unknownOrder && !positionMismatch && !proofTimesOut) assert.equal(signedPaths.length, readCount);
             }
             assert.deepEqual(await foreign(), otherBefore);
-            assert.equal(recovery.isScheduled(owner, account), false);
+            assert.equal(recovery.isScheduled(owner, account), recovers && !remoteReplacement);
             if (runsBootstrap) {
               // PostgreSQL advanced past the bootstrap deadline while the
               // successful reply was held. Resume that exact result.
@@ -796,21 +805,14 @@ if (process.argv[2] === "--destination" || process.argv[2] === "--recovery-desti
               assert.deepEqual(await waitFor(result.promise), started(true));
               send({ type: "work" });
               assert.equal(await waitFor(firstWork.promise), true);
-              assert.equal(exchange.summary().posts, 1);
-              // The first close left a hold. The same remote STOP that
-              // prevents startup preserves the already active protective loop.
-              await applyIndependentSafety();
-              const limit = Date.now() + 20_000;
-              while ((await lease()).state === "owned" && Date.now() < limit) await pause(25);
-              assert.equal((await lease()).state, "released");
-              const orders = exchange.summary().submitted;
-              assert.deepEqual(orders.map(({ count, filled }) => [count, filled]), [[300, 100], [200, 200]]);
-              assert(orders.every(order => order.sourceAgeMs !== null && order.sourceAgeMs < 5000));
-              assert.equal(new Set(orders.map(order => order.id)).size, 2);
-              const final = await readState();
-              const intents = final.intents as { kind: string; request: { action: string; reduceOnly: boolean } }[];
-              assert.equal(intents.filter(intent => intent.kind === "ENTRY").length, 1);
-              assert(intents.filter(intent => intent.kind === "EXIT").every(intent => intent.request.action === "SELL" && intent.request.reduceOnly));
+              await assertHeldAfterReads(() => childHeldReads);
+              const controlled = await applyIndependentSafety();
+              await assertHeldAfterReads(() => childHeldReads, childHeldReads + 2);
+              const retained = await lease();
+              assert.equal(retained.state, "owned");
+              assert.equal(retained.holder_id, controlled.holder_id);
+              assert.equal(retained.fencing_token, controlled.fencing_token);
+              assert.equal(retained.arm_requested, false);
               assert.deepEqual(await foreign(), otherBefore);
             }
             console.info(JSON.stringify({ mode, scenario, incumbentPid: process.pid, successorPid: pid,
