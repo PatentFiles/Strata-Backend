@@ -1,4 +1,4 @@
-name: BRTI #468 authenticated reader restart (orders disabled)
+name: 'BRTI #468 authenticated reader restart (orders disabled)'
 on:
   push:
     branches: [release/brti-only-worker]

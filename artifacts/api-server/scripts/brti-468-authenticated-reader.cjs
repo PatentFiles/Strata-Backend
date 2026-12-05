@@ -8,6 +8,9 @@ const {basename, join} = require('node:path');
 const {setTimeout: delay} = require('node:timers/promises');
 
 const SHA = '88a9dbf06b491ade3db9d2c1d0b798a61e220f30';
+const SAFE_SYSTEM_CODES = new Set(['EACCES','EAGAIN','EBADF','EINVAL','EISDIR','EIO','ENOBUFS','ENOENT','EPIPE','ETIMEDOUT','ERR_INVALID_ARG_VALUE','ERR_UNKNOWN_SIGNAL']);
+let stage = 'bootstrap';
+function systemCode(error) { return SAFE_SYSTEM_CODES.has(error?.code) ? error.code.toLowerCase() : 'failed'; }
 const channel = 'cfbenchmarks_value_5hz';
 const host = 'wss://external-feeds.kalshi.com/trade-api/v2/external-feeds';
 const allowedInputs = new Set([
@@ -15,7 +18,8 @@ const allowedInputs = new Set([
   'cfBenchmarksFastReference.ts', 'cfBenchmarksSettlement.ts', 'deployedGitSha.ts',
   'kalshiBrtiShadowStream.ts',
 ]);
-function refuse(code) { throw Error(code); }
+class ProbeRefusal extends Error {}
+function refuse(code) { throw new ProbeRefusal(code); }
 function digest(contents) { return createHash('sha256').update(contents).digest('hex'); }
 
 function verifyBundle(metaFile) {
@@ -64,9 +68,21 @@ function installTransportFence() {
   return () => ({websocketConnections, refusedCalls});
 }
 
-function readSigner() {
-  const input = readFileSync(0);
-  if (input.length < 1000 || input.length > 16000) refuse('read_only_signer_missing_or_invalid');
+async function readSigner() {
+  // spawnSync gives the child a socket-backed fd; a nonblocking read may EAGAIN.
+  // Let the stream wait for readiness, and bound the input before decoding.
+  const chunks = [];
+  let length = 0;
+  let input;
+  try {
+    for await (const chunk of process.stdin) {
+      length += chunk.length;
+      if (length > 16000) { chunk.fill(0); refuse('read_only_signer_input_too_large'); }
+      chunks.push(chunk);
+    }
+    input = Buffer.concat(chunks, length);
+  } finally { for (const chunk of chunks) chunk.fill(0); }
+  if (input.length < 1000) { input.fill(0); refuse('read_only_signer_missing_or_invalid'); }
   const parts = input.toString().split('\0');
   input.fill(0);
   if (parts.length !== 3 || parts[2] !== '' || !/^[-\w]{8,128}$/.test(parts[0]) ||
@@ -80,10 +96,14 @@ async function boot() {
   if (process.env.RAILWAY_GIT_COMMIT_SHA !== SHA ||
       process.env.LIVE_EXECUTION_ENABLED !== 'false' || process.env.V13_PRODUCTION_EXECUTION_ENABLED !== 'false' ||
       Object.keys(process.env).some(name => /TOKEN|KEY|PROXY|DATABASE|SUPABASE|CLERK/i.test(name))) refuse('unsafe_boot_environment');
-  const [id,pem] = readSigner();
+  stage = 'boot_signer_input';
+  const [id,pem] = await readSigner();
+  stage = 'boot_transport_setup';
   const getTransportCounts = installTransportFence();
+  stage = 'boot_load_exact_reader';
   const reader = require('./reader.cjs');
   const read = reader.createDecisionBrtiReader();
+  stage = 'boot_start_authenticated_feed';
   const monitor = reader.startKalshiBrtiShadowFeed({
     NODE_ENV:'production', KALSHI_API_ENVIRONMENT:'production',
     STRATA_CF_BRTI_SHADOW_ENABLED:'true', STRATA_CF_BRTI_5HZ_SHADOW_ENABLED:'true',
@@ -91,6 +111,7 @@ async function boot() {
   });
   try {
     // No alternate transport or feed; wait boundedly for authorized continuous ticks.
+    stage = 'boot_wait_publisher';
     const expires = Date.now() + 16000;
     let status;
     while (Date.now() < expires && !reader.readDecisionBrtiPublisherProof()) {
@@ -100,10 +121,12 @@ async function boot() {
       await delay(100);
     }
     if (!reader.readDecisionBrtiPublisherProof()) refuse('authenticated_5hz_publisher_timeout');
+    stage = 'boot_wait_reader';
     const requestedAt = Date.now();
     let received;
     try { received = await read(AbortSignal.timeout(3100)); }
     catch { refuse('authenticated_5hz_reader_timeout_or_continuity_loss'); }
+    stage = 'boot_verify_matched_receipt';
     const brti = received.brti;
     const proof = reader.readDecisionBrtiPublisherProof();
     const observedAt = Date.now();
@@ -124,17 +147,21 @@ async function boot() {
   } finally { monitor.stop(); }
 }
 
-function run() {
+async function run() {
+  stage = 'run_identity';
   const [gitWorkflowSha, runId, runAttempt] = process.argv.slice(3);
   if (!/^[a-f0-9]{40}$/.test(gitWorkflowSha) || !/^\d+$/.test(runId) ||
      !/^\d+$/.test(runAttempt) || gitWorkflowSha === SHA || process.getuid() === 0) refuse('unsafe_workflow_identity');
+  stage = 'run_candidate_tree';
   const candidateTree = readFileSync(join(__dirname,'candidate-tree'),'utf8').trim();
   if (candidateTree !== '2b87d5026e036b2159ef9c9d08b582c1af10c78d') refuse('candidate_tree_mismatch');
-  const [id,pem] = readSigner();
+  stage = 'run_signer_input';
+  const [id,pem] = await readSigner();
   const credentials = Buffer.from(id+'\0'+pem+'\0');
   const boots = [];
   try {
     for (const i of [1,2]) {
+      stage = 'run_boot_' + i;
       const startedAt = Date.now();
       const result = spawnSync(process.execPath,[__filename,'boot'],{
         input:credentials, encoding:'utf8', timeout:24000, maxBuffer:16384,
@@ -144,8 +171,10 @@ function run() {
       const exitedAt = Date.now();
       if (result.status !== 0 || result.error || result.signal) {
         const safeError = /^BRTI_PROBE_REFUSED:([a-z0-9_]+)\s*$/.exec(result.stdout ?? '')?.[1];
-        refuse(safeError ?? 'authenticated_reader_process_failed');
+        refuse(result.error ? 'child_spawn_' + systemCode(result.error) :
+          safeError ? 'child_' + safeError : result.signal ? 'child_terminated' : 'child_unclassified_exit');
       }
+      stage = 'run_verify_boot_' + i;
       const receipt = JSON.parse(result.stdout);
       if (receipt.releaseSha !== SHA || receipt.readerConsumed !== true ||
           receipt.bootedAtMs < startedAt || receipt.receivedAtMs > exitedAt ||
@@ -177,6 +206,6 @@ async function main() {
   refuse('unsupported_probe_mode');
 }
 main().catch(error => {
-  const reason = /^[a-z0-9_]{1,100}$/.test(error?.message ?? '') ? error.message : 'probe_failed';
-  process.stdout.write('BRTI_PROBE_REFUSED:'+reason+'\n', () => process.exit(1));
+  const reason = error instanceof ProbeRefusal && /^[a-z0-9_]{1,85}$/.test(error.message) ? error.message : systemCode(error);
+  process.stdout.write('BRTI_PROBE_REFUSED:'+stage+'_'+reason+'\n', () => process.exit(1));
 });
