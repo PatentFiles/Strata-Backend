@@ -2,7 +2,7 @@ import {isRetiredLegacyOperatorFee,LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED} from 
 import { randomUUID, createHash } from "node:crypto";
 import { computeV13LiveMoneyPolicyHash, V13_MAX_ENTRY_STAKE_CENTS, type V13ApprovedLiveMoneyPolicy } from "../v13LiveMoneyRisk";
 import { digest as v13Digest } from "../v13-production/types";
-import { STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, type SharedPreset } from "./sharedPresets";
+import { STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, type SharedPreset } from "./sharedPresets";
 import { resolveStrictPresetStake, type StrictPresetSelection } from "./strictPresetStake";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "./dynamicFeeOrderRiskV4";
 import {API_POLICY_SIGNED_REVIEW_V1} from "./apiFeeGrantEligibility";
@@ -183,6 +183,8 @@ export async function amendOwnedStakePolicy(
         preset=TEST_TWENTY_PERCENT_PRESET;
       }else if(presetSelection.presetId===FULL_BALANCE_ALL_IN_PRESET_ID){
         preset=FULL_BALANCE_ALL_IN_PRESET;
+      }else if(presetSelection.presetId===FIXED_FIFTEEN_DOLLAR_PRESET_ID){
+        preset=FIXED_FIFTEEN_DOLLAR_PRESET;
       }else{
         const named=await tx.query(`SELECT * FROM public.v13_shared_preset
           WHERE id=$1 FOR SHARE`,[presetSelection.presetId]);
@@ -228,6 +230,12 @@ export async function amendOwnedStakePolicy(
     if (policies.rows.length!==1) return reject("approved_policy_missing");
     const old=approvedFromRow(policies.rows[0]!);
     if (!old || old.policyHash!==computeV13LiveMoneyPolicyHash(old)) return reject("approved_policy_hash_invalid");
+    // The new fixed-dollar preset may NEVER reset or silently amend an
+    // owner's previously approved cumulative loss ceiling. If different,
+    // require a separate explicit policy approval path (not this stake API).
+    if(presetSelection?.presetId===FIXED_FIFTEEN_DOLLAR_PRESET_ID &&
+       old.maxTotalLossCents!==FIXED_FIFTEEN_DOLLAR_PRESET.maxTotalLossCents)
+      return reject("fixed_dollar_cumulative_limit_requires_explicit_review");
     // A genuine change to an approved reviewed-API V2 policy must use a
     // dedicated versioned reviewed-API risk amendment with renewed owner
     // authority. This legacy amendment path otherwise silently converts V2

@@ -216,3 +216,24 @@ test("fee-inclusive cash cap can size a 5000-dollar gross plan down", () => {
   assert.ok(result.plan.contracts < 10_000);
   assert.ok(result.plan.worstCaseEntryCashDebitCents! <= 500_000);
 });
+
+test("fixed $15 all-in cap picks largest whole quantity and refuses one extra fee-inclusive contract",()=>{
+ const input={signal:"SCOUT" as const,direction:"UP" as const,
+  referenceOffer:0.50,maxStakeCents:1500,bestAskDollars:"0.5000",
+  askLevels:[{priceDollars:"0.5000",availableContracts:"1000"}],
+  maxAllInCashDebitCents:1500,
+  // 50-cent gross plus conservative 10-cent fee/exit reserve per contract.
+  cashDebitMicrosPerContractAtLimit:()=>600_000};
+ const plan=planV13IocEntry(input);
+ assert.equal(plan.ok,true,JSON.stringify(plan));
+ if(!plan.ok)return;
+ assert.equal(plan.plan.contracts,25);
+ assert.equal(plan.plan.worstCaseEntryCashDebitCents,1500);
+ assert.equal(plan.plan.visibleContractsAtLimit,1000);
+ assert.equal(25*600_000,1500*10_000);
+ assert.ok(26*600_000>1500*10_000,"one extra contract must be rejected");
+ assert.deepEqual(planV13IocEntry({...input,askLevels:[]}),
+  {ok:false,reason:"depth_unavailable_or_invalid"});
+ assert.deepEqual(planV13IocEntry({...input,referenceOffer:0.49}),
+  {ok:false,reason:"best_ask_above_signal_ceiling"});
+});
