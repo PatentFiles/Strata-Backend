@@ -161,6 +161,27 @@ export const FULL_BALANCE_ALL_IN_PRESET:SharedPreset={
  maxTotalLossCents:2500,
  revision:1,
 };
+/**
+ * Account-neutral, owner-opt-in FIXED DOLLAR policy. Unlike ratio presets,
+ * its ceilings never scale with the owner's available balance. A $100 capital
+ * selection is only a proposed account risk ceiling, not a cash transfer.
+ * An existing cumulative $15 limit is deliberately preserved; changing
+ * it requires a separate explicit versioned policy decision.
+ */
+export const FIXED_FIFTEEN_DOLLAR_PRESET_ID = "strata-fixed-15-dollar-v1";
+export const FIXED_FIFTEEN_DOLLAR_PRESET: SharedPreset = {
+  ...STANDARD_PROPORTIONAL_PRESET,
+  id: FIXED_FIFTEEN_DOLLAR_PRESET_ID,
+  name: "Fixed $15 all-in entry (no percentage allocation)",
+  description: "Exactly $15 maximum fee-inclusive debit per entry, $45 daily loss limit, and $15 cumulative limit (only where the current approved limit already equals $15). Select and approve a separate funded capital ceiling; other cumulative limits require separate explicit review. The smaller limit applies.",
+  capitalLimitCents: 10_000,
+  maxEntryStakeCents: 1_500,
+  maxEntryAllInCents: 1_500,
+  maxDailyLossCents: 4_500,
+  maxTotalLossCents: 1_500,
+  revision: 1,
+};
+
 export interface ScaledPolicyLimits {
   capitalLimitCents: number;
   maxEntryStakeCents: number;

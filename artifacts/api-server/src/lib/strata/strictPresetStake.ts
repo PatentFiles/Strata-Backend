@@ -1,6 +1,6 @@
 import { V13_MAX_ENTRY_STAKE_CENTS } from "../v13LiveMoneyRisk";
 import {
-  scaleSharedRiskPreset, type SharedPreset, type ScaledPolicyLimits,
+  scaleSharedRiskPreset, FIXED_FIFTEEN_DOLLAR_PRESET_ID, type SharedPreset, type ScaledPolicyLimits,
 } from "./sharedPresets";
 
 /**
@@ -32,6 +32,23 @@ export function resolveStrictPresetStake(
       selection.capitalBudgetCents < 150 ||
       selection.capitalBudgetCents > verifiedCashCents) {
     return {ok:false,reason:"risk_capital_budget_exceeds_fresh_cash"};
+  }
+  // Fixed-dollar mode never applies ratio scaling. The selected capital
+  // ceiling must independently cover the $45 daily risk authorization and
+  // remain fully funded; the cumulative $15 limit remains independent.
+  if(preset.id===FIXED_FIFTEEN_DOLLAR_PRESET_ID){
+    const cap=selection.capitalBudgetCents;
+    if(cap<preset.maxDailyLossCents || cap<preset.maxEntryAllInCents ||
+       requestedStakeCents!==preset.maxEntryStakeCents)
+      return {ok:false,reason:"fixed_dollar_limit_or_stake_mismatch"};
+    return {ok:true,limits:{
+      capitalLimitCents:cap,maxEntryStakeCents:preset.maxEntryStakeCents,
+      maxEntryAllInCents:preset.maxEntryAllInCents,
+      maxDailyLossCents:preset.maxDailyLossCents,
+      maxTotalLossCents:preset.maxTotalLossCents,
+      maxQuoteAgeMs:preset.maxQuoteAgeMs,
+      maxFeeEvidenceAgeMs:preset.maxFeeEvidenceAgeMs,
+    },stakeCents:requestedStakeCents,selection};
   }
   const result=scaleSharedRiskPreset(preset,selection.capitalBudgetCents);
   if(!result.ok)return {ok:false,reason:result.reason};
