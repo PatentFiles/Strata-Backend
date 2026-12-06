@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET} from "./sharedPresets";
+import {STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET} from "./sharedPresets";
 import {resolveStrictPresetStake} from "./strictPresetStake";
 
 const standard=STANDARD_PROPORTIONAL_PRESET;
@@ -79,4 +79,23 @@ test("large stakes require proportionally funded, explicitly chosen capital budg
  }
  assert.equal(select(2500,2_500_000,TEST_TWENTY_PERCENT_PRESET).ok,false);
  assert.equal(select(12_500_005,2_500_001,TEST_TWENTY_PERCENT_PRESET).ok,false);
+});
+
+test("fixed $15 entry and $45 daily ceiling never proportionally scale or reset cumulative limit",()=>{
+ for(const capital of [4500,10000,50000]){
+  const result=select(capital,1500,FIXED_FIFTEEN_DOLLAR_PRESET);
+  assert.equal(result.ok,true,JSON.stringify(result));
+  if(!result.ok)continue;
+  assert.deepEqual([result.limits.capitalLimitCents,result.limits.maxEntryStakeCents,
+   result.limits.maxEntryAllInCents,result.limits.maxDailyLossCents,result.limits.maxTotalLossCents],
+   [capital,1500,1500,4500,1500]);
+ }
+ for(const capital of [1500,4499])assert.equal(select(capital,1500,FIXED_FIFTEEN_DOLLAR_PRESET).ok,false);
+ assert.equal(select(10000,1501,FIXED_FIFTEEN_DOLLAR_PRESET).ok,false);
+ const notFunded=resolveStrictPresetStake(FIXED_FIFTEEN_DOLLAR_PRESET,
+  {presetId:FIXED_FIFTEEN_DOLLAR_PRESET.id,presetRevision:1,capitalBudgetCents:10000},9999,1500);
+ assert.equal(notFunded.ok,false);
+ const wrongVersion=resolveStrictPresetStake(FIXED_FIFTEEN_DOLLAR_PRESET,
+  {presetId:FIXED_FIFTEEN_DOLLAR_PRESET.id,presetRevision:0,capitalBudgetCents:10000},10000,1500);
+ assert.equal(wrongVersion.ok,false);
 });
