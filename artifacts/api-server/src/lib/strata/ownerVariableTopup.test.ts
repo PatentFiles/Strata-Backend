@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {exactSignedCash,exactOwnedBotTransferReceipt,OWNER_TOPUP_CONFIRM,executeOwnerTopup,prepareOwnerTopup,ownerTopupStatus} from "./ownerVariableTopup";
+import {exactSignedCash,exactOwnedBotTransferReceipt,OWNER_TOPUP_CONFIRM,executeOwnerTopup,prepareOwnerTopup,ownerTopupStatus,reconcileOwnerTopup} from "./ownerVariableTopup";
 import {postScopedOwnerVariableTopup} from "../kalshiAccountClient";
 import {generateKeyPairSync} from "node:crypto";
 test("exact provider USD microdollars, reject wrong identity and fractional monetary precision",()=>{
@@ -98,4 +98,118 @@ test("funding status database failure cannot masquerade as no prepared plan",asy
  assert.equal(state.ok,false);
  assert.equal(state.reason,"topup_status_read_failed");
  assert.equal(state.transferAttempted,false);
+});
+test("locked funding prepare and reconciliation exclude only canonical discharges and never posts",async()=>{
+ const env={STRATA_OWNER_CASH_TRANSFERS_V1_ENABLED:"true",
+  STRATA_OWNER_VARIABLE_TOPUP_POST_ENABLED:"true",KALSHI_API_ENVIRONMENT:"production",
+  STRATA_ECONOMIC_EXIT_FINALITY_ENABLED:"true"};
+ const prior=Object.entries(env).map(([name])=>[name,process.env[name]] as const);
+ const owner="00000000-0000-4000-8000-000000000001";
+ const keyId="offline-funding-prepare-fixture";
+ const {privateKey}=generateKeyPairSync("rsa",{modulusLength:2048});
+ const pem=privateKey.export({format:"pem",type:"pkcs8"}).toString();
+ const {dedicatedSignerFingerprint}=await import("./commissioning");
+ const row={id:"offline-account",commissioned:true,execution_enabled:false,kill_switch:true,
+  cash_precision_verified:true,blocked_reason:null as string|null,reserved_micros:"0",cash_micros:"25100000",
+  intents:0,positions:0,workers:0,credential_id:owner,
+  decrypted_secret:JSON.stringify({api_key_id:keyId,private_key:pem}),
+  key_fingerprint:dedicatedSignerFingerprint(keyId,pem)};
+ const canonical="AND NOT private.strata_has_economic_exit_discharge(i.account_id,i.client_order_id)";
+ const now=1796480000000;
+ const get=async(_creds:unknown,path:string,query:string)=>{
+  if(path.endsWith("/balance")){
+   const q=new URLSearchParams(query),sub=Number(q.get("subaccount")),idx=Number(q.get("exchange_index"));
+   return {subaccount:sub,exchange_index:idx,balance_dollars:sub===1?"25.10":idx===0?"75.01":"0.00",
+    updated_ts:Math.floor(now/1000)};
+  }
+  for(const kind of ["orders","fills","positions","settlements"]){
+   if(path.endsWith("/"+kind))return {[kind==="positions"?"market_positions":kind]:[],cursor:""};
+  }
+  throw Error("unexpected offline read");
+ };
+ try{
+  Object.assign(process.env,env);
+  for(const {discharged,enabled,allowed} of [
+   {discharged:true,enabled:true,allowed:true},
+   {discharged:false,enabled:true,allowed:false},
+   {discharged:true,enabled:false,allowed:false},
+  ]){
+   process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED=String(enabled);
+   const statements:string[]=[];
+   let released=false;
+   let locked="";
+   let posts=0;
+   const db={
+    query:async(sql:string)=>({rows:sql.includes("to_regclass")?[{ready:true}]:[row]}),
+    connect:async()=>({
+     query:async(sql:string)=>{
+      statements.push(sql);
+      if(sql.includes("FOR UPDATE")){
+       locked=sql;
+       return {rows:[{...row,intents:sql.includes(canonical)&&discharged?0:1}]};
+      }
+      return {rows:[{id:owner}]};
+     },
+     release:()=>{released=true;},
+    }),
+   };
+   const result=await prepareOwnerTopup(db as never,owner,7500,{get,now:()=>now,
+    post:async()=>{posts++;throw Error("prepare must never call transfer transport");}});
+   assert.equal(result.ok,allowed,JSON.stringify(result));
+   assert.equal(result.transferAttempted,false);
+   assert.equal(posts,0);
+   assert.equal(locked.includes(canonical),enabled);
+   assert.equal(released,true);
+   assert.equal(statements[0],"BEGIN ISOLATION LEVEL SERIALIZABLE");
+   assert.equal(statements.at(-1),allowed?"COMMIT":"ROLLBACK");
+   assert.equal(statements.some(s=>s.includes("INSERT INTO private.kalshi_owner_topups")),allowed);
+   if(!allowed)assert.equal(result.reason,"topup_preparation_raced_with_account_state");
+   for(const terminal of ["complete","failed"] as const){
+    const account={...row,blocked_reason:"owner_topup_maintenance"};
+    const plan={id:owner,attempt_id:owner,plan_state:"active",state:"uncertain",kind:"shard",
+     execution_account_id:row.id,authority_credential_id:row.credential_id,
+     authority_fingerprint:row.key_fingerprint,exchange_transfer_id:"offline-transfer-id",
+     attempted_seconds:Math.floor(now/1000),amount_cents:7500,
+     shard_zero_before_micros:"75010000",primary_two_before_micros:"0",bot_two_before_micros:"25100000"};
+    const reconcileDb={...db,query:async(sql:string)=>({rows:sql.includes("JOIN LATERAL")?[plan]:[account]})};
+    const read=async(credentials:unknown,path:string,query:string)=>{
+     if(path.endsWith(plan.exchange_transfer_id))return {transfer:{
+      transfer_id:plan.exchange_transfer_id,client_transfer_id:plan.attempt_id,
+      source:"event_contract",destination:"event_contract",source_exchange_shard:0,
+      destination_exchange_shard:2,amount:"75.00",status:terminal,
+     }};
+     const value=await get(credentials,path,query);
+     if(path.endsWith("/balance")&&terminal==="complete"&&"subaccount" in value&&value.subaccount===0)
+      return {...value,balance_dollars:value.exchange_index===0?"0.01":"75.00"};
+     return value;
+    };
+    const connect=reconcileDb.connect;
+    reconcileDb.connect=async()=>{
+     const tx=await connect();
+     return {...tx,query:async(sql:string)=>{
+      const response=await tx.query(sql);
+      if(sql.includes("FOR UPDATE"))Object.assign(response.rows[0]!,{blocked_reason:account.blocked_reason});
+      return response;
+     }};
+    };
+    statements.length=0;locked="";released=false;
+    const checked=await reconcileOwnerTopup(reconcileDb as never,owner,{get:read,now:()=>now,
+     post:async()=>{posts++;throw Error("reconcile must never call transfer transport");}});
+    assert.equal(checked.ok,allowed,JSON.stringify(checked));
+    assert.equal(checked.reason,terminal==="complete"
+     ? allowed?"shard_verified_next_bot_leg_requires_new_consent":"topup_reconciliation_commit_unverified"
+     : allowed?"topup_provider_failed_signed_no_funds_moved":"topup_failed_receipt_recovery_unavailable");
+    assert.equal(posts,0);
+    assert.equal(locked.includes(canonical),enabled);
+    assert.equal(released,true);
+    assert.equal(statements[0],"BEGIN ISOLATION LEVEL SERIALIZABLE");
+    assert.equal(statements.at(-1),allowed?"COMMIT":"ROLLBACK");
+    assert.equal(statements.some(sql=>sql.includes("UPDATE private.kalshi_owner_topup_legs")),allowed);
+   }
+  }
+ }finally{
+  for(const [name,value] of prior){
+   if(value===undefined)delete process.env[name];else process.env[name]=value;
+  }
+ }
 });
