@@ -14,12 +14,6 @@ export type KalshiMarket = {
   fetchedAt: number;
 };
 
-export type BtcTick = {
-  price: number;
-  time: number;
-  productId: string;
-};
-
 const KALSHI_MARKETS_URL =
   '/api/kalshi/markets/open';
 const KALSHI_BASE_URL =
@@ -224,57 +218,4 @@ export async function fetchOpenKxbtc15mMarket(
       return aClose - bClose;
     },
   )[0];
-}
-
-export function createCoinbaseSocket(
-  onTick: (tick: BtcTick) => void,
-  onStatus: (status: 'connecting' | 'open' | 'closed' | 'error') => void,
-) {
-  const socket = new WebSocket('wss://ws-feed.exchange.coinbase.com');
-  onStatus('connecting');
-
-  socket.addEventListener('open', () => {
-    onStatus('open');
-    socket.send(
-      JSON.stringify({
-        type: 'subscribe',
-        product_ids: ['BTC-USD'],
-        channels: ['ticker'],
-      }),
-    );
-  });
-
-  socket.addEventListener('message', (event) => {
-    try {
-      const message: unknown = JSON.parse(String(event.data));
-      if (!message || typeof message !== 'object') return;
-      const data = message as Record<string, unknown>;
-      if (data.type !== 'ticker' || data.product_id !== 'BTC-USD') return;
-      const price = asNumber(data.price);
-      if (price === null) return;
-      onTick({
-        price,
-        time: Date.now(),
-        productId: 'BTC-USD',
-      });
-    } catch {
-      // Ignore malformed provider frames; the socket status remains visible.
-    }
-  });
-
-  socket.addEventListener('close', () => onStatus('closed'));
-  socket.addEventListener('error', () => onStatus('error'));
-
-  return () => {
-    if (socket.readyState === WebSocket.OPEN) {
-      socket.send(
-        JSON.stringify({
-          type: 'unsubscribe',
-          product_ids: ['BTC-USD'],
-          channels: ['ticker'],
-        }),
-      );
-    }
-    socket.close();
-  };
 }

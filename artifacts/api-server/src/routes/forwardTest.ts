@@ -1,3 +1,4 @@
+import {readDecisionBrtiDisplaySnapshot} from "../lib/brtiDecisionPublisher";
 import { assertPaperAnalyticsAvailable, paperAnalyticsPaused, PAPER_ANALYTICS_PAUSE_MESSAGE } from "../lib/paperAnalyticsMaintenance";
 import { getAuth } from "@clerk/express";
 import {
@@ -118,50 +119,53 @@ export async function readForwardTestStatus() {
 /**
  * Authenticated read-only CF Benchmarks market-reference diagnostics.
  * Does not return credentials, provide a provider settlement verdict, or
- * change the Coinbase champion's execution threshold.
+ * change any account's execution threshold.
  */
 export async function readForwardTestBrtiReference() {
-  const status=readKalshiBrtiShadowStatus();
+  const initial=readKalshiBrtiShadowStatus();
   let comparison=null;
   let spotComparison=null;
-  if((status.sourceFresh&&status.lastFrame)||(status.instantSourceFresh&&status.lastIndex)){
+  const window=await (async()=>{
+    if(!initial.sourceFresh&&!initial.instantSourceFresh)return null;
     try {
       const engine=await getEngineStatus();
       const [window]=engine?.marketTicker
         ? await db.select().from(forwardTestWindowTable)
           .where(eq(forwardTestWindowTable.ticker,engine.marketTicker)).limit(1)
         : [];
-      if(window?.target!=null&&window.endsAt&&window.startsAt){
-        if(status.sourceFresh&&status.lastFrame){
-          comparison=compareBrtiToKalshiStrike(status.lastFrame,{
-            ticker:window.ticker,target:window.target,
-            closeAtMs:window.endsAt.getTime(),coinbaseSpot:engine?.btcPrice,
-          });
-        }
-        const tick=status.lastIndex;
-        if(status.instantSourceFresh&&tick&&
-           tick.sourceTimestampMs>=window.startsAt.getTime()&&
-           tick.sourceTimestampMs<=window.endsAt.getTime()){
-          const p=Number(tick.currentIndexUsd);
-          spotComparison={
-            ticker:window.ticker,
-            source:"CF_BENCHMARKS_BRTI_CURRENT_INDEX",
-            spotUsd:tick.currentIndexUsd,
-            strikeUsd:window.target.toFixed(2),
-            spreadToStrikeUsd:Math.round((p-window.target)*100)/100,
-            // Current engine persists Coinbase price but NOT the provider's
-            // source timestamp. Never present an unsynchronized price
-            // difference as an observed, same-instant settlement-index basis.
-            coinbaseBasisUsd:null,
-            coinbaseBasisStatus:"UNVERIFIED_COINBASE_PROVIDER_TIMESTAMP",
-            observedAtMs:tick.sourceTimestampMs,
-            settlementAuthority:false,readOnly:true,tradingAuthority:false,
-          };
-        }
-      }
-    }catch{/* No same-market signal/target => no calculated comparison. */}
+      return window;
+    }catch{return null;}
+  })();
+  const status=readKalshiBrtiShadowStatus();
+  const display=status.fastState==="CONFIRMED"?readDecisionBrtiDisplaySnapshot():null;
+  if(window?.target!=null&&window.endsAt&&window.startsAt){
+    if(status.sourceFresh&&status.lastFrame){
+      comparison=compareBrtiToKalshiStrike(status.lastFrame,{
+        ticker:window.ticker,target:window.target,
+        closeAtMs:window.endsAt.getTime(),
+      });
+    }
+    const tick=status.lastIndex;
+    if(status.instantSourceFresh&&tick&&
+       tick.sourceTimestampMs>=window.startsAt.getTime()&&
+       tick.sourceTimestampMs<=window.endsAt.getTime()){
+      const p=Number(tick.currentIndexUsd);
+      spotComparison={
+        ticker:window.ticker,
+        source:"CF_BENCHMARKS_BRTI_CURRENT_INDEX",
+        spotUsd:tick.currentIndexUsd,
+        strikeUsd:window.target.toFixed(2),
+        spreadToStrikeUsd:Math.round((p-window.target)*100)/100,
+        // Legacy response fields retained as explicitly retired; no second spot provider.
+        coinbaseBasisUsd:null,
+        coinbaseBasisStatus:"LEGACY_SPOT_COMPARISON_RETIRED",
+        observedAtMs:tick.sourceTimestampMs,
+        settlementAuthority:false,readOnly:true,tradingAuthority:false,
+      };
+    }
   }
-  return {...status,comparison,spotComparison,producer:"KALSHI_AUTHENTICATED_CF_BENCHMARKS",
+
+  return {...status,fastIndex:display?.fastIndex??null,fastSourceFresh:!!display,comparison,spotComparison,decisionPublisherProof:display?.proof??null,producer:"KALSHI_AUTHENTICATED_CF_BENCHMARKS",
     sourceIndex:"BRTI",readOnly:true,paperOnly:true,tradingAuthority:false,
     warning:"Reference only. 1Hz final-minute BRTI is not official settlement. Optional 5Hz index is instant-price research only. Coinbase source time is not persisted, so same-instant basis is unverified. Neither permits trade entry."};
 }

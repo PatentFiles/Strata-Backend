@@ -1,3 +1,4 @@
+import {isCurrentDecisionBrti} from "../brtiDecisionEvents";
 import type {ProtectiveSealFreshness} from "../strata/ownedProtectiveFinancialIntent";
 import {boundedProtectiveFeeReadDatabase,boundedProtectiveHeldObservationDatabase,ProtectivePreparationInterrupted,type ProtectivePreparationDeadline} from "../strata/protectivePreparationDeadline";
 import {observePrepareRead,PrepareReadCapture} from './prepareReadTiming';
@@ -1057,6 +1058,9 @@ export class ProductionExecutor {
               const wireAdmission=this.startTiming("wire_source_admission",{intentId:id,evaluationId:i.direct_source_id??i.evaluation_id});
               try {
               assertChampionSourceReference(source);
+              if(direct?.environment==="LIVE_OBSERVATION"){
+                requireProof(source.brti&&isCurrentDecisionBrti(source.brti),"direct_entry_wire_brti_invalid");
+              }
               if(direct)requireProof(Number.isSafeInteger(source.original_oldest_ms)&&now>=source.original_oldest_ms&&now-source.original_oldest_ms<=5000&&now<source.market_close_ms,"direct_entry_original_source_expired");
               this.assertLiveSourceQuote(source);
               requireProof(age>=0&&age<=p.maxQuoteAgeMs&&

@@ -1,3 +1,4 @@
+import {liveEmergencyPolicyBlockReason} from "./liveEmergencyPolicy";
 import {requestQuantityContractsForDisplay} from "./requestQuantity";
 import { and, desc, eq } from "drizzle-orm";
 import {
@@ -89,6 +90,8 @@ async function openMarketTicker(): Promise<string> {
 
 /** Constructs the existing worker. Not called at API startup. One database session owns the lock. */
 export async function createLiveProductionWorker(): Promise<WorkerHandle> {
+  const block=liveEmergencyPolicyBlockReason(true);
+  if(block)throw Error(block);
   assertDirectSessionDatabase(process.env.DATABASE_URL ?? "");
   const client = await pool.connect();
   const lockClient = {

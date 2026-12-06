@@ -143,7 +143,7 @@ export default function OperatorOverview({ market, isSignedIn, history }: { mark
   const signed = btc !== null && target !== null ? btc - target : null;
   const btcAge = ageS(now, market.btcUpdatedAt);
   const quoteAge = ageS(now, market.marketUpdatedAt ?? m?.fetchedAt ?? null);
-  const feedOpen = market.coinbaseStatus === 'open';
+  const feedOpen = market.brtiStatus === 'open';
   const btcStale = !feedOpen || btcAge === null || btcAge > BTC_STALE_S;
    const closeAt = m?.closeTime ? Date.parse(m.closeTime) : NaN;
    const secondsLeft = Number.isFinite(closeAt) ? Math.max(0, Math.ceil((closeAt - now) / 1000)) : null;
@@ -183,7 +183,7 @@ export default function OperatorOverview({ market, isSignedIn, history }: { mark
       <Section n="01" kicker="live market / strategy state" title="Right now" testId="section-operator-live" dark>
         {(btcStale || quoteStale) && (
           <Warn tone="warn" testId="warn-live-stale">
-            {btcStale ? `BTC feed ${feedOpen ? `stale (${fmtAge(btcAge)})` : `not connected (${market.coinbaseStatus})`}. ` : ''}
+            {btcStale ? `BTC feed ${feedOpen ? `stale (${fmtAge(btcAge)})` : `not connected (${market.brtiStatus})`}. ` : ''}
              {quoteStale ? `Kalshi quote ${secondsLeft === 0 ? 'window expired' : market.marketError ? 'error' : `stale (${fmtAge(quoteAge)})`}. ` : ''}
             Strategy state below is not reliable.
           </Warn>
@@ -203,7 +203,7 @@ export default function OperatorOverview({ market, isSignedIn, history }: { mark
           <DarkCell label="Ticker" value={m?.ticker ?? UNAVAILABLE} />
           <DarkCell label="BTC age" value={fmtAge(btcAge)} tone={btcStale ? 'warn' : 'ok'} testId="op-btc-age" />
           <DarkCell label="Quote age" value={fmtAge(quoteAge)} tone={quoteStale ? 'warn' : 'ok'} testId="op-quote-age" />
-           <DarkCell label="Feed" value={market.coinbaseStatus} tone={btcStale ? 'warn' : 'ok'} />
+           <DarkCell label="Feed" value={market.brtiStatus} tone={btcStale ? 'warn' : 'ok'} />
           <DarkCell label="Clock" value={clock(now)} />
         </div>
         <p className="mt-3 text-[11px] leading-relaxed text-[#a8b0bc]">{st.note}</p>

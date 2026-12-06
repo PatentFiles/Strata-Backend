@@ -27,9 +27,9 @@ export default function DiagnosticsPanel({ market, store }: { market: PaperTradi
     return () => window.clearInterval(timer);
   }, []);
   const [testing, setTesting] = useState(false);
-  const feedStatus = market.marketError || market.coinbaseStatus === 'error'
+  const feedStatus = market.marketError || market.brtiStatus === 'error'
     ? 'error'
-    : market.coinbaseStatus !== 'open' || !market.marketUpdatedAt || !market.btcUpdatedAt ||
+    : market.brtiStatus !== 'open' || !market.marketUpdatedAt || !market.btcUpdatedAt ||
       now - market.marketUpdatedAt > 15_000 || now - market.btcUpdatedAt > 15_000
       ? 'stale' : 'running';
   const write = store.writeDiagnostic;

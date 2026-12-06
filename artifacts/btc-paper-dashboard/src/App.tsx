@@ -171,7 +171,7 @@ function Home() {
     averageLoss,
     expectancy,
     cumulativePnl,
-    coinbaseStatus,
+    brtiStatus,
     marketLoading,
     marketError,
     marketUpdatedAt,
@@ -191,15 +191,15 @@ function Home() {
   const secondsLeft = market?.closeTime ? Math.max(0, Math.round((Date.parse(market.closeTime) - Date.now()) / 1000)) : null;
   const freshnessAge = btcUpdatedAt ? Math.max(0, Math.round((Date.now() - btcUpdatedAt) / 1000)) : null;
   const freshnessLabel = freshnessAge === null ? 'waiting' : freshnessAge < 2 ? 'now' : `${freshnessAge}s ago`;
-  const connection: ConnectionState = coinbaseStatus === 'open' ? 'live' : coinbaseStatus === 'error' ? 'offline' : coinbaseStatus === 'closed' ? 'stale' : 'connecting';
+  const connection: ConnectionState = brtiStatus === 'open' ? 'live' : brtiStatus === 'error' ? 'offline' : brtiStatus === 'closed' ? 'stale' : 'connecting';
   const signalState = strategy.state;
   const remainingMinutes = secondsLeft === null ? '—' : `${String(Math.floor(secondsLeft / 60)).padStart(2, '0')}:${String(secondsLeft % 60).padStart(2, '0')}`;
   const markPrice = activePosition ? (activePosition.direction === 'up' ? market?.yesPrice : market?.noPrice) ?? null : null;
   const markPnl = activePosition && markPrice !== null ? (markPrice / activePosition.entryPrice - 1) * 5 : null;
-  const statusLabel = marketLoading ? 'LOADING MARKET' : connection === 'live' ? 'COINBASE LIVE' : connection === 'stale' ? 'STALE FEED' : connection === 'offline' ? 'FEED OFFLINE' : 'CONNECTING';
+  const statusLabel = marketLoading ? 'LOADING MARKET' : connection === 'live' ? 'BRTI 5 HZ REFERENCE' : connection === 'stale' ? 'STALE FEED' : connection === 'offline' ? 'FEED OFFLINE' : 'CONNECTING';
   const dataError = Boolean(strategy.dataError);
   const modelStateLabel = dataError
-    ? 'DATA ERROR'
+    ? 'BROWSER STRATEGY PAUSED'
     : strategy.note.startsWith('TOO EXPENSIVE')
       ? 'PASS / TOO EXPENSIVE'
       : signalState;
@@ -384,7 +384,7 @@ function Home() {
                   <p className="mono text-[10px] uppercase tracking-[.16em] text-[#888d94]">market link</p>
                   <Signal size={16} className={connection === 'live' ? 'text-[#71900f]' : 'text-[#a28756]'} />
                 </div>
-                <p className="mt-3 text-[12px] leading-relaxed text-[#68717d]">{marketError ? 'The public Kalshi feed is unavailable. BTC remains visible, but the model is safely held in WATCH.' : 'Watching Coinbase BTC-USD spot against the public KXBTC15M target. Prices are indicative and paper-only.'}</p>
+                <p className="mt-3 text-[12px] leading-relaxed text-[#68717d]">{marketError ? 'Kalshi market data is unavailable. BRTI is a separate display-only snapshot.' : 'Displaying an authenticated BRTI 5 Hz snapshot against the Kalshi target. Browser strategy evaluation is paused.'}</p>
                 <div data-testid="status-market-link" className="mt-4 flex items-center gap-2 text-[10px] font-extrabold uppercase tracking-[.1em] text-[#626a75]"><Wifi size={13} /> {statusLabel.toLowerCase()} <span className="ml-auto mono font-normal normal-case tracking-normal text-[#92969b]">{freshnessAge === null ? 'waiting' : freshnessAge < 2 ? 'synced' : `age ${freshnessAge}s`}</span></div>
               </section>
             </aside>

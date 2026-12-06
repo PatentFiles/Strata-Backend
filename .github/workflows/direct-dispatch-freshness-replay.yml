@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/direct-dispatch-freshness-replay.yml'
+      - '.github/actions/held-sale-baseline/**'
       - 'artifacts/api-server/src/lib/strata/overnightProtectiveSix*.postgres.test.ts'
       - 'artifacts/api-server/src/lib/strata/preparedProtectiveExitRecovery.ts'
       - 'artifacts/api-server/src/lib/strata/expiredExitNoSendEvidence.ts'
@@ -16,6 +17,9 @@ on:
       - 'artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitRead.ts'
       - 'artifacts/api-server/src/lib/strata/protectivePreparationDeadline.ts'
       - 'artifacts/api-server/scripts/run-v13-disposable-postgres.mjs'
+      - 'artifacts/api-server/scripts/brti-fixture-build.mjs'
+      - 'artifacts/api-server/scripts/verify-shipping-worker-boundary.mjs'
+      - 'artifacts/api-server/src/lib/v13-production/liveEmergencyPolicy*.ts'
       - 'artifacts/api-server/src/lib/v13-production/executor.ts'
       - 'supabase/migrations/20261127154500_economic_discharge_join_order.sql'
   workflow_dispatch:
@@ -38,18 +42,24 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/held-sale-baseline
       - name: Install disposable PostgreSQL tooling
         run: |
           sudo apt-get update
           sudo apt-get install -y postgresql-16
           sudo systemctl stop postgresql
           echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+      - name: Verify ordinary shipping refusal and fixture exclusion
+        working-directory: artifacts/api-server
+        env:
+          DATABASE_URL: postgresql://unused@127.0.0.1:1/unused
+        run: pnpm run build && node scripts/verify-shipping-worker-boundary.mjs
       - name: Check serial and candidate replay isolation
         run: |
           awk '
             /^      - name:/ {
               serial = ($0 ~ /Exact serial control/)
-              candidate = ($0 ~ /test the exact candidate/)
+              candidate = ($0 ~ /Historical post-commit candidate/)
             }
             /^          node .*post_commit_ab_serial$/ {
               if (!serial) invalid = 1
@@ -81,8 +91,8 @@ jobs:
             test "$(git hash-object src/lib/strata/ownedProtectiveFinancialIntent.ts)" = 74cda267fed981d768941e375dd01caa9df86a04
             test "$(git hash-object src/lib/strata/ownerFeeEmergencyExitReserve.ts)" = 076f1a5e9d91f96b3146630ef8478d247b4f8d42
           fi
-      - name: Verify overnight protective recovery and controls with native PostgreSQL and mock transport
-        working-directory: artifacts/api-server
+      - name: Historical overnight protective recovery and controls with mock transport
+        working-directory: .held-sale-baseline/artifacts/api-server
         run: |
           set -eu
           runner=scripts/run-v13-disposable-postgres.mjs
@@ -93,10 +103,14 @@ jobs:
               node "$runner" "src/lib/strata/boundedProtective${lane}${action}.postgres.test.ts"
             done
           done
+      - name: Verify expired-exit reconciliation and signed-dispatch fences on the current candidate
+        working-directory: artifacts/api-server
+        run: |
+          runner=scripts/run-v13-disposable-postgres.mjs
           node "$runner" src/lib/strata/expiredExitNoSendEvidence.postgres.test.ts
           node "$runner" src/lib/strata/ownerFeeEmergencyExitSignedDispatch.test.ts
-      - name: Reproduce the refusals and test the exact candidate with mock transport
-        working-directory: artifacts/api-server
+      - name: Historical post-commit candidate with mock transport
+        working-directory: .held-sale-baseline/artifacts/api-server
         run: |
           runner=scripts/run-v13-disposable-postgres.mjs
           replay=src/lib/strata/directDispatchTimingReplay.postgres.test.ts
@@ -124,19 +138,36 @@ jobs:
           node "$runner" "$replay" reviewed/candidate/post_commit_ab_candidate
           echo "PROTECTIVE_NATIVE_CASE durable/candidate/post_commit_ab_candidate"
           node "$runner" "$replay" durable/candidate/post_commit_ab_candidate
+          node "$runner" "$replay" reviewed/candidate/post_commit_ab_expired
+          node "$runner" "$replay" durable/candidate/post_commit_ab_expired
+          node "$runner" "$replay" reviewed/candidate/protective_cycle
+      - name: Verify ordinary BRTI custody after normal operation and restart
+        working-directory: artifacts/api-server
+        run: |
+          for lane in reviewed durable; do
+            bash scripts/run-held-transfer-recovery-matrix.sh "$lane" normal-hold crash-hold || exit 1
+          done
+      - name: Verify entry and sealed-tick cutoff on the current candidate
+        working-directory: artifacts/api-server
+        run: |
+          runner=scripts/run-v13-disposable-postgres.mjs
+          replay=src/lib/strata/directDispatchTimingReplay.postgres.test.ts
           node "$runner" "$replay" durable/serial
           node "$runner" "$replay" durable/candidate
           node "$runner" "$replay" durable/overlap/yes_1523_lock
           node "$runner" "$replay" durable/candidate/yes_1523_lock
+          node "$runner" "$replay" durable/candidate/yes_1523_lock_bounded
           node "$runner" "$replay" reviewed/candidate/yes_1523_lock
+          node "$runner" "$replay" reviewed/candidate/yes_1523_lock_bounded
           node "$runner" "$replay" durable/candidate/wire_fee_deadline
           node "$runner" "$replay" durable/candidate/wire_expiry
           node "$runner" "$replay" durable/candidate/revoked
           node "$runner" "$replay" durable/candidate/mismatch
           node "$runner" "$replay" durable/candidate/duplicate_latency
-          node "$runner" "$replay" reviewed/candidate/protective_cycle
           node "$runner" "$replay" reviewed/candidate/yes_1523_lock/same_rest
+          node "$runner" "$replay" reviewed/candidate/yes_1523_lock_bounded/same_rest
           node "$runner" "$replay" durable/candidate/yes_1523_lock/same_rest
+          node "$runner" "$replay" durable/candidate/yes_1523_lock_bounded/same_rest
       # This immutable control runs only for the isolated incident review.
       # Copy tests/runner, never candidate runtime, into the old staged build.
       - uses: actions/checkout@v4

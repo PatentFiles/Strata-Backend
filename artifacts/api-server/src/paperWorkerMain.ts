@@ -1,9 +1,15 @@
 import { V13_ENTRY_POLICY_VERSION } from "@workspace/v13-strategy";
 import { forwardTestStartupDecision } from "./lib/forwardTestStartupGate";
 
+function requirePaperBrtiRelay():void {throw new Error("paper_authenticated_brti_relay_unconfigured");}
+
 async function main() {
   const startup = forwardTestStartupDecision(process.env, V13_ENTRY_POLICY_VERSION);
   if (!startup.ready) throw new Error(startup.reason);
+  // This separate process does not share the API's authenticated publisher.
+  // Do not start a scheduler that cannot read BRTI and do not copy API credentials.
+  requirePaperBrtiRelay();
+
   // Do not accidentally reuse the API's database login. The paper service
   // must receive its own restricted role; no execution secrets belong here.
   if (process.env.DATABASE_URL) throw new Error("paper_inherited_api_database_url");

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {execFileSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {realpathSync} from 'node:fs';
 import {EventEmitter} from 'node:events';
@@ -8,9 +9,19 @@ import {tmpdir} from 'node:os';
 import {createHash,generateKeyPairSync} from 'node:crypto';
 import {runInNewContext} from 'node:vm';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 const argument=name=>{const at=process.argv.indexOf(name);return at<0?undefined:process.argv[at+1];};
 const base=realpathSync(path.resolve(argument('--source-root')??fileURLToPath(new URL('../../../',import.meta.url))));
+// Only an explicitly selected, clean pre-hold source may exercise the old signed-sale assertions.
+const historical=process.argv.includes('--historical-held-sale');
+if(historical){
+ assert.ok(argument('--source-root'),'historical source root required');
+ const git=(...args)=>execFileSync('git',['-C',base,...args],{encoding:'utf8'}).trim();
+ assert.equal(git('rev-parse','HEAD'),'3c204e2d888e16df9f84a6668a6bbd5c46811fce');
+ assert.equal(git('status','--porcelain','--untracked-files=no'),'');
+}
+// Both halves of the synthetic subscription must share the selected source tree.
+const {brtiFixturePlugin}=await import(pathToFileURL(path.join(base,'artifacts/api-server/scripts/brti-fixture-build.mjs')).href);
 const out=path.resolve(argument('--out-dir')??await mkdtemp(path.join(tmpdir(),'strata-protective-roundtrip-')));
 await mkdir(out,{recursive:true});
 const lib=base+'/artifacts/api-server/src/lib';
@@ -50,7 +61,8 @@ stubs['./ownerFeeEmergencyExitRead']=`
   if(stage==='MARK')attempts.delete(token);else m.stage='MARK';
   return globalThis.fixture.inspect();
  }`;
-const entry=`export {verifyReviewedProtectiveExitFee} from ${JSON.stringify(strata+'/reviewedProtectiveExitFee.ts')};
+const entry=`export {installDecisionBrtiFixture} from ${JSON.stringify(strata+"/fixtures/decisionBrti.fixture.ts")};
+export {verifyReviewedProtectiveExitFee} from ${JSON.stringify(strata+'/reviewedProtectiveExitFee.ts')};
 export {V13_CHAMPION_PARAMETER_SET,V13_CHAMPION_PARAMETER_HASH} from "@workspace/v13-strategy";
 export {computeV13LiveMoneyPolicyHash} from ${JSON.stringify(lib+'/v13LiveMoneyRisk.ts')};
 export * from ${JSON.stringify(strata+'/sharedPersonalTradingControls.ts')};
@@ -64,8 +76,10 @@ export {AccountScopedExchange} from ${JSON.stringify(strata+'/accountProductionS
 export {API_SOURCE_POLICY_VERSION,API_SOURCE_FORMULA_VERSION} from ${JSON.stringify(strata+'/apiFeeSourceStage.ts')};
 export {PDF_FREE_API_RATE_REVIEW_DECISION_SHA256,PDF_FREE_RATE_REVIEW_VECTOR_VERSION} from ${JSON.stringify(strata+'/apiFeeRateReference.ts')};
 export {dedicatedSignerFingerprint} from ${JSON.stringify(strata+'/commissioning.ts')};`;
-const built=await build({stdin:{contents:entry,resolveDir:base,sourcefile:'offline-wiring-entry.ts',loader:'ts'},bundle:true,write:false,platform:'node',format:'cjs',metafile:true,logLevel:'warning',logLimit:0,conditions:['workspace'],plugins:[{name:'explicit-offline-boundaries',setup(b){
+const built=await build({stdin:{contents:entry,resolveDir:base,sourcefile:'offline-wiring-entry.ts',loader:'ts'},bundle:true,write:false,platform:'node',format:'cjs',metafile:true,logLevel:'warning',logLimit:0,conditions:['workspace'],plugins:[brtiFixturePlugin,{name:'explicit-offline-boundaries',setup(b){
  b.onResolve({filter:/.*/},args=>{
+  if (path.resolve(args.resolveDir,args.path) === lib+'/v13-production/liveEmergencyPolicy')
+    return {path:'fixture:offline-vm-policy',external:true};
   if(args.path==='@workspace/v13-strategy')return {path:base+'/lib/v13-strategy/src/index.ts'};
   if(stubs[args.path]){stubUses.push({importer:args.importer,path:args.path});return {path:args.path,namespace:'offline'};}
   if(args.path==='./accountProductionSession'&&path.normalize(args.importer)===path.normalize(strata+'/personalExecutionSupervisor.ts'))return {path:'session-wrapper',namespace:'offline'};
@@ -167,10 +181,15 @@ function fixture(value,{api=true,old='false',direct=false}={}){
  const env=Object.freeze({[oldFlag]:old,...(value===undefined?{}:{[finalFlag]:value}),NODE_ENV:'production',RAILWAY_GIT_COMMIT_SHA:release,STRATA_PROTECTIVE_EXIT_SIGNED_RELEASE:'true',...(direct?{STRATA_INDEPENDENT_LIVE_SOURCE_V1:'true',STRATA_INDEPENDENT_LIVE_SOURCE_V1_OWNER:owner,STRATA_INDEPENDENT_LIVE_SOURCE_V1_ACCOUNT:account,STRATA_INDEPENDENT_LIVE_SOURCE_V1_SHA:release}:{})});
  const OfflineAbortSignal={timeout(ms){const controller=new AbortController();f.abortSignalDeadlines.push({ms,controller});return controller.signal;},abort:AbortSignal.abort.bind(AbortSignal),any:AbortSignal.any.bind(AbortSignal)};
  const allowedModules=new Set(['node:crypto','node:async_hooks','node:buffer','node:path','node:util','node:events']);
- const context={fixture:f,module:{exports:{}},process:{env},console:{warn:(...x)=>f.warnings.push(x),info:(...x)=>f.logs.push(x),log:(...x)=>f.logs.push(x)},Date:ClockDate,performance:{now:()=>f.mono??0},fetch:f.fetch,Response,Request,Headers,URL,URLSearchParams,AbortController,AbortSignal:OfflineAbortSignal,ReadableStream,TextDecoder,TextEncoder,Buffer,queueMicrotask,structuredClone,
+ const context={fixture:f,module:{exports:{}},process:{env},console:{warn:(...x)=>f.warnings.push(x),info:(...x)=>f.logs.push(x),log:(...x)=>f.logs.push(x)},Date:ClockDate,performance:{now:()=>f.mono??0},fetch:f.fetch,Response,Request,Headers,URL,URLSearchParams,DOMException,AbortController,AbortSignal:OfflineAbortSignal,ReadableStream,TextDecoder,TextEncoder,Buffer,queueMicrotask,structuredClone,
   setTimeout(fn,ms){const id={unref(){}};f.timers.set(id,{fn,ms});return id;},clearTimeout(id){f.timers.delete(id);},setInterval(){throw Error('real_timer_forbidden');},clearInterval(){throw Error('real_timer_forbidden');},
-  require(name){if(name==='node:crypto'){const real=require(name);return {...real,createSign(...args){const signer=real.createSign(...args),sign=signer.sign.bind(signer);signer.sign=(...a)=>{const result=sign(...a);if(f.afterSign)f.afterSign();return result;};return signer;}};}if(name==='node:perf_hooks')return {performance:{now:()=>f.mono??0}};if(name==='node:fs/promises')return {readFile(){throw Error('runtime_filesystem_forbidden');}};if(!allowedModules.has(name))throw Error('runtime_import_forbidden:'+name);return require(name);}};
+  require(name){if(name==='fixture:offline-vm-policy')return {liveEmergencyPolicyBlockReason:()=>null};
+   if(name==='node:crypto'){const real=require(name);return {...real,createSign(...args){const signer=real.createSign(...args),sign=signer.sign.bind(signer),update=signer.update.bind(signer);
+   let orderPost=false;
+   signer.update=(message,...rest)=>{orderPost=typeof message==="string"&&/^\d+POST\/trade-api\/v2\/portfolio\/events\/orders$/.test(message);return update(message,...rest);};
+   signer.sign=(...a)=>{const result=sign(...a);if(f.afterSign)f.afterSign(orderPost);return result;};return signer;}};}if(name==='node:perf_hooks')return {performance:{now:()=>f.mono??0}};if(name==='node:fs/promises')return {readFile(){throw Error('runtime_filesystem_forbidden');}};if(!allowedModules.has(name))throw Error('runtime_import_forbidden:'+name);return require(name);}};
  context.exports=context.module.exports;runInNewContext(built.outputFiles[0].text,context,{timeout:3000});f.exports=context.module.exports;
+ if(direct)f.closeBrti=f.exports.installDecisionBrtiFixture(async()=>({price:f.heldBtc??"99990"}),async()=>{f.now++;});
  f.start=()=>f.exports.personalTradingSession.start({userId:owner,accountId:account,action:'START'});
  f.stop=(action='STOP')=>f.exports.personalTradingSession.stop({userId:owner,accountId:account,action});
  return f;
@@ -259,12 +278,19 @@ function installExitFixture(f,spec){
   if(sql.startsWith('SELECT r.reservation_id')&&sql.includes('AS intent_id'))return r?.state==='UNKNOWN'&&intent.state==='DISPATCHED'?rows({reservation_id:r.reservation_id,intent_id:intent.id}):rows();
   if(sql.startsWith('SELECT r.reservation_id')&&sql.includes('AS reservation_age_ms')){
    assert.equal(intent.state,'DISPATCHED');assert.equal(r.state,'UNKNOWN');assert.equal(intent.request.clientOrderId,r.client_order_id);f.finalPending=true;
+   if(spec.agedAtLock){
+    const tick=intent.decision.ownedEvaluation.source.brti;
+    const elapsed=tick.sourceTimestampMs+3001-f.now;
+    f.now+=elapsed;f.mono+=elapsed;
+    if(spec.agedAtLock==='disconnect')f.closeBrti();
+    if(spec.agedAtLock==='gap')f.closeBrti.gap();
+   }
    return rows({reservation_id:r.reservation_id,reservation_age_ms:0,heartbeat_age_ms:0,parent_id:parentId,owned_evaluation:intent.decision.ownedEvaluation,max_quote_age_ms:policyRow.max_quote_age_ms,source_age_ms:f.now-Date.parse(intent.decision.ownedEvaluation.source.evaluated_at)+(spec.sourceAge??0),release_remaining_ms:spec.standing?null:(spec.releaseMs??60000)});
   }
   if(sql.startsWith('SELECT r.reservation_id'))return r?.state==='PREPARED'?rows({reservation_id:r.reservation_id}):rows();
   if(sql.startsWith("UPDATE private.strata_emergency_exit_reservations SET state='UNKNOWN'")){if(r.state!=='PREPARED')return rows();r.state='UNKNOWN';return rows({reservation_id:r.reservation_id,client_order_id:r.client_order_id});}
   if(sql.startsWith("UPDATE public.v13_production_intent SET state='DISPATCHED'")){intent.state='DISPATCHED';return rows({client_order_id:intent.client_order_id});}
-  if(sql==='COMMIT'&&f.finalPending){f.finalPending=false;f.mono+=spec.commitDelay??0;f.now+=spec.commitDelay??0;return {command:'COMMIT',rows:[]};}
+  if(sql==='COMMIT'&&f.finalPending){f.finalPending=false;f.finalCommitted=true;f.mono+=spec.commitDelay??0;f.now+=spec.commitDelay??0;return {command:'COMMIT',rows:[]};}
   if(sql.startsWith('SELECT execution_account_id FROM private.kalshi_account_worker_lease'))return rows({execution_account_id:account});
   if(sql.startsWith('INSERT INTO private.strata_protective_exit_local_no_send')){f.audits.push(args);return rows({reservation_id:r.reservation_id});}
   if(sql.startsWith("UPDATE public.v13_production_intent SET state='BLOCKED'")){intent.state='BLOCKED';intent.terminal=true;return rows({id:intent.id});}
@@ -280,12 +306,21 @@ function installExitFixture(f,spec){
   if(sql.startsWith('INSERT INTO v13_production_observation')){f.observations.push({kind:args[2],payload:JSON.parse(args[3])});return rows();}
   return undefined;
  };
- f.afterSign=()=>{f.mono+=spec.signDelay??0;f.now+=spec.signDelay??0;};
+ f.afterSign=orderPost=>{
+  if(orderPost && spec.exactProviderAge){
+   const event=f.intents[1].decision.ownedEvaluation.source.brti;
+   const elapsed=event.sourceTimestampMs+spec.exactProviderAge-f.now;
+   assert.ok(elapsed>=0);
+   f.now+=elapsed;f.mono+=elapsed;
+  }
+  if(spec.feedLoss&&orderPost){
+  assert.equal(f.finalCommitted,true);assert.equal(f.intents[1].state,"DISPATCHED");
+  f.lostAfterSigning=true;spec.feedLoss==="gap"?f.closeBrti.gap():f.closeBrti();
+ }f.mono+=spec.signDelay??0;f.now+=spec.signDelay??0;};
  f.fetchHook=async(input,init)=>{
   if(f.direct&&(init?.method??'GET')==='GET'){
    const url=String(input);let data;
-   if(url==='https://api.exchange.coinbase.com/products/BTC-USD/ticker')data={price:f.heldBtc??'99990',time:iso(f.now)};
-   else if(url==='https://external-api.kalshi.com/trade-api/v2/markets/'+market+'/orderbook')data={orderbook_fp:{yes_dollars:[['0.5000','100000']],no_dollars:[['0.5000','100000']]}};
+   if(url==='https://external-api.kalshi.com/trade-api/v2/markets/'+market+'/orderbook')data={orderbook_fp:{yes_dollars:[['0.5000','100000']],no_dollars:[['0.5000','100000']]}};
    if(data){const response=Response.json(data);Object.defineProperty(response,'url',{value:url});return response;}
   }
   if(init?.method==='POST'){assert.match(String(input),/\/portfolio\/events\/orders$/);const body=JSON.parse(init.body);assert.equal(body.reduce_only,true);f.posts.push(body);throw Error('synthetic_uncertain_transport');}};
@@ -332,7 +367,7 @@ for(const spec of [
  if(!spec.blocked){await assert.rejects(f.openInput.dispatchProtectiveExit(selection));assert.equal(f.posts.length,spec.posts);assert.equal(f.reservations.length,1);}
  // Isolation comes from the VM import allowlist and fake fetch/timers above, not counters.
 });
-for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceAge:4500,signDelay:501,posts:0,blocked:true},{name:'tampered-final-read',tamperFinal:true,posts:0}])await test('independent held producer → actual signed dispatcher: '+spec.name,async()=>{
+if(historical)for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceAge:4500,signDelay:501,posts:0,blocked:true},{name:'tampered-final-read',tamperFinal:true,posts:0},...['intact','disconnect','gap','tamper'].map(agedAtLock=>({name:'expired-at-locked-read-'+agedAtLock,agedAtLock,posts:0,blocked:agedAtLock==='intact',tamperFinal:agedAtLock==='tamper'})),{name:'sealed BRTI exactly 3000 ms after signing',exactProviderAge:3000,posts:1},{name:'sealed BRTI exactly 3001 ms after signing',exactProviderAge:3001,posts:0,blocked:true},...['disconnect','gap'].map(feedLoss=>({name:feedLoss+'-after-signing',feedLoss,posts:0,blocked:true}))])await test('independent held producer → actual signed dispatcher: '+spec.name,async()=>{
  const f=installExitFixture(await start(fixture('false',{direct:true})),spec);
  const directHeldId=await f.bound.executor.captureIndependentExit(parentId);assert.ok(directHeldId,'actual sealed held source');
  const selection={positionId:parentId,market,side:'YES',quantityHundredths:'25',minimumExitMicros:400000,directHeldId};
@@ -343,6 +378,12 @@ for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceA
  assert.deepEqual([...f.directObservations.keys()],[directHeldId,sealed.sourceDirectHeldId]);
  const original=JSON.parse(f.directObservations.get(directHeldId).payload.bytes);
  const refreshed=JSON.parse(f.directObservations.get(sealed.sourceDirectHeldId).payload.bytes);
+ if(spec.exactProviderAge){
+  assert.deepEqual(JSON.parse(JSON.stringify(sealed.source.brti)),refreshed.source.brti);
+  assert.equal(f.now-refreshed.source.brti.sourceTimestampMs,spec.exactProviderAge);
+ }
+ if(spec.agedAtLock)assert.equal(f.audits.length,spec.agedAtLock==='intact'?1:0);
+ if(spec.feedLoss)assert.equal(f.lostAfterSigning,true);
  assert.equal(original.source.id,directHeldId);
  assert.equal(refreshed.source.id,sealed.sourceDirectHeldId);
  assert.equal(refreshed.source.original_oldest_ms,sealed.source.original_oldest_ms);
@@ -354,7 +395,16 @@ for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceA
  else {assert.equal(f.intents[1].state,'DISPATCHED');assert.equal(f.reservations[0].state,'UNKNOWN');assert.ok(error);}
  if(spec.posts){assert.equal(f.posts[0].reduce_only,true);assert.equal(f.posts[0].ticker,market);assert.equal(f.posts[0].count,'0.25');}
 });
-await test('a changed market that no longer qualifies at the fresh held check creates no exit',async()=>{
+await test('loss of the BRTI subscription refuses held capture and preserves the position',async()=>{
+ const f=installExitFixture(await start(fixture('false',{direct:true})),{});
+ f.closeBrti();
+ await assert.rejects(f.bound.executor.captureIndependentExit(parentId),/brti_decision_unavailable/);
+ assert.equal(f.directObservations.size,0);
+ assert.equal(f.reservations.length,0);
+ assert.equal(f.posts.length,0);
+ assert.equal(f.position.quantity_hundredths,'25');
+});
+if(historical)await test('a changed market that no longer qualifies at the fresh held check creates no exit',async()=>{
  const f=installExitFixture(await start(fixture('false',{direct:true})),{});
  const directHeldId=await f.bound.executor.captureIndependentExit(parentId);assert.ok(directHeldId);
  f.heldBtc='100020';f.now+=25;
@@ -362,6 +412,16 @@ await test('a changed market that no longer qualifies at the fresh held check cr
  await assert.rejects(f.openInput.dispatchProtectiveExit(selection),/fresh_held_exit_no_longer_qualifies/);
  assert.equal(f.intents.length,1);assert.equal(f.reservations.length,0);assert.equal(f.posts.length,0);
  assert.deepEqual([...f.directObservations.keys()],[directHeldId]);
+});
+if(!historical)await test('ordinary BRTI recross and adverse momentum preserve owned quantity without issuing a receipt',async()=>{
+ const f=installExitFixture(await start(fixture('false',{direct:true})),{});
+ for(const price of ['100020','99990','99950']){
+  f.heldBtc=price;f.now+=200;
+  assert.equal(await f.bound.executor.captureIndependentExit(parentId),null);
+ }
+ assert.equal(f.directObservations.size,0);assert.equal(f.intents.length,1);
+ assert.equal(f.reservations.length,0);assert.equal(f.posts.length,0);
+ assert.equal(f.position.quantity_hundredths,'25');assert.equal(f.openInput.entriesOpen(),false);
 });
 await writeFile(out+'/stub-boundaries.json',JSON.stringify({namedStubs:Object.keys(stubs),stubUses,scope:'Actual supervisor callback, executor, ledger, reserve, UNKNOWN commit, fee verification, signing, no-send and reconciliation. Startup approvals and advisory inspection eligibility are stubbed; SQL and provider responses are synthetic. VM imports, fetch and timers exclude real networking/scheduling. No PostgreSQL execution or rollback proof.'},null,2)+'\n');
 

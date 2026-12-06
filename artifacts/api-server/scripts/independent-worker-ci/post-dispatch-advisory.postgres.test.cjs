@@ -26,6 +26,8 @@ function fixture({dispatchFailure=false,analyticsFailure=false,refusalCode}={}){
   const file=path.join(root,name+'.ts');
   const {code}=transformSync(fs.readFileSync(file,'utf8'),{loader:'ts',format:'cjs',target:'node24'});
   function loadPort(p){
+   // This VM only exposes the in-memory executor below. No DB, timer or network port.
+   if(p==='./liveEmergencyPolicy')return {liveEmergencyPolicyBlockReason:()=>null};
    if(p==='node:crypto')return require(p);
    if(p==='@workspace/db')return {pool:{connect:forbidden,query:forbidden}};
    if(p==='@workspace/v13-strategy')return {V13_CHAMPION_PARAMETER_HASH:'c'.repeat(64),

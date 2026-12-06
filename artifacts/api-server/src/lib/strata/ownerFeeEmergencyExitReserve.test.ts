@@ -310,12 +310,15 @@ test("one 100ms setup hop preserves the original budget and lock ordering",async
 });
 
 test("setup crossing 5s rolls back before acquiring any lock",async()=>{
-  let wall=NOW+4999;
+  // Start with room to reach BEGIN. The fixture crosses the original
+  // five-second boundary inside BEGIN, independent of host scheduling.
+  let wall=NOW+4000;
   const trace:string[]=[];
-  const x=h({onSql:sql=>{trace.push(sql);if(sql.startsWith("BEGIN"))wall+=2;}});
-  const window=postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>wall);
+  const x=h({onSql:sql=>{trace.push(sql);if(sql.startsWith("BEGIN"))wall=NOW+5001;}});
+  const window=postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>wall,()=>wall-NOW);
   await assert.rejects(x.run(undefined,{window,verifyDepth:async()=>{}}),ProtectiveExitPostCommitExpired);
   assert.equal(trace.length,2);
+  assert.match(trace[0]!,/^BEGIN/);
   assert.equal(trace[1],"ROLLBACK");
   assert.equal(x.stats().inserts,0);
   assert.equal(x.stats().commit,0);
