@@ -47,6 +47,8 @@ export type V13LiveMoneyEntryPreflightInput = {
   openPositions: number;
   realizedDailyLossCents: number;
   realizedTotalLossCents: number;
+  /** Internal trusted owner-preset authorization; not a browser input. */
+  noLossCap?: boolean;
   /** Configured gross ceiling, not a minimum fill or fee-inclusive cash budget. */
   configuredStakeCents?: number;
   requireCashRisk?: boolean;
@@ -109,8 +111,10 @@ export function preflightV13LiveMoneyEntry(
     return { ok: false, reason: "live_money_configured_stake_invalid" };
   }
   if(input.requireCashRisk&&!input.feeEvidence.cashRisk)return {ok:false,reason:"live_money_cash_risk_unproven"};
-  const budgetCents=Math.min(input.policy.maxEntryAllInCents,input.availableCashCents,input.capitalRemainingCents,
-    input.policy.maxDailyLossCents-input.realizedDailyLossCents,input.policy.maxTotalLossCents-input.realizedTotalLossCents);
+  const budgetCents=input.noLossCap
+    ? Math.min(input.policy.maxEntryAllInCents,input.availableCashCents,input.capitalRemainingCents)
+    : Math.min(input.policy.maxEntryAllInCents,input.availableCashCents,input.capitalRemainingCents,
+        input.policy.maxDailyLossCents-input.realizedDailyLossCents,input.policy.maxTotalLossCents-input.realizedTotalLossCents);
   const planInput={
     signal: input.signal,
     direction: input.direction,
@@ -151,6 +155,7 @@ export function preflightV13LiveMoneyEntry(
     openPositions: input.openPositions,
     realizedDailyLossCents: input.realizedDailyLossCents,
     realizedTotalLossCents: input.realizedTotalLossCents,
+    noLossCap:input.noLossCap===true,
     quoteAgeMs: input.quoteAgeMs,
     feeEvidenceAgeMs: feeAgeMs,
     feePolicyVersion: fees.policyVersion,

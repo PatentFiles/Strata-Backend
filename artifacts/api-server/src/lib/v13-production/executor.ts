@@ -8,6 +8,7 @@ import {OWNED_GATE_READ_SQL} from "./ownedGateRead";
 import {DirectEntrySource,assertDirectEntryQuoteEvidence,type DirectEvaluation,type DirectCommittedMetadataSource} from "./directEntrySource";
 import {encodeProductionOrder} from "./transport";
 import {readPrepareEntryCapacity} from "./prepareEntryCapacity";
+import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
 import {captureEntrySizingDiagnostics,type EntrySizingDiagnostics} from "./entrySizingDiagnostics";
 import {FeeAuthorityTimingCapture,withFeeAuthorityTimingPurpose,withoutFeeAuthorityTiming} from "../strata/feeAuthorityTiming";
 import type {FinalPublicMetadataHooks,FinalPublicMetadataContext} from "../strata/finalPublicMetadataPhases";
@@ -35,7 +36,7 @@ import { randomUUID } from "node:crypto";
 import type { PoolClient } from "@workspace/db";
 import { V13_CHAMPION_PARAMETER_HASH, V13_CHAMPION_PARAMETER_SET, V13_ENTRY_POLICY_VERSION,
   V13_LEGACY_ENTRY_POLICY, previousBufferFromSide, evaluateV13Strategy } from "@workspace/v13-strategy";
-import { remainingLossBudgetAllowsEntry } from "../v13LiveMoneyRisk";
+import { remainingLossBudgetAllowsEntry,computeV13LiveMoneyPolicyHash,type V13ApprovedLiveMoneyPolicy } from "../v13LiveMoneyRisk";
 import { preflightV13LiveMoneyEntry } from "../v13LiveMoneyEntryPreflight";
 import {verifyWalletV4FinalSignedAdmission} from "../strata/walletV4FinalSignedAdmission";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "../strata/dynamicFeeOrderRiskV4";
@@ -287,9 +288,9 @@ export class ProductionExecutor {
       "production_entry_window_or_claim_not_current");
   }
 
-  private async readConfiguredStake(tx: PoolClient): Promise<{ cents: number; revision: number }> {
+  private async readConfiguredStake(tx: PoolClient): Promise<{ cents: number; revision: number; presetId:string|null; presetRevision:number|null; capitalCents:number|null }> {
     const row = this.accountOwnerUserId
-      ? (await tx.query(`SELECT s.configured_stake_cents, s.revision
+      ? (await tx.query(`SELECT s.configured_stake_cents, s.revision,s.risk_preset_id,s.risk_preset_revision,s.risk_capital_cents
         FROM strata_configured_stake s
         JOIN v13_production_account a ON a.id = s.execution_account_id
         WHERE s.execution_account_id = $1 AND a.owner_user_id = $2::uuid
@@ -300,7 +301,43 @@ export class ProductionExecutor {
     const revision = Number(row?.revision);
     requireProof(Number.isSafeInteger(cents) && cents >= 1 &&
       Number.isSafeInteger(revision) && revision >= 1, "configured_stake_missing");
-    return { cents, revision };
+    return { cents, revision, presetId:typeof row?.risk_preset_id==="string"?row.risk_preset_id:null, presetRevision:Number.isSafeInteger(row?.risk_preset_revision)?Number(row.risk_preset_revision):null,capitalCents:Number.isSafeInteger(row?.risk_capital_cents)?Number(row.risk_capital_cents):null };
+  }
+
+  /**
+   * The only two explicit owner-approved modes that omit daily and lifetime
+   * realized-loss cutoffs. No caller flag alone can grant this exemption.
+   * It is bound to the persisted preset, owner, stake, capital, immutable
+   * policy hash and single-position safety at BOTH PREPARE and FINAL.
+   *
+   * Existing percentage-based and absolute-dollar risk policies continue
+   * to use their normal loss limits. No realized loss is erased, and the
+   * signed exchange cash/reservation check never changes.
+   */
+  private isNoLossCapStake(
+    stake:Awaited<ReturnType<ProductionExecutor["readConfiguredStake"]>>,
+    p:V13ApprovedLiveMoneyPolicy,
+  ):boolean {
+    if(!isNoHistoricalLossLimitPresetId(stake.presetId))return false;
+    const common=!!this.accountOwnerUserId && this.exchange.mode==="LIVE" &&
+      stake.presetRevision===1 && stake.capitalCents===p.capitalLimitCents &&
+      p.state==="APPROVED" && p.maxOpenPositions===1 &&
+      p.maxDailyLossCents===p.capitalLimitCents &&
+      p.maxTotalLossCents===p.capitalLimitCents &&
+      p.policyHash===computeV13LiveMoneyPolicyHash(p);
+    const dollars=stake.presetId===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID &&
+      stake.cents===1500 && p.maxEntryStakeCents===1500 && p.maxEntryAllInCents===1500;
+    // The existing $5 / $25 baseline is 20% allocated gross and 25% all-in
+    // risk reserve on stake. All values are integer cents, so $990 -> $4,950
+    // approved capital and $1,237.50 fee-inclusive entry ceiling.
+    const proportional=stake.presetId===PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID &&
+      Number.isSafeInteger(stake.cents) && stake.cents>=500 && stake.cents<=2500000 &&
+      p.capitalLimitCents===stake.cents*5 &&
+      p.maxEntryStakeCents===stake.cents &&
+      p.maxEntryAllInCents===Math.floor(stake.cents*5/4);
+    requireProof(common && (dollars||proportional),
+      "no_loss_cap_owner_policy_mismatch");
+    return true;
   }
 
   #economicReconciledSnapshot:Snapshot|null=null;
@@ -556,11 +593,18 @@ export class ProductionExecutor {
       assertChampionSourceReference(source);
       this.assertLiveSourceQuote(source);
       subtimings.mark("exposure_and_stake");
+      // Preserve original fail-closed capacity read precedence before owner
+      // policy decisions, especially the freshness/replay recovery boundary.
       const b = await readPrepareEntryCapacity((sql,params)=>tx.query(sql,params),a.id,
         new Date(new Date(this.now()).toISOString().slice(0,10)));
-      const capital = BigInt(p.capitalLimitCents) * 10_000n - money(b.basis) - money(a.reserved_micros) - money(b.total_loss);
-      requireProof(capital >= 0n, "production_capital_exhausted");
       const stake = await this.readConfiguredStake(tx);
+      const noLossCap=this.isNoLossCapStake(stake,p);
+      // Prior realized losses remain in history but do not deplete the
+      // opt-in risk capital ceiling. Exchange cash, exposure and reservations
+      // are unchanged and still cap actual orders.
+      const capital = BigInt(p.capitalLimitCents) * 10_000n - money(b.basis) - money(a.reserved_micros) -
+        (noLossCap?0n:money(b.total_loss));
+      requireProof(capital >= 0n, "production_capital_exhausted");
       requireProof(stake.cents <= p.maxEntryStakeCents, "configured_stake_above_approved_maximum");
       const preflightInput = {
         policy: p, strategyParameterSetId: source.strategy_parameter_set_id, strategyParameterHash: source.strategy_parameter_hash,
@@ -571,6 +615,7 @@ export class ProductionExecutor {
         capitalRemainingCents: cents(capital), openPositions: Number(b.open),
         realizedDailyLossCents: Math.ceil(Number(money(b.daily_loss)) / 10_000),
         realizedTotalLossCents: Math.ceil(Number(money(b.total_loss)) / 10_000),
+        noLossCap,
         configuredStakeCents: stake.cents, requireCashRisk:this.exchange.mode==="LIVE",
         retainQualifiedReference:direct?.environment==='LIVE_OBSERVATION'&&this.exchange.mode==='LIVE',
       };
@@ -593,6 +638,7 @@ export class ProductionExecutor {
       const decision = {
         source, book:preparedBook, preflight: pf, policy: p, identity: identity(a),
         configuredStakeCents: stake.cents, stakeRevision: stake.revision,
+        riskPresetId:stake.presetId,noLossCap,
       };
       const cap = digest({ id, request, decision, policyHash: pf.policyHash, fee: pf.feeEvidenceFingerprint });
       const reservation = BigInt(pf.plannedAllInCents) * 10_000n;
@@ -947,6 +993,10 @@ export class ProductionExecutor {
             requireProof(typeof pinnedStake === "number" && pinnedStake === stake.cents &&
               typeof pinnedRevision === "number" && pinnedRevision === stake.revision &&
               stake.cents <= p.maxEntryStakeCents, "production_pinned_stake_changed_or_unproven");
+            const noLossCap=this.isNoLossCapStake(stake,p);
+            requireProof(noLossCap===(i.decision.noLossCap===true) &&
+              (!("riskPresetId" in i.decision)||stake.presetId===(i.decision.riskPresetId??null)),
+              "production_final_loss_policy_changed");
             entryStake = pinnedStake;
           }
           const plan = i.kind === "ENTRY" ? (cashEntry?{ok:true as const,plan:{contracts:i.request.contracts!,limitPrice:i.request.limitMicros/1_000_000}}:planV13IocEntry({
@@ -1021,10 +1071,13 @@ export class ProductionExecutor {
               requireProof(otherReserved>=0n&&plannedAllInCents===pinnedCash.plannedAllInCents&&
                 plannedAllInCents<=p.maxEntryAllInCents&&i.request.contracts!*i.request.limitMicros<=entryStake*10000&&
                 money(a.cash_micros)-otherReserved>=BigInt(plannedAllInCents)*10000n&&
-                BigInt(p.capitalLimitCents)*10000n-money(losses.basis)-otherReserved-money(losses.total_loss)>=BigInt(plannedAllInCents)*10000n,
+                BigInt(p.capitalLimitCents)*10000n-money(losses.basis)-otherReserved-
+                 (i.decision.noLossCap===true?0n:money(losses.total_loss))>=BigInt(plannedAllInCents)*10000n,
                 "production_final_cash_bound_unaffordable");
             }
-            requireProof(remainingLossBudgetAllowsEntry(
+             // Only this exact, pinned owner-approved no-loss policy waives
+             // realized-loss admission; all other last-wire checks remain.
+             requireProof(i.decision.noLossCap===true || remainingLossBudgetAllowsEntry(
               plannedAllInCents,
               p.maxDailyLossCents,
               Math.ceil(Number(money(losses.daily_loss)) / 10_000),

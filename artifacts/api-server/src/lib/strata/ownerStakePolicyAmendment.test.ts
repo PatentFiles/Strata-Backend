@@ -6,8 +6,8 @@ import {HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,HISTORICAL_MODEL_CONFI
 import assert from "node:assert/strict";
 import {computeV13LiveMoneyPolicyHash,type V13ApprovedLiveMoneyPolicy} from "../v13LiveMoneyRisk";
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
-import {amendOwnedStakePolicy,OWNER_STAKE_POLICY_CONFIRM} from "./ownerStakePolicyAmendment";
-import {FULL_BALANCE_ALL_IN_PRESET,STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET} from "./sharedPresets";
+import {amendOwnedStakePolicy,fixedStakeExposureFilter,OWNER_STAKE_POLICY_CONFIRM} from "./ownerStakePolicyAmendment";
+import {FULL_BALANCE_ALL_IN_PRESET,STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET} from "./sharedPresets";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "./dynamicFeeOrderRiskV4";
 import {API_POLICY_SIGNED_REVIEW_V1} from "./apiFeeGrantEligibility";
 // Run the fee-source migration transaction regressions in the existing
@@ -490,5 +490,62 @@ test("approved historical $15 fixed-dollar policy versions without crediting tra
  }finally{
   if(prev===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
   else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=prev;
+ }
+});
+
+test("explicit no-loss owner policy preserves historical fee authority",async()=>{
+ const before=process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+ process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED="true";
+ try{
+  const h=mock("25000000","released",false,false,true,new Date().toISOString(),{durableFee:true,validDurable:true,storedStakeCents:500});
+  const p=FIXED_FIFTEEN_NO_LOSS_CAP_PRESET;
+  const r=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,1500,1,OWNER_STAKE_POLICY_CONFIRM,{presetId:p.id,presetRevision:p.revision,capitalBudgetCents:2500});
+  assert.equal(r.ok,true,JSON.stringify(r));
+  const row=h.policyInsertArgs[0];assert.ok(row);
+  assert.deepEqual(row.slice(3,8),[2500,1500,1500,2500,2500]);
+  assert.equal(row[14],"owner_attested_historical_terms_v1");
+  assert.ok(h.sqls.includes("COMMIT"));
+  assert.ok(!h.sqls.some(q=>/TRANSFER|submitOrder|workerStarted/.test(q)));
+ }finally{if(before===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=before;}
+});
+
+test("no-loss fixed preset retains canonical discharged-exit scope but proportional presets cannot bypass",()=>{
+ const prior=process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+ try{
+  process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED="true";
+  const select=(presetId:string)=>({presetId,presetRevision:1,capitalBudgetCents:2500});
+  const fixed=fixedStakeExposureFilter(select(FIXED_FIFTEEN_DOLLAR_PRESET.id));
+  const uncapped=fixedStakeExposureFilter(select(FIXED_FIFTEEN_NO_LOSS_CAP_PRESET.id));
+  assert.ok(fixed.length>20);
+  assert.equal(uncapped,fixed);
+  assert.equal(fixedStakeExposureFilter(select(STANDARD_PROPORTIONAL_PRESET.id)),"");
+  process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED="false";
+  assert.equal(fixedStakeExposureFilter(select(FIXED_FIFTEEN_NO_LOSS_CAP_PRESET.id)),"");
+ }finally{
+  if(prior===undefined)delete process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+  else process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED=prior;
+ }
+});
+
+
+test("owner-approved $100 proportional no-loss stake versions historical fees without changing cash",async()=>{
+ const original=process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+ process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED="true";
+ try{
+  const h=mock("1001071000","released",false,false,true,new Date().toISOString(),
+   {durableFee:true,validDurable:true,storedStakeCents:500});
+  const p=PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET;
+  const result=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,10000,1,OWNER_STAKE_POLICY_CONFIRM,
+    {presetId:p.id,presetRevision:1,capitalBudgetCents:50000});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  const limits=h.policyInsertArgs[0];
+  assert.ok(limits);
+  assert.deepEqual(limits.slice(3,8),[50000,10000,12500,50000,50000]);
+  assert.equal(limits[14],"owner_attested_historical_terms_v1");
+  assert.ok(h.sqls.includes("COMMIT"));
+  assert.ok(!h.sqls.some(q=>/TRANSFER|submitOrder|workerStarted|UPDATE public.live_execution_config/.test(q)));
+ }finally{
+  if(original===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+  else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=original;
  }
 });

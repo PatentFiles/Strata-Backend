@@ -55,6 +55,8 @@ export type V13LiveMoneyRiskInput = {
   openPositions: number;
   realizedDailyLossCents: number;
   realizedTotalLossCents: number;
+  /** Internal owner-approved no-loss mode. All cash, fee and position gates remain. */
+  noLossCap?: boolean;
   quoteAgeMs: number;
   feeEvidenceAgeMs: number;
   feePolicyVersion: string;
@@ -207,8 +209,8 @@ export function evaluateV13LiveMoneyRisk(
   if (input.openPositions >= p.maxOpenPositions) {
     return { ok: false, reason: "live_money_position_limit_reached" };
   }
-  if (input.realizedDailyLossCents >= p.maxDailyLossCents ||
-      input.realizedTotalLossCents >= p.maxTotalLossCents) {
+  if (!input.noLossCap && (input.realizedDailyLossCents >= p.maxDailyLossCents ||
+      input.realizedTotalLossCents >= p.maxTotalLossCents)) {
     return { ok: false, reason: "live_money_loss_limit_reached" };
   }
 
@@ -235,7 +237,7 @@ export function evaluateV13LiveMoneyRisk(
       plannedAllInCents > p.capitalLimitCents) {
     return { ok: false, reason: "live_money_entry_exceeds_capital_or_stake_limit" };
   }
-  if (!remainingLossBudgetAllowsEntry(
+  if (!input.noLossCap && !remainingLossBudgetAllowsEntry(
     plannedAllInCents, p.maxDailyLossCents, input.realizedDailyLossCents,
     p.maxTotalLossCents, input.realizedTotalLossCents,
   )) {
