@@ -182,6 +182,15 @@ export const FIXED_FIFTEEN_DOLLAR_PRESET: SharedPreset = {
   revision: 1,
 };
 
+/** Explicit owner opt-in: no automatic account mutation or lifetime cap. */
+export const FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID = "strata-fixed-15-no-loss-cap-v1";
+export const FIXED_FIFTEEN_NO_LOSS_CAP_PRESET:SharedPreset={
+ ...FIXED_FIFTEEN_DOLLAR_PRESET,
+ id:FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID,
+ name:"Fixed $15 all-in, no loss cutoff",
+ description:"Opt-in $15 fee-inclusive entry, with no daily or lifetime loss limit. This does not increase actual exchange cash or erase any loss history. Other risk checks remain mandatory.",
+ maxDailyLossCents:4500,maxTotalLossCents:4500,revision:1,
+};
 export interface ScaledPolicyLimits {
   capitalLimitCents: number;
   maxEntryStakeCents: number;

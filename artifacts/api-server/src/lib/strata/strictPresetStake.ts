@@ -1,6 +1,6 @@
 import { V13_MAX_ENTRY_STAKE_CENTS } from "../v13LiveMoneyRisk";
 import {
-  scaleSharedRiskPreset, FIXED_FIFTEEN_DOLLAR_PRESET_ID, type SharedPreset, type ScaledPolicyLimits,
+  scaleSharedRiskPreset, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, type SharedPreset, type ScaledPolicyLimits,
 } from "./sharedPresets";
 
 /**
@@ -36,16 +36,16 @@ export function resolveStrictPresetStake(
   // Fixed-dollar mode never applies ratio scaling. The selected capital
   // ceiling must independently cover the $45 daily risk authorization and
   // remain fully funded; the cumulative $15 limit remains independent.
-  if(preset.id===FIXED_FIFTEEN_DOLLAR_PRESET_ID){
+  if(preset.id===FIXED_FIFTEEN_DOLLAR_PRESET_ID||preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID){
     const cap=selection.capitalBudgetCents;
-    if(cap<preset.maxDailyLossCents || cap<preset.maxEntryAllInCents ||
+    if(cap<(preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID?preset.maxEntryAllInCents:preset.maxDailyLossCents) || cap<preset.maxEntryAllInCents ||
        requestedStakeCents!==preset.maxEntryStakeCents)
       return {ok:false,reason:"fixed_dollar_limit_or_stake_mismatch"};
     return {ok:true,limits:{
       capitalLimitCents:cap,maxEntryStakeCents:preset.maxEntryStakeCents,
       maxEntryAllInCents:preset.maxEntryAllInCents,
-      maxDailyLossCents:preset.maxDailyLossCents,
-      maxTotalLossCents:preset.maxTotalLossCents,
+      maxDailyLossCents:preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID?cap:preset.maxDailyLossCents,
+      maxTotalLossCents:preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID?cap:preset.maxTotalLossCents,
       maxQuoteAgeMs:preset.maxQuoteAgeMs,
       maxFeeEvidenceAgeMs:preset.maxFeeEvidenceAgeMs,
     },stakeCents:requestedStakeCents,selection};

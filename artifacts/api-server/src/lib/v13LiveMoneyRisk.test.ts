@@ -341,3 +341,20 @@ test("V4 dynamic fee preview never bypasses unsigned last-POST authority", () =>
     reason: "live_money_v4_final_post_authority_not_implemented",
   });
 });
+
+test("owner-pinned no-loss gate ignores recorded losses, but not cash, fees, depth or positions",()=>{
+ const i=baseInput();
+ Object.assign(i.policy,{capitalLimitCents:1500,maxEntryStakeCents:1500,maxEntryAllInCents:1500,
+   maxDailyLossCents:1500,maxTotalLossCents:1500});
+ i.policy.policyHash=computeV13LiveMoneyPolicyHash(i.policy);
+ i.plannedGrossCents=1400;i.reservedEntryFeeCents=40;i.reservedExitFeeCents=60;
+ i.availableCashCents=1500;i.capitalRemainingCents=1500;
+ i.realizedDailyLossCents=2500;i.realizedTotalLossCents=113483;
+ assert.equal(evaluateV13LiveMoneyRisk(i).ok,false);
+ assert.deepEqual(evaluateV13LiveMoneyRisk({...i,noLossCap:true}),
+   {ok:true,plannedAllInCents:1500});
+ assert.equal(evaluateV13LiveMoneyRisk({...i,noLossCap:true,availableCashCents:1499}).ok,false);
+ assert.equal(evaluateV13LiveMoneyRisk({...i,noLossCap:true,openPositions:1}).ok,false);
+ assert.equal(evaluateV13LiveMoneyRisk({...i,noLossCap:true,fullDepthProven:false}).ok,false);
+ assert.equal(evaluateV13LiveMoneyRisk({...i,noLossCap:true,reservedExitFeeCents:61}).ok,false);
+});

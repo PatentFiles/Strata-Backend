@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET} from "./sharedPresets";
+import {STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET} from "./sharedPresets";
 import {resolveStrictPresetStake} from "./strictPresetStake";
 
 const standard=STANDARD_PROPORTIONAL_PRESET;
@@ -98,4 +98,16 @@ test("fixed $15 entry and $45 daily ceiling never proportionally scale or reset 
  const wrongVersion=resolveStrictPresetStake(FIXED_FIFTEEN_DOLLAR_PRESET,
   {presetId:FIXED_FIFTEEN_DOLLAR_PRESET.id,presetRevision:0,capitalBudgetCents:10000},10000,1500);
  assert.equal(wrongVersion.ok,false);
+});
+
+test("no-loss-cap opt-in never scales $15 entry with capital and refuses other preset revision",()=>{
+ for(const cap of [1500,2500,10000,50000]){
+   const result=select(cap,1500,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET);
+   assert.equal(result.ok,true,JSON.stringify(result));
+   if(!result.ok)continue;
+   assert.deepEqual([result.limits.capitalLimitCents,result.limits.maxEntryAllInCents,
+     result.limits.maxDailyLossCents,result.limits.maxTotalLossCents],[cap,1500,cap,cap]);
+ }
+ assert.equal(select(1499,1500,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET).ok,false);
+ assert.equal(select(2500,1501,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET).ok,false);
 });

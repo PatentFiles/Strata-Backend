@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import {computeV13LiveMoneyPolicyHash,type V13ApprovedLiveMoneyPolicy} from "../v13LiveMoneyRisk";
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
 import {amendOwnedStakePolicy,OWNER_STAKE_POLICY_CONFIRM} from "./ownerStakePolicyAmendment";
-import {FULL_BALANCE_ALL_IN_PRESET,STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET} from "./sharedPresets";
+import {FULL_BALANCE_ALL_IN_PRESET,STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET} from "./sharedPresets";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "./dynamicFeeOrderRiskV4";
 import {API_POLICY_SIGNED_REVIEW_V1} from "./apiFeeGrantEligibility";
 // Run the fee-source migration transaction regressions in the existing
@@ -491,4 +491,20 @@ test("approved historical $15 fixed-dollar policy versions without crediting tra
   if(prev===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
   else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=prev;
  }
+});
+
+test("explicit no-loss owner policy preserves historical fee authority",async()=>{
+ const before=process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+ process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED="true";
+ try{
+  const h=mock("25000000","released",false,false,true,new Date().toISOString(),{durableFee:true,validDurable:true,storedStakeCents:500});
+  const p=FIXED_FIFTEEN_NO_LOSS_CAP_PRESET;
+  const r=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,1500,1,OWNER_STAKE_POLICY_CONFIRM,{presetId:p.id,presetRevision:p.revision,capitalBudgetCents:2500});
+  assert.equal(r.ok,true,JSON.stringify(r));
+  const row=h.policyInsertArgs[0];assert.ok(row);
+  assert.deepEqual(row.slice(3,8),[2500,1500,1500,2500,2500]);
+  assert.equal(row[14],"owner_attested_historical_terms_v1");
+  assert.ok(h.sqls.includes("COMMIT"));
+  assert.ok(!h.sqls.some(q=>/TRANSFER|submitOrder|workerStarted/.test(q)));
+ }finally{if(before===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=before;}
 });

@@ -21,7 +21,7 @@ import {
   type KalshiUserRead,
   type WalletDisplayReadDiagnostic, type WalletDisplayReadLabel,
 } from "./kalshiUserRead";
-import { presetFieldError, scaleSharedRiskPreset, STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, type PolicyDraft, type SharedPreset } from "./sharedPresets";
+import { presetFieldError, scaleSharedRiskPreset, STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, type PolicyDraft, type SharedPreset } from "./sharedPresets";
 import {
   changeConfiguredStake,
   stakeEditBlockers,
@@ -891,6 +891,7 @@ export function createDatabaseUserScopePort(
         TEST_TWENTY_PERCENT_PRESET,
         FULL_BALANCE_ALL_IN_PRESET,
         FIXED_FIFTEEN_DOLLAR_PRESET,
+        FIXED_FIFTEEN_NO_LOSS_CAP_PRESET,
         ...result.rows.flatMap((row) => {
           const preset = presetFrom(row);
           return preset ? [preset] : [];
@@ -983,16 +984,19 @@ export function createDatabaseUserScopePort(
         preset = FULL_BALANCE_ALL_IN_PRESET;
       } else if(fields.presetId === FIXED_FIFTEEN_DOLLAR_PRESET_ID){
         preset = FIXED_FIFTEEN_DOLLAR_PRESET;
+      } else if(fields.presetId === FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID){
+        preset = FIXED_FIFTEEN_NO_LOSS_CAP_PRESET;
       } else {
         const found = await db.query("SELECT * FROM v13_shared_preset WHERE id = $1", [fields.presetId]);
         preset = found.rows[0] ? presetFrom(found.rows[0]) : null;
       }
       if (!preset) return { ok: false, reason: "preset_not_found" };
-      const scaled = preset.id===FIXED_FIFTEEN_DOLLAR_PRESET_ID
-        ? (Number.isSafeInteger(fields.capitalLimitCents) && fields.capitalLimitCents>=preset.maxDailyLossCents
+      const scaled = (preset.id===FIXED_FIFTEEN_DOLLAR_PRESET_ID||preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID)
+        ? (Number.isSafeInteger(fields.capitalLimitCents) && fields.capitalLimitCents>=(preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID?preset.maxEntryAllInCents:preset.maxDailyLossCents)
           ? {ok:true as const,limits:{capitalLimitCents:fields.capitalLimitCents,
               maxEntryStakeCents:preset.maxEntryStakeCents,maxEntryAllInCents:preset.maxEntryAllInCents,
-              maxDailyLossCents:preset.maxDailyLossCents,maxTotalLossCents:preset.maxTotalLossCents,
+              maxDailyLossCents:preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID?fields.capitalLimitCents:preset.maxDailyLossCents,
+              maxTotalLossCents:preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID?fields.capitalLimitCents:preset.maxTotalLossCents,
               maxQuoteAgeMs:preset.maxQuoteAgeMs,maxFeeEvidenceAgeMs:preset.maxFeeEvidenceAgeMs},
               minimumExitMicros:null}
           : {ok:false as const,reason:"fixed_dollar_capital_invalid"})
