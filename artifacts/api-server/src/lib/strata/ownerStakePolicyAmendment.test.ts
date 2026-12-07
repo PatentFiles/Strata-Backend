@@ -6,7 +6,7 @@ import {HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,HISTORICAL_MODEL_CONFI
 import assert from "node:assert/strict";
 import {computeV13LiveMoneyPolicyHash,type V13ApprovedLiveMoneyPolicy} from "../v13LiveMoneyRisk";
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
-import {amendOwnedStakePolicy,OWNER_STAKE_POLICY_CONFIRM} from "./ownerStakePolicyAmendment";
+import {amendOwnedStakePolicy,fixedStakeExposureFilter,OWNER_STAKE_POLICY_CONFIRM} from "./ownerStakePolicyAmendment";
 import {FULL_BALANCE_ALL_IN_PRESET,STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET} from "./sharedPresets";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "./dynamicFeeOrderRiskV4";
 import {API_POLICY_SIGNED_REVIEW_V1} from "./apiFeeGrantEligibility";
@@ -507,4 +507,22 @@ test("explicit no-loss owner policy preserves historical fee authority",async()=
   assert.ok(h.sqls.includes("COMMIT"));
   assert.ok(!h.sqls.some(q=>/TRANSFER|submitOrder|workerStarted/.test(q)));
  }finally{if(before===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=before;}
+});
+
+test("no-loss fixed preset retains canonical discharged-exit scope but proportional presets cannot bypass",()=>{
+ const prior=process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+ try{
+  process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED="true";
+  const select=(presetId:string)=>({presetId,presetRevision:1,capitalBudgetCents:2500});
+  const fixed=fixedStakeExposureFilter(select(FIXED_FIFTEEN_DOLLAR_PRESET.id));
+  const uncapped=fixedStakeExposureFilter(select(FIXED_FIFTEEN_NO_LOSS_CAP_PRESET.id));
+  assert.ok(fixed.length>20);
+  assert.equal(uncapped,fixed);
+  assert.equal(fixedStakeExposureFilter(select(STANDARD_PROPORTIONAL_PRESET.id)),"");
+  process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED="false";
+  assert.equal(fixedStakeExposureFilter(select(FIXED_FIFTEEN_NO_LOSS_CAP_PRESET.id)),"");
+ }finally{
+  if(prior===undefined)delete process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+  else process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED=prior;
+ }
 });

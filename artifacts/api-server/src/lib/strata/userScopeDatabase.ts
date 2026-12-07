@@ -49,7 +49,7 @@ import {
   requestOwnedAccountActivation,
 } from "./personalAccountActivation";
 import { createOwnedPolicyDraft, type OwnedPolicyLimits } from "./personalPolicyApproval";
-import { amendOwnedStakePolicy, MIN_OWNER_STAKE_CENTS } from "./ownerStakePolicyAmendment";
+import { amendOwnedStakePolicy, fixedStakeExposureFilter, MIN_OWNER_STAKE_CENTS } from "./ownerStakePolicyAmendment";
 import type { StrictPresetSelection } from "./strictPresetStake";
 import {
   createLiveQualificationTransport,
@@ -131,7 +131,7 @@ const VAULT_SQL = `
   FROM vault.decrypted_secrets
   WHERE id = $1::uuid
 `;
-const STAKE_EXPOSURE_SQL = `
+const stakeExposureSql = (unresolvedFilter: string) => `
   -- account-stake:exposure
   SELECT
     (SELECT count(*)::int FROM v13_production_position p
@@ -139,11 +139,11 @@ const STAKE_EXPOSURE_SQL = `
     (SELECT count(*)::int FROM v13_production_intent i
       WHERE i.account_id = a.id AND i.state = 'PREPARED') AS prepared,
     (SELECT count(*)::int FROM v13_production_intent i
-      WHERE i.account_id = a.id AND i.state = 'DISPATCHED') AS dispatched,
+      WHERE i.account_id = a.id AND i.state = 'DISPATCHED' ${unresolvedFilter}) AS dispatched,
     (SELECT count(*)::int FROM v13_production_intent i
-      WHERE i.account_id = a.id AND i.state = 'UNKNOWN') AS unknown,
+      WHERE i.account_id = a.id AND i.state = 'UNKNOWN' ${unresolvedFilter}) AS unknown,
     (SELECT count(*)::int FROM v13_production_intent i
-      WHERE i.account_id = a.id AND i.state NOT IN ('TERMINAL','BLOCKED')) AS unresolved,
+      WHERE i.account_id = a.id AND i.state NOT IN ('TERMINAL','BLOCKED') ${unresolvedFilter}) AS unresolved,
     (SELECT count(*)::int FROM private.kalshi_account_worker_lease l
       WHERE l.execution_account_id = a.id AND l.state = 'owned' AND l.heartbeat_at > now()-interval '30 seconds') AS running
   FROM v13_production_account a
@@ -793,9 +793,13 @@ export function createDatabaseUserScopePort(
       if (!await migrationReady()) return refused(userId, "user_scope_not_migrated");
       const account = await ownedAccount(userId);
       if (!account) return refused(userId, "execution_account_missing");
+      const transactionalDb = db as UserScopeQuery & {
+        connect?: () => Promise<{query:UserScopeQuery["query"];release():void}>;
+      };
       let exposure: { rows: Array<Record<string, unknown>> };
       try {
-        exposure = await db.query(STAKE_EXPOSURE_SQL, [account.id, userId]);
+        const filter = transactionalDb.connect ? fixedStakeExposureFilter(presetSelection) : "";
+        exposure = await db.query(stakeExposureSql(filter), [account.id, userId]);
       } catch {
         return refused(userId, "stake_exposure_unproven", account);
       }
@@ -840,9 +844,6 @@ export function createDatabaseUserScopePort(
       // digest after an ordinary decrease, avoiding stale Step-12 authority.
       // Test ports without a transactional connection retain the conservative
       // SQL upsert adapter and can never raise a production policy.
-      const transactionalDb = db as UserScopeQuery & {
-        connect?: () => Promise<{query:UserScopeQuery["query"];release():void}>;
-      };
       if (transactionalDb.connect) {
         const amended = await amendOwnedStakePolicy(
           {connect:transactionalDb.connect.bind(transactionalDb)},userId,account.id,cents,revision,policyConfirmation,
