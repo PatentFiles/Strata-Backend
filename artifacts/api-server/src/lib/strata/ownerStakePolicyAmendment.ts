@@ -1,8 +1,9 @@
+import {unresolvedEconomicExposureSQL} from "./economicExitDischargeScope";
 import {isRetiredLegacyOperatorFee,LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED} from "./retiredLegacyOperatorFee";
 import { randomUUID, createHash } from "node:crypto";
 import { computeV13LiveMoneyPolicyHash, V13_MAX_ENTRY_STAKE_CENTS, type V13ApprovedLiveMoneyPolicy } from "../v13LiveMoneyRisk";
 import { digest as v13Digest } from "../v13-production/types";
-import { STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, type SharedPreset } from "./sharedPresets";
+import { STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, type SharedPreset } from "./sharedPresets";
 import { resolveStrictPresetStake, type StrictPresetSelection } from "./strictPresetStake";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "./dynamicFeeOrderRiskV4";
 import {API_POLICY_SIGNED_REVIEW_V1} from "./apiFeeGrantEligibility";
@@ -65,6 +66,15 @@ export function approvedFromRow(p: Row): V13ApprovedLiveMoneyPolicy | null {
     approvedAt: asDate(p.approved_at),
   };
   return r;
+}
+
+// Only the fixed-dollar, versioned SAVE may discount a canonically discharged EXIT.
+export function fixedStakeExposureFilter(selection?: StrictPresetSelection): string {
+  return selection?.presetId === FIXED_FIFTEEN_DOLLAR_PRESET_ID ||
+    selection?.presetId === FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID ||
+    selection?.presetId === PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID
+    ? unresolvedEconomicExposureSQL("i.account_id","i.client_order_id","i.kind")
+    : "";
 }
 
 export async function amendOwnedStakePolicy(
@@ -168,6 +178,11 @@ export async function amendOwnedStakePolicy(
         reconciliationAgeMs>15*60_000) {
       return reject("fresh_spendable_cash_unverified");
     }
+    if ((presetSelection?.presetId===FIXED_FIFTEEN_DOLLAR_PRESET_ID ||
+         presetSelection?.presetId===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID ||
+         presetSelection?.presetId===PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID) &&
+        (a.reserved_micros==null || reserved!==0))
+      return reject("stake_exposure_or_worker_active");
     if (BigInt(stakeCents)*10000n > BigInt(cash-reserved)) return reject("stake_exceeds_available_cash");
     // A named preset is never authoritative just because the browser selected
     // it. Resolve its saved revision from the database inside this transaction.
@@ -185,6 +200,10 @@ export async function amendOwnedStakePolicy(
         preset=FULL_BALANCE_ALL_IN_PRESET;
       }else if(presetSelection.presetId===FIXED_FIFTEEN_DOLLAR_PRESET_ID){
         preset=FIXED_FIFTEEN_DOLLAR_PRESET;
+      }else if(presetSelection.presetId===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID){
+        preset=FIXED_FIFTEEN_NO_LOSS_CAP_PRESET;
+      }else if(presetSelection.presetId===PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID){
+        preset=PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET;
       }else{
         const named=await tx.query(`SELECT * FROM public.v13_shared_preset
           WHERE id=$1 FOR SHARE`,[presetSelection.presetId]);
@@ -214,7 +233,8 @@ export async function amendOwnedStakePolicy(
     }
     const count = await tx.query(`SELECT
       (SELECT count(*)::int FROM public.v13_production_position WHERE account_id=$1 AND quantity_hundredths>0) positions,
-      (SELECT count(*)::int FROM public.v13_production_intent WHERE account_id=$1 AND state NOT IN ('TERMINAL','BLOCKED')) unresolved,
+      (SELECT count(*)::int FROM public.v13_production_intent i WHERE i.account_id=$1 AND i.state NOT IN ('TERMINAL','BLOCKED')
+        ${fixedStakeExposureFilter(presetSelection)}) unresolved,
       (SELECT count(*)::int FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1 AND state='owned' AND heartbeat_at > now()-interval '30 seconds') running`,[accountId]);
     const x = count.rows[0];
     if (count.rows.length!==1 || int(x?.positions)!==0 || int(x?.unresolved)!==0 || int(x?.running)!==0) {

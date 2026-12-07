@@ -18,8 +18,9 @@ export function captureEntrySizingDiagnostics(input:V13LiveMoneyEntryPreflightIn
   const approvedGrossCeilingCents=input.policy.maxEntryStakeCents;
   const configuredGrossCeilingCents=input.configuredStakeCents??approvedGrossCeilingCents;
   const budgets={approvedAllIn:input.policy.maxEntryAllInCents,availableCash:input.availableCashCents,
-   remainingCapital:input.capitalRemainingCents,remainingDailyLoss:input.policy.maxDailyLossCents-input.realizedDailyLossCents,
-   remainingTotalLoss:input.policy.maxTotalLossCents-input.realizedTotalLossCents};
+   remainingCapital:input.capitalRemainingCents,
+   ...(input.noLossCap?{}:{remainingDailyLoss:input.policy.maxDailyLossCents-input.realizedDailyLossCents,
+     remainingTotalLoss:input.policy.maxTotalLossCents-input.realizedTotalLossCents})};
   if(!integer(configuredGrossCeilingCents,1)||!integer(approvedGrossCeilingCents,configuredGrossCeilingCents)||
    Object.values(budgets).some(v=>!Number.isSafeInteger(v)||v<1))return undefined;
   const riskReserveBudgetCents=Math.min(...Object.values(budgets));

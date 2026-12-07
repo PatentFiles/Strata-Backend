@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import "./v13-production/noLossCapOwnerFence.test";
 import {
   V13_CHAMPION_PARAMETER_HASH,
   V13_CHAMPION_PARAMETER_SET,
@@ -209,4 +210,21 @@ test("production preflight rejects non-champion strategy parameter identity", ()
     ok: false,
     reason: "live_money_strategy_identity_not_champion",
   });
+});
+
+test("no-loss preflight sizes whole contracts within $15 while retaining real cash and fee gates",()=>{
+ const i=base();
+ Object.assign(i.policy,{capitalLimitCents:1500,maxEntryStakeCents:1500,maxEntryAllInCents:1500,
+   maxDailyLossCents:1500,maxTotalLossCents:1500});
+ i.policy.policyHash=computeV13LiveMoneyPolicyHash(i.policy);
+ i.askLevels=[{priceDollars:"0.5000",availableContracts:"1000"}];
+ i.bestAskDollars="0.5000";i.feeEvidence.contracts=30;i.feeEvidence.limitPrice=0.50;
+ i.feeEvidence.reservedEntryFeeCents=0;i.feeEvidence.reservedExitFeeCents=0;
+ i.availableCashCents=1500;i.capitalRemainingCents=1500;
+ i.realizedDailyLossCents=2500;i.realizedTotalLossCents=113483;
+ assert.equal(preflightV13LiveMoneyEntry(i).ok,false);
+ const ok=preflightV13LiveMoneyEntry({...i,noLossCap:true});
+ assert.equal(ok.ok,true,JSON.stringify(ok));
+ if(ok.ok){assert.equal(ok.plan.contracts,30);assert.equal(ok.plannedAllInCents,1500);}
+ assert.equal(preflightV13LiveMoneyEntry({...i,noLossCap:true,availableCashCents:1499}).ok,false);
 });

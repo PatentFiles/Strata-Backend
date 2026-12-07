@@ -21,7 +21,7 @@ import {
   type KalshiUserRead,
   type WalletDisplayReadDiagnostic, type WalletDisplayReadLabel,
 } from "./kalshiUserRead";
-import { presetFieldError, scaleSharedRiskPreset, STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, type PolicyDraft, type SharedPreset } from "./sharedPresets";
+import { presetFieldError, scaleSharedRiskPreset, STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, type PolicyDraft, type SharedPreset } from "./sharedPresets";
 import {
   changeConfiguredStake,
   stakeEditBlockers,
@@ -49,7 +49,7 @@ import {
   requestOwnedAccountActivation,
 } from "./personalAccountActivation";
 import { createOwnedPolicyDraft, type OwnedPolicyLimits } from "./personalPolicyApproval";
-import { amendOwnedStakePolicy, MIN_OWNER_STAKE_CENTS } from "./ownerStakePolicyAmendment";
+import { amendOwnedStakePolicy, fixedStakeExposureFilter, MIN_OWNER_STAKE_CENTS } from "./ownerStakePolicyAmendment";
 import type { StrictPresetSelection } from "./strictPresetStake";
 import {
   createLiveQualificationTransport,
@@ -131,7 +131,7 @@ const VAULT_SQL = `
   FROM vault.decrypted_secrets
   WHERE id = $1::uuid
 `;
-const STAKE_EXPOSURE_SQL = `
+const stakeExposureSql = (unresolvedFilter: string) => `
   -- account-stake:exposure
   SELECT
     (SELECT count(*)::int FROM v13_production_position p
@@ -139,11 +139,11 @@ const STAKE_EXPOSURE_SQL = `
     (SELECT count(*)::int FROM v13_production_intent i
       WHERE i.account_id = a.id AND i.state = 'PREPARED') AS prepared,
     (SELECT count(*)::int FROM v13_production_intent i
-      WHERE i.account_id = a.id AND i.state = 'DISPATCHED') AS dispatched,
+      WHERE i.account_id = a.id AND i.state = 'DISPATCHED' ${unresolvedFilter}) AS dispatched,
     (SELECT count(*)::int FROM v13_production_intent i
-      WHERE i.account_id = a.id AND i.state = 'UNKNOWN') AS unknown,
+      WHERE i.account_id = a.id AND i.state = 'UNKNOWN' ${unresolvedFilter}) AS unknown,
     (SELECT count(*)::int FROM v13_production_intent i
-      WHERE i.account_id = a.id AND i.state NOT IN ('TERMINAL','BLOCKED')) AS unresolved,
+      WHERE i.account_id = a.id AND i.state NOT IN ('TERMINAL','BLOCKED') ${unresolvedFilter}) AS unresolved,
     (SELECT count(*)::int FROM private.kalshi_account_worker_lease l
       WHERE l.execution_account_id = a.id AND l.state = 'owned' AND l.heartbeat_at > now()-interval '30 seconds') AS running
   FROM v13_production_account a
@@ -793,9 +793,13 @@ export function createDatabaseUserScopePort(
       if (!await migrationReady()) return refused(userId, "user_scope_not_migrated");
       const account = await ownedAccount(userId);
       if (!account) return refused(userId, "execution_account_missing");
+      const transactionalDb = db as UserScopeQuery & {
+        connect?: () => Promise<{query:UserScopeQuery["query"];release():void}>;
+      };
       let exposure: { rows: Array<Record<string, unknown>> };
       try {
-        exposure = await db.query(STAKE_EXPOSURE_SQL, [account.id, userId]);
+        const filter = transactionalDb.connect ? fixedStakeExposureFilter(presetSelection) : "";
+        exposure = await db.query(stakeExposureSql(filter), [account.id, userId]);
       } catch {
         return refused(userId, "stake_exposure_unproven", account);
       }
@@ -840,9 +844,6 @@ export function createDatabaseUserScopePort(
       // digest after an ordinary decrease, avoiding stale Step-12 authority.
       // Test ports without a transactional connection retain the conservative
       // SQL upsert adapter and can never raise a production policy.
-      const transactionalDb = db as UserScopeQuery & {
-        connect?: () => Promise<{query:UserScopeQuery["query"];release():void}>;
-      };
       if (transactionalDb.connect) {
         const amended = await amendOwnedStakePolicy(
           {connect:transactionalDb.connect.bind(transactionalDb)},userId,account.id,cents,revision,policyConfirmation,
@@ -891,6 +892,8 @@ export function createDatabaseUserScopePort(
         TEST_TWENTY_PERCENT_PRESET,
         FULL_BALANCE_ALL_IN_PRESET,
         FIXED_FIFTEEN_DOLLAR_PRESET,
+        FIXED_FIFTEEN_NO_LOSS_CAP_PRESET,
+        PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET,
         ...result.rows.flatMap((row) => {
           const preset = presetFrom(row);
           return preset ? [preset] : [];
@@ -983,16 +986,21 @@ export function createDatabaseUserScopePort(
         preset = FULL_BALANCE_ALL_IN_PRESET;
       } else if(fields.presetId === FIXED_FIFTEEN_DOLLAR_PRESET_ID){
         preset = FIXED_FIFTEEN_DOLLAR_PRESET;
+      } else if(fields.presetId === FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID){
+        preset = FIXED_FIFTEEN_NO_LOSS_CAP_PRESET;
+      } else if(fields.presetId === PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID){
+        preset = PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET;
       } else {
         const found = await db.query("SELECT * FROM v13_shared_preset WHERE id = $1", [fields.presetId]);
         preset = found.rows[0] ? presetFrom(found.rows[0]) : null;
       }
       if (!preset) return { ok: false, reason: "preset_not_found" };
-      const scaled = preset.id===FIXED_FIFTEEN_DOLLAR_PRESET_ID
-        ? (Number.isSafeInteger(fields.capitalLimitCents) && fields.capitalLimitCents>=preset.maxDailyLossCents
+      const scaled = (preset.id===FIXED_FIFTEEN_DOLLAR_PRESET_ID||preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID)
+        ? (Number.isSafeInteger(fields.capitalLimitCents) && fields.capitalLimitCents>=(preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID?preset.maxEntryAllInCents:preset.maxDailyLossCents)
           ? {ok:true as const,limits:{capitalLimitCents:fields.capitalLimitCents,
               maxEntryStakeCents:preset.maxEntryStakeCents,maxEntryAllInCents:preset.maxEntryAllInCents,
-              maxDailyLossCents:preset.maxDailyLossCents,maxTotalLossCents:preset.maxTotalLossCents,
+              maxDailyLossCents:preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID?fields.capitalLimitCents:preset.maxDailyLossCents,
+              maxTotalLossCents:preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID?fields.capitalLimitCents:preset.maxTotalLossCents,
               maxQuoteAgeMs:preset.maxQuoteAgeMs,maxFeeEvidenceAgeMs:preset.maxFeeEvidenceAgeMs},
               minimumExitMicros:null}
           : {ok:false as const,reason:"fixed_dollar_capital_invalid"})

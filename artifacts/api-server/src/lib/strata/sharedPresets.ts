@@ -182,6 +182,39 @@ export const FIXED_FIFTEEN_DOLLAR_PRESET: SharedPreset = {
   revision: 1,
 };
 
+/** Explicit owner opt-in: no automatic account mutation or lifetime cap. */
+export const FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID = "strata-fixed-15-no-loss-cap-v1";
+export const FIXED_FIFTEEN_NO_LOSS_CAP_PRESET:SharedPreset={
+ ...FIXED_FIFTEEN_DOLLAR_PRESET,
+ id:FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID,
+ name:"Fixed $15 all-in, no loss cutoff",
+ description:"Opt-in $15 fee-inclusive entry, with no daily or lifetime loss limit. This does not increase actual exchange cash or erase any loss history. Other risk checks remain mandatory.",
+ maxDailyLossCents:4500,maxTotalLossCents:4500,revision:1,
+};
+/**
+ * Explicitly owner-selected alternative to the original $5 / $25 (20%) preset.
+ * Every stake retains identical percentages and the existing fee-inclusive
+ * risk reserve. No change is made to the original preset or other accounts.
+ * Historical realized losses are never a cash deposit or a negative balance.
+ *
+ * The legacy schema requires positive loss columns; this special mode stores
+ * the owner's approved capital as a compatibility value for both. The
+ * order-authorization gate uses the persisted preset identity, not that number.
+ */
+export const PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID = "strata-20pct-no-loss-cap-v1";
+export const PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET:SharedPreset={
+  ...TEST_TWENTY_PERCENT_PRESET,
+  id:PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID,
+  name:"$5 baseline ratio — 20% stake, no daily/lifetime loss cutoff",
+  description:"$5 stake per $25 allocated cash, $6.25 fee-inclusive entry ceiling. Scales with every explicitly approved $5–$25,000 stake, requires five times stake in verified capital, and has no historical-loss admission cutoff. No leverage, trading activation, or cash credit.",
+  maxDailyLossCents:2500,
+  maxTotalLossCents:2500,
+  revision:1,
+};
+export function isNoHistoricalLossLimitPresetId(id:string|null|undefined):boolean {
+  return id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID ||
+    id===PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID;
+}
 export interface ScaledPolicyLimits {
   capitalLimitCents: number;
   maxEntryStakeCents: number;
