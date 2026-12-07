@@ -1,6 +1,6 @@
 import { V13_MAX_ENTRY_STAKE_CENTS } from "../v13LiveMoneyRisk";
 import {
-  scaleSharedRiskPreset, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, type SharedPreset, type ScaledPolicyLimits,
+  scaleSharedRiskPreset, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, type SharedPreset, type ScaledPolicyLimits,
 } from "./sharedPresets";
 
 /**
@@ -50,6 +50,13 @@ export function resolveStrictPresetStake(
       maxFeeEvidenceAgeMs:preset.maxFeeEvidenceAgeMs,
     },stakeCents:requestedStakeCents,selection};
   }
+  // The 20% no-loss mode uses the *identical* integer-cent scaling algorithm
+  // as the $5 starter. Only its daily and lifetime cutoff semantics differ.
+  if(preset.id===PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID &&
+     (preset.capitalLimitCents!==2500 || preset.maxEntryStakeCents!==500 ||
+      preset.maxEntryAllInCents!==625 ||
+      selection.capitalBudgetCents!==requestedStakeCents*5))
+    return {ok:false,reason:"proportional_no_loss_ratio_mismatch"};
   const result=scaleSharedRiskPreset(preset,selection.capitalBudgetCents);
   if(!result.ok)return {ok:false,reason:result.reason};
   const stake=result.limits.maxEntryStakeCents;

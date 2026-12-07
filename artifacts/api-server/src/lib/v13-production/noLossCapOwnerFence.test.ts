@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {ProductionExecutor} from "./executor";
 import {computeV13LiveMoneyPolicyHash,type V13ApprovedLiveMoneyPolicy} from "../v13LiveMoneyRisk";
-import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID} from "../strata/sharedPresets";
+import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID} from "../strata/sharedPresets";
 const base={
  id:"no-loss-test",version:3,supersedesPolicyId:"previous",state:"APPROVED",
  strategyVersion:"V1.3",strategyParameterSetId:"champion",strategyParameterHash:"a".repeat(64),
@@ -29,4 +29,23 @@ test("only exact approved owner policy permits no-loss execution",()=>{
  assert.throws(()=>gate.call({accountOwnerUserId:null,exchange:{mode:"LIVE"}},stake,approved),/no_loss_cap_owner_policy_mismatch/);
  assert.throws(()=>gate.call({accountOwnerUserId:"owner",exchange:{mode:"PAPER"}},stake,approved),/no_loss_cap_owner_policy_mismatch/);
  assert.throws(()=>gate.call(self,stake,{...approved,maxEntryAllInCents:1501}),/no_loss_cap_owner_policy_mismatch/);
+});
+
+
+test("owner guard checks all 20% examples and refuses 1-cent stake or reserve expansion",()=>{
+ const self={accountOwnerUserId:"owner",exchange:{mode:"LIVE"}};
+ for(const [amount,capital,allIn] of [
+   [500,2500,625],[10000,50000,12500],
+   [99000,495000,123750],[2500000,12500000,3125000],
+ ]){
+   const limits={...base,capitalLimitCents:capital,maxEntryStakeCents:amount,maxEntryAllInCents:allIn,
+     maxDailyLossCents:capital,maxTotalLossCents:capital};
+   const policy={...limits,policyHash:computeV13LiveMoneyPolicyHash(limits)};
+   const selected={...stake,cents:amount,capitalCents:capital,presetId:PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID};
+   assert.equal(gate.call(self,selected,policy),true);
+   assert.throws(()=>gate.call(self,{...selected,cents:amount+1},policy),/no_loss_cap_owner_policy_mismatch/);
+   assert.throws(()=>gate.call(self,{...selected,capitalCents:capital+1},policy),/no_loss_cap_owner_policy_mismatch/);
+   assert.throws(()=>gate.call(self,selected,{...policy,maxEntryAllInCents:allIn+1}),/no_loss_cap_owner_policy_mismatch/);
+   assert.equal(gate.call(self,{...selected,presetId:"strata-test-c52c53-20pct-v1"},policy),false);
+ }
 });

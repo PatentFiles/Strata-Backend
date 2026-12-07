@@ -8,7 +8,7 @@ import {OWNED_GATE_READ_SQL} from "./ownedGateRead";
 import {DirectEntrySource,assertDirectEntryQuoteEvidence,type DirectEvaluation,type DirectCommittedMetadataSource} from "./directEntrySource";
 import {encodeProductionOrder} from "./transport";
 import {readPrepareEntryCapacity} from "./prepareEntryCapacity";
-import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID} from "../strata/sharedPresets";
+import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
 import {captureEntrySizingDiagnostics,type EntrySizingDiagnostics} from "./entrySizingDiagnostics";
 import {FeeAuthorityTimingCapture,withFeeAuthorityTimingPurpose,withoutFeeAuthorityTiming} from "../strata/feeAuthorityTiming";
 import type {FinalPublicMetadataHooks,FinalPublicMetadataContext} from "../strata/finalPublicMetadataPhases";
@@ -304,22 +304,38 @@ export class ProductionExecutor {
     return { cents, revision, presetId:typeof row?.risk_preset_id==="string"?row.risk_preset_id:null, presetRevision:Number.isSafeInteger(row?.risk_preset_revision)?Number(row.risk_preset_revision):null,capitalCents:Number.isSafeInteger(row?.risk_capital_cents)?Number(row.risk_capital_cents):null };
   }
 
-  /** Only a versioned owner-scoped fixed-dollar policy can waive cumulative
-   * and daily loss admissions. No flag from a client or process can enable it.
-   * Historical loss records are never updated or credited to actual cash.
+  /**
+   * The only two explicit owner-approved modes that omit daily and lifetime
+   * realized-loss cutoffs. No caller flag alone can grant this exemption.
+   * It is bound to the persisted preset, owner, stake, capital, immutable
+   * policy hash and single-position safety at BOTH PREPARE and FINAL.
+   *
+   * Existing percentage-based and absolute-dollar risk policies continue
+   * to use their normal loss limits. No realized loss is erased, and the
+   * signed exchange cash/reservation check never changes.
    */
   private isNoLossCapStake(
     stake:Awaited<ReturnType<ProductionExecutor["readConfiguredStake"]>>,
     p:V13ApprovedLiveMoneyPolicy,
   ):boolean {
-    if(stake.presetId!==FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID)return false;
-    requireProof(!!this.accountOwnerUserId && this.exchange.mode==="LIVE" &&
-      stake.presetRevision===1 && stake.cents===1500 &&
-      stake.capitalCents===p.capitalLimitCents && p.state==="APPROVED" &&
-      p.maxEntryStakeCents===1500 && p.maxEntryAllInCents===1500 &&
+    if(!isNoHistoricalLossLimitPresetId(stake.presetId))return false;
+    const common=!!this.accountOwnerUserId && this.exchange.mode==="LIVE" &&
+      stake.presetRevision===1 && stake.capitalCents===p.capitalLimitCents &&
+      p.state==="APPROVED" && p.maxOpenPositions===1 &&
       p.maxDailyLossCents===p.capitalLimitCents &&
-      p.maxTotalLossCents===p.capitalLimitCents && p.maxOpenPositions===1 &&
-      p.policyHash===computeV13LiveMoneyPolicyHash(p),
+      p.maxTotalLossCents===p.capitalLimitCents &&
+      p.policyHash===computeV13LiveMoneyPolicyHash(p);
+    const dollars=stake.presetId===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID &&
+      stake.cents===1500 && p.maxEntryStakeCents===1500 && p.maxEntryAllInCents===1500;
+    // The existing $5 / $25 baseline is 20% allocated gross and 25% all-in
+    // risk reserve on stake. All values are integer cents, so $990 -> $4,950
+    // approved capital and $1,237.50 fee-inclusive entry ceiling.
+    const proportional=stake.presetId===PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID &&
+      Number.isSafeInteger(stake.cents) && stake.cents>=500 && stake.cents<=2500000 &&
+      p.capitalLimitCents===stake.cents*5 &&
+      p.maxEntryStakeCents===stake.cents &&
+      p.maxEntryAllInCents===Math.floor(stake.cents*5/4);
+    requireProof(common && (dollars||proportional),
       "no_loss_cap_owner_policy_mismatch");
     return true;
   }

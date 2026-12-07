@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET} from "./sharedPresets";
+import {STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET} from "./sharedPresets";
 import {resolveStrictPresetStake} from "./strictPresetStake";
 
 const standard=STANDARD_PROPORTIONAL_PRESET;
@@ -110,4 +110,30 @@ test("no-loss-cap opt-in never scales $15 entry with capital and refuses other p
  }
  assert.equal(select(1499,1500,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET).ok,false);
  assert.equal(select(2500,1501,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET).ok,false);
+});
+
+
+test("the $5 reference ratios apply exactly from $5 through $25,000 without daily or lifetime cutoff",()=>{
+ const examples=[
+   [500,2500,625],[10000,50000,12500],[99000,495000,123750],
+   [2500000,12500000,3125000],
+ ];
+ for(const [stake,capital,allIn] of examples){
+   const d=select(capital!,stake!,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET);
+   assert.equal(d.ok,true,JSON.stringify({stake,capital,allIn,d}));
+   if(!d.ok)continue;
+   assert.deepEqual([d.stakeCents,d.limits.capitalLimitCents,
+     d.limits.maxEntryAllInCents,d.limits.maxDailyLossCents,d.limits.maxTotalLossCents],
+     [stake,capital,allIn,capital,capital]);
+ }
+ const oneCent=select(495005,99001,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET);
+ assert.equal(oneCent.ok,true);
+ if(oneCent.ok)assert.equal(oneCent.limits.maxEntryAllInCents,123751);
+ assert.deepEqual(select(494999,99000,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET),
+   {ok:false,reason:"proportional_no_loss_ratio_mismatch"});
+ assert.equal(select(12500000,2500001,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET).ok,false);
+ const missingCash=resolveStrictPresetStake(PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET,
+   {presetId:PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET.id,presetRevision:1,capitalBudgetCents:495000},
+   494999,99000);
+ assert.equal(missingCash.ok,false);
 });

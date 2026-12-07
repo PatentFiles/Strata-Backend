@@ -21,7 +21,7 @@ import {
   type KalshiUserRead,
   type WalletDisplayReadDiagnostic, type WalletDisplayReadLabel,
 } from "./kalshiUserRead";
-import { presetFieldError, scaleSharedRiskPreset, STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, type PolicyDraft, type SharedPreset } from "./sharedPresets";
+import { presetFieldError, scaleSharedRiskPreset, STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, type PolicyDraft, type SharedPreset } from "./sharedPresets";
 import {
   changeConfiguredStake,
   stakeEditBlockers,
@@ -893,6 +893,7 @@ export function createDatabaseUserScopePort(
         FULL_BALANCE_ALL_IN_PRESET,
         FIXED_FIFTEEN_DOLLAR_PRESET,
         FIXED_FIFTEEN_NO_LOSS_CAP_PRESET,
+        PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET,
         ...result.rows.flatMap((row) => {
           const preset = presetFrom(row);
           return preset ? [preset] : [];
@@ -987,6 +988,8 @@ export function createDatabaseUserScopePort(
         preset = FIXED_FIFTEEN_DOLLAR_PRESET;
       } else if(fields.presetId === FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID){
         preset = FIXED_FIFTEEN_NO_LOSS_CAP_PRESET;
+      } else if(fields.presetId === PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID){
+        preset = PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET;
       } else {
         const found = await db.query("SELECT * FROM v13_shared_preset WHERE id = $1", [fields.presetId]);
         preset = found.rows[0] ? presetFrom(found.rows[0]) : null;
