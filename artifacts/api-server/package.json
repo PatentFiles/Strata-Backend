@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test:brti-orders-off-worker": "node scripts/run-brti-orders-off-production-worker.mjs",
     "test:runtime-role-matrix": "node --test scripts/runtime-role-matrix.test.mjs && node scripts/run-v13-disposable-postgres.mjs src/lib/strata/runtimeRoleMatrix.postgres.test.ts",
     "test:runtime-db-session": "esbuild src/lib/strata/apiFeeRuntimeDbSession.test.ts src/lib/strata/apiFeeRuntimeDbIdentity.test.ts src/routes/runtimeDbSession.test.ts --bundle --platform=node --format=cjs --outdir=dist/runtime-db-session --out-extension:.js=.cjs --external:pg-native --external:express --external:pino --external:pino-pretty --external:pdfjs-dist && node --test dist/runtime-db-session/lib/strata/*.test.cjs dist/runtime-db-session/routes/*.test.cjs",
     "test:paper-analytics-maintenance": "node --test src/lib/paperAnalyticsMaintenance.test.mjs",
