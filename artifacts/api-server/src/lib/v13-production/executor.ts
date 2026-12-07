@@ -10,6 +10,7 @@ import {encodeProductionOrder} from "./transport";
 import {readPrepareEntryCapacity} from "./prepareEntryCapacity";
 import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID, cashAllocationPercentFromPresetId, isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
 import {captureEntrySizingDiagnostics,type EntrySizingDiagnostics} from "./entrySizingDiagnostics";
+import {selectedAllInCashBudgetFunded} from "../strata/selectedAllInCashBudget";
 import {FeeAuthorityTimingCapture,withFeeAuthorityTimingPurpose,withoutFeeAuthorityTiming} from "../strata/feeAuthorityTiming";
 import type {FinalPublicMetadataHooks,FinalPublicMetadataContext} from "../strata/finalPublicMetadataPhases";
 import {getMarketEvidenceReadTiming,type MarketEvidenceReadTiming} from "../strata/marketEvidenceReadTiming";
@@ -609,6 +610,16 @@ export class ProductionExecutor {
         new Date(new Date(this.now()).toISOString().slice(0,10)));
       const stake = await this.readConfiguredStake(tx);
       const noLossCap=this.isNoLossCapStake(stake,p);
+      // The selected stake itself must be funded BEFORE selecting any entry,
+      // even if allocation=1% and an isolated single contract looks cheap.
+      // Do not silently shrink the owner's saved $50 stake to $0.77 after a
+      // near-total loss. The owner can explicitly reduce their stake or fund.
+      requireProof(selectedAllInCashBudgetFunded({
+        presetId:stake.presetId,
+        selectedBudgetCents:stake.capitalCents,
+        cashMicros:money(a.cash_micros),
+        otherReservedMicros:money(a.reserved_micros),
+      }),"production_selected_stake_budget_unfunded");
       // Prior realized losses remain in history but do not deplete the
       // opt-in risk capital ceiling. Exchange cash, exposure and reservations
       // are unchanged and still cap actual orders.
@@ -1078,6 +1089,12 @@ export class ProductionExecutor {
             );
             if(cashEntry){
               const otherReserved=money(a.reserved_micros)-money(i.reserved_micros);
+              requireProof(selectedAllInCashBudgetFunded({
+                presetId:(i.decision.riskPresetId as string|null|undefined),
+                selectedBudgetCents:p.capitalLimitCents,
+                cashMicros:money(a.cash_micros),
+                otherReservedMicros:otherReserved,
+              }),"production_final_selected_stake_budget_unfunded");
               requireProof(otherReserved>=0n&&plannedAllInCents===pinnedCash.plannedAllInCents&&
                 plannedAllInCents<=p.maxEntryAllInCents&&i.request.contracts!*i.request.limitMicros<=entryStake*10000&&
                 money(a.cash_micros)-otherReserved>=BigInt(plannedAllInCents)*10000n&&
