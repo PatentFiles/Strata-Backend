@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import {computeV13LiveMoneyPolicyHash,type V13ApprovedLiveMoneyPolicy} from "../v13LiveMoneyRisk";
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
 import {amendOwnedStakePolicy,fixedStakeExposureFilter,OWNER_STAKE_POLICY_CONFIRM} from "./ownerStakePolicyAmendment";
-import {FULL_BALANCE_ALL_IN_PRESET,STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET} from "./sharedPresets";
+import {FULL_BALANCE_ALL_IN_PRESET,STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET,CASH_ALL_IN_NO_LOSS_CAP_PRESET,makeCashAllInAllocationPreset} from "./sharedPresets";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "./dynamicFeeOrderRiskV4";
 import {API_POLICY_SIGNED_REVIEW_V1} from "./apiFeeGrantEligibility";
 // Run the fee-source migration transaction regressions in the existing
@@ -547,5 +547,43 @@ test("owner-approved $100 proportional no-loss stake versions historical fees wi
  }finally{
   if(original===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
   else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=original;
+ }
+});
+
+test("an explicit $5 all-in owner amendment stores only the $5 max without lifetime loss rewriting",async()=>{
+ const prev=process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+ process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED="true";
+ try{
+  const h=mock("5000000","released",false,false,true,new Date().toISOString(),
+    {durableFee:true,validDurable:true,storedStakeCents:500});
+  const result=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,500,1,OWNER_STAKE_POLICY_CONFIRM,
+    {presetId:CASH_ALL_IN_NO_LOSS_CAP_PRESET.id,presetRevision:1,capitalBudgetCents:500});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  const values=h.policyInsertArgs[0];
+  assert.ok(values);
+  assert.deepEqual(values.slice(3,8),[500,500,500,500,500]);
+  assert.ok(h.sqls.includes("COMMIT"));
+  assert.ok(!h.sqls.some(q=>/submitOrder|workerStarted|transferFromPrimary/i.test(q)));
+ }finally{if(prev===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+   else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=prev;}
+});
+
+test("owner amends $100 selected stake at 6%: fee-inclusive max $6, not $100 or $125",async()=>{
+ const prior=process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+ process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED="true";
+ try{
+  const h=mock("1001071000","released",false,false,true,new Date().toISOString(),
+    {durableFee:true,validDurable:true,storedStakeCents:500});
+  const preset=makeCashAllInAllocationPreset(6);
+  const result=await amendOwnedStakePolicy(h.db,OWNER,ACCOUNT,600,1,OWNER_STAKE_POLICY_CONFIRM,
+    {presetId:preset.id,presetRevision:1,capitalBudgetCents:10000});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.deepEqual(h.policyInsertArgs[0]?.slice(3,8),[10000,600,600,10000,10000]);
+  assert.ok(h.sqls.includes("COMMIT"));
+  assert.equal(h.policyInsertArgs[0]?.[14],"owner_attested_historical_terms_v1");
+  assert.ok(!h.sqls.some(sql=>/submitOrder|workerStarted|transferFromPrimary/i.test(sql)));
+ }finally{
+  if(prior===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+  else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=prior;
  }
 });

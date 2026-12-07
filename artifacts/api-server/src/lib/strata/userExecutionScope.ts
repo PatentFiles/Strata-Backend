@@ -1,4 +1,5 @@
 import { V13_MAX_ENTRY_STAKE_CENTS, V13_MIN_ENTRY_STAKE_CENTS, evaluateV13LiveMoneyRisk, type V13LiveMoneyRiskInput } from "../v13LiveMoneyRisk";
+import {cashAllocationPercentFromPresetId} from "./sharedPresets";
 import { BOT_EXCHANGE_INDEX, BOT_SUBACCOUNT } from "./kalshiUserRead";
 import { applyPresetToDraft, type PolicyDraft, type SharedPreset } from "./sharedPresets";
 
@@ -179,9 +180,16 @@ export function viewForCaller(callerUserId: string, account: ScopedAccount | nul
   // cannot be an *active* runtime stake below the current $5 entry floor.
   // Returning null requires a new owner-approved, versioned Dashboard SAVE;
   // it never mutates the historical policy or loosens the order POST guard.
+  const pct=cashAllocationPercentFromPresetId(account.riskPresetId);
+  const budget=account.riskCapitalCents;
+  const dynamicValid=pct!==null&&typeof budget==="number"&&
+    Number.isSafeInteger(budget)&&budget>=500&&budget<=V13_MAX_ENTRY_STAKE_CENTS&&
+    account.riskPresetRevision===1 &&
+    account.configuredStakeCents===Math.floor(budget*pct/100) &&
+    account.configuredStakeCents>=1;
   const effectiveStake = account.configuredStakeCents !== null &&
     Number.isSafeInteger(account.configuredStakeCents) &&
-    account.configuredStakeCents >= V13_MIN_ENTRY_STAKE_CENTS &&
+    (dynamicValid||account.configuredStakeCents >= V13_MIN_ENTRY_STAKE_CENTS) &&
     account.configuredStakeCents <= V13_MAX_ENTRY_STAKE_CENTS &&
     account.approvedMaxEntryStakeCents !== null &&
     account.configuredStakeCents <= account.approvedMaxEntryStakeCents

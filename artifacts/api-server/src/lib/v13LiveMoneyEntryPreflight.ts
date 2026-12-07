@@ -105,7 +105,7 @@ export function preflightV13LiveMoneyEntry(
   const configured = input.configuredStakeCents;
   if (configured !== undefined && (
     !Number.isSafeInteger(configured) ||
-    configured < V13_MIN_ENTRY_STAKE_CENTS ||
+    configured < (input.noLossCap?1:V13_MIN_ENTRY_STAKE_CENTS) ||
     configured > input.policy.maxEntryStakeCents
   )) {
     return { ok: false, reason: "live_money_configured_stake_invalid" };

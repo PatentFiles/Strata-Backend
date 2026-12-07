@@ -8,7 +8,7 @@ import {OWNED_GATE_READ_SQL} from "./ownedGateRead";
 import {DirectEntrySource,assertDirectEntryQuoteEvidence,type DirectEvaluation,type DirectCommittedMetadataSource} from "./directEntrySource";
 import {encodeProductionOrder} from "./transport";
 import {readPrepareEntryCapacity} from "./prepareEntryCapacity";
-import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
+import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID, cashAllocationPercentFromPresetId, isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
 import {captureEntrySizingDiagnostics,type EntrySizingDiagnostics} from "./entrySizingDiagnostics";
 import {FeeAuthorityTimingCapture,withFeeAuthorityTimingPurpose,withoutFeeAuthorityTiming} from "../strata/feeAuthorityTiming";
 import type {FinalPublicMetadataHooks,FinalPublicMetadataContext} from "../strata/finalPublicMetadataPhases";
@@ -335,7 +335,17 @@ export class ProductionExecutor {
       p.capitalLimitCents===stake.cents*5 &&
       p.maxEntryStakeCents===stake.cents &&
       p.maxEntryAllInCents===Math.floor(stake.cents*5/4);
-    requireProof(common && (dollars||proportional),
+    // The all-in amount is EXACTLY the approved gross-plus-fees-and-exit
+    // reserve ceiling. The stored capital value is the selected amount,
+    // never a separate 5x bankroll requirement or historical loss cutoff.
+    const pct=cashAllocationPercentFromPresetId(stake.presetId);
+    const selectedCash=pct!==null &&
+      Number.isSafeInteger(stake.cents)&&stake.cents>=1 &&
+      p.capitalLimitCents>=500&&p.capitalLimitCents<=2_500_000 &&
+      stake.cents===Math.floor(p.capitalLimitCents*pct/100) &&
+      p.maxEntryStakeCents===stake.cents &&
+      p.maxEntryAllInCents===stake.cents;
+    requireProof(common && (dollars||proportional||selectedCash),
       "no_loss_cap_owner_policy_mismatch");
     return true;
   }

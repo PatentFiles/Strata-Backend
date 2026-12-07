@@ -11,6 +11,7 @@ import {ProductionLedger,type Account} from '../v13-production/ledger';
 import type {Pool,PoolClient} from '@workspace/db';
 import type {Snapshot} from '../v13-production/types';
 import { V13_MIN_ENTRY_STAKE_CENTS } from "../v13LiveMoneyRisk";
+import {cashAllocationPercentFromPresetId} from "./sharedPresets";
 import {randomUUID} from "node:crypto";
 import {pool} from "@workspace/db";
 import {deployedGitSha} from "./deployedGitSha";
@@ -241,11 +242,18 @@ export async function authorizeOwnerShaRelease(
   const unresolved=await readUnresolvedIntentMode((sql,p)=>tx!.query(sql,p),accountId);
   if(!unresolved.ok||unresolved.mode!=="entries")return reject("unresolved_orders_prevent_owner_release");
   const stake=Number(a.configured_stake_cents),cash=micros(current.cash_micros),reserved=micros(current.reserved_micros);
-  if(!Number.isSafeInteger(stake)||stake<V13_MIN_ENTRY_STAKE_CENTS||stake>2_500_000||
+  const pct=cashAllocationPercentFromPresetId(typeof a.risk_preset_id==="string"?a.risk_preset_id:null);
+  const budget=Number(a.risk_capital_cents);
+  const selected=pct!==null&&a.risk_preset_revision===1&&
+    Number.isSafeInteger(budget)&&budget>=500&&budget<=2_500_000&&
+    budget===Number(a.capital_limit_cents)&&stake===Math.floor(budget*pct/100)&&stake>=1&&
+    Number(a.max_entry_stake_cents)===stake&&Number(a.max_entry_all_in_cents)===stake;
+  if(!Number.isSafeInteger(stake)||(!selected&&stake<V13_MIN_ENTRY_STAKE_CENTS)||stake>2_500_000||
     !Number.isSafeInteger(Number(a.max_entry_stake_cents))||
     stake>Number(a.max_entry_stake_cents)||stake>Number(a.max_entry_all_in_cents)||
     cash===null||reserved===null||reserved>cash||
-    BigInt(stake)*10000n>cash-reserved) return reject("approved_stake_or_available_cash_unverified");
+    (selected?cash-reserved<0n:BigInt(stake)*10000n>cash-reserved))
+    return reject("approved_stake_or_available_cash_unverified");
 
   if(current.blocked_reason!=null&&current.blocked_reason!=="awaiting_account_commissioning")
     return reject("account_frozen_for_independent_remediation");

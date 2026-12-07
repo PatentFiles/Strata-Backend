@@ -48,7 +48,11 @@ const accountSQL=`
  a.key_fingerprint,a.policy_id,a.commissioning_digest,a.fee_artifact_digest,
  a.kalshi_connection_id, p.state AS policy_state,p.fee_source_url,p.fee_policy_version,
  p.fee_formula_version,p.policy_hash,p.approved_at,p.max_entry_stake_cents,p.max_entry_all_in_cents,
- stake.configured_stake_cents
+ stake.configured_stake_cents,
+ to_jsonb(stake)->>'risk_preset_id' AS risk_preset_id,
+ NULLIF(to_jsonb(stake)->>'risk_preset_revision','')::int AS risk_preset_revision,
+ NULLIF(to_jsonb(stake)->>'risk_capital_cents','')::int AS risk_capital_cents,
+ NULLIF(to_jsonb(p)->>'capital_limit_cents','')::int AS capital_limit_cents
  FROM public.v13_production_account a
  LEFT JOIN public.v13_live_money_policy p ON p.id=a.policy_id
   AND p.execution_account_id=a.id AND p.created_by=a.owner_user_id::text

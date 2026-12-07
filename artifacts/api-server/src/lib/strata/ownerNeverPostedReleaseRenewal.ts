@@ -12,6 +12,7 @@ import {readNeverPostedReleaseHistory} from './neverPostedReleaseHistory';
 import {digest,type Identity} from '../v13-production/types';
 import {V13_MIN_ENTRY_STAKE_CENTS,computeV13LiveMoneyPolicyHash} from '../v13LiveMoneyRisk';
 import {approvedFromRow} from './ownerStakePolicyAmendment';
+import {cashAllocationPercentFromPresetId} from './sharedPresets';
 import {STANDING_REVIEW_CONFIRM} from './standingExecutionReview';
 import {ProductionLedger,type Account} from '../v13-production/ledger';
 import type {Pool,PoolClient} from '@workspace/db';
@@ -23,12 +24,18 @@ const fail=(reason:string)=>({ok:false as const,reason,ordersSubmitted:false as 
 const requireProof=(v:unknown,reason:string)=>{if(!v)throw Error(reason);};
 const fresh=(start:number,now:number)=>Number.isSafeInteger(start)&&Number.isSafeInteger(now)&&now>=start&&now-start<=15000;
 const SCOPE=`SELECT a.*,a.owner_user_id::text AS owner_id,p.policy_hash,
+ stake.configured_stake_cents,
+ to_jsonb(stake)->>'risk_preset_id' AS risk_preset_id,
+ NULLIF(to_jsonb(stake)->>'risk_preset_revision','')::int AS risk_preset_revision,
+ NULLIF(to_jsonb(stake)->>'risk_capital_cents','')::int AS risk_capital_cents,
+ NULLIF(to_jsonb(p)->>'capital_limit_cents','')::int AS capital_limit_cents,p.max_entry_stake_cents,p.max_entry_all_in_cents,
  w.state AS worker_state,w.arm_requested,w.account_kill AS worker_kill,
  jsonb_build_object('account',a.xmin::text,'policy',p.xmin::text,'lease',w.xmin::text,
   'credential',c.xmin::text,'financial',fa.xmin::text,'provider',pc.xmin::text,
   'fence',w.fencing_token::text,'holder',w.holder_id,'vault',c.vault_secret_id::text) AS hold_revision
  FROM public.v13_production_account a
  JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id AND p.created_by=a.owner_user_id::text AND p.state='APPROVED'
+ LEFT JOIN public.strata_configured_stake stake ON stake.execution_account_id=a.id
  JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
  JOIN public.financial_accounts fa ON fa.id=a.kalshi_connection_id AND fa.user_id=a.owner_user_id AND fa.provider='kalshi'
  JOIN private.provider_connections pc ON pc.financial_account_id=fa.id
@@ -240,9 +247,16 @@ async function authorizeRetainedReleaseRenewal(owner:string,qualification:string
    typeof global.rows[0]!.live_execution_enabled==='boolean'&&typeof global.rows[0]!.manual_kill_switch==='boolean'&&
    global.rows[0]!.live_execution_enabled!==global.rows[0]!.manual_kill_switch,'global_execution_kill_state_inconsistent');
   const stake=Number(initial.account.configured_stake_cents);
-  requireProof(Number.isSafeInteger(stake)&&stake>=V13_MIN_ENTRY_STAKE_CENTS&&stake<=2500000&&
+  const pct=cashAllocationPercentFromPresetId(typeof a.risk_preset_id==="string"?a.risk_preset_id:null);
+  const budget=Number(a.risk_capital_cents);
+  const allocated=pct!==null&&a.risk_preset_revision===1&&
+    Number.isSafeInteger(budget)&&budget>=500&&budget<=2500000&&
+    budget===Number(a.capital_limit_cents)&&stake===Math.floor(budget*pct/100)&&stake>=1&&
+    Number(a.max_entry_stake_cents)===stake&&Number(a.max_entry_all_in_cents)===stake;
+  requireProof(Number.isSafeInteger(stake)&&(allocated||stake>=V13_MIN_ENTRY_STAKE_CENTS)&&stake<=2500000&&
    Number.isSafeInteger(Number(initial.account.max_entry_stake_cents))&&stake<=Number(initial.account.max_entry_stake_cents)&&stake<=Number(initial.account.max_entry_all_in_cents)&&
-   /^\d+$/.test(String(a.cash_micros))&&BigInt(stake)*10000n<=BigInt(String(a.cash_micros)),
+   /^\d+$/.test(String(a.cash_micros))&&
+   (allocated||BigInt(stake)*10000n<=BigInt(String(a.cash_micros))),
    'approved_stake_or_available_cash_unverified');
   const proof=await currentQualification(tx,qualification,owner,account,sha,true);
   requireProof(digest(proof.rows)===digest(qualified.rows),'owner_renewal_qualification_changed');

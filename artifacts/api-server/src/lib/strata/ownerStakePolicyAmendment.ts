@@ -3,7 +3,7 @@ import {isRetiredLegacyOperatorFee,LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED} from 
 import { randomUUID, createHash } from "node:crypto";
 import { computeV13LiveMoneyPolicyHash, V13_MAX_ENTRY_STAKE_CENTS, type V13ApprovedLiveMoneyPolicy } from "../v13LiveMoneyRisk";
 import { digest as v13Digest } from "../v13-production/types";
-import { STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, type SharedPreset } from "./sharedPresets";
+import { STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, CASH_ALL_IN_NO_LOSS_CAP_PRESET, CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID, cashAllocationPercentFromPresetId, makeCashAllInAllocationPreset, type SharedPreset } from "./sharedPresets";
 import { resolveStrictPresetStake, type StrictPresetSelection } from "./strictPresetStake";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "./dynamicFeeOrderRiskV4";
 import {API_POLICY_SIGNED_REVIEW_V1} from "./apiFeeGrantEligibility";
@@ -72,7 +72,8 @@ export function approvedFromRow(p: Row): V13ApprovedLiveMoneyPolicy | null {
 export function fixedStakeExposureFilter(selection?: StrictPresetSelection): string {
   return selection?.presetId === FIXED_FIFTEEN_DOLLAR_PRESET_ID ||
     selection?.presetId === FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID ||
-    selection?.presetId === PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID
+    selection?.presetId === PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID ||
+    cashAllocationPercentFromPresetId(selection?.presetId)!==null
     ? unresolvedEconomicExposureSQL("i.account_id","i.client_order_id","i.kind")
     : "";
 }
@@ -82,7 +83,10 @@ export async function amendOwnedStakePolicy(
   policyConfirmation?: string,
   presetSelection?: StrictPresetSelection,
 ): Promise<StakeAmendmentResult> {
-  if (!Number.isSafeInteger(stakeCents) || stakeCents < MIN_OWNER_STAKE_CENTS || stakeCents > V13_MAX_ENTRY_STAKE_CENTS) {
+  const fraction=cashAllocationPercentFromPresetId(presetSelection?.presetId);
+  if (!Number.isSafeInteger(stakeCents) ||
+      stakeCents<(fraction!==null?1:MIN_OWNER_STAKE_CENTS) ||
+      stakeCents>V13_MAX_ENTRY_STAKE_CENTS) {
     return {ok:false,reason:"stake_outside_permitted_range"};
   }
   let tx: Tx | null = null;
@@ -180,7 +184,8 @@ export async function amendOwnedStakePolicy(
     }
     if ((presetSelection?.presetId===FIXED_FIFTEEN_DOLLAR_PRESET_ID ||
          presetSelection?.presetId===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID ||
-         presetSelection?.presetId===PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID) &&
+         presetSelection?.presetId===PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID ||
+         cashAllocationPercentFromPresetId(presetSelection?.presetId)!==null) &&
         (a.reserved_micros==null || reserved!==0))
       return reject("stake_exposure_or_worker_active");
     if (BigInt(stakeCents)*10000n > BigInt(cash-reserved)) return reject("stake_exceeds_available_cash");
@@ -204,6 +209,10 @@ export async function amendOwnedStakePolicy(
         preset=FIXED_FIFTEEN_NO_LOSS_CAP_PRESET;
       }else if(presetSelection.presetId===PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID){
         preset=PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET;
+      }else if(presetSelection.presetId===CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID){
+        preset=CASH_ALL_IN_NO_LOSS_CAP_PRESET;
+      }else if(cashAllocationPercentFromPresetId(presetSelection.presetId)!==null){
+        preset=makeCashAllInAllocationPreset(cashAllocationPercentFromPresetId(presetSelection.presetId)!);
       }else{
         const named=await tx.query(`SELECT * FROM public.v13_shared_preset
           WHERE id=$1 FOR SHARE`,[presetSelection.presetId]);
