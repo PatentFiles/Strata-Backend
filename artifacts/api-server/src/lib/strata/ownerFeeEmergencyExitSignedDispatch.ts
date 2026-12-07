@@ -16,7 +16,7 @@ import {readOwnerV3ProtectiveSource,verifyOwnerV3ProtectiveFee,
 import {markOwnedEmergencyExitUnknownForReview} from "./ownerFeeEmergencyExitUnknownCommit";
 import {reconcileIocEmergencyExit,type IocRecoveryObservation} from "./ownerFeeEmergencyExitReconcile";
 import {readAuthenticatedProtectiveExitOutcome,protectiveHistoryReadDiagnostic,type ProtectiveHistoryDiagnosticStage} from "./ownerFeeEmergencyExitAuthenticatedRecovery";
-import {persistAuthenticatedExitReconciliation} from "./ownerFeeEmergencyExitReconciliationCommit";
+import {persistAuthenticatedExitReconciliation,type ReconciliationCommit} from "./ownerFeeEmergencyExitReconciliationCommit";
 import type {EmergencyExitOrder} from "./ownerFeeEmergencyExit";
 import type {ExitWorkerLease} from "./ownerFeeEmergencyExitReserve";
 import type {DirectEntrySource} from "../v13-production/directEntrySource";
@@ -76,7 +76,7 @@ type Result={
  postReadDiagnosticStage?:ProtectiveHistoryDiagnosticStage;
  diagnosticFault?:FinalFenceFault;
  /** UNKNOWN is a verification result, not proof that COMMIT rolled back. */
- reconciliationCommitState?:"NOT_ATTEMPTED"|"UNKNOWN"|"COMMITTED";
+ reconciliationCommitState?:ReconciliationCommit["commitState"];
  reconciliationFreshnessVerified?:boolean;
 };
 const fail=(reason:string,state:Result["state"]="BLOCKED",postAttempted=false):Result=>
@@ -318,6 +318,7 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
  AND r.state='UNKNOWN' AND r.trading_authorized=false
  AND r.order_digest=$12::text
  AND r.updated_at > now()-interval '8 seconds'
+ AND (to_jsonb(a)->>'owner_held_policy') IS NULL
  AND a.commissioned=true AND a.execution_enabled=true AND a.kill_switch=false
  AND a.key_fingerprint=$13::text
  AND a.subaccount=1 AND a.exchange_index=2
@@ -636,10 +637,10 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
  try{marker=await (ports.mark??markOwnedEmergencyExitUnknownForReview)(
   ownerId,accountId,reservationId,material,order as EmergencyExitOrder,lease,
   undefined,input.advisoryAttempt);}
- catch{return fail("protective_exit_unknown_marker_unverified");}
+ catch{return fail("protective_exit_unknown_marker_unverified","UNKNOWN");}
  if(marker.unknownRecorded!==true||marker.clientOrderId!==order.client_order_id||
     marker.mayRetry!==false||marker.transportAuthorized!==false){
-  return fail("protective_exit_unknown_marker_unverified");
+  return fail("protective_exit_unknown_marker_unverified",marker.commitState==="UNKNOWN"?"UNKNOWN":"BLOCKED");
  }
  // Before final fence refresh provider fees again; never transmit with stale terms.
  let current:Awaited<ReturnType<typeof checkFee>>;

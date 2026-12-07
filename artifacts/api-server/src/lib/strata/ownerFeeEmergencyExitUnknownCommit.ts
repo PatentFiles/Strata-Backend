@@ -1,3 +1,4 @@
+import {commitProtectiveTransaction,releaseProtectiveTransaction,type ProtectiveCommitState} from "./protectiveTransactionReceipt";
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {createHash} from "node:crypto";
 import {pool} from "@workspace/db";
@@ -18,8 +19,8 @@ import type {ExitWorkerLease} from "./ownerFeeEmergencyExitReserve";
  * from UNKNOWN to PREPARED.
  */
 type Client={
-  query(sql:string,params?:unknown[]):Promise<{rows:Record<string,unknown>[]}>;
-  release():void;
+  query(sql:string,params?:unknown[]):Promise<{rows:Record<string,unknown>[];command?:string|null}>;
+  release(error?:Error|boolean):void;
 };
 type DB={connect():Promise<Client>};
 export type ExitUnknownCommitResult={
@@ -30,6 +31,8 @@ export type ExitUnknownCommitResult={
   /** The UNKNOWN marker is durable only after a successful COMMIT acknowledgement. */
   unknownRecorded:boolean;
   reason:string;
+  /** Present when COMMIT was issued. An unknown receipt cannot authorize dispatch. */
+  commitState?:Exclude<ProtectiveCommitState,"NOT_ATTEMPTED">;
   clientOrderId?:string;
 };
 const deny=(reason:string):ExitUnknownCommitResult=>({
@@ -103,7 +106,8 @@ export async function markOwnedEmergencyExitUnknownForReview(
   const digest=createHash("sha256").update(JSON.stringify(order)).digest("hex");
   const direction=order.side==="ask"?"YES":"NO";
   const count=hundredths(order.count).toString();
-  let client:Client|null=null,committed=false;
+  let client:Client|null=null;
+  let commitState:ProtectiveCommitState="NOT_ATTEMPTED";
   try{
     client=await (deps.db??(pool as unknown as DB)).connect();
     await client.query("BEGIN");
@@ -135,6 +139,7 @@ export async function markOwnedEmergencyExitUnknownForReview(
       "AND r.worker_holder_id=$9::text AND r.worker_fencing_token=$10::bigint AND r.initial_position_fp=$12::text " +
       "AND r.state='PREPARED' AND r.trading_authorized=false " +
       "AND r.created_at > now()-interval '30 seconds' " +
+      "AND (to_jsonb(a)->>'owner_held_policy') IS NULL " +
       "AND a.subaccount=1 AND a.exchange_index=2 " +
       "AND a.key_fingerprint=$11::text AND a.commissioned=true " +
       "AND a.kill_switch=false AND a.execution_enabled=true " +
@@ -179,6 +184,7 @@ export async function markOwnedEmergencyExitUnknownForReview(
       return deny("emergency_exit_unknown_transition_not_unique");
     // Both ledgers consume the SAME order identity atomically before any
     // signed POST; a crash never permits either pathway to resubmit.
+    const clientOrderId=order.client_order_id;
     const financial=await client.query(
       "UPDATE public.v13_production_intent SET state='DISPATCHED',dispatch_at=now() " +
       "WHERE account_id=$1::text AND client_order_id=$2::text " +
@@ -186,23 +192,23 @@ export async function markOwnedEmergencyExitUnknownForReview(
       "WHERE account_id=$1::text AND market=$3::text AND side=$4::text) " +
       "AND kind='EXIT' AND state='PREPARED' AND terminal=false " +
       "RETURNING client_order_id",
-      [accountId,order.client_order_id,order.ticker,direction],
+      [accountId,clientOrderId,order.ticker,direction],
     );
     if(financial.rows.length!==1||
-       financial.rows[0]!.client_order_id!==order.client_order_id)
+       financial.rows[0]!.client_order_id!==clientOrderId)
       return deny("emergency_exit_financial_intent_transition_not_unique");
-    await client.query("COMMIT");committed=true;
+    commitState=await commitProtectiveTransaction(client);
+    if(commitState!=="COMMITTED")return {
+      ...deny(commitState==="ROLLED_BACK"?"emergency_exit_unknown_transaction_rolled_back":"emergency_exit_unknown_persistence_unverified"),
+      commitState,
+    };
     return {
       ...deny("emergency_exit_unknown_committed_no_transport_authority"),
-      unknownRecorded:true,clientOrderId:order.client_order_id,
+      unknownRecorded:true,commitState,clientOrderId,
     };
   }catch{
-    // A failed COMMIT acknowledgement can be ambiguous. Never try again.
     return deny("emergency_exit_unknown_persistence_unverified");
   }finally{
-    if(client){
-      if(!committed){try{await client.query("ROLLBACK");}catch{}}
-      client.release();
-    }
+    if(client)await releaseProtectiveTransaction(client,commitState);
   }
 }

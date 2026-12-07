@@ -1,3 +1,4 @@
+import {commitProtectiveTransaction,releaseProtectiveTransaction,type ProtectiveCommitState} from "./protectiveTransactionReceipt";
 import {createHash} from "node:crypto";
 import {pool} from "@workspace/db";
 import {reconcileIocEmergencyExit,type IocRecoveryObservation} from "./ownerFeeEmergencyExitReconcile";
@@ -10,16 +11,16 @@ import {authenticatedProtectiveRecoveryFresh} from "./ownerFeeEmergencyExitAuthe
  * single reconciliation audit row, and changes UNKNOWN -> RECONCILED atomically.
  * A crash or ambiguous commit leaves retry permanently forbidden.
  */
-type DBClient={query(sql:string,args?:unknown[]):Promise<{rows:Record<string,unknown>[]}>;release(error?:Error|boolean):void};
+type DBClient={query(sql:string,args?:unknown[]):Promise<{rows:Record<string,unknown>[];command?:string|null}>;release(error?:Error|boolean):void};
 type DB={connect():Promise<DBClient>};
 export type ReconciliationCommit={
  committed:boolean;reason:string;mayRetry:false;tradingAuthorized:false;
  /** COMMITTED reports an acknowledged commit, even when its acknowledgment
   * arrived after expiry. UNKNOWN never claims that a rollback undid COMMIT. */
- commitState:"NOT_ATTEMPTED"|"UNKNOWN"|"COMMITTED";
+ commitState:ProtectiveCommitState;
  freshnessVerified:boolean;
 };
-const fail=(reason:string,commitState:"NOT_ATTEMPTED"|"UNKNOWN"="NOT_ATTEMPTED"):ReconciliationCommit=>
+const fail=(reason:string,commitState:Exclude<ProtectiveCommitState,"COMMITTED">="NOT_ATTEMPTED"):ReconciliationCommit=>
  ({committed:false,reason,commitState,freshnessVerified:false,mayRetry:false,tradingAuthorized:false});
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const MARKET=/^KXBTC15M-[A-Za-z0-9-]+$/;
@@ -52,7 +53,8 @@ export async function persistAuthenticatedExitReconciliation(
  const assertFresh=()=>{
   if(!authenticatedProtectiveRecoveryFresh(input,observation))throw Error("exit_reconcile_freshness_unverified");
  };
- let c:DBClient|null=null,committed=false,commitAttempted=false;
+ let c:DBClient|null=null;
+ let commitState:ProtectiveCommitState="NOT_ATTEMPTED";
  try{
   c=await (deps.db??(pool as unknown as DB)).connect();
   assertFresh();
@@ -101,26 +103,21 @@ export async function persistAuthenticatedExitReconciliation(
    return fail("exit_reconcile_terminal_transition_not_unique");
   // This is a local admission deadline, not a guarantee about when PostgreSQL
   // commits or an acknowledgment arrives. Once attempted, never infer rollback.
-  assertFresh();commitAttempted=true;
-  await c.query("COMMIT");
-  committed=true;
+  assertFresh();
+  commitState=await commitProtectiveTransaction(c);
+  if(commitState!=="COMMITTED")return fail(commitState==="ROLLED_BACK"
+   ?"exit_reconcile_transaction_rolled_back":"exit_reconcile_db_commit_unverified",commitState);
   const freshnessVerified=authenticatedProtectiveRecoveryFresh(input,observation);
   return {committed:true,commitState:"COMMITTED",freshnessVerified,
    reason:freshnessVerified?"exit_reconcile_durable_terminal":"exit_reconcile_committed_freshness_unverified",
    mayRetry:false,tradingAuthorized:false};
  }catch(error){
-  if(committed)return {committed:true,commitState:"COMMITTED",freshnessVerified:false,
+  if(commitState==="COMMITTED")return {committed:true,commitState:"COMMITTED",freshnessVerified:false,
    reason:"exit_reconcile_committed_freshness_unverified",mayRetry:false,tradingAuthorized:false};
   return fail(error instanceof Error&&error.message==="exit_reconcile_freshness_unverified"
-   ?error.message:"exit_reconcile_db_commit_unverified",commitAttempted?"UNKNOWN":"NOT_ATTEMPTED");
+   ?error.message:"exit_reconcile_db_commit_unverified",commitState);
  }
  finally{
-  if(c){
-   // An unacknowledged rollback may leave staged changes on the connection.
-   // Never return that client (or an uncertain COMMIT client) to the pool.
-   let releaseError=commitAttempted&&!committed?Error("exit_reconcile_commit_unverified"):undefined;
-   if(!committed){try{await c.query("ROLLBACK");}catch{releaseError=Error("exit_reconcile_rollback_unverified");}}
-   try{c.release(releaseError);}catch{/* Cleanup cannot relabel an acknowledged commit. */}
-  }
+  if(c)await releaseProtectiveTransaction(c,commitState);
  }
 }

@@ -26,6 +26,7 @@ export const v13ProductionAccountTable = pgTable("v13_production_account", {
   reconciledAt: timestamp("reconciled_at", { withTimezone: true }),
   evidenceDigest: text("evidence_digest"),
   revision: bigint("revision", { mode: "bigint" }).notNull().default(sql`0`),
+  ownerHeldPolicy: jsonb("owner_held_policy"),
 }, t => [
   uniqueIndex("v13_production_account_owned_pair").on(t.ownerUserId, t.subaccount, t.exchangeIndex).where(sql`${t.ownerUserId} IS NOT NULL`),
   uniqueIndex("v13_production_account_legacy_pair").on(t.subaccount, t.exchangeIndex).where(sql`${t.ownerUserId} IS NULL`),

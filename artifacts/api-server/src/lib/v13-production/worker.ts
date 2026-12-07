@@ -169,6 +169,9 @@ export class ProductionWorker {
       }
       if (this.recoveryOnly) return;
       if(this.heldOnly&&!this.executor.independentSourceBound)throw Error("held_only_protective_dispatch_unavailable");
+      // The signed snapshot and the committed ledger agree that this owner is holding.
+      // A transferred worker still checks its exact position, lease and retirement below.
+      if (renewal?.holdOwnedPositionToSettlement && !this.heldOnly) return;
       if(this.executor.independentSourceBound){
         // The independent owner source never reads a paper window, evaluation or wake.
         const held=await this.executor.ledger.pool.query("SELECT id,market,side,quantity_hundredths::text FROM v13_production_position WHERE account_id=$1 AND quantity_hundredths>0 ORDER BY id",[this.executor.ledger.accountId]);
@@ -188,6 +191,7 @@ export class ProductionWorker {
              !/^[1-9][0-9]*$/.test(pos.quantity_hundredths)||
              BigInt(pos.quantity_hundredths)>BigInt(scope.initialQuantityHundredths))
             throw Error("held_only_transferred_position_changed");
+          if (renewal?.holdOwnedPositionToSettlement) return;
           const sourceId=await this.executor.captureIndependentExit(pos.id);
           if(!sourceId||this.lifecycle!==tickLifecycle)return;
           const account=await this.executor.ledger.readAccount();

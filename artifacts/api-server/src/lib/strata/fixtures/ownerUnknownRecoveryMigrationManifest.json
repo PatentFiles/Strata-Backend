@@ -69,5 +69,6 @@
   "lib/db/drizzle/0048_strata_one_kalshi_connection_per_owner.sql",
   "lib/db/drizzle/0049_strata_platform_official_fee_capture.sql",
   "lib/db/drizzle/0050_strata_live_decision_history.sql",
-  "lib/db/drizzle/0051_owner_topup_verified_failed_receipt.sql"
+  "lib/db/drizzle/0051_owner_topup_verified_failed_receipt.sql",
+  "lib/db/drizzle/0052_owner_hold_to_settlement.sql"
 ]

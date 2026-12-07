@@ -19,7 +19,7 @@ const ORDER:EmergencyExitOrder={
 };
 const LEASE={holderId:"personal-22222222-2222-4222-8222-222222222222",fencingToken:7};
 
-function mock(opts:{advisory?:boolean;lock?:boolean;update?:boolean;failAt?:"lock"|"update"|"financial"|"commit";badReturn?:boolean}={}){
+function mock(opts:{advisory?:boolean;lock?:boolean;update?:boolean;failAt?:"lock"|"update"|"financial"|"commit";badReturn?:boolean;onCommit?:()=>void}={}){
   const events:string[]=[];
   let phase:"PREPARED"|"UNKNOWN"="PREPARED";
   const inspect=(async()=>opts.advisory===false
@@ -34,7 +34,8 @@ function mock(opts:{advisory?:boolean;lock?:boolean;update?:boolean;failAt?:"loc
       sql.startsWith("SET LOCAL")){
       events.push(sql);
       if(sql==="COMMIT"&&opts.failAt==="commit")throw new Error("uncertain_commit");
-      return {rows:[]};
+      if(sql==="COMMIT")opts.onCommit?.();
+      return {rows:[],command:sql};
     }
     if(sql.startsWith("SELECT id FROM public.v13_production_account"))return {rows:[{id:ACCOUNT}]};
     if(sql.includes("FOR UPDATE OF r,a,w,pos")){
@@ -78,7 +79,7 @@ function mock(opts:{advisory?:boolean;lock?:boolean;update?:boolean;failAt?:"loc
       return {rows:opts.update===false?[]:[{client_order_id:CLIENT_ID}]};
     }
     throw new Error("unexpected_sql:"+sql.slice(0,65));
-  },release:()=>events.push("RELEASE")})};
+  },release:(error?:Error|boolean)=>events.push(error?"DISCARD":"RELEASE")})};
   const run=(params:{
     owner?:string;account?:string;reservation?:string;
     order?:EmergencyExitOrder;lease?:typeof LEASE
@@ -147,7 +148,18 @@ test("concurrent, failed and ambiguous database transitions fail closed and neve
     assert.equal(result.mayRetry,false);
     assert.equal(result.tradingAuthorized,false);
     assert.equal(x.events.includes("COMMIT"),scenario.failAt==="commit");
-    assert.equal(x.events.at(-1),"RELEASE");
-    assert.ok(x.events.includes("ROLLBACK"));
+    const commitIssued=scenario.failAt==="commit";
+    assert.equal(x.events.at(-1),commitIssued?"DISCARD":"RELEASE");
+    assert.equal(x.events.includes("ROLLBACK"),!commitIssued);
   }
+});
+
+test("acknowledged marker retains the financial row identity across COMMIT delivery",async()=>{
+  const order={...ORDER};
+  const x=mock({onCommit:()=>{order.client_order_id="v13p-44444444-4444-4444-8444-444444444444";}});
+  const result=await x.run({order});
+  assert.equal(result.commitState,"COMMITTED");
+  assert.equal(result.clientOrderId,CLIENT_ID);
+  assert.equal(result.unknownRecorded,true);
+  assert.equal(result.mayRetry,false);
 });

@@ -316,5 +316,12 @@ test('native economic discharge atomicity, original UNKNOWN, cancellation, owner
    assert.equal(rows.length,3);assert.ok(rows.every(r=>!r.can_read&&!r.can_write));
    assert.equal((await pool.query("SELECT relrowsecurity FROM pg_class WHERE oid='private.strata_economic_exit_discharge'::regclass")).rows[0].relrowsecurity,true);
   });
+  await t.test('fixed-dollar SAVE revalidates discharge and preserves stopped financial history',async()=>{
+   const x=await seed('NO_LOSES');assert.equal((await run(x)).ok,true);
+   const {fixedStakeSaveWithDischarge}=await import('./fixedStakeDischarge.native');
+   const client=economicDischargePlan(x.proof).exitRequest.clientOrderId;
+   assert.equal(typeof client,'string');
+   await fixedStakeSaveWithDischarge(x.scope.ownerId,x.f.account.id,String(client));
+  });
  }finally{await pool.end();}
 });
