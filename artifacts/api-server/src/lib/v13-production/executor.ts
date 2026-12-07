@@ -577,10 +577,12 @@ export class ProductionExecutor {
       assertChampionSourceReference(source);
       this.assertLiveSourceQuote(source);
       subtimings.mark("exposure_and_stake");
-      const stake = await this.readConfiguredStake(tx);
-      const noLossCap=this.isNoLossCapStake(stake,p);
+      // Preserve original fail-closed capacity read precedence before owner
+      // policy decisions, especially the freshness/replay recovery boundary.
       const b = await readPrepareEntryCapacity((sql,params)=>tx.query(sql,params),a.id,
         new Date(new Date(this.now()).toISOString().slice(0,10)));
+      const stake = await this.readConfiguredStake(tx);
+      const noLossCap=this.isNoLossCapStake(stake,p);
       // Prior realized losses remain in history but do not deplete the
       // opt-in risk capital ceiling. Exchange cash, exposure and reservations
       // are unchanged and still cap actual orders.
