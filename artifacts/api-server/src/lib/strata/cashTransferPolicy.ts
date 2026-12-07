@@ -4,21 +4,34 @@ import {money,requireProof} from '../v13-production/types';
  * floor, not permission to increase the selected stake or the approved limits. */
 export function requiredTradingCapitalCents(stake:unknown):number {
  const n=typeof stake==='number'?stake:typeof stake==='string'&&/^[1-9]\d*$/.test(stake)?Number(stake):NaN;
- requireProof(Number.isSafeInteger(n)&&n>=500&&n<=2_500_000,'transfer_saved_stake_unverified');
- // Minimum retained cash is the actual saved stake, not an arbitrary 5x allocation.
+ requireProof(Number.isSafeInteger(n)&&n>=1&&n<=2_500_000,'transfer_saved_stake_unverified');
+ // The saved percentage-allocated cash cap may be less than $5 (e.g., 6% of $20 is $1.20).\n // Never invent a $5 or 5x withdrawal floor; only the exact saved risk,\n // signed exchange cash, owner-requested retention and reservations apply.
  // Exchange order cost including fees and all outstanding reservations remain
  // independently protected by pre-trade risk checks and by protectedTransferCash.
  return n;
 }
-export function protectedTransferCash(input:{stakeCents:unknown;ownerRetainCents:unknown;cashMicros:string;reservedMicros:string}){
+/**
+ * Manual cash withdrawal may transfer ALL proven unreserved cash from the
+ * STOPPED, KILLED and FLAT bot back to the owner's Kalshi cashier. Keeping
+ * the full configured stake was a trading allocation floor, not a Kalshi
+ * withdrawal requirement. This new option is internal-only: the cashier
+ * route checks signed cash, verified signer, zero exposure, account owner,
+ * immutable quote, exact idempotency and explicit owner consent before POST.
+ * Automatic sweeps remain conservative and protect the saved trading stake.
+ */
+export function protectedTransferCash(input:{
+ stakeCents:unknown;ownerRetainCents:unknown;cashMicros:string;reservedMicros:string;
+ manualFullWithdrawal?:boolean;
+}){
  const required=requiredTradingCapitalCents(input.stakeCents),keep=input.ownerRetainCents;
  requireProof(typeof keep==='number'&&Number.isSafeInteger(keep)&&keep>=0&&keep<=100_000_000_000,'transfer_retained_cash_invalid');
  const cash=money(input.cashMicros),reserved=money(input.reservedMicros);
  requireProof(cash>=0n&&reserved>=0n&&cash>=reserved,'transfer_cash_or_reserve_unverified');
  // Preserve BOTH the trading floor and any already committed cash; do not count
  // open exposure or fractional cents as a transferable whole cent.
- const floor=Math.max(required,keep),excess=cash-reserved-BigInt(floor)*10_000n;
- return {requiredCapitalCents:required,minimumRetainedCents:floor,
+ const floor=Math.max(input.manualFullWithdrawal===true?0:required,keep);
+ const excess=cash-reserved-BigInt(floor)*10_000n;
+ return {requiredCapitalCents:input.manualFullWithdrawal===true?0:required,minimumRetainedCents:floor,
   maximumCents:Number(excess>0n?excess/10_000n:0n)};
 }
 export function automaticTransferTrigger(mode:'fixed_amount'|'excess',trigger:number,fixed:number,floor:number):number{

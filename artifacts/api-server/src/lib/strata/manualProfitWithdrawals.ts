@@ -73,7 +73,15 @@ async function signedBalances(c:Credential,get:Get):Promise<Cash|null>{
  return bot!==null&&cashier!==null&&intermediate!==null&&Date.now()-observedAtMs<=15000?{bot,cashier,intermediate,observedAtMs}:null;
  }catch{return null;}}
 const cents=(v:bigint)=>{requireProof(v>=0n&&v/10000n<=BigInt(Number.MAX_SAFE_INTEGER),'transfer_cash_range');return Number(v/10000n);};
-const floor=(row:Row,cash:Cash,retain:number)=>protectedTransferCash({stakeCents:row.configured_stake_cents,ownerRetainCents:retain,cashMicros:String(cash.bot),reservedMicros:String(row.reserved_micros)});
+const floor=(row:Row,cash:Cash,retain:number,origin:'manual'|'automatic')=>
+  protectedTransferCash({
+    stakeCents:row.configured_stake_cents,ownerRetainCents:retain,
+    cashMicros:String(cash.bot),reservedMicros:String(row.reserved_micros),
+    // Manual caller already requires disarmed+KILL, no positions/intents,
+    // no pending top-ups and exact signed balance evidence before any send.
+    // Automatic rule keeps the owner's saved stake intact.
+    manualFullWithdrawal:origin==='manual',
+  });
 async function exposureClear(c:Credential,get:Get,expected:bigint){
  const f=await readOwnedKalshiFeeds(c,Date.now(),get,{mode:'bounded_history_reads_v1'});
  return f.ok&&f.historicalCoverageComplete===true&&BigInt(f.cashMicros)===expected&&
@@ -87,7 +95,7 @@ export async function observeAutomaticSweepCash(owner:string){try{const a=await 
 export async function sweepAvailability(owner:string,minimumRetainedCents=0,get:Get=getScopedKalshiJson,origin:'manual'|'automatic'='manual'):Promise<SweepResult>{
  if(exact(minimumRetainedCents)===null)return fail('invalid_minimum_retained_cash');
  try{const a=await owned(owner);if(!a)return fail('withdrawal_account_or_signer_unverified');const b=await signedBalances(a.creds,get);if(!b)return fail('kalshi_scoped_cash_unverified');
- const f=floor(a.row,b,minimumRetainedCents);
+ const f=floor(a.row,b,minimumRetainedCents,origin);
  const pending=await pool.query(`SELECT id FROM ${TABLE} WHERE execution_account_id=$1 AND (state IN ('attempted','pending','uncertain') OR state='prepared' AND expires_at>now()) LIMIT 1`,[a.row.id]);
  const transferEligible=safe(a.row,origin)&&String(a.row.cash_micros)===String(b.bot)&&pending.rows.length===0;
  return {...fail(''),ok:true,reason:!withdrawalTransfersEnabled()?'withdrawal_feature_disabled':transferEligible?'withdrawal_available':'withdrawal_requires_stopped_flat_reconciled_account',
@@ -103,7 +111,7 @@ export async function quoteManualSweep(owner:string,input:unknown,get:Get=getSco
  const b=await signedBalances(a.creds,get);if(!b||String(b.bot)!==String(a.row.cash_micros))return fail('kalshi_scoped_cash_unverified');
  tx=await pool.connect();await tx.query('BEGIN');await tx.query("SET LOCAL lock_timeout='1500ms';SET LOCAL statement_timeout='5000ms'");
  const current=await owned(owner,tx,true);if(!current||!safe(current.row,origin)||current.row.id!==a.row.id||current.row.authority_fingerprint!==a.row.authority_fingerprint||String(current.row.cash_micros)!==String(b.bot))throw Error('withdrawal_account_changed');
- const f=floor(current.row,b,retain);if(amount>f.maximumCents)throw Error('withdrawal_exceeds_verified_unreserved_cash');
+ const f=floor(current.row,b,retain,origin);if(amount>f.maximumCents)throw Error('withdrawal_exceeds_verified_unreserved_cash');
  await new ProductionLedger(pool,String(a.row.id)).assertConservation(tx,current.row as unknown as Account);
  await tx.query(`UPDATE ${TABLE} SET state='expired',updated_at=now() WHERE execution_account_id=$1 AND state='prepared' AND expires_at<now()`,[a.row.id]);
  const r=await tx.query(`INSERT INTO ${TABLE}(id,owner_user_id,execution_account_id,state,amount_cents,retain_cents,bot_before_cents,cashier_before_cents,
@@ -127,7 +135,7 @@ export async function confirmManualSweep(owner:string,input:unknown,get:Get=getS
  const tx=await pool.connect();let commitSent=false;try{
  await tx.query('BEGIN');await tx.query("SET LOCAL lock_timeout='1500ms';SET LOCAL statement_timeout='5000ms'");
  const current=await owned(owner,tx,true);
- requireProof(current&&safe(current.row,origin)&&current.row.id===a.row.id&&current.row.authority_fingerprint===row.authority_fingerprint&&String(current.row.stake_revision)===String(row.stake_revision)&&current.row.policy_hash===row.policy_hash&&String(current.row.cash_micros)===String(b.bot)&&floor(current.row,b,retain).maximumCents>=amount,'withdrawal_scope_or_capital_changed');
+ requireProof(current&&safe(current.row,origin)&&current.row.id===a.row.id&&current.row.authority_fingerprint===row.authority_fingerprint&&String(current.row.stake_revision)===String(row.stake_revision)&&current.row.policy_hash===row.policy_hash&&String(current.row.cash_micros)===String(b.bot)&&floor(current.row,b,retain,origin).maximumCents>=amount,'withdrawal_scope_or_capital_changed');
  if(automaticAuthorization){const rule=await tx.query(`SELECT r.id FROM private.strata_auto_profit_withdrawal_rules r JOIN private.strata_auto_withdrawal_maintenance m ON m.rule_id=r.id
  WHERE r.id=$1 AND r.owner_user_id=$2::uuid AND r.execution_account_id=$3 AND r.enabled AND r.revision=$4 AND r.latched AND r.last_attempt_id=$5
  AND m.state='reconciling' AND m.transfer_id=$5 AND NOT m.operator_interrupted AND m.rule_revision=r.revision FOR SHARE OF r,m`,[row.auto_rule_id,owner,a.row.id,row.auto_rule_revision,row.id]);requireProof(rule.rows.length===1,'withdrawal_automatic_consent_changed');}
@@ -140,7 +148,7 @@ export async function confirmManualSweep(owner:string,input:unknown,get:Get=getS
  // locks at the send boundary; START cannot race the unresolved journal.
  const wire=await pool.connect(),connection=transactionConnectionFence(wire);let transferId:string|null=null;
  try{await wire.query('BEGIN');await wire.query("SET LOCAL lock_timeout='1500ms';SET LOCAL statement_timeout='5000ms'");const last=await owned(owner,wire,true);
- requireProof(last&&safe(last.row,origin,true)&&last.row.id===a.row.id&&last.row.authority_fingerprint===row.authority_fingerprint&&String(last.row.stake_revision)===String(row.stake_revision)&&last.row.policy_hash===row.policy_hash&&String(last.row.cash_micros)===String(b.bot)&&floor(last.row,b,retain).maximumCents>=amount&&withdrawalTransfersEnabled()&&Date.now()-b.observedAtMs<=15000,'withdrawal_final_fence_closed');
+ requireProof(last&&safe(last.row,origin,true)&&last.row.id===a.row.id&&last.row.authority_fingerprint===row.authority_fingerprint&&String(last.row.stake_revision)===String(row.stake_revision)&&last.row.policy_hash===row.policy_hash&&String(last.row.cash_micros)===String(b.bot)&&floor(last.row,b,retain,origin).maximumCents>=amount&&withdrawalTransfersEnabled()&&Date.now()-b.observedAtMs<=15000,'withdrawal_final_fence_closed');
  if(automaticAuthorization){const consent=await wire.query(`SELECT r.id FROM private.strata_auto_profit_withdrawal_rules r JOIN private.strata_auto_withdrawal_maintenance m ON m.rule_id=r.id WHERE r.id=$1 AND r.owner_user_id=$2::uuid AND r.enabled AND r.revision=$3 AND m.transfer_id=$4 AND NOT m.operator_interrupted AND m.state='reconciling' FOR SHARE OF r,m`,[row.auto_rule_id,owner,row.auto_rule_revision,row.id]);requireProof(consent.rows.length===1,'withdrawal_automatic_consent_changed');}
  connection.assertLive();const response=await post(last.creds,amount);if(response.status===200&&!response.unreadable)transferId=response.transferId;
  }catch{/* An ambiguous financial request is NEVER retried. */}finally{let discard=connection.broken();try{await wire.query('ROLLBACK');}catch{discard=true;}connection.close();wire.release(discard?Error('withdrawal_wire_connection_discarded'):undefined);connection.cleanup(discard);}
