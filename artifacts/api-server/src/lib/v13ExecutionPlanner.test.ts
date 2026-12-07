@@ -237,3 +237,30 @@ test("fixed $15 all-in cap picks largest whole quantity and refuses one extra fe
  assert.deepEqual(planV13IocEntry({...input,referenceOffer:0.49}),
   {ok:false,reason:"best_ask_above_signal_ceiling"});
 });
+
+test("20% $5 reference scaling preserves gross and fee-inclusive ceilings through $25k in two cost envelopes",()=>{
+ for(const [stake,allIn] of [[500,625],[10000,12500],[99000,123750],[2500000,3125000]]){
+   for(const [feeMode,perContractMicros] of [["HISTORICAL_FIXTURE",625_000],["REVIEWED_FIXTURE",630_000]] as const){
+     const result=planV13IocEntry({
+       signal:"SCOUT",direction:"UP",referenceOffer:0.50,maxStakeCents:stake,
+       maxAllInCashDebitCents:allIn,
+       cashDebitMicrosPerContractAtLimit:()=>perContractMicros,
+       bestAskDollars:"0.5000",
+       askLevels:[{priceDollars:"0.5000",availableContracts:"100000"}],
+     });
+     assert.equal(result.ok,true,JSON.stringify({stake,allIn,feeMode,result}));
+     if(!result.ok)continue;
+     const q=result.plan.contracts;
+     assert.ok(q>0&&Number.isSafeInteger(q));
+     assert.ok(result.plan.worstCaseGrossCents<=stake);
+     assert.ok((result.plan.worstCaseEntryCashDebitCents??Infinity)<=allIn);
+     assert.equal(q,Math.min(Math.floor(stake/50),Math.floor(allIn*10000/perContractMicros)));
+     // The next whole contract would exceed the gross OR the exact cash cap.
+     assert.ok((q+1)*500_000>stake*10000 || (q+1)*perContractMicros>allIn*10000);
+     if(feeMode==="HISTORICAL_FIXTURE"){
+       assert.equal(result.plan.worstCaseGrossCents,stake);
+       assert.equal(result.plan.worstCaseEntryCashDebitCents,allIn);
+     }
+   }
+ }
+});
