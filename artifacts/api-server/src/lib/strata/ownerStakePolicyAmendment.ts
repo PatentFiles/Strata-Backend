@@ -1,3 +1,4 @@
+import {unresolvedEconomicExposureSQL} from "./economicExitDischargeScope";
 import {isRetiredLegacyOperatorFee,LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED} from "./retiredLegacyOperatorFee";
 import { randomUUID, createHash } from "node:crypto";
 import { computeV13LiveMoneyPolicyHash, V13_MAX_ENTRY_STAKE_CENTS, type V13ApprovedLiveMoneyPolicy } from "../v13LiveMoneyRisk";
@@ -65,6 +66,13 @@ export function approvedFromRow(p: Row): V13ApprovedLiveMoneyPolicy | null {
     approvedAt: asDate(p.approved_at),
   };
   return r;
+}
+
+// Only the fixed-dollar, versioned SAVE may discount a canonically discharged EXIT.
+export function fixedStakeExposureFilter(selection?: StrictPresetSelection): string {
+  return selection?.presetId === FIXED_FIFTEEN_DOLLAR_PRESET_ID
+    ? unresolvedEconomicExposureSQL("i.account_id","i.client_order_id","i.kind")
+    : "";
 }
 
 export async function amendOwnedStakePolicy(
@@ -168,6 +176,8 @@ export async function amendOwnedStakePolicy(
         reconciliationAgeMs>15*60_000) {
       return reject("fresh_spendable_cash_unverified");
     }
+    if (presetSelection?.presetId===FIXED_FIFTEEN_DOLLAR_PRESET_ID && (a.reserved_micros==null || reserved!==0))
+      return reject("stake_exposure_or_worker_active");
     if (BigInt(stakeCents)*10000n > BigInt(cash-reserved)) return reject("stake_exceeds_available_cash");
     // A named preset is never authoritative just because the browser selected
     // it. Resolve its saved revision from the database inside this transaction.
@@ -214,7 +224,8 @@ export async function amendOwnedStakePolicy(
     }
     const count = await tx.query(`SELECT
       (SELECT count(*)::int FROM public.v13_production_position WHERE account_id=$1 AND quantity_hundredths>0) positions,
-      (SELECT count(*)::int FROM public.v13_production_intent WHERE account_id=$1 AND state NOT IN ('TERMINAL','BLOCKED')) unresolved,
+      (SELECT count(*)::int FROM public.v13_production_intent i WHERE i.account_id=$1 AND i.state NOT IN ('TERMINAL','BLOCKED')
+        ${fixedStakeExposureFilter(presetSelection)}) unresolved,
       (SELECT count(*)::int FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1 AND state='owned' AND heartbeat_at > now()-interval '30 seconds') running`,[accountId]);
     const x = count.rows[0];
     if (count.rows.length!==1 || int(x?.positions)!==0 || int(x?.unresolved)!==0 || int(x?.running)!==0) {
