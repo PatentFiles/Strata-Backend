@@ -1,3 +1,4 @@
+import {signedFixtureFence} from "./disposable-signed-fence.mjs";
 import { mkdtempSync, readdirSync, existsSync, rmSync, writeFileSync, appendFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve, delimiter } from "node:path";
@@ -52,7 +53,7 @@ net.Socket.prototype.connect = function(...args) {
   if (!local(host)) throw Error("offline_external_socket_denied");
   return connect.apply(this, args);
 };
-const realFetch = globalThis.fetch;
+${signedFixtureFence(root,url)}const realFetch = globalThis.fetch;
 globalThis.fetch = (...args) => {
   const u = new URL(typeof args[0] === "string" || args[0] instanceof URL ? args[0] : args[0].url);
   if (!local(u.hostname)) throw Error("offline_external_fetch_denied");
@@ -77,13 +78,21 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
+if(process.argv[2]==="scripts/brti-entry-signing.postgres.test.mjs"){
+  const lane=process.argv[3];
+  if(lane!=="reviewed"&&lane!=="durable")throw Error("invalid BRTI fixture fee mode");
+  env.STRATA_FIXTURE_BRTI_FEE=lane;
+  const scenario=process.argv[4]??"disconnect";
+  if(!["disconnect","gap","expired"].includes(scenario))throw Error("invalid BRTI fixture scenario");
+  env.STRATA_FIXTURE_BRTI_CASE=scenario;
+}
 if(process.argv[2]==='src/lib/strata/qualifiedQuoteSwing.postgres.test.ts'){
  if(!['mixed','partial','worse','mixed-reviewed'].includes(process.argv[3]??''))throw Error('invalid offline quote swing scenario');
  env.STRATA_OFFLINE_SWING_CASE=process.argv[3];
 }
 if(process.argv[2]==='src/lib/strata/directDispatchTimingReplay.postgres.test.ts'){
   const scenario=process.argv[3] ?? '';
-  if(!/^(reviewed|durable)\/(serial|overlap|candidate|final_only)(\/(duplicate_latency|wire_expiry|protective_cycle|yes_1523|yes_1523_db|yes_1523_plan|yes_1523_work|yes_1523_lock|mismatch|revoked|wire_fee_deadline|post_exit_resume|post_exit_stop|post_commit_overlap|post_commit_moved|post_commit_timeout|post_commit_stop|post_commit_ab_candidate|post_commit_ab_serial|post_commit_fee_stale))?(\/same_rest)?$/.test(scenario))
+  if(!/^(reviewed|durable)\/(serial|overlap|candidate|final_only)(\/(duplicate_latency|wire_expiry|protective_cycle|yes_1523|yes_1523_db|yes_1523_plan|yes_1523_work|yes_1523_lock|yes_1523_lock_bounded|mismatch|revoked|wire_fee_deadline|post_exit_resume|post_exit_stop|post_commit_overlap|post_commit_moved|post_commit_timeout|post_commit_stop|post_commit_ab_candidate|post_commit_ab_expired|post_commit_ab_serial|post_commit_fee_stale))?(\/same_rest)?$/.test(scenario))
     throw Error('Unknown direct dispatch timing scenario');
   env.V13_DIRECT_TIMING_CASE=scenario;
 }
@@ -133,10 +142,7 @@ try {
     run(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["run", "test:v13-safety-all"], { timeout: 1_200_000 });
   } else {
     const testFile = telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
-    run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
-      ["exec", "esbuild", testFile, "--bundle", "--platform=node", "--format=cjs",
-    `--outfile=${root}/acceptance.cjs`, "--external:pg-native", "--external:pdfjs-dist",
-    "--external:pdfjs-dist/*", "--external:pino", "--external:pino-pretty"]);
+    run(process.execPath, ["scripts/brti-fixture-build.mjs",testFile,`${root}/acceptance.cjs`,fence]);
     run(process.execPath, ["--test", `${root}/acceptance.cjs`]);
   }
 } finally {

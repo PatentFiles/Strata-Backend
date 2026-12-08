@@ -207,12 +207,16 @@ test("restart restores BTC samples and prior buffer, without a second first-cros
 
 test("unavailable/stale/missing quote fail closed, retain the position, and record error", async () => {
   const before = await countEvaluations();
-  staleBtc = true;
-  assert.match((await cycle("worker-C")).error!, /Coinbase/);
-  staleBtc = false;
-  marketFailure = true;
-  assert.match((await cycle("worker-C")).error!, /Kalshi feed unavailable/);
-  marketFailure = false;
+  try {
+    staleBtc = true;
+    assert.equal((await cycle("worker-C")).error, "Authenticated BRTI feed is missing, malformed, or stale");
+    staleBtc = false;
+    marketFailure = true;
+    assert.match((await cycle("worker-C")).error!, /Kalshi feed unavailable/);
+  } finally {
+    staleBtc = false;
+    marketFailure = false;
+  }
   // Existing position may still settle without offers; fail-closed for a new
   // entry is verified after settlement below.
   assert.equal(await countEvaluations(), before);

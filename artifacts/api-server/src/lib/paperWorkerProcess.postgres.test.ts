@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test, after } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { V13_ENTRY_POLICY_VERSION } from "@workspace/v13-strategy";
@@ -19,10 +19,11 @@ test("restricted standalone paper command commits a cycle and releases its lease
   const target = new URL(url!);
   const actual = (await pool.query("SELECT current_database() AS name, current_user AS username, host(inet_server_addr()) AS host, inet_server_port() AS port")).rows[0];
   assert.deepEqual(actual, { name: target.pathname.slice(1), username: "v13_test", host: "127.0.0.1", port: Number(target.port) });
-  const assertUnsafeRoleRefused=async(database:string)=>{
-    const privileged = spawn(process.execPath, [resolve("dist/paperWorkerMain.mjs")], {
+  const fixture=join(dirname(process.argv[1]),"paper-fixture.cjs");
+  const assertUnsafeRoleRefused=async(database:string,shipping=false)=>{
+    const privileged = spawn(process.execPath, [shipping?resolve("dist/paperWorkerMain.mjs"):fixture], {
       env: {
-        NODE_ENV: "production", NODE_OPTIONS: process.env.NODE_OPTIONS,
+        NODE_ENV: "production", NODE_OPTIONS: process.env.NODE_OPTIONS, NODE_PATH:process.env.NODE_PATH,
         STRATA_PAPER_DATABASE_URL: database,
         V13_ENTRY_POLICY_RUNTIME_APPROVED: V13_ENTRY_POLICY_VERSION,
         FORWARD_TEST_PRODUCTION_WORKER_ENABLED: "true",
@@ -33,11 +34,12 @@ test("restricted standalone paper command commits a cycle and releases its lease
     privileged.stderr.on("data",v=>{denial=(denial+v).slice(-2000);});
     try {
       assert.deepEqual(await once(privileged,"close"),[1,null]);
-      assert.match(denial,/paper_database_role_not_isolated/);
+      assert.match(denial,shipping?/paper_authenticated_brti_relay_unconfigured/:/paper_database_role_not_isolated/);
     } finally {
       if(privileged.exitCode===null&&privileged.signalCode===null)privileged.kill("SIGKILL");
     }
   };
+  await assertUnsafeRoleRefused(target.href,true);
   await assertUnsafeRoleRefused(target.href);
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM forward_test_engine")).rows[0].n,0);
   // Use a separate login, not SET ROLE in a privileged child connection.
@@ -73,7 +75,7 @@ test("restricted standalone paper command commits a cycle and releases its lease
       assert.equal(result.rows[0].allowed, false, `${table} ${privilege}`);
     }
   }
-  // Intercept only the three expected public GET shapes. The disposable
+  // Intercept only the two expected market GET shapes. The disposable
   // runner's network fence still forbids external sockets and all secrets.
   const ticker = "KXBTC15M-PAPER-ACL-FIXTURE";
   const preload = `globalThis.fetch = async (input, init) => {
@@ -84,8 +86,6 @@ test("restricted standalone paper command commits a cycle and releases its lease
     const market = {ticker:"${ticker}",status:"active",floor_strike:60000,
       open_time:new Date(open).toISOString(),close_time:new Date(open+900000).toISOString(),
       yes_ask_dollars:"0.45",no_ask_dollars:"0.56"};
-    if(url.href === "https://api.exchange.coinbase.com/products/BTC-USD/ticker")
-      return Response.json({price:"60000",time:new Date(now).toISOString()});
     if(url.origin === "https://external-api.kalshi.com" && url.pathname === "/trade-api/v2/markets")
       return Response.json({markets:[market]});
     if(url.href === "https://external-api.kalshi.com/trade-api/v2/markets/${ticker}")
@@ -93,11 +93,11 @@ test("restricted standalone paper command commits a cycle and releases its lease
     throw Error("fixture_refuses_unexpected_url");
   };`;
   const child = spawn(process.execPath, [
-    "--import", `data:text/javascript,${encodeURIComponent(preload)}`, resolve("dist/paperWorkerMain.mjs"),
+    "--import", `data:text/javascript,${encodeURIComponent(preload)}`, fixture,
   ], {
     env: {
       NODE_ENV: "production",
-      NODE_OPTIONS: process.env.NODE_OPTIONS,
+      NODE_OPTIONS: process.env.NODE_OPTIONS, NODE_PATH:process.env.NODE_PATH,
       STRATA_PAPER_DATABASE_URL: paperUrl.href,
       V13_ENTRY_POLICY_RUNTIME_APPROVED: V13_ENTRY_POLICY_VERSION,
       FORWARD_TEST_PRODUCTION_WORKER_ENABLED: "true",

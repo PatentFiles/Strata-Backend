@@ -1,3 +1,4 @@
+import { installDecisionBrtiFixture } from "./fixtures/decisionBrti.fixture";
 import { setTimeout as pause } from "node:timers/promises";
 import {readFileSync} from 'node:fs';
 import assert from "node:assert/strict";
@@ -37,13 +38,13 @@ function intercept(db: Pool, query: (client: PoolClient, sql: string, args?: unk
 }
 
 export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", refusalsOnly = false) {
-  test(`cooperative held handoff and signed close on native PostgreSQL (${feeMode})`,
+  test(`cooperative held handoff and retained custody on native PostgreSQL (${feeMode})`,
   { timeout: 60_000 }, async t => {
     const initial = createIncumbentHeldDrain();
     await withPublicHeldReplacementFixture({
       holderId: initial.holderId,
       cooperativeFeeMode: feeMode,
-      expectedProtectivePosts: refusalsOnly ? 0 : 2,
+      expectedProtectivePosts: 0,
       async exercise({ db, owner, account, otherAccount, sha, parentId, material, transport, readState,
         replacement, exchange, signedPaths, transportErrors }) {
         const epoch=(await db.query("SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='v13_production_account' AND column_name='owner_control_epoch'")).rows.length;
@@ -438,7 +439,7 @@ export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", re
           });
         }
 
-        await t.test("acknowledged transfer signs a partial and full reduce-only IOC, then retires flat", async () => {
+        await t.test("acknowledged transfer retains signed custody and never retires an open position", async () => {
           assert.equal(process.env.STRATA_LIVE_DECISION_ANALYTICS_ENABLED, "true");
           const moved = await transfer();
           const [{ payload: transferAudit }] = await audited(moved.observationId);
@@ -462,6 +463,12 @@ export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", re
             resume.open();
             await opening.catch(()=>{});
           }
+          const heldBefore = await readState();
+          let reads = 0;
+          installDecisionBrtiFixture(async () => ({
+            price: "100100", // Above strike for the held NO position.
+            observed: () => { reads++; },
+          }));
           const before = signedPaths.length;
           // A failed signed read before bootstrap writes yields a separate
           // bounded recovery attempt. The original capability stays spent.
@@ -485,41 +492,26 @@ export function registerCooperativeHeldClose(feeMode: "reviewed" | "durable", re
           assert.equal(normalStart.workerStarted, false);
 
           const deadline = Date.now() + 20_000;
-          while (replacement.isScheduled(owner, account) && Date.now() < deadline) await pause(25);
-          assert.equal(replacement.isScheduled(owner, account), false, JSON.stringify({exchange:exchange.summary(),transportErrors}));
-          assert.deepEqual(exchange.summary().submitted.map(({count,filled})=>[count,filled]), [[300,100],[200,200]],
-            JSON.stringify({exchange:exchange.summary(),transportErrors}));
-          assert.equal(exchange.summary().quantity, 0);
+          while (reads < 4 && Date.now() < deadline) await pause(25);
+          assert(reads >= 4, "successor must keep consuming BRTI while held");
+          assert(replacement.isScheduled(owner, account));
+          const heldLease = await currentLease();
+          assert.deepEqual(heldLease, { holder_id: transferAudit.nextHolder, fencing_token: transferAudit.nextToken,
+            state: "owned", arm_requested: false, account_kill: false });
           const final = await readState();
-          assert.equal((await currentLease()).state, "released");
-          assert.equal((await currentLease()).arm_requested, false);
-          const closed = final.account as {reserved_micros:number;cash_micros:number;blocked_reason:unknown};
-          assert.deepEqual([closed.reserved_micros,closed.cash_micros,closed.blocked_reason],[0,24900000,null]);
-          const intents = (await db.query(`
-            SELECT kind,parent_id,state,filled_hundredths::text,request FROM public.v13_production_intent
-            WHERE account_id=$1 ORDER BY created_at,id`,[account])).rows;
-          assert.deepEqual(intents.map(i=>[i.kind,i.parent_id,i.state,i.filled_hundredths]),
-            [["ENTRY",null,"TERMINAL","300"],["EXIT",parentId,"TERMINAL","100"],["EXIT",parentId,"TERMINAL","200"]]);
-          assert(intents.slice(1).every(i=>i.request.action==="SELL"&&i.request.reduceOnly===true));
-          const markers = (await db.query(`
-            SELECT state,client_order_id,worker_fencing_token::text,worker_holder_id,trading_authorized
-            FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1 ORDER BY created_at`,[account])).rows;
-          assert.deepEqual(markers.map(m=>[m.state,m.client_order_id,m.worker_fencing_token,m.worker_holder_id,m.trading_authorized]),
-            exchange.summary().submitted.map(order=>["RECONCILED",order.id,transferAudit.nextToken,transferAudit.nextHolder,false]));
+          assert.deepEqual(final.intents, heldBefore.intents);
+          assert.deepEqual(final.positions, heldBefore.positions);
+          assert.deepEqual(final.events, heldBefore.events);
+          assert.equal(final.exit_reservations, null);
+          const cash = final.account as {reserved_micros:number;cash_micros:number;blocked_reason:unknown};
+          assert.deepEqual([cash.reserved_micros, cash.cash_micros, cash.blocked_reason], [3_000_000, 23_720_000, null]);
           const observations = (await db.query(`
             SELECT kind,count(*)::int AS n FROM public.v13_production_observation
             WHERE account_id=$1 AND kind IN ('DIRECT_HELD_LIVE_V1','COOPERATIVE_HELD_RETIRED',
               'COOPERATIVE_HELD_BOOTSTRAP','COOPERATIVE_HELD_FIRST_WORK','DIRECT_ENTRY_LIVE_V1') GROUP BY kind ORDER BY kind`,[account])).rows;
-          // Local transfer has no V2 bootstrap acknowledgment or durable first-work slot.
-          assert.deepEqual(observations,[
-            {kind:"COOPERATIVE_HELD_BOOTSTRAP",n:1},
-            {kind:"COOPERATIVE_HELD_RETIRED",n:1},{kind:"DIRECT_HELD_LIVE_V1",n:4},
-          ]);
-          console.info("COOPERATIVE_HELD_CLOSE", JSON.stringify({feeMode, submits:exchange.summary().submitted.map(({count,filled,sourceAgeMs})=>({count,filled,sourceAgeMs})),stillArmed:false,reservedMicros:closed.reserved_micros}));
-          const requestsAfterRetirement=exchange.summary().requests;
-          await pause(2_700);
-          assert.equal(exchange.summary().requests,requestsAfterRetirement);
-          assert.equal(exchange.summary().posts,2);
+          assert.deepEqual(observations, [{ kind: "COOPERATIVE_HELD_BOOTSTRAP", n: 1 }]);
+          assert.equal(exchange.summary().quantity, 300);
+          assert.equal(exchange.summary().posts, 0);
           assert.deepEqual(await foreign(),otherBefore);
         });
 

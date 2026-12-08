@@ -235,6 +235,25 @@ test("independent market crossing reaches the existing isolated executor without
  const momentum=await restarted.captureHeld(pool,rows[0].id);assert.ok(momentum);
  const momentumSource=await restarted.readHeldExact(pool,momentum,rows[0].id,f.exchange.now);
  assert.equal(momentumSource?.signed_buffer,25);assert.equal(momentumSource?.velocity,-300);
+ const priorExits=(await pool.query("SELECT count(*)::int AS n FROM v13_production_intent WHERE kind='EXIT'")).rows[0].n;
+ const priorHeldReceipts=(await pool.query("SELECT count(*)::int AS n FROM v13_production_observation WHERE kind='DIRECT_HELD_SIMULATION_V1'")).rows[0].n;
+ // Replay an ordinary recross, then momentum on the favorable side, with a
+ // tagged 5 Hz sample. This simulator checks action classification, not feed authentication.
+ const brtiFeeds={...feeds,btc:async()=>{
+  const sample=await feeds.btc();
+  return {...sample,brti:{indexId:"BRTI" as const,source:"KALSHI_CF_BENCHMARKS_5HZ" as const,
+   settlementAuthority:false as const,tradingAuthority:false as const,valueUsd:String(sample.price),
+   sourceTimestampMs:+sample.providerAt,upstreamReceivedAtMs:+sample.receivedAt,receivedAtMs:+sample.receivedAt,
+   generation:"fixture",continuity:0,sid:7,seq:f.exchange.now}};
+ }};
+ const brtiHeld=DirectEntrySource.isolatedSimulation({accountId:"test-account",ownerId:null},brtiFeeds,()=>f.exchange.now);
+ for(const price of [99980,100030,100025]){
+  btc=price;f.exchange.now+=1000;
+  assert.equal(await brtiHeld.captureHeld(pool,rows[0].id),null);
+ }
+ assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_intent WHERE kind='EXIT'")).rows[0].n,priorExits);
+ assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_observation WHERE kind='DIRECT_HELD_SIMULATION_V1'")).rows[0].n,priorHeldReceipts);
+ assert.equal(f.exchange.posts.length,2);
  // A long gap resets momentum instead of deriving a sell from stale samples.
  f.exchange.now+=5001;btc=100020;
  assert.equal(await restarted.captureHeld(pool,rows[0].id),null);
@@ -2670,20 +2689,20 @@ test("timed BTC observations preserve direct stale and future refusals before bo
  const open=Math.floor(f.exchange.now/900000)*900000;
  const now=open+60_000;
  for(const timing of [false,true]){
+  let requests=0;
+  const feed=createPublicForwardTestFeeds(async()=>{requests++;throw Error('unexpected_http_request');},
+   ()=>new Date(now),()=>100,undefined,undefined,timing?{observeDirectBtcTiming:()=>{}}:undefined);
+  await assert.rejects(feed.btc(),{message:'brti_decision_unavailable'});
+  assert.equal(requests,0);
   for(const offset of [-5001,500]){
-   let requests=0,quotes=0;
-   const feed=createPublicForwardTestFeeds(async()=>{
-    requests++;
-    return new Response(JSON.stringify({price:'100001',time:new Date(now+offset).toISOString()}));
-   },()=>new Date(now),()=>100,undefined,undefined,timing?{observeDirectBtcTiming:()=>{}}:undefined);
+   let quotes=0;
    const source=DirectEntrySource.isolatedSimulation({accountId:'test-account',ownerId:null},{
-    btc:feed.btc,
+    btc:async()=>({price:100001,receivedAt:new Date(now),providerAt:new Date(now+offset)}),
     market:async()=>({ticker:'KXBTC15M-TIMING',target:100000,startsAt:new Date(open),endsAt:new Date(open+900000),
      yesBid:.5,noBid:.5,yesAsk:.5,noAsk:.5,yesPrice:.5,noPrice:.5,result:null,status:'active',fetchedAt:new Date(now)}),
     book:async()=>{quotes++;throw Error('unexpected_book_read');},
    },()=>now);
    await assert.rejects(source.capture(pool),/direct_entry_market_or_feed_invalid/);
-   assert.equal(requests,1);
    assert.equal(quotes,0);
   }
  }

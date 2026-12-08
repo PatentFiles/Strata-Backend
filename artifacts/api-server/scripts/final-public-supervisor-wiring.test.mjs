@@ -19,7 +19,15 @@ const {build}=require('esbuild');
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const sourceInputs=new Map(),stubUses=[];
 const forbidden=(name)=>`export async function ${name}(){throw Error('offline_forbidden_${name}');}`;
+// The VM provides a synthetic database, inert timers and a GET-only fetch port.
+const offlinePolicy=`export function liveEmergencyPolicyBlockReason(){
+  const f=globalThis.fixture;
+  if(!f || globalThis.fetch!==f.fetch || !f.db || !f.timers)throw Error('offline_wiring_fence_missing');
+  return null;
+}`;
 const stubs={
+ './liveEmergencyPolicy':offlinePolicy,
+ '../v13-production/liveEmergencyPolicy':offlinePolicy,
  '@workspace/db':`export const pool=globalThis.fixture.db; export const db=new Proxy({},{get(){throw Error('offline_orm_forbidden');}}); export const microLiveConfigTable={},microLiveFeeVerificationTable={};`,
  './userScopeDatabase':`export function createDatabaseUserScopePort(pool,options){globalThis.fixture.controls={pool,...options};return Object.freeze({offlineControls:true,session:options.session});}`,
  '../logger':`export const logger={info:(...v)=>globalThis.fixture.logs.push(v),warn:(...v)=>globalThis.fixture.logs.push(v),error:(...v)=>globalThis.fixture.logs.push(v)};`,

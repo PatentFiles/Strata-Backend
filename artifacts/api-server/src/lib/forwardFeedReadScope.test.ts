@@ -1,9 +1,10 @@
 import {createPublicFeedJsonReader} from "./publicFeedJson";
-import test from "node:test";
+import test, {type TestContext} from "node:test";
 import assert from "node:assert/strict";
 import {readForwardCycleFeeds,feedAbortCause,FORWARD_FEED_DEADLINE_MS} from "./forwardFeedReadScope";
 import {createPublicForwardTestFeeds,type ForwardTestFeeds} from "./forwardTestFeeds";
-import {BtcFeedDiagnostics,type BtcFeedDiagnostic,type BtcReadTiming} from "./btcFeedDiagnostics";
+import {openDecisionBrtiConnection, decisionBrtiStatus} from "./brtiDecisionPublisher";
+import {parseKalshiFastBrtiTick} from "./cfBenchmarksFastReference";
 import {producerDelayMs} from "./forwardTestCadence";
 const flush=async()=>{for(let i=0;i<12;i++)await Promise.resolve();};
 const market={ticker:"KXBTC15M-TEST",target:100000};
@@ -94,84 +95,113 @@ test("after the held position clears the next cycle resumes current-market disco
  assert.equal((await readForwardCycleFeeds(feeds,undefined)).market.ticker,"KXBTC15M-NEW");
  assert.deepEqual(calls,["KXBTC15M-HELD",undefined]);
 });
-test("BTC failure diagnostics include elapsed timeout cause; valid recovery emits once and failures are bounded",async()=>{
- let clock=0,calls=0;const events:BtcFeedDiagnostic[]=[];
- const fetcher=(async(_url:unknown,init:RequestInit)=>{calls++;
-  if(calls<=2)return pending(init.signal as AbortSignal) as Promise<Response>;
-  return new Response(JSON.stringify({price:"100123",time:new Date(clock).toISOString()}),{status:200,headers:{"content-type":"application/json"}});
- }) as typeof fetch;
- const api=createPublicForwardTestFeeds(fetcher,()=>new Date(clock),()=>clock,undefined,e=>events.push(e));
- for(let i=0;i<2;i++){
-  const deadline=new AbortController();const read=readForwardCycleFeeds(make(api.btc,()=>market),undefined,undefined,deadline.signal);
-  await flush();clock+=8000;deadline.abort(new DOMException("timeout","TimeoutError"));await assert.rejects(read);
-  clock+=250;
- }
- assert.equal(events.length,1);assert.equal(events[0]!.elapsedMs,8000);assert.equal(events[0]!.abortCause,"timeout");
- assert.equal(events[0]!.phase,"fetch");assert.equal(events[0]!.deadlineMs,8000);
- const fresh=await readForwardCycleFeeds(make(api.btc,()=>market),undefined);
- assert.equal(fresh.btc.price,100123);assert.equal(events.length,2);
- assert.equal(events[1]!.event,"btc_feed_read_recovered");assert.equal(events[1]!.consecutiveFailures,2);
- await api.btc();assert.equal(events.length,2);
-});
-test("malformed BTC never reports recovery and diagnostic observer exceptions cannot block reads",async()=>{
- let clock=0;const events:BtcFeedDiagnostic[]=[];let valid=false;
- const api=createPublicForwardTestFeeds((async()=>new Response(JSON.stringify(valid?{price:"100000",time:new Date(clock).toISOString()}:{price:"bad"}),{headers:{"content-type":"application/json"}})) as typeof fetch,()=>new Date(clock),()=>clock,undefined,e=>events.push(e));
- await assert.rejects(api.btc());clock+=31000;await assert.rejects(api.btc());
- assert.equal(events.filter(x=>x.event==="btc_feed_read_recovered").length,0);
- valid=true;await api.btc();assert.equal(events.at(-1)!.event,"btc_feed_read_recovered");
- const d=new BtcFeedDiagnostics(()=>{throw Error("observer failed");});assert.doesNotThrow(()=>d.finish(d.begin(),false,null));
-});
-
-test("sampled direct BTC timing preserves the reader, signed ages and monotonic HTTP phases",async()=>{
- const start=Date.UTC(2026,10,27);
- for(const providerOffset of [-6500,300]){
-  const run=async(enabled:boolean)=>{
-   let wall=start,mono=0,calls=0;
-   const events:BtcReadTiming[]=[];
-   const fetcher:typeof fetch=async(url,init)=>{
-    calls++;assert.equal(url,'https://api.exchange.coinbase.com/products/BTC-USD/ticker');
-    assert.equal(init?.credentials,'omit');assert.equal(init?.redirect,'error');
-    mono+=20;wall+=20;
-    const response=new Response(null,{headers:{Age:'1','Cache-Control':'public,max-age=2','x-secret':'private'}});
-    Object.defineProperty(response,'json',{value:async()=>{mono+=5;wall+=5;return {price:'100',time:new Date(start+providerOffset).toISOString(),secret:'private'};}});
-    return response;
-   };
-   const feed=createPublicForwardTestFeeds(fetcher,()=>new Date(wall),()=>mono,undefined,undefined,
-    enabled?{observeDirectBtcTiming:event=>{events.push(event);throw Error('ignored sink failure');}}:undefined);
-   const result=await feed.btc();
-   assert.equal(events.length,0);
-   await new Promise<void>(resolve=>setImmediate(resolve));
-   return {result,events,calls};
-  };
-  const plain=await run(false),timed=await run(true);
-  assert.deepEqual(timed.result,plain.result);assert.equal(timed.calls,1);assert.equal(plain.calls,1);
-  assert.deepEqual(timed.events,[{event:'direct_btc_read_timing',scope:'owned_direct_reader',provider:'coinbase',endpoint:'btc_ticker',
-   reader:timed.events[0]!.reader,attempt:1,requestStartMs:start,receiptMs:start+25,ageAtRequestMs:-providerOffset,
-   ageAtReceiptMs:25-providerOffset,headersMs:20,bodyMs:5,requestToBodyMs:25,httpAgeSeconds:1,cacheMaxAgeSeconds:2}]);
-  assert.ok(timed.events[0]!.reader>0);
- }
-});
-
-test("BTC timing samples attempts sparsely and emits nothing for malformed or failed reads",async()=>{
- let count=0;const seen:number[]=[];
- const p=Date.UTC(2026,10,27);
- const feed=createPublicForwardTestFeeds(async()=>{count++;return new Response(JSON.stringify({price:'100',time:new Date(p).toISOString()}));},
-  ()=>new Date(p),()=>100,undefined,undefined,{observeDirectBtcTiming:e=>seen.push(e.attempt)});
- for(let i=0;i<66;i++){await feed.btc();await new Promise<void>(r=>setImmediate(r));}
- assert.equal(count,66);assert.deepEqual(seen,[1,65]);
- for(const mode of ['http','json','timestamp','network']){
-  const messages:string[]=[];
-  for(const enabled of [false,true]){
-   let reads=0,emits=0;
-   const f=createPublicForwardTestFeeds(async()=>{reads++;if(mode==='network')throw Error('failure');
-    if(mode==='http')return new Response(null,{status:429});
-    return new Response(mode==='json'?'{':JSON.stringify({price:1,time:'invalid'}));},
-    ()=>new Date(p),()=>100,undefined,undefined,enabled?{observeDirectBtcTiming:()=>{emits++;}}:undefined);
-   await assert.rejects(f.btc(),(error:Error)=>{messages.push(error.message);return true;});
-   await new Promise<void>(r=>setImmediate(r));assert.equal(reads,1);assert.equal(emits,0);
+// The publisher retains clock high-water marks across connections.
+let fixtureTime = Date.now();
+function brtiSession(t: TestContext) {
+  t.mock.method(Date, "now", () => fixtureTime);
+  const socket = openDecisionBrtiConnection();
+  t.after(() => socket.close());
+  const channel = "cfbenchmarks_value_5hz";
+  const sid = 17;
+  let requests = 0;
+  let diagnostics = 0;
+  const diagnostic = () => { diagnostics++; };
+  const feeds = createPublicForwardTestFeeds(async () => {
+    requests++;
+    throw Error("unexpected HTTP request");
+  }, undefined, undefined, undefined, diagnostic, {observeDirectBtcTiming: diagnostic});
+  t.after(() => {
+    assert.equal(requests, 0);
+    assert.equal(diagnostics, 0);
+  });
+  function subscribe() {
+    socket.observe({type:"subscribed", id:3, msg:{sid, channel}}, fixtureTime);
   }
-  assert.equal(messages[0],messages[1]);
- }
+  function entitlement() {
+    socket.observe({type:channel + "_indexlist", id:4, sid, msg:{index_ids:["BRTI"]}}, fixtureTime);
+  }
+  function frame(seq: number, valid = true) {
+    fixtureTime += 200;
+    const source = fixtureTime - 8;
+    const value = "100123";
+    const msg = {index_id:"BRTI", source_ts_ms:source, received_at:fixtureTime-3,
+      value_usd:value, data:JSON.stringify({type:"value", id:"BRTI", time:source, value:valid ? value : "1"})};
+    const row = {type:channel, sid, seq, msg};
+    socket.observe(row, fixtureTime, parseKalshiFastBrtiTick(row, fixtureTime));
+  }
+  return {feeds, subscribe, entitlement, frame, close:socket.close};
+}
+
+test("a BTC cycle requires BRTI entitlement and a post-request continuous frame", async t => {
+  const s = brtiSession(t);
+  s.subscribe();
+  await assert.rejects(s.feeds.btc(), {message:"brti_decision_unavailable"});
+  s.entitlement();
+  const read = readForwardCycleFeeds(make(s.feeds.btc, () => market), undefined);
+  await flush();
+  s.frame(1);
+  s.frame(2);
+  const result = await read;
+  assert.equal(result.btc.price, 100123);
+  assert.equal(result.btc.brti?.seq, 2);
+});
+
+test("malformed frames and sequence gaps invalidate the decision until fresh continuity returns", async t => {
+  const s = brtiSession(t);
+  s.subscribe();
+  s.entitlement();
+  s.frame(1);
+  const original = s.feeds.btc();
+  s.frame(2);
+  const event = (await original).brti!;
+  for (const [seq, valid] of [[3, false], [5, true]] as const) {
+    const interrupted = s.feeds.btc();
+    s.frame(seq, valid);
+    await assert.rejects(interrupted, {message:"brti_decision_continuity_lost"});
+    assert.equal(decisionBrtiStatus(event), "invalid");
+  }
+  const recovered = s.feeds.btc();
+  s.frame(6);
+  s.frame(7);
+  assert.equal((await recovered).brti?.seq, 7);
+});
+
+test("BTC decisions retain exact provider, relay and local receipt clocks through expiry", async t => {
+  const s = brtiSession(t);
+  s.subscribe();
+  s.entitlement();
+  const read = s.feeds.btc();
+  s.frame(1);
+  s.frame(2);
+  const result = await read;
+  const event = result.brti!;
+  assert.equal(result.providerAt.getTime(), fixtureTime - 8);
+  assert.equal(event.upstreamReceivedAtMs, fixtureTime - 3);
+  assert.equal(result.receivedAt.getTime(), fixtureTime);
+  fixtureTime = event.sourceTimestampMs + 3000;
+  assert.equal(decisionBrtiStatus(event), "current");
+  fixtureTime++;
+  assert.equal(decisionBrtiStatus(event), "expired");
+});
+
+test("quiet cycles cannot reuse cached ticks or emit HTTP diagnostics", async t => {
+  const s = brtiSession(t);
+  s.subscribe();
+  s.entitlement();
+  s.frame(1);
+  for (let seq = 2; seq <= 67; seq++) {
+    const read = s.feeds.btc();
+    s.frame(seq);
+    assert.equal((await read).brti?.seq, seq);
+  }
+  const deadline = new AbortController();
+  const quiet = s.feeds.btc(deadline.signal);
+  deadline.abort();
+  await assert.rejects(quiet, {message:"brti_decision_aborted"});
+  const pending = s.feeds.btc();
+  s.close();
+  await assert.rejects(pending, {message:"brti_decision_continuity_lost"});
+  await assert.rejects(s.feeds.btc(), {message:"brti_decision_unavailable"});
 });
 
 test("diagnostics identify the first failing reader, keep the original error private, and await sibling cleanup",async()=>{

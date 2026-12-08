@@ -1,3 +1,4 @@
+import {signedFixtureFence} from "./disposable-signed-fence.mjs";
 import { mkdtempSync, readdirSync, existsSync, rmSync, writeFileSync, appendFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve, delimiter } from "node:path";
@@ -55,7 +56,7 @@ net.Socket.prototype.connect = function(...args) {
   if (!local(host)) throw Error("offline_external_socket_denied");
   return connect.apply(this, args);
 };
-const realFetch = globalThis.fetch;
+${signedFixtureFence(root,url)}const realFetch = globalThis.fetch;
 globalThis.fetch = (...args) => {
   const u = new URL(typeof args[0] === "string" || args[0] instanceof URL ? args[0] : args[0].url);
   if (!local(u.hostname)) throw Error("offline_external_fetch_denied");
@@ -102,7 +103,7 @@ if (process.argv[2] === 'src/lib/strata/coordinatedHeldTransferRecovery.process.
   const mode = process.argv[3] ?? 'reviewed';
   const scenario = process.argv[4] ?? 'crash';
   if (!['reviewed', 'durable'].includes(mode)) throw Error('Unknown coordinated held process fee mode');
-  const existing = /^(crash|hang|bootstrapped|bootstrap-(ack-lost|delayed-ack|crash-after-commit|(opening|first-work)-(stop|kill))|stop|kill|lockout|unknown-order|transfer-ack-lost|replacement-bootstrap-delayed-ack|recovery-(ack-lost-(applied|rollback)|opening-(stop|kill)|proof-timeout))$/;
+  const existing = /^(normal-hold|crash|crash-hold|hang|bootstrapped|bootstrap-(ack-lost|delayed-ack|crash-after-commit|(opening|first-work)-(stop|kill))|stop|kill|lockout|unknown-order|transfer-ack-lost|replacement-bootstrap-delayed-ack|recovery-(ack-lost-(applied|rollback)|opening-(stop|kill)|proof-timeout))$/;
   const bootstrap = /^bootstrap-recovery-(late-original|begun|ack-lost|first-work-ack-lost|first-work-race-(commit|rollback)|takeover-ack-lost-(applied|rollback)|stop|kill|version|unknown-order|position-mismatch)$/;
   if (!existing.test(scenario) && !bootstrap.test(scenario))
     throw Error('Unknown coordinated held transfer recovery scenario');
@@ -155,10 +156,7 @@ try {
     run(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["run", "test:v13-safety-all"], { timeout: 1_200_000 });
   } else {
     const testFile = telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
-    run(workspaceBin(api, "esbuild"),
-      [testFile, "--bundle", "--platform=node", "--format=cjs",
-    `--outfile=${root}/acceptance.cjs`, "--external:pg-native", "--external:pdfjs-dist",
-    "--external:pdfjs-dist/*", "--external:pino", "--external:pino-pretty"]);
+    run(process.execPath, ["scripts/brti-fixture-build.mjs",testFile,`${root}/acceptance.cjs`,fence]);
     run(process.execPath, ["--test", "--test-reporter=tap", `${root}/acceptance.cjs`]);
   }
 } finally {
