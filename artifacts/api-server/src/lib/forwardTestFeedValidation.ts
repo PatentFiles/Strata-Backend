@@ -19,7 +19,7 @@ export function forwardTestFeedError(
       !Number.isFinite(btc.providerAt.getTime()) ||
       age(btc.providerAt) < -FRESHNESS_MS || age(btc.providerAt) > FRESHNESS_MS ||
       age(btc.receivedAt) < -FRESHNESS_MS || age(btc.receivedAt) > FRESHNESS_MS) {
-    return "Coinbase BTC feed is missing, malformed, or stale";
+    return "Authenticated BRTI feed is missing, malformed, or stale";
   }
   if (!market.ticker.startsWith("KXBTC15M")) return "Kalshi market ticker is invalid";
   if (!Number.isFinite(market.fetchedAt.getTime()) ||

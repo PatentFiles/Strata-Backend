@@ -1,3 +1,4 @@
+import {installDecisionBrtiFixture,waitForDecisionBrti} from "./fixtures/decisionBrti.fixture";
 import {verifyReviewedProtectiveExitFee,verifyReviewedProtectiveExitFeeAuthority} from "./reviewedProtectiveExitFee";
 import {V13_CHAMPION_PARAMETER_SET,V13_CHAMPION_PARAMETER_HASH} from "@workspace/v13-strategy";
 import test from "node:test";
@@ -29,6 +30,7 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
  const calls:{fee:number;mark:number;post:number;read:number;releases:number;sql:string[]}={
    fee:0,mark:0,post:0,read:0,releases:0,sql:[],
  };
+ let event:Awaited<ReturnType<typeof waitForDecisionBrti>>|undefined;
  let consumed=false;let monotonic=0;
  const receipt={httpStatus:201,order_id:"order-1",client_order_id:clientId,
   fill_count:input.fill??"1.00",remaining_count:
@@ -81,7 +83,7 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
     max_quote_age_ms:5000,source_age_ms:(resample?input.resampleAgeMs:input.sourceAgeMs)??0,
     release_remaining_ms:'releaseRemainingMs' in input?input.releaseRemainingMs:60000,
     parent_id:'held-parent',owned_evaluation:{...(input.directCustody?{sourceDirectHeldId:'direct-source'}:{sourcePaperEvaluationId:'source'}),source:{id:input.directCustody?'direct-source':'source',market_ticker:MARKET,account_id:identity.accountId,owner_user_id:OWNER,
-     ...(input.directCustody?{evaluation_source:"direct_held_live_v1",execution_environment:"LIVE_OBSERVATION",
+     ...(input.directCustody?{brti:event,evaluation_source:"direct_held_live_v1",execution_environment:"LIVE_OBSERVATION",
       original_oldest_ms:Date.parse('2026-11-03T00:00:00.000Z')-(input.sourceProviderAgeMs??0),
       market_close_ms:Date.parse('2026-11-03T00:15:00.000Z')}:{}),
      strategy_parameter_set_id:V13_CHAMPION_PARAMETER_SET.id,strategy_parameter_hash:V13_CHAMPION_PARAMETER_HASH,
@@ -91,7 +93,7 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
   return {rows:[]};
  },release:()=>{calls.releases++}})};
  const authorityDb={query:async(sql:string)=>({rows:sql.includes('AS standing_history')?[{standing_history:false}]:[{grant_id:RES,legacy_valid:true,valid_for_ms:60000}]})};
- const run=()=>dispatchReviewedProtectiveExitOnce({...identity,reservationId,order:{...o,count,side,client_order_id:clientId},
+ const dispatch=()=>dispatchReviewedProtectiveExitOnce({...identity,reservationId,order:{...o,count,side,client_order_id:clientId},
    ...(input.resampleAgeMs!==undefined?{advisoryAttempt:{}}:{}),
    ...(input.directCustody?{directHeldSource:{assertExecutorBinding:()=>{},verifyHeldForFinalFence:async()=>{monotonic+=input.directCustodyDelayMs??0;return input.directCustody==='valid';}} as never}:{})},{
    db,monotonicNow:()=>monotonic,verifyFee:(async()=>{
@@ -133,6 +135,13 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
      response:observed} satisfies IocRecoveryObservation;
    }
  });
+ const run=async()=>{
+  if(input.directCustody&&!event){
+   installDecisionBrtiFixture(async()=>({price:"100000"}));
+   event=await waitForDecisionBrti(Date.now());
+  }
+  return dispatch();
+ };
  return {run,calls,elapsed:()=>monotonic,advance:(ms:number)=>{monotonic+=ms;}};
 }
 test("one committed UNKNOWN marker produces at most one signed IOC, even across repeated calls",async()=>{

@@ -27,11 +27,11 @@ test("the deployed paper command fails closed before database or exchange access
   const cases = [
     [{ NODE_ENV: "production" }, /entry_policy_approval_missing/],
     [env, /production_signal_worker_disabled/],
-    [{ ...env, FORWARD_TEST_PRODUCTION_WORKER_ENABLED: "true" }, /paper_database_url_required/],
+    [{ ...env, FORWARD_TEST_PRODUCTION_WORKER_ENABLED: "true" }, /paper_authenticated_brti_relay_unconfigured/],
     [{
       ...env, FORWARD_TEST_PRODUCTION_WORKER_ENABLED: "true",
       DATABASE_URL: "do-not-read-api-database", STRATA_PAPER_DATABASE_URL: "do-not-read-paper-database",
-    }, /paper_inherited_api_database_url/],
+    }, /paper_authenticated_brti_relay_unconfigured/],
   ];
   for (const [testEnv, expected] of cases) {
     const result = spawnSync(process.execPath, [paper], { env: testEnv, encoding: "utf8", timeout: 4000 });

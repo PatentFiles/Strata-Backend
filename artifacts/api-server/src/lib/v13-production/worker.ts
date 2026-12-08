@@ -1,3 +1,4 @@
+import {liveEmergencyPolicyBlockReason} from "./liveEmergencyPolicy";
 import {IndependentWorkerReplay,type IndependentReplayPorts,type IndependentReplayScope} from './independentWorkerReplay';
 import {signalTraceSourceAgeMs} from "./signalTraceSourceAge";
 import {onCommittedForwardSignal,type CommittedForwardSourceHint} from "../forwardTestSignalWake";
@@ -168,6 +169,8 @@ export class ProductionWorker {
         this.heldStartupPending=false;
       }
       if (this.recoveryOnly) return;
+      const emergencyPolicyBlock=liveEmergencyPolicyBlockReason(this.executor.exchange?.mode==="LIVE");
+      if(emergencyPolicyBlock)throw Error(emergencyPolicyBlock);
       if(this.heldOnly&&!this.executor.independentSourceBound)throw Error("held_only_protective_dispatch_unavailable");
       if(this.executor.independentSourceBound){
         // The independent owner source never reads a paper window, evaluation or wake.
@@ -382,6 +385,8 @@ export class ProductionWorker {
     }
   }
   start(): Promise<void> {
+    const emergencyPolicyBlock=liveEmergencyPolicyBlockReason(this.executor.exchange?.mode==="LIVE");
+    if(emergencyPolicyBlock)return Promise.reject(Error(emergencyPolicyBlock));
     if(this.heldOnly)return Promise.reject(Error("held_only_worker_cannot_open_entries"));
     return this.beginStart(false);
   }
@@ -390,6 +395,8 @@ export class ProductionWorker {
     return this.beginStart(true);
   }
   startHeldOnly(binding:HeldOnlyWorkerBinding):Promise<void>{
+    const emergencyPolicyBlock=liveEmergencyPolicyBlockReason(this.executor.exchange?.mode==="LIVE");
+    if(emergencyPolicyBlock)return Promise.reject(Error(emergencyPolicyBlock));
     if(this.heldOnly||this.timer||this.starting||this.running||this.executor.exchange?.mode!=="LIVE"||
        !this.executor.independentSourceBound||!this.dispatchProtectiveExit||
        binding.accountId!==this.executor.ledger.accountId||!binding.positionId||

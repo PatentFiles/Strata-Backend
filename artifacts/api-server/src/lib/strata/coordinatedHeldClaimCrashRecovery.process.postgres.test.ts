@@ -1,3 +1,4 @@
+import {observeClaimedCustody} from "./fixtures/retainedHeldCustody.fixture";
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -81,7 +82,7 @@ if (process.argv[2] === "--destination") {
       await withPublicHeldReplacementFixture({
         holderId: "offline-two-process-reclaim",
         cooperativeFeeMode: mode,
-        expectedProtectivePosts: 2,
+        expectedProtectivePosts: 0,
         createIncumbent(db, transport, kalshiGet) {
           const timer = t.mock.method(globalThis, "setTimeout",
             (callback: (...values: unknown[]) => void, delay?: number, ...args: unknown[]) =>
@@ -166,14 +167,14 @@ if (process.argv[2] === "--destination") {
               version: 2 as const, receiptDigest: digest(receipt), claimDigest: claim!.digest as string,
               issuedAtMs, expiresAtMs: issuedAtMs + 12_000,
             });
+            const assertCustody = await observeClaimedCustody(readState);
             const recovered = await incumbent.reclaimCoordinatedHeldIncumbent(drained.serializedReceipt, command);
             assert(recovered.status === "COMMITTED" && recovered.start.workerStarted, JSON.stringify(recovered));
             assert.equal(recovered.observationId, reclaimId);
 
 
-            const deadline = Date.now() + 20_000;
-            while (incumbent.isScheduled(owner, account) && Date.now() < deadline) await pause(25);
-            assert.equal(incumbent.isScheduled(owner, account), false);
+            const final = await assertCustody(exchange);
+            assert(incumbent.isScheduled(owner, account));
             assert.deepEqual(await observation(claimId), claim);
             assert.equal(await observation(receipt.payload.id), undefined);
             const audit = await observation(reclaimId);
@@ -182,21 +183,22 @@ if (process.argv[2] === "--destination") {
             assert.deepEqual(audit?.payload.authorization, command);
             assert(audit?.payload.grantExpiryVerifiedAtMs >= command.request.issuedAtMs);
             assert(audit?.payload.grantExpiryVerifiedAtMs < command.request.expiresAtMs);
-            const final = await readState();
             const lifecycle = (final.observations as { kind: string; payload: { observationId?: string } }[])
               .filter(row => row.payload.observationId === reclaimId).map(row => row.kind).sort();
-            assert.deepEqual(lifecycle, ["COOPERATIVE_HELD_BOOTSTRAP", "COOPERATIVE_HELD_FIRST_WORK", "COOPERATIVE_HELD_RETIRED"]);
-            const orders = exchange.summary().submitted;
-            assert.deepEqual(orders.map(({ count, filled }) => [count, filled]), [[300, 100], [200, 200]]);
-            assert(orders.every(order => order.sourceAgeMs !== null && order.sourceAgeMs < 5000));
-            assert.equal(new Set(orders.map(order => order.id)).size, 2);
-            assert.equal(exchange.summary().quantity, 0);
-            const { version, ...released } = await lease();
+            assert.deepEqual(lifecycle, ["COOPERATIVE_HELD_BOOTSTRAP"]);
+            // Reclaim has no V2 destination bootstrap acknowledgement or deadline slot.
+            const bootstrap = await observation(`held-bootstrap:${reclaimId}`);
+            assert.equal(bootstrap?.digest, digest(bootstrap?.payload));
+            assert.equal(bootstrap?.payload.firstWorkDeadlineMs, undefined);
+            assert.equal(bootstrap?.payload.holderId, before.holder_id);
+            assert.equal(String(bootstrap?.payload.fencingToken), audit?.payload.nextToken);
+            assert.deepEqual(await incumbent.reclaimCoordinatedHeldIncumbent(drained.serializedReceipt, command), { status: "REFUSED" });
+            const { version, ...retained } = await lease();
             assert.notEqual(version, receipt.payload.scope.leaseVersion);
-            assert.deepEqual(released, { holder_id: before.holder_id, fencing_token: String(BigInt(audit?.payload.nextToken) + 1n),
-              state: "released", arm_requested: false });
+            assert.deepEqual(retained, { holder_id: before.holder_id, fencing_token: audit?.payload.nextToken,
+              state: "owned", arm_requested: false });
             assert.deepEqual(await foreign(), otherBefore);
-            console.info(JSON.stringify({ mode, incumbentPid: process.pid, successorPid: pid, incumbentBackend: incumbentBackend?.pid, successorBackend: backendPid, crashedAfterClaim: true, filled: orders.map(o => o.filled), maxEvidenceAgeMs: Math.max(...orders.map(o => o.sourceAgeMs!)), flat: true, newEntries: 0 }));
+            console.info(JSON.stringify({ mode, incumbentPid: process.pid, successorPid: pid, incumbentBackend: incumbentBackend?.pid, successorBackend: backendPid, crashedAfterClaim: true, heldHundredths: exchange.summary().quantity, sends: exchange.summary().posts, newEntries: 0 }));
           } finally {
             releaseRead.resolve();
             if (child.exitCode === null && child.signalCode === null) child.kill();

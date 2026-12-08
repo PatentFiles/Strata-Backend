@@ -71,7 +71,7 @@ test('valid strike diagnostics cannot rescue stale BTC or snapshot evidence',asy
  const api=createPublicForwardTestFeeds(async input=>new Response(JSON.stringify(String(input).includes('?')?{markets:[row(77080.15)]}:{market:row(77080.15)})),()=>new Date(T),()=>0,e=>events.push(e));
  const market=await api.market();assert.equal(events[0].phase,'ready');
  const btc={price:77081,receivedAt:new Date(T),providerAt:new Date(T-16000)};
- assert.match(forwardTestFeedError(btc,market,new Date(T),false)??'',/Coinbase.*stale/);
+ assert.equal(forwardTestFeedError(btc,market,new Date(T),false),'Authenticated BRTI feed is missing, malformed, or stale');
  btc.providerAt=new Date(T);market.fetchedAt=new Date(T-16000);
  assert.equal(forwardTestFeedError(btc,market,new Date(T),false),'Kalshi market snapshot is missing or stale');
 });
