@@ -1,0 +1,60 @@
+name: BRTI read-only publisher release gate
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/brti-readonly-publisher.yml"
+      - "artifacts/api-server/src/lib/brtiDecisionPublisher.ts"
+      - "artifacts/api-server/src/lib/brtiDecisionEvents.ts"
+      - "artifacts/api-server/src/lib/brtiDecisionPublisherProof.test.ts"
+      - "artifacts/api-server/src/lib/kalshiBrtiShadowStream.ts"
+      - "artifacts/api-server/src/routes/forwardTest.ts"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publisher-orders-disabled:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NODE_ENV: test
+      LIVE_EXECUTION_ENABLED: "false"
+      V13_PRODUCTION_EXECUTION_ENABLED: "false"
+    steps:
+      - name: Check out exact PR head
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "9.15.9"
+          run_install: false
+      - name: Frozen workspace dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Type-check actual API and project references
+        run: |
+          pnpm exec tsc -b artifacts/api-server/tsconfig.json
+          pnpm --dir artifacts/api-server run typecheck
+      - name: Read-only BRTI shadow and 5Hz publisher contract tests
+        run: |
+          test "$LIVE_EXECUTION_ENABLED" = false
+          test "$V13_PRODUCTION_EXECUTION_ENABLED" = false
+          pnpm --dir artifacts/api-server exec esbuild \
+            src/lib/brtiDecisionPublisherProof.test.ts \
+            src/lib/kalshiBrtiShadowStream.test.ts \
+            src/lib/cfBenchmarksFastReference.test.ts \
+            src/lib/cfBenchmarksSettlement.test.ts \
+            --bundle --platform=node --format=cjs \
+            --outdir=dist/brti-readonly-tests --out-extension:.js=.cjs \
+            --external:pg-native --external:pino --external:pino-pretty
+          node --test artifacts/api-server/dist/brti-readonly-tests/*.cjs
+      - name: Explicitly label release scope
+        if: success()
+        run: |
+          echo "BRTI read-only publisher and route contract pass at ${GITHUB_SHA}." >> "$GITHUB_STEP_SUMMARY"
+          echo "No live worker, orders, cash transfers, credentials, or emergency-exit authority is tested or changed by this job." >> "$GITHUB_STEP_SUMMARY"

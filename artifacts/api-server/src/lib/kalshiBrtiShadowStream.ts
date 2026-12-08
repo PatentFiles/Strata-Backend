@@ -9,10 +9,11 @@
 import {createPrivateKey,createSign,constants} from "node:crypto";
 import {parseKalshiBrtiInstantFrame,parseKalshiBrtiQuarterHourFrame,type BrtiWindowFrame,type BrtiInstantFrame} from "./cfBenchmarksSettlement";
 import {parseKalshiFastBrtiTick,type FastBrtiTick} from "./cfBenchmarksFastReference";
+import {openDecisionBrtiConnection} from "./brtiDecisionPublisher";
 // Deliberately no Pino transport import: the authenticated read route must not start log workers.
 
-const WSS_PATH="/trade-api/ws/v2";
-const WSS_HOST="wss://external-api-ws.kalshi.com";
+const WSS_PATH="/trade-api/v2/external-feeds";
+const WSS_HOST="wss://external-feeds.kalshi.com";
 const RECONNECT_MS=30_000;
 const FRESH_MS=5_000;
 const BRTI_LIVENESS_MS=15_000;
@@ -93,6 +94,7 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
   }
   // No authenticated WebSocket headers can be constructed in a browser.
   // The Node >=22 native Undici WebSocket accepts a headers-only init object.
+  let closeDecisions:(()=>void)|undefined;
   const connect=()=>{
     if(stopped)return;
     state="CONNECTING";lastFrame=null;lastIndex=null;
@@ -119,10 +121,12 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
         "KALSHI-ACCESS-TIMESTAMP":timestamp,
       }});
       socket=ws;
+      let decisions:ReturnType<typeof openDecisionBrtiConnection>|undefined;
       const startedAt=Date.now();
       const watchdog=setInterval(()=>{
         if(stopped||socket!==ws)return;
         if(brtiStreamTimedOut(lastReceivedAtMs,startedAt,Date.now())){
+          decisions?.close();
           genericError("brti_verified_tick_timeout");
           try{ws.close()}catch{/* reconnect remains fail closed */}
         }
@@ -137,9 +141,13 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
             channels:["cfbenchmarks_value"],index_ids:["BRTI"],
           }}));
           // 5Hz denial cannot disable the independently subscribed 1Hz source.
-          if(wantFast)ws.send(JSON.stringify({id:3,cmd:"subscribe",params:{
-            channels:["cfbenchmarks_value_5hz"],index_ids:["BRTI"],
-          }}));
+          if(wantFast){
+            ws.send(JSON.stringify({id:3,cmd:"subscribe",params:{
+              channels:["cfbenchmarks_value_5hz"],index_ids:["BRTI"],
+            }}));
+            decisions=openDecisionBrtiConnection();
+            closeDecisions=decisions.close;
+          }
         }catch{
           genericError("brti_subscription_send_failed");
           try{ws.close()}catch{/* fail closed */}
@@ -147,10 +155,16 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
       });
       ws.addEventListener("message",(event)=>{
         if(stopped||socket!==ws)return;
-        if(typeof event.data!=="string"||event.data.length>32_768)return;
+        const receivedAtMs=Date.now();
+        if(typeof event.data!=="string"||event.data.length>32_768){decisions?.close();return;}
         let frame:unknown;
-        try{frame=JSON.parse(event.data)}catch{return;}
-        if(!obj(frame))return;
+        try{frame=JSON.parse(event.data)}catch{decisions?.close();return;}
+        if(!obj(frame)){decisions?.close();return;}
+        // Parse the provider value once. Advisory display can report an individual
+        // verified tick after a gap; the decision channel requires continuity.
+        const parsedFast=wantFast&&frame.type==="cfbenchmarks_value_5hz"
+          ?parseKalshiFastBrtiTick(frame,receivedAtMs):undefined;
+        decisions?.observe(frame,receivedAtMs,parsedFast);
         if(frame.type==="error"){
           if(wantFast&&(frame.id===3||frame.id===4)){
             fastState="UNAVAILABLE";lastFast=null;
@@ -165,7 +179,7 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
           try{ws.send(JSON.stringify({id:2,cmd:"update_subscription",params:{
             sid,action:"indexlist",
           }}));}
-          catch{genericError("brti_indexlist_send_failed");try{ws.close()}catch{}}
+          catch{decisions?.close();genericError("brti_indexlist_send_failed");try{ws.close()}catch{}}
           return;
         }
         if(wantFast&&frame.type==="subscribed"&&obj(frame.msg)&&
@@ -176,7 +190,7 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
           try{ws.send(JSON.stringify({id:4,cmd:"update_subscription",params:{
             sid,action:"indexlist",
           }}));}
-          catch{fastState="UNAVAILABLE";lastFast=null;
+          catch{decisions?.close();fastState="UNAVAILABLE";lastFast=null;
             fastLastError="fast_brti_indexlist_send_failed";}
           return;
         }
@@ -202,7 +216,7 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
           }
           if(lastFastSeq!==null&&seq<=lastFastSeq)return;
           lastFastSeq=seq;
-          const parsed=parseKalshiFastBrtiTick(frame,Date.now());
+          const parsed=parsedFast!;
           if(parsed.ok&&(!lastFast||parsed.tick.sourceTimestampMs>lastFast.sourceTimestampMs)){
             lastFast=parsed.tick;
           }else if(!parsed.ok){
@@ -212,7 +226,7 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
         }
         if(frame.type==="cfbenchmarks_value_indexlist"&&obj(frame.msg)){
           if(!Array.isArray(frame.msg.index_ids)||!frame.msg.index_ids.includes("BRTI")){
-            state="NO_ENTITLEMENT";genericError("brti_index_not_entitled");
+            decisions?.close();state="NO_ENTITLEMENT";genericError("brti_index_not_entitled");
             ws.close();return;
           }
           state="BRTI_CONFIRMED";lastError=null;
@@ -239,11 +253,12 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
           lastError=parsed.reason;
         }
       });
-      ws.addEventListener("error",()=>{if(socket===ws)genericError("websocket_transport_error");});
+      ws.addEventListener("error",()=>{if(socket===ws){decisions?.close();genericError("websocket_transport_error");}});
       ws.addEventListener("close",()=>{
         clearInterval(watchdog);
         if(activeWatchdog===watchdog)activeWatchdog=null;
         if(socket!==ws)return;
+        decisions?.close();
         socket=null;lastFrame=null;lastIndex=null;
         lastFast=null;fastSid=null;lastFastSeq=null;
         fastState=wantFast?"DEGRADED":"DISABLED";connectionEstablishedAtMs=null;
@@ -263,6 +278,7 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
   };
   connect();
   return {stop:()=>{
+    closeDecisions?.();
     stopped=true;state="DISABLED";lastFrame=null;lastIndex=null;
     fastState="DISABLED";lastFast=null;fastSid=null;lastFastSeq=null;
     if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}
