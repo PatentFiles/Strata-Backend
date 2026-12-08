@@ -1,6 +1,6 @@
 import { V13_MAX_ENTRY_STAKE_CENTS } from "../v13LiveMoneyRisk";
 import {
-  scaleSharedRiskPreset, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, type SharedPreset, type ScaledPolicyLimits,
+  scaleSharedRiskPreset, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID, cashAllocationPercentFromPresetId, type SharedPreset, type ScaledPolicyLimits,
 } from "./sharedPresets";
 
 /**
@@ -32,6 +32,28 @@ export function resolveStrictPresetStake(
       selection.capitalBudgetCents < 150 ||
       selection.capitalBudgetCents > verifiedCashCents) {
     return {ok:false,reason:"risk_capital_budget_exceeds_fresh_cash"};
+  }
+  // A selected stake is the **entire** all-in trade budget. Never apply a
+  // capital multiplier or add reserves outside this amount. The policy's
+  // positive legacy columns carry the selected cap but do NOT create loss
+  // history ceilings for this exact, owner-consented preset.
+  const allocation=cashAllocationPercentFromPresetId(preset.id);
+  if(allocation!==null){
+    const selected=selection.capitalBudgetCents;
+    const allocated=Math.floor(selected*allocation/100);
+    const baseline=Math.floor(2500*allocation/100);
+    if(!Number.isSafeInteger(selected)||selected<500||selected>V13_MAX_ENTRY_STAKE_CENTS||
+       !Number.isSafeInteger(requestedStakeCents)||requestedStakeCents!==allocated||
+       allocated<1||preset.capitalLimitCents!==2500||
+       preset.maxEntryStakeCents!==baseline||preset.maxEntryAllInCents!==baseline||
+       preset.maxDailyLossCents!==2500||preset.maxTotalLossCents!==2500)
+      return {ok:false,reason:"cash_all_in_allocation_or_budget_mismatch"};
+    return {ok:true,limits:{
+      capitalLimitCents:selected,maxEntryStakeCents:allocated,
+      maxEntryAllInCents:allocated,maxDailyLossCents:selected,
+      maxTotalLossCents:selected,maxQuoteAgeMs:preset.maxQuoteAgeMs,
+      maxFeeEvidenceAgeMs:preset.maxFeeEvidenceAgeMs,
+    },stakeCents:allocated,selection};
   }
   // Fixed-dollar mode never applies ratio scaling. The selected capital
   // ceiling must independently cover the $45 daily risk authorization and

@@ -104,7 +104,7 @@ test('real-schema owner cash movement: floor, one-use sends, exact receipts, led
  });
  await t.test('cash remains visible with trading safety lock off; no transfer is authorized by display',async()=>{
  await seed();await setup.query('UPDATE public.v13_production_account SET kill_switch=false,execution_enabled=true WHERE id=$1',[account]);
- const r=await sweepAvailability(owner,0,get);assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.botCashCents,10000);assert.equal(r.requiredCapitalCents,500);assert.equal(r.maximumCents,9500);assert.equal(r.transferEligible,false);
+ const r=await sweepAvailability(owner,0,get);assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.botCashCents,10000);assert.equal(r.requiredCapitalCents,0);assert.equal(r.maximumCents,10000);assert.equal(r.transferEligible,false);
  assert.equal((await quoteManualSweep(owner,{amountCents:100,minimumRetainedCents:0},get)).ok,false);assert.equal(postCount,0);
  });
  await t.test('manual withdrawal sends once to cashier, retains $25 and preserves original funding and P&L',async()=>{
@@ -115,6 +115,29 @@ test('real-schema owner cash movement: floor, one-use sends, exact receipts, led
  const a=await read();assert.equal(a.cash_micros,'25000000');assert.equal(a.initial_cash_micros,'100000000');assert.equal(a.net_funding_micros,'-75000000');assert.equal(a.kill_switch,true);assert.equal(a.execution_enabled,false);
  assert.equal((await setup.query('SELECT count(*)::int n FROM public.v13_production_event')).rows[0].n,0);assert.equal((await setup.query('SELECT count(*)::int n FROM private.strata_owner_cash_flow_receipt')).rows[0].n,1);
  assert.equal((await send(q.id!)).ok,false);assert.equal(postCount,1);
+ });
+ await t.test('stopped manual withdrawal may return all $100, preserving immutable ledger and preventing double send',async()=>{
+   await seed();
+   const available=await sweepAvailability(owner,0,get);
+   assert.equal(available.ok,true,JSON.stringify(available));
+   assert.equal(available.maximumCents,10000);
+   assert.equal(available.requiredCapitalCents,0);
+   const quoteAll=await quote(10000);
+   const sent=await send(quoteAll.id!);
+   assert.ok(sent.state==='pending'||sent.state==='uncertain',JSON.stringify(sent));
+   assert.equal(postCount,1);
+   const done=await reconcileManualSweep(owner,quoteAll.id!,get);
+   assert.equal(done.ok,true,JSON.stringify(done));
+   assert.equal(done.state,'completed');
+   const after=await read();
+   assert.equal(after.cash_micros,'0');
+   assert.equal(after.net_funding_micros,'-100000000');
+   assert.equal(after.initial_cash_micros,'100000000');
+   assert.equal(after.kill_switch,true);
+   assert.equal(after.execution_enabled,false);
+   assert.equal((await send(quoteAll.id!)).ok,false);
+   assert.equal(postCount,1);
+   assert.equal((await setup.query('SELECT count(*)::int n FROM public.v13_production_event')).rows[0].n,0);
  });
  await t.test('saved stake/revision change invalidates a prior quote before any POST',async()=>{
  await seed();const q=await quote();await setup.query('UPDATE public.strata_configured_stake SET configured_stake_cents=2500,revision=revision+1 WHERE execution_account_id=$1',[account]);assert.equal((await send(q.id!)).ok,false);assert.equal(postCount,0);

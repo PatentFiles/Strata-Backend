@@ -10,6 +10,7 @@
  */
 import {V13_MAX_ENTRY_STAKE_CENTS,V13_MIN_ENTRY_STAKE_CENTS} from "../v13LiveMoneyRisk";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "./dynamicFeeOrderRiskV4";
+import {cashAllocationPercentFromPresetId} from "./sharedPresets";
 
 type Row=Record<string,unknown>;
 const integer=(x:unknown):number|null=>{
@@ -29,11 +30,16 @@ export function approvedDynamicStakeSnapshot(p:Row):{ok:boolean;stakeCents:numbe
  const total=integer(p.max_total_loss_cents);
  const revision=integer(p.risk_preset_revision);
  const presetId=p.risk_preset_id;
+ const pct=cashAllocationPercentFromPresetId(typeof presetId==="string"?presetId:null);
+ const correct=pct!==null&&budget!==null&&budget>=500&&budget<=V13_MAX_ENTRY_STAKE_CENTS&&
+   stake!==null&&stake>=1&&stake===Math.floor(budget*pct/100)&&
+   policyStake===stake&&allIn===stake&&capital===budget&&daily===budget&&total===budget;
  const valid=
    p.fee_policy_version===DYNAMIC_FEE_POLICY_VERSION_V4&&
    p.state==="APPROVED"&&
    typeof p.policy_hash==="string"&&/^[a-f0-9]{64}$/.test(p.policy_hash)&&
-   stake!==null&&stake>=V13_MIN_ENTRY_STAKE_CENTS&&stake<=V13_MAX_ENTRY_STAKE_CENTS&&
+   stake!==null&&stake<=V13_MAX_ENTRY_STAKE_CENTS&&
+   (correct||stake>=V13_MIN_ENTRY_STAKE_CENTS)&&
    policyStake===stake&&
    allIn!==null&&allIn>=stake&&
    capital!==null&&capital>=allIn&&

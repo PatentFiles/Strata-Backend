@@ -211,9 +211,65 @@ export const PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET:SharedPreset={
   maxTotalLossCents:2500,
   revision:1,
 };
+/**
+ * Owner-consented all-in stake. This is NOT the obsolete 5x-capital or
+ * additional 25% fee allowance: if the owner selects $5, no entry may reserve
+ * or debit more than $5 in total, including both entry and protective-exit
+ * cost reserves. Actual executable gross is calculated from orderbook prices
+ * and the approved exact fee schedule, rounded DOWN to whole contracts.
+ *
+ * The positive capital/loss columns are compatibility values exactly equal
+ * to selected stake. They do not represent a deposit, fixed lifetime wallet
+ * limit, or restoration of historical losses. Actual signed cash remains
+ * authoritative. No other preset or existing owner is silently modified.
+ */
+export const CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID="strata-cash-all-in-no-loss-v1";
+export const CASH_ALL_IN_NO_LOSS_CAP_PRESET:SharedPreset={
+ ...FULL_BALANCE_ALL_IN_PRESET,
+ id:CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID,
+ name:"My all-in stake (fees included, no loss-history cutoff)",
+ description:"Choose $5 to $25,000 per entry. The maximum total cash consumed by a trade, including entry and protective-exit reserves, equals that amount. No 5x required capital, no extra 25% fee allowance, no daily or lifetime realized-loss admission block. Every order is bounded by actual verified bot cash and market liquidity.",
+ capitalLimitCents:2500,
+ maxEntryStakeCents:2500,
+ maxEntryAllInCents:2500,
+ maxDailyLossCents:2500,
+ maxTotalLossCents:2500,
+ revision:1,
+};
+/**
+ * The selected stake is the wallet budget; allocation is a percentage of
+ * that selected stake, not an account percentage or extra capital multiplier.
+ * Trade ceiling INCLUDING all fees and protective-exit reserves is
+ * floor(selectedStakeCents * allocationPercent / 100).
+ * The old policy's daily/lifetime columns remain archival compatibility
+ * data; no loss-history gate is applied for these owner-approved presets.
+ */
+export const CASH_ALL_IN_ALLOCATION_PREFIX="strata-cash-all-in-allocation-";
+export function cashAllocationPercentFromPresetId(id:string|null|undefined):number|null{
+ if(id===CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID)return 100;
+ const match=typeof id==="string"?
+  /^strata-cash-all-in-allocation-([0-9]{1,3})pct-v1$/.exec(id):null;
+ if(!match)return null;
+ const n=Number(match[1]);
+ return Number.isInteger(n)&&n>=1&&n<=100?n:null;
+}
+export function makeCashAllInAllocationPreset(percent:number):SharedPreset {
+ if(!Number.isInteger(percent)||percent<1||percent>100)
+  throw new RangeError("allocation_percent_outside_1_to_100");
+ const allocated=Math.floor(2500*percent/100);
+ return {...CASH_ALL_IN_NO_LOSS_CAP_PRESET,
+  id:CASH_ALL_IN_ALLOCATION_PREFIX+percent+"pct-v1",
+  name:percent+"% of selected stake (all trading costs included)",
+  description:percent+"% of the selected stake is the TOTAL per-trade cash exposure, including all fees and protective-exit reserves. No 5x capital or historical-loss cutoff.",
+  maxEntryStakeCents:allocated,maxEntryAllInCents:allocated,
+  revision:1};
+}
+export const CASH_ALL_IN_ALLOCATION_PRESETS=Array.from({length:100},(_,i)=>
+ makeCashAllInAllocationPreset(i+1));
 export function isNoHistoricalLossLimitPresetId(id:string|null|undefined):boolean {
   return id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID ||
-    id===PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID;
+    id===PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID ||
+    cashAllocationPercentFromPresetId(id)!==null;
 }
 export interface ScaledPolicyLimits {
   capitalLimitCents: number;

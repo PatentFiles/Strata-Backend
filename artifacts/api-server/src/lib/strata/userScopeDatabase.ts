@@ -21,7 +21,7 @@ import {
   type KalshiUserRead,
   type WalletDisplayReadDiagnostic, type WalletDisplayReadLabel,
 } from "./kalshiUserRead";
-import { presetFieldError, scaleSharedRiskPreset, STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, type PolicyDraft, type SharedPreset } from "./sharedPresets";
+import { presetFieldError, scaleSharedRiskPreset, STANDARD_PROPORTIONAL_PRESET, STANDARD_PROPORTIONAL_PRESET_ID, TEST_TWENTY_PERCENT_PRESET, TEST_TWENTY_PERCENT_PRESET_ID, FULL_BALANCE_ALL_IN_PRESET, FULL_BALANCE_ALL_IN_PRESET_ID, FIXED_FIFTEEN_DOLLAR_PRESET, FIXED_FIFTEEN_DOLLAR_PRESET_ID, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET, FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, CASH_ALL_IN_NO_LOSS_CAP_PRESET, CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID, CASH_ALL_IN_ALLOCATION_PRESETS, cashAllocationPercentFromPresetId, makeCashAllInAllocationPreset, type PolicyDraft, type SharedPreset } from "./sharedPresets";
 import {
   changeConfiguredStake,
   stakeEditBlockers,
@@ -827,12 +827,20 @@ export function createDatabaseUserScopePort(
       // A stake is the owner's maximum entry cash exposure, never authority
       // to spend more than the bot subaccount can cover. The SQL write repeats
       // the balance check so stale browser state cannot authorize an over-stake.
-      if (!Number.isSafeInteger(cents) || cents < MIN_OWNER_STAKE_CENTS) {
+      const allocation=cashAllocationPercentFromPresetId(presetSelection?.presetId);
+      if (!Number.isSafeInteger(cents) ||
+          cents<(allocation!==null?1:MIN_OWNER_STAKE_CENTS)) {
         return refused(userId, "stake_below_minimum_500_cents", scoped);
       }
       if (cents > 2_500_000) return refused(userId, "above_hard_stake_ceiling", scoped);
-      if (scoped.capitalRemainingCents === null) return refused(userId, "available_cash_unverified", scoped);
-      if (cents > scoped.capitalRemainingCents) return refused(userId, "stake_exceeds_available_cash", scoped);
+      // New allocations are backed by signed BOT cash, not by lifetime P&L
+      // or the previous approved policy's ratio-dependent capital remaining.
+      const spendable=scoped.cashCents!==null&&scoped.reservedCents!==null
+        ?scoped.cashCents-scoped.reservedCents:null;
+      const selected=allocation!==null?presetSelection!.capitalBudgetCents:cents;
+      const verified=allocation!==null?spendable:scoped.capitalRemainingCents;
+      if(verified===null)return refused(userId,"available_cash_unverified",scoped);
+      if(selected>verified)return refused(userId,"stake_exceeds_available_cash",scoped);
       if (!presetSelection && cents > (scoped.approvedMaxEntryStakeCents ?? 0)) {
         return refused(userId,"select_approved_proportional_preset_before_increasing_stake",scoped);
       }
@@ -894,6 +902,8 @@ export function createDatabaseUserScopePort(
         FIXED_FIFTEEN_DOLLAR_PRESET,
         FIXED_FIFTEEN_NO_LOSS_CAP_PRESET,
         PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET,
+        CASH_ALL_IN_NO_LOSS_CAP_PRESET,
+        ...CASH_ALL_IN_ALLOCATION_PRESETS,
         ...result.rows.flatMap((row) => {
           const preset = presetFrom(row);
           return preset ? [preset] : [];
@@ -990,12 +1000,29 @@ export function createDatabaseUserScopePort(
         preset = FIXED_FIFTEEN_NO_LOSS_CAP_PRESET;
       } else if(fields.presetId === PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID){
         preset = PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET;
+      } else if(fields.presetId === CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID){
+        preset = CASH_ALL_IN_NO_LOSS_CAP_PRESET;
+      } else if(cashAllocationPercentFromPresetId(fields.presetId)!==null){
+        preset = makeCashAllInAllocationPreset(cashAllocationPercentFromPresetId(fields.presetId)!);
       } else {
         const found = await db.query("SELECT * FROM v13_shared_preset WHERE id = $1", [fields.presetId]);
         preset = found.rows[0] ? presetFrom(found.rows[0]) : null;
       }
       if (!preset) return { ok: false, reason: "preset_not_found" };
-      const scaled = (preset.id===FIXED_FIFTEEN_DOLLAR_PRESET_ID||preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID)
+      const scaled = cashAllocationPercentFromPresetId(preset.id)!==null
+        ? (Number.isSafeInteger(fields.capitalLimitCents) &&
+           fields.capitalLimitCents>=500 && fields.capitalLimitCents<=2_500_000
+          ? {ok:true as const,limits:{
+              capitalLimitCents:fields.capitalLimitCents,
+              maxEntryStakeCents:Math.floor(fields.capitalLimitCents*cashAllocationPercentFromPresetId(preset.id)!/100),
+              maxEntryAllInCents:Math.floor(fields.capitalLimitCents*cashAllocationPercentFromPresetId(preset.id)!/100),
+              maxDailyLossCents:fields.capitalLimitCents,
+              maxTotalLossCents:fields.capitalLimitCents,
+              maxQuoteAgeMs:preset.maxQuoteAgeMs,
+              maxFeeEvidenceAgeMs:preset.maxFeeEvidenceAgeMs},
+              minimumExitMicros:null}
+          : {ok:false as const,reason:"cash_all_in_amount_invalid"})
+        : (preset.id===FIXED_FIFTEEN_DOLLAR_PRESET_ID||preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID)
         ? (Number.isSafeInteger(fields.capitalLimitCents) && fields.capitalLimitCents>=(preset.id===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID?preset.maxEntryAllInCents:preset.maxDailyLossCents)
           ? {ok:true as const,limits:{capitalLimitCents:fields.capitalLimitCents,
               maxEntryStakeCents:preset.maxEntryStakeCents,maxEntryAllInCents:preset.maxEntryAllInCents,

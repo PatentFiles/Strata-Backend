@@ -219,7 +219,7 @@ export function evaluateV13LiveMoneyRisk(
   // may produce $4.60 gross (10 contracts at 46 cents) and must not be
   // spuriously rejected. Historical $1.50 approval ceilings remain blocked.
   // Protective reduce-only exits do not call this entry-only evaluator.
-  if (p.maxEntryStakeCents < V13_MIN_ENTRY_STAKE_CENTS) {
+  if (p.maxEntryStakeCents < (input.noLossCap?1:V13_MIN_ENTRY_STAKE_CENTS)) {
     return { ok: false, reason: "live_money_entry_below_minimum_stake" };
   }
 

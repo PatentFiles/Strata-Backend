@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET} from "./sharedPresets";
+import {STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET, CASH_ALL_IN_NO_LOSS_CAP_PRESET,makeCashAllInAllocationPreset} from "./sharedPresets";
 import {resolveStrictPresetStake} from "./strictPresetStake";
 
 const standard=STANDARD_PROPORTIONAL_PRESET;
@@ -136,4 +136,55 @@ test("the $5 reference ratios apply exactly from $5 through $25,000 without dail
    {presetId:PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET.id,presetRevision:1,capitalBudgetCents:495000},
    494999,99000);
  assert.equal(missingCash.ok,false);
+});
+
+test("all-in selected $5, $100, $990 and $25k each require NO cash multiplier",()=>{
+ for(const stake of [500,10000,99000,2500000]){
+  const decision=resolveStrictPresetStake(CASH_ALL_IN_NO_LOSS_CAP_PRESET,
+    {presetId:CASH_ALL_IN_NO_LOSS_CAP_PRESET.id,presetRevision:1,capitalBudgetCents:stake},
+    stake,stake);
+  assert.equal(decision.ok,true,JSON.stringify({stake,decision}));
+  if(!decision.ok)continue;
+  assert.deepEqual([decision.stakeCents,decision.limits.capitalLimitCents,
+    decision.limits.maxEntryStakeCents,decision.limits.maxEntryAllInCents,
+    decision.limits.maxDailyLossCents,decision.limits.maxTotalLossCents],
+    [stake,stake,stake,stake,stake,stake]);
+  assert.equal(resolveStrictPresetStake(CASH_ALL_IN_NO_LOSS_CAP_PRESET,
+    {presetId:CASH_ALL_IN_NO_LOSS_CAP_PRESET.id,presetRevision:1,capitalBudgetCents:stake},
+    stake-1,stake).ok,false,"Cannot spend more than actual bot cash");
+  assert.deepEqual(resolveStrictPresetStake(CASH_ALL_IN_NO_LOSS_CAP_PRESET,
+    {presetId:CASH_ALL_IN_NO_LOSS_CAP_PRESET.id,presetRevision:1,capitalBudgetCents:stake*5},
+    stake*5,stake),{ok:false,reason:"cash_all_in_allocation_or_budget_mismatch"},
+    "Legacy 5x capital requirement must NOT be accepted as this policy");
+ }
+ for(const invalid of [0,499,2500001]){
+  const d=resolveStrictPresetStake(CASH_ALL_IN_NO_LOSS_CAP_PRESET,
+   {presetId:CASH_ALL_IN_NO_LOSS_CAP_PRESET.id,presetRevision:1,capitalBudgetCents:invalid},
+   3000000,invalid);
+  assert.equal(d.ok,false);
+ }
+});
+
+test("cash allocation risk is part of selected stake, not an extra bankroll multiple",()=>{
+ for(const [budget,pct,expected] of [
+  [500,100,500],[2000,6,120],[10000,6,600],[10000,20,2000],
+  [10000,100,10000],[100000,6,6000],[800000,20,160000],
+  [800000,100,800000],[2500000,100,2500000],[500,1,5],
+ ]){
+  const p=makeCashAllInAllocationPreset(pct);
+  const good=resolveStrictPresetStake(p,{
+   presetId:p.id,presetRevision:1,capitalBudgetCents:budget},
+   budget,expected);
+  assert.equal(good.ok,true,JSON.stringify({budget,pct,good}));
+  if(good.ok)assert.deepEqual([good.stakeCents,good.limits.capitalLimitCents,
+    good.limits.maxEntryStakeCents,good.limits.maxEntryAllInCents,
+    good.limits.maxDailyLossCents,good.limits.maxTotalLossCents],
+    [expected,budget,expected,expected,budget,budget]);
+  assert.equal(resolveStrictPresetStake(p,{presetId:p.id,presetRevision:1,
+    capitalBudgetCents:budget},budget-1,expected).ok,false);
+  assert.equal(resolveStrictPresetStake(p,{presetId:p.id,presetRevision:1,
+    capitalBudgetCents:budget},budget,expected+1).ok,false);
+  assert.equal(resolveStrictPresetStake(p,{presetId:p.id,presetRevision:0,
+    capitalBudgetCents:budget},budget,expected).ok,false);
+ }
 });

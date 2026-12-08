@@ -20,7 +20,7 @@ test('reserved cash and a higher owner minimum are never swept; fractional cents
  assert.equal(automaticTransferAmount('fixed_amount',200,199),0);
 });
 test('invalid evidence never becomes a zero floor',()=>{
- for(const v of [undefined,null,0,499,500.5,NaN,Infinity,'5e2','0500',-500])assert.throws(()=>requiredTradingCapitalCents(v));
+ for(const v of [undefined,null,0,0.5,500.5,NaN,Infinity,'5e2','0500',-500])assert.throws(()=>requiredTradingCapitalCents(v));
  assert.throws(()=>protectedTransferCash({stakeCents:500,ownerRetainCents:0,cashMicros:'1',reservedMicros:'2'}));
 });
 test('nested/outer account contradictions and sub-micro dollars fail closed',()=>{
@@ -32,4 +32,31 @@ test('nested/outer account contradictions and sub-micro dollars fail closed',()=
 test('deposits and withdrawals change net capital, never original opening basis or trading P&L',()=>{
  assert.equal(fundedCapitalBasis({initial_cash_micros:'25000000',net_funding_micros:'100000000'}),125000000n);
  assert.equal(fundedCapitalBasis({initial_cash_micros:'100000000',net_funding_micros:'-75000000'}),25000000n);
+});
+
+test('stopped manual withdrawal may return ALL $50 to Kalshi cashier but automatic retains the saved stake',()=>{
+ const item={stakeCents:5000,ownerRetainCents:0,cashMicros:'50000000',reservedMicros:'0'};
+ const manual=protectedTransferCash({...item,manualFullWithdrawal:true});
+ assert.deepEqual(manual,{requiredCapitalCents:0,minimumRetainedCents:0,maximumCents:5000});
+ const automatic=protectedTransferCash(item);
+ assert.deepEqual(automatic,{requiredCapitalCents:5000,minimumRetainedCents:5000,maximumCents:0});
+ assert.deepEqual(protectedTransferCash({...item,manualFullWithdrawal:true,ownerRetainCents:700}),
+   {requiredCapitalCents:0,minimumRetainedCents:700,maximumCents:4300});
+ assert.equal(protectedTransferCash({...item,manualFullWithdrawal:true,reservedMicros:'1000000'}).maximumCents,4900);
+ assert.throws(()=>protectedTransferCash({...item,manualFullWithdrawal:true,reservedMicros:'50000001'}));
+});
+test('manual cash back to cashier is unrelated to prior realized trading losses',()=>{
+ const value={stakeCents:500,ownerRetainCents:0,cashMicros:'770000',reservedMicros:'0',manualFullWithdrawal:true};
+ assert.equal(protectedTransferCash(value).maximumCents,77);
+});
+
+test('1-100% allocation below $5 is valid cash risk and never blocks all-cash manual exit',()=>{
+ assert.equal(requiredTradingCapitalCents(120),120);
+ assert.equal(requiredTradingCapitalCents(1),1);
+ assert.deepEqual(protectedTransferCash({stakeCents:120,ownerRetainCents:0,
+   cashMicros:'770000',reservedMicros:'0',manualFullWithdrawal:true}),
+  {requiredCapitalCents:0,minimumRetainedCents:0,maximumCents:77});
+ assert.deepEqual(protectedTransferCash({stakeCents:120,ownerRetainCents:0,
+   cashMicros:'770000',reservedMicros:'0'}),
+  {requiredCapitalCents:120,minimumRetainedCents:120,maximumCents:0});
 });
