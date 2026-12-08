@@ -1,3 +1,4 @@
+import {isCurrentDecisionBrti,type DecisionBrtiEvent} from "../brtiDecisionEvents";
 import {inspectEconomicProtectiveEvidence} from './economicExitProtectiveEvidence';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {captureDurableProtectiveFinalMetadata} from "./durableOwnerFeePolicy";
@@ -51,7 +52,7 @@ type FinalFenceStage=
  |"held_source_expired_before_commit"|"economic_evidence_expired_before_commit"
  |"reservation_expired_before_commit"|"heartbeat_expired_before_commit"
  |"wire_clock_invalid"|"wire_economic_evidence_expired"|"wire_reservation_heartbeat_or_release_expired"
- |"wire_held_source_expired"|"wire_fee_evidence_expired";
+ |"wire_brti_continuity_lost"|"wire_held_source_expired"|"wire_fee_evidence_expired";
 type FinalFenceOperation=
  |"connect"|"transaction_setup"|"fee_authority"
  |"signer_fingerprint"|"standing_history"|"standing_review"|"locked_intent_read"
@@ -231,6 +232,7 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
  Promise<{attempted:boolean;receipt:Receipt;expiredBeforeSend?:true;noExactRowBeforeCommit?:true;diagnosticStage?:FinalFenceStage;diagnosticFault?:FinalFenceFault}>{
  let c:DBClient|null=null,committed=false,eligible=false,commitStarted=false;
  let operation:FinalFenceOperation="connect";
+ let pinnedBrti:DecisionBrtiEvent|undefined;
  let economicObservedAt:number|null=null,economicDeadline=Infinity;
  const denied=(diagnosticStage:FinalFenceStage)=>({attempted:false,receipt:null,diagnosticStage});
  let evidenceStart=NaN,remainingMs=NaN,sourceRemainingMs=NaN,feeAuthorityStart=NaN,feeAuthorityRemainingMs=NaN;
@@ -380,9 +382,14 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
    // Valid expiry remains distinguishable from tampering or lost custody.
    const directSource=input.directHeldSource,sourceId=owned.sourceDirectHeldId,parentId=row.parent_id;
    const heldSource=owned.source,heldClock=Math.ceil(Date.parse(owned.source.evaluated_at)+row.source_age_ms);
-   if(!await measure("held_source_custody",()=>directSource.verifyHeldForFinalFence(
-      c as unknown as Pick<PoolClient,"query">,sourceId,parentId,heldClock,heldSource)))
-     return denied("held_source_custody");
+   const custody=await measure("held_source_custody",()=>directSource.verifyHeldForFinalFence(
+      c as unknown as Pick<PoolClient,"query">,sourceId,parentId,heldClock,heldSource));
+   if(custody==="expired")return {attempted:false,receipt:null,expiredBeforeSend:true,diagnosticStage:"held_source_expired_before_commit"};
+   if(custody!==true)return denied("held_source_custody");
+   // The locked read verified this exact sealed live receipt. Retain its event
+   // across COMMIT and signing; a later tick cannot replace its provenance.
+   pinnedBrti=heldSource.brti as DecisionBrtiEvent|undefined;
+   if(!pinnedBrti)return denied("held_source_custody");
   }
   const releaseRemaining=standingAllowed?Infinity:row.release_remaining_ms;
   if(sourceLifetime===null||(!standingAllowed&&(typeof releaseRemaining!=="number"||
@@ -483,6 +490,7 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
       (economicObservedAt!==null&&(Date.now()<economicObservedAt||Date.now()-economicObservedAt>5000))?"wire_economic_evidence_expired":
     current-evidenceStart>=remainingMs?"wire_reservation_heartbeat_or_release_expired":
     current-evidenceStart>sourceRemainingMs?"wire_held_source_expired":
+    pinnedBrti&&!isCurrentDecisionBrti(pinnedBrti)?"wire_brti_continuity_lost":
     (feeAuthority&&(current<feeAuthorityStart||current-feeAuthorityStart>=feeAuthorityRemainingMs||!feeAuthority.providerFresh()))?"wire_fee_evidence_expired":undefined;
    if(expiryStage)throw Error("protective_exit_final_evidence_expired");
    attempted=true;

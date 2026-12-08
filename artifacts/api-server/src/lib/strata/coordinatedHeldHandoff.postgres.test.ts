@@ -1,3 +1,4 @@
+import {observeClaimedCustody} from "./fixtures/retainedHeldCustody.fixture";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -46,7 +47,7 @@ function loseCommitAck(db: Pool, kind: string, committed: boolean, cancelAfterAc
 }
 
 test("serialized held handoff across independent native PostgreSQL pools", { timeout: 60_000 }, async t => {
-  await withPublicHeldReplacementFixture({ holderId: "offline-coordinated-baseline", cooperativeFeeMode: "reviewed", expectedProtectivePosts: 2,
+  await withPublicHeldReplacementFixture({ holderId: "offline-coordinated-baseline", cooperativeFeeMode: "reviewed", expectedProtectivePosts: 0,
     async exercise({ db, owner, account, otherAccount, sha, material, transport, readState, exchange, signedPaths }) {
       const { rows } = await db.query(`SELECT 1 FROM information_schema.columns WHERE table_schema='public'
         AND table_name='v13_production_account' AND column_name='owner_control_epoch'`);
@@ -308,7 +309,7 @@ test("serialized held handoff across independent native PostgreSQL pools", { tim
           });
         }
 
-        await t.test("a signed drain transfers exactly once, closes held-only and retires flat", async () => {
+        await t.test("a signed drain transfers exactly once and retains the held position", async () => {
           const { gate, request, lease } = await prepare(destinationId);
           for (const changed of [{ ownerId: randomUUID() }, { accountId: otherAccount },
             { fencingToken: String(lease.fencingToken + 1) }, { releaseSha: "b".repeat(40) }]) {
@@ -344,6 +345,7 @@ test("serialized held handoff across independent native PostgreSQL pools", { tim
             assert.deepEqual(await successor.acceptCoordinatedHeld(receipt), refused);
           } finally { process.env.STRATA_PUBLIC_SELF_SERVICE_QUALIFIED_SHA = sha; }
           assert.equal(signedPaths.length, before);
+          const assertCustody = await observeClaimedCustody(readState);
           const results = await Promise.all([successor.acceptCoordinatedHeld(receipt), successor.acceptCoordinatedHeld(receipt)]);
           const transferred = results.find(result => result.status === "COMMITTED");
           assert(transferred?.start.workerStarted, JSON.stringify(results));
@@ -353,24 +355,11 @@ test("serialized held handoff across independent native PostgreSQL pools", { tim
           assert.deepEqual(audit?.payload.coordination.request, request);
           assert.equal(audit?.payload.nextToken, String(lease.fencingToken + 1));
           assert.deepEqual(await successor.acceptCoordinatedHeld(receipt), refused);
-          const deadline = Date.now() + 20_000;
-          while (successor.isScheduled(owner, account) && Date.now() < deadline) await pause(25);
-          assert.equal(successor.isScheduled(owner, account), false);
-          assert.deepEqual(exchange.summary().submitted.map(({ count, filled }) => [count, filled]), [[300, 100], [200, 200]]);
-          assert.equal(exchange.summary().quantity, 0);
-          const final = await readState();
-          const retired = final.lease as { state: string; arm_requested: boolean };
-          assert.deepEqual([retired.state, retired.arm_requested], ["released", false]);
-          const closed = final.account as { reserved_micros: number; cash_micros: number; blocked_reason: unknown };
-          assert.deepEqual([closed.reserved_micros, closed.cash_micros, closed.blocked_reason], [0, 24_900_000, null]);
-          const intents = final.intents as { kind: string; request: { action: string; reduceOnly: boolean } }[];
-          assert.equal(intents.length, 3);
-          const entries = intents.filter(intent=>intent.kind==="ENTRY");
-          const exits = intents.filter(intent=>intent.kind==="EXIT");
-          assert.equal(entries.length,1);
-          assert.equal(entries[0]!.request.action,"BUY");
-          assert.equal(exits.length,2);
-          assert(exits.every(intent => intent.request.action === "SELL" && intent.request.reduceOnly));
+          await assertCustody(exchange);
+          assert(successor.isScheduled(owner, account));
+          const retained = await leaseRow();
+          assert.deepEqual([retained.holder_id, retained.fencing_token, retained.state, retained.arm_requested, retained.account_kill],
+            [audit?.payload.nextHolder, audit?.payload.nextToken, "owned", false, false]);
           assert.deepEqual(await foreign(), otherBefore);
         });
       } finally {

@@ -5,13 +5,14 @@ import {createRequire} from 'node:module';
 import {generateKeyPairSync} from 'node:crypto';
 import {build} from 'esbuild';
 import path from 'node:path';
+import net from 'node:net';
 // Execute the real supervisor START/open callback and real executor factory.
 // Only authority/provider/DB ports and timer scheduling are synthetic. This is
 // wiring evidence, NOT an authorization, native database, or live efficacy test.
 const root=process.cwd();mkdirSync(path.join(root,'dist'),{recursive:true});const dir=mkdtempSync(path.join(root,'dist/wiring-'));
 const G='globalThis.__snapshotWiringFixture';
 const intercepted=new Set();
-const plugin={name:'synthetic-authority-and-scheduler',setup(b){b.onLoad({filter:/[\\/](personalExecutionSupervisor|accountProductionSession|personalExchangeRead|protectiveExitStartupRelease|continuousExecutionAuthorization|durableFeeConsumers)\.ts$/},args=>{
+const plugin={name:'synthetic-authority-and-scheduler',setup(b){b.onLoad({filter:/[\\/](personalExecutionSupervisor|accountProductionSession|personalExchangeRead|protectiveExitStartupRelease|continuousExecutionAuthorization|liveEmergencyPolicy|durableFeeConsumers)\.ts$/},args=>{
  const file=args.path.replaceAll('\\','/');intercepted.add(file.split('/').at(-1));
  let s=readFileSync(args.path,'utf8');
  function replace(name,body){const pattern=new RegExp('export (async )?function '+name+'\\(');assert.match(s,pattern);s=s.replace(pattern,(_m,a)=>`${a??''}function original_${name}(`);s+=`\nexport function ${name}(...args:any[]){${body}}\n`;}
@@ -19,6 +20,7 @@ const plugin={name:'synthetic-authority-and-scheduler',setup(b){b.onLoad({filter
   const declaration='let heldRecoveryScope:RecoveryHoldScope|null=null;';assert.ok(s.includes(declaration));
   s=s.replace(declaration,declaration+`${G}.setHeld=(scope:any,signal:any)=>{heldRecoveryScope=scope;heldReadAbort=signal;};`);
  }
+ if(file.endsWith('/liveEmergencyPolicy.ts'))replace('liveEmergencyPolicyBlockReason',`if(!${G}?.offline() || !${G}?.release) return 'brti_live_emergency_policy_unset';return null;`);
  if(file.endsWith('/accountProductionSession.ts')){
   replace('openOwnedExecutionSession',`const session=original_openOwnedExecutionSession(...args);${G}.captured={session,input:args[0]};return session;`);
   replace('scheduleOwnedAccountWorker',`args[0].worker.isScheduled=()=>true;return Promise.resolve({ok:true,reason:'synthetic_no_timer',workerStarted:true,executionActive:false});`);
@@ -31,13 +33,18 @@ const plugin={name:'synthetic-authority-and-scheduler',setup(b){b.onLoad({filter
 });}};
 const out=path.join(dir,'fixture.cjs');
 await build({stdin:{contents:`export {createProductionPersonalSession} from './src/lib/strata/personalExecutionSupervisor';export {ProductionExecutor} from './src/lib/v13-production/executor';export {dedicatedSignerFingerprint} from './src/lib/strata/commissioning';export {readPublicMetadataPrefetchConfig} from './src/lib/strata/publicMetadataPrefetchConfig';`,resolveDir:root,loader:'ts'},outfile:out,bundle:true,platform:'node',format:'cjs',plugins:[plugin],external:['pg-native','pino','pino-pretty','pdfjs-dist'],logLevel:'silent'});
-assert.deepEqual([...intercepted].sort(),['personalExecutionSupervisor.ts','accountProductionSession.ts','personalExchangeRead.ts','protectiveExitStartupRelease.ts','continuousExecutionAuthorization.ts','durableFeeConsumers.ts'].sort(),'Every authority port must be intercepted on this platform');
+assert.deepEqual([...intercepted].sort(),['personalExecutionSupervisor.ts','accountProductionSession.ts','personalExchangeRead.ts','protectiveExitStartupRelease.ts','continuousExecutionAuthorization.ts','durableFeeConsumers.ts','liveEmergencyPolicy.ts'].sort(),'Every authority port must be intercepted on this platform');
+const originalConnect=net.Socket.prototype.connect, originalFetch=globalThis.fetch;
+const deny=()=>{throw Error('snapshot_wiring_external_io_denied');};
+net.Socket.prototype.connect=deny;
+globalThis.fetch=deny;
+const offline=()=>net.Socket.prototype.connect===deny && globalThis.fetch===deny;
 const mod=createRequire(import.meta.url)(out);
 const owner='11111111-1111-4111-8111-111111111111',now=Date.parse('2026-11-18T12:00:00Z');
 const material={keyId:'synthetic-only',privateKey:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({format:'pem',type:'pkcs8'}).toString()};
 const fingerprint=mod.dedicatedSignerFingerprint(material.keyId,material.privateKey);
 function fixture(patch={}){
- const f=globalThis.__snapshotWiringFixture={release:true,fee:true,now,reads:[],captured:null,...patch};
+ const f=globalThis.__snapshotWiringFixture={offline,release:true,fee:true,now,reads:[],captured:null,...patch};
  const row={key_fingerprint:fingerprint,credential_fingerprint:fingerprint,decrypted_secret:JSON.stringify({api_key_id:material.keyId,private_key:material.privateKey}),commissioned:true,execution_enabled:true,kill_switch:false,cash_precision_verified:true,cash_micros:'25000000',reserved_micros:'0',reconciled_at:new Date(now).toISOString(),fee_artifact_digest:'c'.repeat(64),policy_hash:'b'.repeat(64),fee_policy_version:'owner_approved_canonical_terms_v1',fee_source_url:'strata-durable-owner-fee://22222222-2222-4222-8222-222222222222',fee_formula_version:'standard-quadratic-0.07-v1',policy_state:'APPROVED',configured_stake_cents:'100',financial_account_id:owner,provider_connection_id:owner,vault_secret_id:owner,...patch.row};
  const queries=[];
  const db={async query(sql){queries.push(sql);
@@ -100,4 +107,4 @@ test('environment options use exact string true/default off independently',()=>{
  for(const key of ['STRATA_FINAL_ACCOUNT_SNAPSHOT_OVERLAP_ENABLED','STRATA_BOUNDED_HISTORY_READS_ENABLED'])assert.ok(s.includes(`readPublicMetadataPrefetchConfig(process.env.${key})`));
  assert.match(s,/overlapFinalAccountSnapshot:finalAccountSnapshotOverlap.enabled/);assert.match(s,/boundedHistoryReads:boundedHistoryReads.enabled/);
 });
-test.after(()=>{delete globalThis.__snapshotWiringFixture;rmSync(dir,{recursive:true,force:true});});
+test.after(()=>{net.Socket.prototype.connect=originalConnect;globalThis.fetch=originalFetch;delete globalThis.__snapshotWiringFixture;rmSync(dir,{recursive:true,force:true});});

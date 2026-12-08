@@ -16,8 +16,8 @@ test('producer rejection names exact missing field without fabricating a current
  assert.equal(forwardTestFeedError(btc,{...market,target:null,fetchedAt:new Date(now.getTime()-15001)},now,false),'Kalshi market snapshot is missing or stale','stale snapshot cannot be classified as retryable strike');
 });
 test('BTC, executable offers, active status and owned-position gates are unchanged',()=>{
- assert.equal(forwardTestFeedError({...btc,price:NaN},market,now,false),'Coinbase BTC feed is missing, malformed, or stale');
- assert.equal(forwardTestFeedError({...btc,providerAt:new Date(now.getTime()-15001)},market,now,false),'Coinbase BTC feed is missing, malformed, or stale');
+ assert.equal(forwardTestFeedError({...btc,price:NaN},market,now,false),'Authenticated BRTI feed is missing, malformed, or stale');
+ assert.equal(forwardTestFeedError({...btc,providerAt:new Date(now.getTime()-15001)},market,now,false),'Authenticated BRTI feed is missing, malformed, or stale');
  for(const changed of [{yesAsk:null},{noAsk:0},{status:'closed'},{startsAt:new Date(now.getTime()+1)},{endsAt:now}])
   assert.equal(forwardTestFeedError(btc,{...market,...changed},now,false),'Kalshi market is closed or a required side offer is missing');
  assert.equal(forwardTestFeedError(btc,{...market,status:'closed'},now,true),"Open paper position's Kalshi market is no longer active without settlement");

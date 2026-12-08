@@ -1,0 +1,52 @@
+name: "BRTI worker scheduler with 5Hz frames (orders disabled)"
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/brti-468-real-worker-orders-off.yml"
+      - "artifacts/api-server/package.json"
+      - "artifacts/api-server/src/lib/v13-production/brtiOrdersOffProductionWorker.test.ts"
+      - "artifacts/api-server/src/lib/v13-production/worker.ts"
+      - "artifacts/api-server/src/lib/brtiDecisionPublisher.ts"
+      - "artifacts/api-server/src/lib/strata/brtiDecisionFeed.ts"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  orders-off-real-worker:
+    if: github.repository == 'PatentFiles/Strata-Backend'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      NODE_ENV: test
+      LIVE_EXECUTION_ENABLED: "false"
+      V13_PRODUCTION_EXECUTION_ENABLED: "false"
+      DATABASE_URL: "postgresql://nobody:nobody@127.0.0.1:1/unreachable"
+    steps:
+      - name: Check out exact candidate without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "9.15.9"
+          run_install: false
+      - name: Frozen dependency graph
+        run: pnpm install --frozen-lockfile
+      - name: Real ProductionWorker scheduler, synthetic authenticated-frame structure, no transport
+        run: |
+          set -euo pipefail
+          test "$LIVE_EXECUTION_ENABLED" = false
+          test "$V13_PRODUCTION_EXECUTION_ENABLED" = false
+          pnpm --dir artifacts/api-server run test:brti-orders-off-worker
+      - name: Explicitly label evidence scope
+        if: success()
+        run: |
+          echo "Orders-off ProductionWorker scheduler fixture passed at $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+          echo "No real Kalshi credential, live account worker, actual fee authority, or production restart is proven by this job." >> "$GITHUB_STEP_SUMMARY"
+          echo "Protected authenticated 5Hz reader proof and separate emergency-only exit approval remain mandatory." >> "$GITHUB_STEP_SUMMARY"

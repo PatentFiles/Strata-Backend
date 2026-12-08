@@ -15,12 +15,12 @@ const regressionEntries=[
  'forwardTransactionTiming','forwardCycleDiagnostics',
  'v13-production/workerSignalWake','v13-production/workerPublicMetadataPrefetch',
  'v13-production/executorStageTiming','v13-production/entryQuoteEvidence',
- 'v13-production/workerUnknownEntryRecovery','v13-production/workerProtectiveRecovery',
+ 'v13-production/workerUnknownEntryRecovery',
  'strata/entryWireClock','strata/boundedUnknownEntryRecovery',
  'strata/boundedUnknownEntryReadRunner','strata/unknownEntryRecoveryHold',
  'strata/workerUncertainOrderGate','strata/protectiveExitSourceFreshness',
 ];
-const entries=['v13-production/producerWorkerRecoveryReplay','v13-production/workerLifecycle',...(args.length?regressionEntries:[])];
+const entries=['v13-production/workerLifecycle',...(args.length?regressionEntries:[])];
 try{
  const fence=join(temporary,'offline.cjs');
  writeFileSync(fence,`
@@ -48,4 +48,8 @@ try{
    NODE_PATH:join(api,'node_modules'),DATABASE_URL:'postgresql://unused:unused@127.0.0.1:1/unused'}});
  if(result.error)throw result.error;
  if(result.status!==0)throw Error(`timing_recovery_replay_failed:${result.status}:${result.signal??'no_signal'}`);
+ {
+  const held=spawnSync(process.execPath,[join(api,"scripts/run-offline-held-worker.mjs"),"producerWorkerRecoveryReplay",...(args.length?["workerProtectiveRecovery"]:[])],{stdio:"inherit"});
+  if(held.status!==0)throw Error("offline_held_worker_regression_failed");
+ }
 }finally{rmSync(temporary,{recursive:true,force:true});}

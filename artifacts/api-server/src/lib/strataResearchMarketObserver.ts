@@ -1,7 +1,7 @@
 /**
  * Optional single-process, READ-ONLY research observers for:
  * - sequenced Kalshi book on the currently paper-tracked KXBTC15M market
- * - independent Coinbase Exchange BTC-USD trade ticker
+ * - existing authenticated BRTI reference (no second spot connection)
  *
  * Both are disabled by default, require explicit production opt-in,
  * never mutate strategy decisions, balances, fills, or any trading states.
@@ -12,33 +12,25 @@ import {performance} from "node:perf_hooks";
 import {createPrivateKey,createSign,constants} from "node:crypto";
 import {getEngineStatus} from "./forwardTestRepository";
 import {readKalshiBrtiShadowStatus} from "./kalshiBrtiShadowStream";
-import {MarketEventAgeWindow,SequencedKalshiBook,parseCoinbaseRealtimeTicker,
- marketStreamStalled,marketBookNeedsRefresh,validCoinbaseHeartbeat,
- evaluateTriangulatedMarket,researchDiagnosticSummary,createResearchDiagnosticReporter,type CoinbaseTicker} from "./strataResearchMarketStreams";
+import {MarketEventAgeWindow,SequencedKalshiBook,marketBookNeedsRefresh,
+ evaluateTriangulatedMarket,researchDiagnosticSummary,createResearchDiagnosticReporter} from "./strataResearchMarketStreams";
 
 const WS="wss://external-api-ws.kalshi.com/trade-api/ws/v2";
-const COINBASE="wss://ws-feed.exchange.coinbase.com";
 const tickPattern=/^KXBTC15M-[A-Z0-9-]{5,90}$/;
 const MAX_MESSAGE_SIZE=256_000;
 type Reason="DISABLED"|"CONNECTING"|"UNAVAILABLE"|"CONNECTED"|"AWAITING_SNAPSHOT";
 let running=false,halted=false;
-let kalshi:WebSocket|null=null,coinbase:WebSocket|null=null;
+let kalshi:WebSocket|null=null;
 let depth:SequencedKalshiBook|null=null;
 let depthTicker:string|null=null;
-let depthState:Reason="DISABLED",coinbaseState:Reason="DISABLED";
-let cb:CoinbaseTicker|null=null;
-let lastCoinbaseSeq:number|null=null;
-let cbInvalid=0,cbSequenceRegressions=0,kalshiReconnects=0;
-const cbAges=new MarketEventAgeWindow();
+let depthState:Reason="DISABLED";
+let kalshiReconnects=0;
 const depthAges=new MarketEventAgeWindow();
 let lastDepthError:string|null=null;
-let lastCoinbaseError:string|null=null;
 let monitor:ReturnType<typeof setInterval>|null=null;
-let cbRetry:ReturnType<typeof setTimeout>|null=null;
 let bookRetry:ReturnType<typeof setTimeout>|null=null;
 let bookEpoch=0;
 let disposeBookTimers:(()=>void)|null=null;
-let disposeCoinbaseTimers:(()=>void)|null=null;
 
 export function readTriangulatedMarketStatus(now=Date.now()){
  const brti=readKalshiBrtiShadowStatus(now);
@@ -46,24 +38,23 @@ export function readTriangulatedMarketStatus(now=Date.now()){
     {indexUsd:brti.fastIndex.valueUsd,sourceAtMs:brti.fastIndex.sourceTimestampMs}:
     brti.instantSourceFresh&&brti.lastIndex?
     {indexUsd:brti.lastIndex.currentIndexUsd,sourceAtMs:brti.lastIndex.sourceTimestampMs}:null;
- const validCb=cb&&now-cb.sourceAtMs>=0&&now-cb.sourceAtMs<=3000?cb:null;
  const book=depth?.get(now)??null;
  return {mode:"RESEARCH_ONLY" as const,tradingAuthority:false as const,
-  state:{coinbase:coinbaseState,kalshiOrderbook:depthState,
+  state:{coinbase:"DISABLED",kalshiOrderbook:depthState,
     brtiSettlement:brti.state,brtiInstant5Hz:brti.fastState},
   ticker:depthTicker,
   sources:{
    brtiIndex:index?{sourceAtMs:index.sourceAtMs,indexUsd:index.indexUsd,
        source:brti.fastSourceFresh?"BRTI_5HZ":"BRTI_1HZ",settlementVerified:false}:null,
-   coinbase:validCb,
+   coinbase:null,
    kalshiBook:book,
    brtiFinalMinute:brti.sourceFresh?brti.lastFrame:null,
   },
-  health:evaluateTriangulatedMarket(index,validCb,book,now),
-  diagnostics:{cbInvalid,cbSequenceRegressions,kalshiReconnects,
+  health:evaluateTriangulatedMarket(index,null,book,now),
+  diagnostics:{cbInvalid:0,cbSequenceRegressions:0,kalshiReconnects,
     bookGaps:book?.gaps??0,bookInvalid:book?.invalidFrames??0,
-    lastDepthError,lastCoinbaseError,
-    ageDiagnostics:{coinbaseTickerEvent:cbAges.summary(),kalshiOrderbookUpdate:depthAges.summary()}},
+    lastDepthError,lastCoinbaseError:null,
+    ageDiagnostics:{coinbaseTickerEvent:{samples:0,p95Ms:null},kalshiOrderbookUpdate:depthAges.summary()}},
   noOrdersSubmitted:true,liveDecisionAuthority:false};
 }
 export function triangulationConfigured(env:NodeJS.ProcessEnv=process.env){
@@ -235,77 +226,6 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
    scheduleBookRetry(ticker);
   });
  };
- const connectCoinbase=()=>{
-  if(halted)return;
-  coinbaseState="CONNECTING";cb=null;lastCoinbaseSeq=null;
-  let ws:WebSocket;
-  try{ws=new WebSocket(COINBASE);}catch{
-   coinbaseState="UNAVAILABLE";lastCoinbaseError="coinbase_ws_setup_failed";
-   return scheduleCoinbase();
-  }
-  coinbase=ws;
-  let lastCoinbaseHeartbeatOrTickerAt=Date.now();
-  const cbWatchdog=setInterval(()=>{
-    if(halted||coinbase!==ws)return;
-    if(marketStreamStalled(lastCoinbaseHeartbeatOrTickerAt,Date.now())){
-      lastCoinbaseError="coinbase_ticker_and_heartbeat_timeout";
-      cb=null;coinbaseState="UNAVAILABLE";
-      try{ws.close()}catch{/* fail closed; timeout monitored */}
-    }
-  },3000);
-  cbWatchdog.unref?.();
-  disposeCoinbaseTimers=()=>clearInterval(cbWatchdog);
-  ws.addEventListener("open",()=>{
-   if(halted||coinbase!==ws)return;
-   try{
-     ws.send(JSON.stringify({type:"subscribe",product_ids:["BTC-USD"],
-       channels:["ticker","heartbeat"]}));
-   }catch{
-     lastCoinbaseError="coinbase_subscription_send_failed";
-     try{ws.close()}catch{/* fail closed */}
-   }
-  });
-  ws.addEventListener("message",event=>{
-   if(halted||coinbase!==ws||typeof event.data!=="string"||
-      event.data.length>MAX_MESSAGE_SIZE)return;
-   let raw:unknown;
-   try{raw=JSON.parse(event.data)}catch{cbInvalid++;return;}
-   if(!raw||typeof raw!=="object")return;
-   const f=raw as Record<string,unknown>;
-   if(f.type==="error"){lastCoinbaseError="coinbase_subscription_refused";
-      coinbaseState="UNAVAILABLE";try{ws.close()}catch{}return;}
-   if(f.type==="subscriptions"){coinbaseState="CONNECTED";return;}
-   if(f.type==="heartbeat"){
-     if(validCoinbaseHeartbeat(f,Date.now()))lastCoinbaseHeartbeatOrTickerAt=Date.now();
-     return;
-   }
-   if(f.type!=="ticker")return;
-   const parsed=parseCoinbaseRealtimeTicker(raw,Date.now());
-   if(!parsed){cbInvalid++;return;}
-   // Ticker sequence can skip across other Coinbase channels; only
-   // strictly declining or repeated sequences are invalid.
-   if(lastCoinbaseSeq!==null&&parsed.sequence<=lastCoinbaseSeq){
-     cbSequenceRegressions++;return;
-   }
-   cb=parsed;lastCoinbaseSeq=parsed.sequence;coinbaseState="CONNECTED";
-   lastCoinbaseHeartbeatOrTickerAt=Date.now();
-   cbAges.observe(parsed.sourceAtMs,parsed.receivedAtMs);
-  });
-  ws.addEventListener("error",()=>{if(coinbase===ws)
-   lastCoinbaseError="coinbase_ws_transport_error";});
-  ws.addEventListener("close",()=>{
-   clearInterval(cbWatchdog);
-   if(coinbase===ws)disposeCoinbaseTimers=null;
-   if(halted||coinbase!==ws)return;
-   coinbase=null;cb=null;coinbaseState="UNAVAILABLE";
-   scheduleCoinbase();
-  });
- };
- const scheduleCoinbase=()=>{
-  if(halted||cbRetry)return;
-  cbRetry=setTimeout(()=>{cbRetry=null;if(!halted)connectCoinbase();},15_000);
-  cbRetry.unref?.();
- };
  let checking=false;
  let lastMarketLookupMs:number|null=null;
  const report=createResearchDiagnosticReporter(summary=>console.info(JSON.stringify(summary)));
@@ -334,7 +254,6 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
    checking=false;
   }
  };
- connectCoinbase();
  if(!enabledSigner){depthState="UNAVAILABLE";lastDepthError="restricted_read_signer_missing";}
  else{void refreshMarket();}
  monitor=setInterval(()=>{
@@ -346,11 +265,7 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
  return {stop:()=>{
   halted=true;running=false;
   if(monitor){clearInterval(monitor);monitor=null;}
-  if(cbRetry){clearTimeout(cbRetry);cbRetry=null;}
   closeBook();
-  disposeCoinbaseTimers?.();disposeCoinbaseTimers=null;
-  const c=coinbase;coinbase=null;cb=null;
-  try{c?.close()}catch{/* no trade transport */}
-  depthState="DISABLED";coinbaseState="DISABLED";
+  depthState="DISABLED";
  }};
 }

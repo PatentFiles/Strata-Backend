@@ -1,3 +1,4 @@
+import {observeClaimedCustody} from "./fixtures/retainedHeldCustody.fixture";
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -35,7 +36,7 @@ const expiredClaim = testCase.startsWith("expired-claim-");
 const scenario = expiredClaim ? testCase.slice("expired-claim-".length) : testCase;
 assert(["reviewed", "durable", "stop", "kill", "unknown", "rolled-back"].includes(scenario) ||
   (expiredClaim ? ["missing", "transferred"].includes(scenario) : scenario === "claim"));
-const close = ["reviewed", "durable", "claim"].includes(scenario);
+const expectsCustody = ["reviewed", "durable", "claim"].includes(scenario);
 const reclaimKind = "COOPERATIVE_HELD_COORDINATED_RECLAIM";
 const refused = { status: "REFUSED" };
 
@@ -49,14 +50,14 @@ test(`native staging supervisor restores acknowledged held custody (${testCase})
   const reclaimPrepared = latch(), claimLockIssued = latch();
   const destinationClock = new AsyncLocalStorage<number>();
   const realNow = Date.now;
-  if (expiredClaim && close) t.mock.method(Date, "now", () => destinationClock.getStore() ?? realNow());
+  if (expiredClaim && expectsCustody) t.mock.method(Date, "now", () => destinationClock.getStore() ?? realNow());
   let holdOwnerProof = false;
   const attemptedCommit = new WeakSet<PoolClient>();
   try {
     await withPublicHeldReplacementFixture({
       holderId: "offline-coordinated-reclaim-baseline",
       cooperativeFeeMode: scenario === "durable" ? "durable" : "reviewed",
-      expectedProtectivePosts: close ? 2 : 0,
+      expectedProtectivePosts: 0,
       createIncumbent(db, transport, kalshiGet) {
         // Pause initial recurring work while the fixture seeds its acknowledged
         // BUY. Reset immediately after the real supervisor drains that worker.
@@ -97,7 +98,8 @@ test(`native staging supervisor restores acknowledged held custody (${testCase})
         const destinationDb = new NativePool({ connectionString: process.env.V13_DISPOSABLE_DATABASE_URL!, max: 3 });
         const claimReady = latch(), continueClaim = latch(), bootstrapReady = latch(), continueBootstrap = latch();
         let destinationAccountLocks = 0;
-        let destinationDatabaseClockChecks = 0;
+        const destinationClocks: {at: number; afterHandoffWrite: boolean; locks: number}[] = [];
+        let handoffWritten = false;
         let destinationBalanceReads = 0;
         const claimDb = intercept(destinationDb, (client, sql, args) => {
           const result = client.query(sql, args);
@@ -105,7 +107,13 @@ test(`native staging supervisor restores acknowledged held custody (${testCase})
             destinationAccountLocks++;
             if (scenario === "durable" && (!expiredClaim || destinationAccountLocks === 2)) claimLockIssued.open();
           }
-          if (sql.includes(" AS now_ms")) destinationDatabaseClockChecks++;
+          if (sql.startsWith("INSERT INTO public.v13_production_observation") && args?.[2] === "COOPERATIVE_HELD_LEASE_HANDOFF") {
+            return result.then(row => { handoffWritten = true; return row; });
+          }
+          if (sql.includes(" AS now_ms")) return result.then(row => {
+            destinationClocks.push({ at: Number(row.rows[0]!.now_ms), afterHandoffWrite: handoffWritten, locks: destinationAccountLocks });
+            return row;
+          });
           return result;
         });
         const successor = createProductionPersonalSession(claimDb, { cooperativeHeldHandoffStaging: {
@@ -131,6 +139,7 @@ test(`native staging supervisor restores acknowledged held custody (${testCase})
         const foreign = async () => (await db.query(`SELECT to_jsonb(a) AS account FROM public.v13_production_account a
           WHERE id=$1`, [otherAccount])).rows[0];
         const otherBefore = await foreign();
+        const assertCustody = await observeClaimedCustody(readState);
         let claim: ReturnType<typeof successor.acceptCoordinatedHeld> | undefined;
         let reclaim: ReturnType<typeof incumbent.reclaimCoordinatedHeldIncumbent> | undefined;
         try {
@@ -177,7 +186,7 @@ test(`native staging supervisor restores acknowledged held custody (${testCase})
           }
 
           if (expiredClaim) {
-            claim = close ? destinationClock.run(Date.now(), () => successor.acceptCoordinatedHeld(serialized)) :
+            claim = expectsCustody ? destinationClock.run(Date.now(), () => successor.acceptCoordinatedHeld(serialized)) :
               successor.acceptCoordinatedHeld(serialized);
             await Promise.race([(scenario === "transferred" ? bootstrapReady : claimReady).wait,
               claim.then(result => assert.fail(JSON.stringify(result)))]);
@@ -253,7 +262,10 @@ test(`native staging supervisor restores acknowledged held custody (${testCase})
                 continueClaim.open();
                 assert.deepEqual(await claim, refused);
                 assert.equal(destinationAccountLocks, 2);
-                assert.equal(destinationDatabaseClockChecks, 2);
+                // Claim admission, bootstrap deadline computation, then the grant fence after writing the handoff.
+                assert.deepEqual(destinationClocks.map(c => [c.locks, c.afterHandoffWrite, c.at >= request.expiresAtMs]),
+                  [[1, false, false], [2, false, true], [2, true, true]]);
+                assert(destinationClocks.every(c => Number.isSafeInteger(c.at)));
                 assert.deepEqual(await leaseRow(), original);
                 assert.equal(await observation(receipt.payload.id), undefined);
               }
@@ -365,19 +377,16 @@ test(`native staging supervisor restores acknowledged held custody (${testCase})
             assert.equal(bootstraps[0]!.payload.holderId, original.holder_id);
             assert.equal(String(bootstraps[0]!.payload.fencingToken), audit?.payload.nextToken);
           }
-          if (close) {
-            const custodian = scenario === "claim" ? successor : incumbent;
-            const deadline = Date.now() + 20_000;
-            while (custodian.isScheduled(owner, account) && Date.now() < deadline) await pause(25);
-            assert.equal(custodian.isScheduled(owner, account), false);
-            assert.deepEqual(exchange.summary().submitted.map(({ count, filled }) => [count, filled]), [[300, 100], [200, 200]]);
-            assert.equal(exchange.summary().quantity, 0);
-            const final = await readState();
-            assert.deepEqual((final.intents as { kind: string; request: { action: string; reduceOnly: boolean } }[])
-              .map(({ kind, request }) => [kind, request.action, request.reduceOnly]).sort(),
-            [["ENTRY", "BUY", false], ["EXIT", "SELL", true], ["EXIT", "SELL", true]]);
+          if (expectsCustody) {
+            const claimWon = scenario === "claim";
+            await assertCustody(exchange);
+            assert.equal(incumbent.isScheduled(owner, account), !claimWon);
+            assert.equal(successor.isScheduled(owner, account), claimWon);
+            const audit = await observation(claimWon ? receipt.payload.id : reclaimId);
+            assert(audit);
             const lease = await leaseRow();
-            assert.deepEqual([lease.state, lease.arm_requested], ["released", false]);
+            assert.deepEqual([lease.holder_id, lease.fencing_token, lease.state, lease.arm_requested, lease.account_kill],
+              [claimWon ? audit.payload.nextHolder : audit.payload.holderId, audit.payload.nextToken, "owned", false, false]);
           } else {
             assert.equal(incumbent.isScheduled(owner, account), false);
             assert.equal(successor.isScheduled(owner, account), false);
