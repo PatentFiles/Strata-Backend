@@ -5,6 +5,9 @@ import {createHash,createHmac,randomBytes,randomUUID,timingSafeEqual} from "node
 import type {Pool,PoolClient} from "@workspace/db";
 import {evaluateV13Strategy,needsV13EntryPrice,V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
 import {createPublicForwardTestFeeds,type ForwardTestFeeds} from "../forwardTestFeeds";
+import {createDecisionBrtiReader} from "../strata/brtiDecisionFeed";
+import {isCurrentDecisionBrti,type DecisionBrtiEvent} from "../brtiDecisionEvents";
+import {liveBrtiMode} from "../strata/liveBrtiRelease";
 import {createCurrentMarketSingleFlight} from "../currentMarketSingleFlight";
 import {createPublicBookReader,type ReadonlyResearchBook} from "../forwardTestOrderbookDepth";
 import {emitDirectEntryRolloverGap,publishHeldRolloverDiagnostics} from "../rolloverStrikeDiagnostics";
@@ -35,6 +38,8 @@ type TransferredPosition=Readonly<{
 }>;
 type Environment="LIVE_OBSERVATION"|"SIMULATION";
 export type DirectEvaluation={
+  /** Bound authenticated Kalshi BRTI event, never copied from browser data. */
+  brti?:DecisionBrtiEvent;
  id:string;evaluation_source:"direct_live_v1"|"direct_simulation_v1";execution_environment:Environment;
  market_ticker:string;crossing_key:string;entry_policy_version:string;strategy_parameter_set_id:string;strategy_parameter_hash:string;
  evaluated_at:string;original_oldest_ms:number;market_open_ms:number;market_close_ms:number;
@@ -67,6 +72,7 @@ type Query=Pick<Pool|PoolClient,"query">;
 /** A held position has its own market and quantity; current-window discovery
  * cannot substitute for that contract, including during rollover. */
 export type DirectHeldEvaluation={
+  brti?:DecisionBrtiEvent;
  id:string;evaluation_source:"direct_held_simulation_v1"|"direct_held_live_v1";execution_environment:Environment;
  position_id:string;account_id:string;owner_user_id:string|null;worker_pin:DirectWorkerPin|null;
  market_ticker:string;side:"YES"|"NO";quantity_hundredths:string;
@@ -170,6 +176,15 @@ export class DirectEntrySource{
  #lastReadyMarket:string|null=null;
  #heldPrior:(Prior&{positionId:string})|null=null;#heldPoints:Point[]=[];
  #transferredPosition:TransferredPosition|null=null;
+ #usesBrti=false;#lastBrti:DecisionBrtiEvent|undefined;
+ #observeBrti(event:DecisionBrtiEvent|undefined){
+  if(!this.#usesBrti)return;
+  requireProof(event&&isCurrentDecisionBrti(event),"brti_decision_unavailable");
+  if(this.#lastBrti?.generation!==event.generation||this.#lastBrti.continuity!==event.continuity){
+   this.#prior=null;this.#points=[];this.#clearHeld();this.#warren?.invalidate();
+  }
+  this.#lastBrti=event;
+ }
  #clearHeld(){this.#heldPrior=null;this.#heldPoints=[];}
  private constructor(scope:DirectScope,environment:Environment,private readonly feeds:ForwardTestFeeds,private readonly clock:()=>number,private readonly auditPolicy:LiveDecisionPolicy={}){
   requireProof(typeof scope.accountId==="string"&&scope.accountId.length>0&&scope.accountId.length<=128&&
@@ -189,9 +204,14 @@ export class DirectEntrySource{
   const feeds=createPublicForwardTestFeeds(fetch,()=>new Date(),()=>performance.now(),undefined,undefined,
    process.env.STRATA_DIRECT_BTC_READ_TIMING_ENABLED==="true"
     ?{observeDirectBtcTiming:event=>console.info(JSON.stringify(event))}:undefined);
+  // An explicitly enabled BRTI release must never fall back to another
+  // exchange. The gate pins the exact deployed SHA and authenticated socket.
+  const useBrti=liveBrtiMode(scope.worker.releaseSha)==="kalshi_authenticated_5hz";
   const source=new DirectEntrySource(scope,"LIVE_OBSERVATION",{...feeds,
+   btc:useBrti?createDecisionBrtiReader():feeds.btc,
    market:(ticker,signal)=>ticker===undefined?readSharedDirectCurrentMarket(signal):feeds.market(ticker,signal),
    book:createPublicBookReader()},Date.now,auditPolicy);
+  source.#usesBrti=useBrti;
   source.#selectedBot=botId;source.#warren=botId===WARREN_BOT?new WarrenBuffettResearch():null;
   source.#priceRetryStorage=process.env.STRATA_DIRECT_PRICE_RETRY_V1_SHA===scope.worker.releaseSha;
   return source;
@@ -324,6 +344,7 @@ export class DirectEntrySource{
    const cycle=this.#now(),deadline=AbortSignal.timeout(AGE);
    failureStage="feed_read";
    const {btc,market}=await readForwardCycleFeeds(this.feeds,undefined,signal,deadline,failure=>{feedFailure=failure;});
+   this.#observeBrti(btc.brti);
    failureStage="evidence_validation";
    const now=this.#now(),provider=btc.providerAt.getTime(),received=btc.receivedAt.getTime(),
     fetched=market.fetchedAt.getTime(),open=market.startsAt?.getTime(),close=market.endsAt?.getTime();
@@ -435,6 +456,7 @@ export class DirectEntrySource{
     strategy_parameter_hash:V13_CHAMPION_PARAMETER_HASH,
     ...(warrenOk?{bot_strategy_id:WARREN_BOT,bot_spec_hash:WARREN_BOT_HASH,warren_crossing:warren.candidate.crossing}:{}),
     evaluated_at:new Date(observed).toISOString(),original_oldest_ms:oldest,market_open_ms:open,market_close_ms:close,
+    ...(this.#usesBrti?{brti:btc.brti}:{}),
     btc_price:btc.price,target,signed_buffer:btc.price-target,velocity,previous_side:previousBuffer>0?"UP":previousBuffer<0?"DOWN":"AT",
     up_offer:up,down_offer:down,entry_offer:decision.entrySideOffer,signal:decision.signal,direction:decision.direction,
     qualifying_trigger:true,fresh_cross:decision.freshCross,crossing_consumed:true,position_was_open:false,feed_freshness:"current",
@@ -510,6 +532,7 @@ export class DirectEntrySource{
    if(typeof producerSeal!=="string"||!HASH.test(producerSeal)||!timingSafeEqual(Buffer.from(producerSeal,"hex"),Buffer.from(this.#seal(JSON.stringify(unsigned)),"hex")))return null;
    const s=receipt.source;
    if(s.price_retry_of&&(!UUID.test(s.price_retry_of)||!this.priceRetryPermitted()||receipt.priceRetryProtocol!=="PRICE_REFUSAL_V1"))return null;
+   if(this.#usesBrti&&(!s.brti||!isCurrentDecisionBrti(s.brti)))return null;
    if(JSON.stringify(receipt)!==bytes||receipt.version!==1||receipt.environment!==this.#environment||
     receipt.account!==this.#scope.accountId||receipt.owner!==this.#scope.ownerId||row.owner_id!==this.#scope.ownerId||
     receipt.evaluation!==id||s.id!==id||s.execution_environment!==this.#environment||
@@ -553,6 +576,7 @@ export class DirectEntrySource{
    if(!pos||!TICKER.test(pos.market)||!["YES","NO"].includes(pos.side)){this.#clearHeld();return null;}
    const cycle=this.#now(),deadline=AbortSignal.timeout(AGE);
    const {btc,market}=await readForwardCycleFeeds(this.feeds,pos.market,signal,deadline,undefined,!!signal);
+   this.#observeBrti(btc.brti);
    signal?.throwIfAborted();
    const now=this.#now(),provider=btc.providerAt.getTime(),received=btc.receivedAt.getTime(),fetched=market.fetchedAt.getTime(),
     open=market.startsAt?.getTime(),close=market.endsAt?.getTime();
@@ -593,6 +617,7 @@ export class DirectEntrySource{
     market_ticker:pos.market,side:pos.side,quantity_hundredths:pos.quantity_hundredths,
     strategy_parameter_set_id:V13_CHAMPION_PARAMETER_SET.id,strategy_parameter_hash:V13_CHAMPION_PARAMETER_HASH,
     evaluated_at:new Date(observed).toISOString(),original_oldest_ms:oldest,market_close_ms:close,
+    ...(this.#usesBrti?{brti:btc.brti}:{}),
     btc_price:btc.price,target:market.target,signed_buffer:btc.price-market.target,velocity,up_offer:up,down_offer:down,feed_freshness:"current",
     btc_provider_age_ms:observed-provider,btc_receive_age_ms:observed-received,market_age_ms:observed-fetched};
    const unsigned={version:1 as const,account:this.#scope.accountId,owner:this.#scope.ownerId,source,quote};
@@ -633,6 +658,7 @@ export class DirectEntrySource{
   try{
    const receipt=JSON.parse(bytes) as HeldReceipt,{producerSeal,...unsigned}=receipt,s=receipt.source;
    if(!HASH.test(producerSeal)||!timingSafeEqual(Buffer.from(producerSeal,"hex"),Buffer.from(this.#seal(JSON.stringify(unsigned)),"hex")))return null;
+   if(this.#usesBrti&&(!s.brti||!isCurrentDecisionBrti(s.brti)))return null;
    if(JSON.stringify(receipt)!==bytes||receipt.version!==1||receipt.account!==this.#scope.accountId||receipt.owner!==this.#scope.ownerId||
     s.id!==id||s.position_id!==parentId||s.account_id!==this.#scope.accountId||s.market_ticker!==pos.market||s.side!==pos.side||
     s.quantity_hundredths!==pos.quantity_hundredths||s.owner_user_id!==this.#scope.ownerId||

@@ -1,0 +1,61 @@
+name: Authenticated BRTI execution source (orders disabled)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/brti-live-worker-source-gate.yml'
+      - 'artifacts/api-server/src/lib/strata/brtiDecisionFeed.ts'
+      - 'artifacts/api-server/src/lib/strata/liveBrtiRelease.ts'
+      - 'artifacts/api-server/src/lib/strata/*Brti*.test.ts'
+      - 'artifacts/api-server/src/lib/v13-production/directEntrySource.ts'
+      - 'artifacts/api-server/src/lib/forwardTestFeeds.ts'
+      - 'artifacts/api-server/package.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      NODE_ENV: test
+      LIVE_EXECUTION_ENABLED: 'false'
+      V13_PRODUCTION_EXECUTION_ENABLED: 'false'
+      STRATA_LIVE_BRTI_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '9.15.9'
+          run_install: false
+      - name: Install exact workspace dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Check project references and API TypeScript
+        run: |
+          pnpm exec tsc -b artifacts/api-server/tsconfig.json
+          pnpm --dir artifacts/api-server run typecheck
+      - name: Verify authenticated Kalshi source is not a cached or fallback tick
+        run: |
+          test "$LIVE_EXECUTION_ENABLED" = false
+          test "$V13_PRODUCTION_EXECUTION_ENABLED" = false
+          pnpm --dir artifacts/api-server run test:live-brti-source
+      - name: Confirm existing source/market freshness regression
+        run: pnpm --dir artifacts/api-server run test:live-readiness-fixes
+      - name: Confirm Warren Buffett selection remains isolated
+        run: pnpm --dir artifacts/api-server run test:warren-buffett
+      - name: Confirm existing protected-exit lifecycle contract
+        run: node artifacts/api-server/scripts/protective-exit-roundtrip.test.mjs
+      - name: Build release candidate, including retired-writer guard
+        run: pnpm --dir artifacts/api-server run build
+      - name: Declare scope
+        if: success()
+        run: |
+          echo "Authenticated source and existing safety tests passed for $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+          echo "All live order operations were disabled. This is NOT a real Kalshi fill or customer reconciliation test." >> "$GITHUB_STEP_SUMMARY"

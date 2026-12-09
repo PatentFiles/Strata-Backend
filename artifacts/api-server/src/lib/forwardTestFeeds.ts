@@ -9,6 +9,8 @@ import { fetchKalshiPublicBook, type OrderbookRead } from "./forwardTestOrderboo
 // Public market data only. This module never authenticates with a trading
 // account and contains no order endpoint or trading capability.
 export type BtcObservation = {
+  /** Signed in-process Kalshi BRTI proof when the live execution source opts in. */
+  readonly brti?: import("./brtiDecisionEvents").DecisionBrtiEvent;
   price: number;
   receivedAt: Date;
   providerAt: Date;
