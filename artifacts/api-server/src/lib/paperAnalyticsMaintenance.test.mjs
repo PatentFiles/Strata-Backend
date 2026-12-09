@@ -37,30 +37,35 @@ test('shared status and history functions reject before any DB or cache operatio
  await assert.rejects(h.api.readForwardTestHistory(),/database read reached/);
  assert.equal(h.reads(),1);
 });
-test('legacy endpoints explicitly return uncached 503 and do not fabricate stats',async()=>{
+test('retired endpoints always return uncached 410 and never fabricate stats',async()=>{
  const h=harness('true');
  for(const path of ['/forward-test/status','/forward-test/history']){
   let status,body;const headers={};
   const response={setHeader(k,v){headers[k]=v;},status(s){status=s;return this;},json(v){body=v;}};
   await h.routes.get(path)({},response);
-  assert.equal(status,503);assert.equal(body.error,h.gate.PAPER_ANALYTICS_PAUSE_MESSAGE);
+  assert.equal(status,410);assert.equal(body.code,'LEGACY_SIMULATION_RETIRED');
   assert.equal(headers['Cache-Control'],'no-store');assert.equal(Object.keys(body).length,1);
  }
  assert.equal(h.reads(),0);
 });
-test('modern endpoints gate before injected reads; signal and reconciliation stay untouched',()=>{
+test('retired API routes cannot inject old status, history or synthetic balances',()=>{
  const router=source('../routes/strataRouter.ts');
- for(const endpoint of ['status','history']){
-  const start=router.indexOf(`router.get("/forward-test/${endpoint}"`);
-  const end=router.indexOf('\n  });',start);const block=router.slice(start,end);
-  assert.ok(block.indexOf('paperAnalyticsPaused()')<block.indexOf('await deps.forwardTest'));
-  assert.match(block,/res\.status\(503\)/);assert.match(block,/Cache-Control.*no-store/);
+ assert.match(router,/router\.get\("\/forward-test\/status"/);
+ for(const route of ['forward-test/status','forward-test/history',
+                     'forward-test/adaptive-shadow-research',
+                     'forward-test/market-triangulation']){
+  assert.ok(router.includes(route),'missing retired route '+route);
  }
- for(const path of ['./forwardTestWorker.ts','./microLive.ts','./strata/personalExecutionSupervisor.ts','./v13-production/ledger.ts'])
+ assert.match(router,/res\.status\(410\)/);
+ assert.match(router,/LEGACY_SIMULATION_RETIRED/);
+ assert.doesNotMatch(router,/await deps\.forwardTestStatus|await deps\.forwardTestHistory/);
+ // The real trading authority and reconciliation functions must not inherit the
+ // retired-data pause and remain governed by their own controls.
+ for(const path of ['./microLive.ts','./strata/personalExecutionSupervisor.ts','./v13-production/ledger.ts'])
   assert.doesNotMatch(source(path),/paperAnalyticsPaused|assertPaperAnalyticsAvailable|STRATA_PAPER_ANALYTICS_PAUSED/);
 });
 
-test('modern router pauses paper reads, keeps authentication and live-state/stop handlers active',async()=>{
+test('retired endpoints remain off while live authentication, BRTI and emergency STOP work',async()=>{
  const h=harness('true');const routes=new Map();let paperReads=0,liveReads=0,stops=0;
  const auth=()=>{};const router={use(){},get(path,...handlers){routes.set(path,handlers);},post(path,...handlers){routes.set(path,handlers);}};
  const fallback=new Proxy({}, {get:()=>()=>({})});
@@ -85,7 +90,7 @@ test('modern router pauses paper reads, keeps authentication and live-state/stop
   return {status,body,headers};
  }
  for(const path of ['/forward-test/status','/forward-test/history']){
-  const result=await call(path);assert.equal(result.status,503);
+  const result=await call(path);assert.equal(result.status,410);
   assert.equal(result.headers['Cache-Control'],'no-store');
  }
  assert.equal(paperReads,0);
@@ -93,6 +98,7 @@ test('modern router pauses paper reads, keeps authentication and live-state/stop
  assert.equal((await call('/micro-live/emergency-stop')).body.stopped,true);
  assert.equal(liveReads,1);assert.equal(stops,1);
  h.env.STRATA_PAPER_ANALYTICS_PAUSED='false';
- for(const path of ['/forward-test/status','/forward-test/history'])assert.equal((await call(path)).status,200);
- assert.equal(paperReads,2);
+ for(const path of ['/forward-test/status','/forward-test/history'])assert.equal((await call(path)).status,410);
+ assert.equal(paperReads,0);
+ assert.equal(routes.has('/forward-test/settlement-reference'),true);
 });
