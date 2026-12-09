@@ -1,4 +1,3 @@
-import { paperAnalyticsPaused, PAPER_ANALYTICS_PAUSE_MESSAGE } from "../lib/paperAnalyticsMaintenance";
 import {createOwnerUnknownRecoveryRouter} from "./ownerUnknownRecoveryRouter";
 import type {OwnerUnknownRecoveryPort} from "../lib/strata/ownerUnknownRecoveryService";
 import { EmergencyStopMicroLiveBody } from "@workspace/api-zod";
@@ -17,18 +16,6 @@ import { createManualProfitWithdrawalRouter } from "./manualProfitWithdrawals";
 import { createProtectiveReleaseRouter } from "./protectiveReleaseRouter";
 import { createStoppedCashDiagnosticRouter } from "./stoppedCashDiagnosticHandler";
 import { readForwardTestBrtiReference } from "./forwardTest";
-import { readTriangulatedMarketStatus } from "../lib/strataResearchMarketObserver";
-import { getV13AdaptiveResearchRecommendation } from "../lib/v13StrategyResearch";
-import { createSingleFlightAnalyticsCache } from "../lib/readOnlyAnalyticsCache";
-import { V13_CHAMPION_PARAMETER_HASH, V13_CHAMPION_PARAMETER_SET } from "@workspace/v13-strategy";
-
-// Shadow ranking can scan hundreds of thousands of research rows. It is never
-// an execution gate, so coalesce repeated dashboard reads and preserve
-// a hard failure (not stale success) when its database refresh fails.
-const readCachedShadowResearch = createSingleFlightAnalyticsCache(
-  () => getV13AdaptiveResearchRecommendation(),
-  120_000,
-);
 
 export interface StrataHttpDeps extends ProductionHttpDeps, StrataAccessDeps {
   forwardTestStatus: () => Promise<unknown>;
@@ -198,14 +185,9 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
       deployedGitSha: deployedGitSha(),
     }));
   });
-  router.get("/forward-test/status", access.requireUser, async (_req, res) => {
-    if (paperAnalyticsPaused()) {
-      res.setHeader("Cache-Control", "no-store");
-      res.status(503).json({ error: PAPER_ANALYTICS_PAUSE_MESSAGE });
-      return;
-    }
-    try { res.json(await deps.forwardTestStatus()); }
-    catch { res.status(503).json({ error: "Forward-test status is unavailable" }); }
+  router.get("/forward-test/status", access.requireUser, (_req, res) => {
+    res.setHeader("Cache-Control","no-store");
+    res.status(410).json({code:"LEGACY_SIMULATION_RETIRED"});
   });
   // The published Wallets/Dashboard uses Supabase JWTs, not the legacy
   // Clerk /api/forward-test endpoint. Reuse its identical read-only payload.
@@ -218,47 +200,18 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
       res.status(503).json({ error: "BRTI reference is temporarily unavailable" });
     }
   });
-  router.get("/forward-test/adaptive-shadow-research", access.requireUser, async (_req, res) => {
-    res.setHeader("Cache-Control","no-store");
-    // A maintenance pause of prospective shadow recording must not keep
-    // running historical multi-table ranking scans against a saturated pool.
-    // Read-only analytics are unavailable; live execution controls are
-    // unaffected. Test-injected research is handled separately.
-    if (process.env.STRATA_SHADOW_EVALUATION_WRITES_ENABLED === "false" &&
-        !deps.adaptiveShadowResearch) {
-      res.status(503).json({error:"Shadow research paused for database maintenance"});
-      return;
-    }
-    try{
-      const result=await (deps.adaptiveShadowResearch ??
-        readCachedShadowResearch)();
-      res.json({
-        mode:"PAPER_ONLY_SHADOW_RESEARCH",executionAuthority:false,
-        automaticPromotion:false,liveStrategyUnchanged:true,
-        pinnedChampion:{id:V13_CHAMPION_PARAMETER_SET.id,hash:V13_CHAMPION_PARAMETER_HASH},
-        // Review eligibility means evidence quantity, NOT approved after-fee edge.
-        qualification:"PROSPECTIVE_QUOTE_OUTCOMES_NOT_VERIFIED_EXCHANGE_PNL",
-        result,
-      });
-    }catch{
-      res.status(503).json({error:"Shadow research ranking temporarily unavailable"});
-    }
-  });
-  router.get("/forward-test/market-triangulation", access.requireUser, async (_req, res) => {
-    res.setHeader("Cache-Control", "no-store");
-    try{res.json(await (deps.marketTriangulation ?? (async()=>readTriangulatedMarketStatus()))());}
-    catch{res.status(503).json({error:"Market data research diagnostics unavailable"});}
-  });
-  router.get("/forward-test/history", access.requireUser, async (_req, res) => {
-    if (paperAnalyticsPaused()) {
-      res.setHeader("Cache-Control", "no-store");
-      res.status(503).json({ error: PAPER_ANALYTICS_PAUSE_MESSAGE });
-      return;
-    }
-    res.setHeader("Cache-Control","no-store");
-    try { res.json(await deps.forwardTestHistory()); }
-    catch { res.status(503).json({ error: "Forward-test history is unavailable" }); }
-  });
+  // Deprecated simulation / research routes do not query archived data.
+  // The unrelated authenticated BRTI market-data route above remains available.
+  for (const path of [
+    "/forward-test/adaptive-shadow-research",
+    "/forward-test/market-triangulation",
+    "/forward-test/history",
+  ]) {
+    router.get(path, access.requireUser, (_req, res) => {
+      res.setHeader("Cache-Control","no-store");
+      res.status(410).json({code:"LEGACY_SIMULATION_RETIRED"});
+    });
+  }
   router.get("/phase4/state", access.requireDeveloper, async (_req, res) => {
     try { res.json(await deps.phase4State()); }
     catch { res.status(503).json({ error: "Phase 4 state is unavailable" }); }

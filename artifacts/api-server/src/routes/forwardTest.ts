@@ -177,13 +177,9 @@ router.get("/forward-test/settlement-reference", async (_req, res): Promise<void
   res.json(await readForwardTestBrtiReference());
 });
 
-router.get("/forward-test/status", async (_req, res): Promise<void> => {
-  if (paperAnalyticsPaused()) {
-    res.setHeader("Cache-Control", "no-store");
-    res.status(503).json({ error: PAPER_ANALYTICS_PAUSE_MESSAGE });
-    return;
-  }
-  res.json(await readForwardTestStatus());
+router.get("/forward-test/status", (_req, res): void => {
+  res.setHeader("Cache-Control","no-store");
+  res.status(410).json({code:"LEGACY_SIMULATION_RETIRED"});
 });
 
 type ForwardTestPosition = typeof forwardTestPositionTable.$inferSelect;
@@ -251,13 +247,9 @@ export async function readForwardTestHistory() {
   }
 }
 
-router.get("/forward-test/history", async (_req, res): Promise<void> => {
+router.get("/forward-test/history", (_req, res): void => {
   res.setHeader("Cache-Control","no-store");
-  if (paperAnalyticsPaused()) {
-    res.status(503).json({ error: PAPER_ANALYTICS_PAUSE_MESSAGE });
-    return;
-  }
-  res.json(await readForwardTestHistory());
+  res.status(410).json({code:"LEGACY_SIMULATION_RETIRED"});
 });
 
 export default router;
