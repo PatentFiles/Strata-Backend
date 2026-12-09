@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {getPrepareEntryPriceFacts} from "./entryRefusalAudit";
 import {ProductionExecutor} from "./executor";
+import type {ReconciliationReceipt} from "./ledger";
 import type {StageTiming} from "./stageTiming";
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_LEGACY_ENTRY_POLICY} from "@workspace/v13-strategy";
 
@@ -10,7 +11,10 @@ test("reconciliation stages preserve snapshot / commit / callback order with fai
  const order:string[]=[];
  const snapshot={identity:{}};
  const ledger={accountId:"account",readReconcileAccount:async()=>({account:{id:"account"},earliest:null}),
-  reconcile:async()=>{order.push("commit")}};
+  reconcile:async():Promise<ReconciliationReceipt>=>{
+   order.push("commit");
+   return {accountId:"account",observationId:"offline-timing-observation"};
+  }};
  const exchange={mode:"SIMULATION",snapshot:async()=>{order.push("snapshot");return snapshot}};
  const executor=new ProductionExecutor(ledger as never,exchange as never,()=>1000);
  executor.afterReconcile=async()=>{order.push("after")};

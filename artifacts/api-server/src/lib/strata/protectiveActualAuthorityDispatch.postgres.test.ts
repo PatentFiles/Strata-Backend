@@ -52,7 +52,7 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
  assert.equal((await check()).ok,false,'monetary consent alone is not exit review');
  await insert('private.strata_standing_execution_reviews',{release_id:exit,owner_user_id:owner,execution_account_id:account,policy_hash:policy,release_commit_sha:sha,independent_reviewer_id:admin,state:'approved',confirmation:'I_INDEPENDENTLY_APPROVE_STANDING_ENTRIES_AND_REDUCE_ONLY_EXITS_FOR_THIS_EXACT_SHA_ACCOUNT_POLICY_V1',created_at:before});
  const original=await check();assert.equal(original.ok,true);assert.equal(original.proofKind,'standing_successor');
- await db.query(`ALTER TABLE public.v13_production_account ADD key_fingerprint text,ADD minimum_exit_micros bigint;
+ await db.query(`ALTER TABLE public.v13_production_account ADD key_fingerprint text,ADD minimum_exit_micros bigint, ADD owner_held_policy jsonb;
  CREATE TABLE public.live_execution_config(id text,live_execution_enabled boolean,manual_kill_switch boolean);
  CREATE TABLE private.kalshi_account_worker_lease(execution_account_id text,owner_user_id uuid,holder_id text,fencing_token bigint,state text,credential_fingerprint text,account_kill boolean,heartbeat_at timestamptz);
  CREATE TABLE public.v13_production_position(id text,account_id text,market text,side text,quantity_hundredths bigint);
@@ -70,7 +70,11 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
  await insert('private.kalshi_account_worker_lease',{execution_account_id:account,owner_user_id:owner,holder_id:'worker',fencing_token:8,state:'owned',credential_fingerprint:fingerprint,account_kill:false,heartbeat_at:new Date()});
  await insert('public.v13_production_observation',{account_id:account,kind:'OWNER_ACTIVATION_REQUEST'});
  const results=[];
- for(const scenario of ['valid-unknown','final-commit-rollback-tag','revoke-after-provider','change-proof-after-provider','expire-during-query','expire-after-commit','stale-provider-delay','stale-provider-pool-wait','stale-provider-commit-delay','first-proof-only-stale','stale-provider-signing-delay','stale-source-final','stale-source-final-no-send-rollback','future-source-final','stale-source-after-commit','malformed-source-final','no-send-audit-rollback','incident-heartbeat-final','final-lock-probe','legacy-release-expiry','legacy-revoke-after-marker','legacy-final-lock-timeout','legacy-cleanup-ack-loss','legacy-cleanup-rollback-tag'] as const){
+ for(const scenario of ['valid-unknown','owner-hold-marker','owner-hold-final','marker-rollback','marker-missing-applied','marker-missing-rolled-back','marker-lost-applied','final-commit-rollback-tag','revoke-after-provider','change-proof-after-provider','expire-during-query','expire-after-commit','stale-provider-delay','stale-provider-pool-wait','stale-provider-commit-delay','first-proof-only-stale','stale-provider-signing-delay','stale-source-final','stale-source-final-no-send-rollback','future-source-final','stale-source-after-commit','malformed-source-final','no-send-audit-rollback','incident-heartbeat-final','final-lock-probe','legacy-release-expiry','legacy-revoke-after-marker','legacy-final-lock-timeout','legacy-cleanup-ack-loss','legacy-cleanup-rollback-tag'] as const){
+  // Inject the persisted restriction directly in this reduced-schema final-fence fixture.
+  // The full worker suite separately runs the real migration and rejects active adoption.
+  const holdBinding={name:"HOLD_TO_SETTLEMENT_V1",ownerId:owner,accountId:account,policyId:"policy",policyHash:policy};
+  await db.query("UPDATE public.v13_production_account SET owner_held_policy=$1 WHERE id=$2",[scenario==='owner-hold-marker'?holdBinding:null,account]);
   await db.query(`TRUNCATE public.v13_production_position,public.v13_production_intent,private.strata_emergency_exit_reservations,private.strata_protective_exit_local_no_send`);
   await db.query(`UPDATE private.strata_api_fee_standing_models SET valid_until=clock_timestamp()+interval '1 hour',revoked_at=NULL`);
   await db.query(`UPDATE private.strata_api_fee_standing_delegations SET valid_until=clock_timestamp()+interval '50 minutes',revoked_at=NULL`);
@@ -85,7 +89,7 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
    await db.query("UPDATE private.strata_api_fee_rate_reviews SET expires_at=clock_timestamp()+interval '1 hour'");
    await insert('private.strata_protective_exit_release',{release_commit_sha:sha,state:'approved',created_at:before,expires_at:future,independent_reviewer_id:admin,operator_approver_id:owner});
   }
-  const noSend=scenario==='incident-heartbeat-final'||scenario==='expire-after-commit'||scenario.startsWith('stale-provider-')||scenario==='stale-source-after-commit'||scenario==='stale-source-final'||scenario==='legacy-release-expiry'||scenario==='legacy-revoke-after-marker';
+  const noSend=scenario==='owner-hold-final'||scenario==='incident-heartbeat-final'||scenario==='expire-after-commit'||scenario.startsWith('stale-provider-')||scenario==='stale-source-after-commit'||scenario==='stale-source-final'||scenario==='legacy-release-expiry'||scenario==='legacy-revoke-after-marker';
   const reservationId=randomUUID(),clientId='v13p-'+randomUUID(),market='KXBTC15M-26NOV031945-45';
   const order={ticker:market,client_order_id:clientId,side:'ask',count:'2.00',price:'0.5500',time_in_force:'immediate_or_cancel',self_trade_prevention_type:'taker_at_cross',post_only:false,reduce_only:true,subaccount:1,exchange_index:2};
   const request={action:'SELL',reduceOnly:true,timeInForce:'IOC',market,side:'YES',clientOrderId:clientId,contracts:2,limitMicros:550000};
@@ -107,13 +111,30 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
   let authorityBudgetMs=NaN,sourceBudgetMs=NaN,releaseBudgetMs=NaN,heartbeatBudgetMs=NaN,reservationBudgetMs=NaN;
   let firstMarkerPrepared=false,finalFixturePrepared=false;
   let lastProviderAt=0,providerAgeAtFinal=0;
+  const markerFault=scenario.startsWith('marker-');
+  const markerRolledBack=scenario==='marker-rollback'||scenario==='marker-missing-rolled-back';
+  let markerCommits=0,afterMarkerCommit=0,markerDiscarded=false;
   let connections=0;
   let feeCalls=0,providerCalls=0,authorityCalls=0,posts=0,signCalls=0,finalSuccessorQueries=0,finalFenceQueries=0,commitDelayed=false;
   const txDb={connect:async()=>{
    connections++;if(connections===2&&scenario==='stale-provider-pool-wait')advance(3100);
    const c=await pool.connect();let finalAuthority=false;
    let lockRival:PoolClient|undefined;
-   return {release:()=>c.release(),query:async(sql:string,args?:unknown[])=>{
+   return {release:(error?:Error|boolean)=>{
+    if(markerFault&&connections===1)markerDiscarded=Boolean(error);
+    c.release(error);
+   },query:async(sql:string,args?:unknown[])=>{
+    if(markerFault&&connections===1){
+     if(markerCommits)afterMarkerCommit++;
+     if(sql==='COMMIT'){
+      markerCommits++;
+      if(markerRolledBack)await assert.rejects(c.query('SELECT 1/0'),{code:'22012'});
+      const reply=await c.query('COMMIT');
+      assert.equal(reply.command,markerRolledBack?'ROLLBACK':'COMMIT');
+      if(scenario==='marker-lost-applied')throw Error('marker_ack_lost_after_commit');
+      return scenario.startsWith('marker-missing-')?{rows:reply.rows}:reply;
+     }
+    }
     if(sql==="COMMIT"&&connections===3&&scenario==="legacy-cleanup-rollback-tag"){
      await assert.rejects(c.query("SELECT 1/0"),{code:"22012"});
      const rolledBack=await c.query(sql);
@@ -257,7 +278,12 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
     }
     return approved;
    },
-   mark:async()=>{const marked=await markOwnedEmergencyExitUnknownForReview(owner,account,reservationId,material,order,input.lease,{db:txDb,now,inspect:async()=>({diagnosticEligible:true,tradingAuthorized:false,verifiedPositionFp:'3.00',verifiedPositionObservedAtMs:now()}) as never});markerOutcome=marked;if(scenario==='first-proof-only-stale')advance(3100);return marked;},
+   mark:async()=>{const marked=await markOwnedEmergencyExitUnknownForReview(owner,account,reservationId,material,order,input.lease,{db:txDb,now,inspect:async()=>({diagnosticEligible:true,tradingAuthorized:false,verifiedPositionFp:'3.00',verifiedPositionObservedAtMs:now()}) as never});markerOutcome=marked;
+    // Between acknowledged marker COMMIT and the final authority transaction: the
+    // latter already SHARE-locks this account and must never race a second writer.
+    if(scenario==='owner-hold-final'&&marked.unknownRecorded)
+      await db.query('UPDATE public.v13_production_account SET owner_held_policy=$1 WHERE id=$2',[holdBinding,account]);
+    if(scenario==='first-proof-only-stale')advance(3100);return marked;},
    post:async()=>{posts++;throw Error('isolated_uncertain_transport');},
   };
   if(scenario==='stale-provider-signing-delay'){
@@ -272,6 +298,35 @@ test('actual successor verifier and dispatcher: real UNKNOWN, final standing/res
   }
   const result=await dispatchReviewedProtectiveExitOnce(input,ports);
   const diagnostic=JSON.stringify({scenario,result,feeProofs,markerOutcome,feeCalls,providerCalls,authorityCalls,posts,signCalls,connections,finalSuccessorQueries,finalFenceQueries,failures,elapsedMs,authorityBudgetMs,sourceBudgetMs,releaseBudgetMs,heartbeatBudgetMs,reservationBudgetMs});
+  if(scenario==='owner-hold-marker'){
+   assert.equal(result.reason,'protective_exit_unknown_marker_unverified',diagnostic);
+   assert.equal(result.postAttempted,false);assert.equal(result.mayRetry,false);
+   assert.equal(posts,0);assert.equal(finalFenceQueries,0);
+   assert.deepEqual((await db.query("SELECT r.state AS marker,i.state AS financial FROM private.strata_emergency_exit_reservations r JOIN public.v13_production_intent i ON i.client_order_id=r.client_order_id")).rows,[{marker:'PREPARED',financial:'PREPARED'}]);
+   results.push({scenario,posts,finalFenceQueries,marker:'PREPARED',financial:'PREPARED'});t.mock.restoreAll();continue;
+  }
+  if(scenario==='owner-hold-final'){
+   assert.equal(result.diagnosticStage,'locked_fence_no_exact_row',diagnostic);
+   assert.equal(auditInsertAttempts,1);
+  }
+  if(markerFault){
+   const reported=markerOutcome as Awaited<ReturnType<typeof markOwnedEmergencyExitUnknownForReview>>;
+   assert.equal(reported.unknownRecorded,false,diagnostic);
+   assert.equal(reported.commitState,scenario==='marker-rollback'?'ROLLED_BACK':'UNKNOWN',diagnostic);
+   assert.equal(markerDiscarded,scenario!=='marker-rollback');
+   assert.equal(markerCommits,1);assert.equal(afterMarkerCommit,0);
+   assert.equal(result.reason,'protective_exit_unknown_marker_unverified');
+   assert.equal(result.state,scenario==='marker-rollback'?'BLOCKED':'UNKNOWN');
+   assert.equal(result.postAttempted,false);assert.equal(result.mayRetry,false);
+   assert.equal(feeCalls,1);assert.equal(authorityCalls,0);assert.equal(finalFenceQueries,0);assert.equal(posts,0);
+   const durable=(await db.query(`SELECT r.state AS reservation,i.state AS financial
+     FROM private.strata_emergency_exit_reservations r JOIN public.v13_production_intent i
+      ON i.client_order_id=r.client_order_id AND i.account_id=r.execution_account_id
+     WHERE r.reservation_id=$1`,[reservationId])).rows;
+   assert.deepEqual(durable,[{reservation:markerRolledBack?'PREPARED':'UNKNOWN',financial:markerRolledBack?'PREPARED':'DISPATCHED'}]);
+   results.push({scenario,commitState:reported.commitState,markerDiscarded,markerCommits,afterMarkerCommit,posts,durable:durable[0]});
+   t.mock.restoreAll();continue;
+  }
   assert.equal(feeCalls,2,scenario+' actual public verifier twice '+diagnostic);assert.equal(providerCalls,2);
   if(scenario==='expire-after-commit'||scenario==='stale-provider-commit-delay'||scenario==='stale-source-after-commit'||scenario==='no-send-audit-rollback'||scenario==='legacy-release-expiry')assert.equal(commitDelayed,true,'intended expiry must occur after the real final COMMIT '+diagnostic);
   if(scenario==='final-commit-rollback-tag')assert.equal(result.diagnosticStage,'commit_unacknowledged',diagnostic);

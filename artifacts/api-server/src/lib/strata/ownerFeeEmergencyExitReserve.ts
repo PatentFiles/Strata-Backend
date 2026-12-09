@@ -166,6 +166,7 @@ export async function reserveOwnedEmergencyExitProof(
       "AND (fi.request->>'limitMicros')::integer=$10::integer " +
       "JOIN public.live_execution_config g ON g.id='singleton' " +
       "WHERE a.id=$1::text AND a.owner_user_id=$2::uuid " +
+      "AND (to_jsonb(a)->>'owner_held_policy') IS NULL " +
       "AND a.subaccount=1 AND a.exchange_index=2 " +
       "AND a.key_fingerprint=$5::text AND a.commissioned=true " +
       "AND a.kill_switch=false AND a.execution_enabled=true " +

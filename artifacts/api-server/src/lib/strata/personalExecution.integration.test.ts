@@ -751,6 +751,31 @@ async function protectiveFixture(withMarker:boolean,guardSnapshotUncertainty=fal
   return {...s,parent,exit,order,exitFeed,reserve,mark,reservationId, get now(){return s.now;}};
 }
 
+test("owner hold refuses an earlier prepared sell at the financial and private reservation boundaries",async()=>{
+  const f=await protectiveFixture(false);
+  f.exchange.state.liveExecutionEnabled=false;
+  const baselinePosts=f.posts.length;
+  const approved=(await pool.query("SELECT id,policy_hash FROM v13_live_money_policy WHERE execution_account_id=$1 AND state='APPROVED'",[ACCOUNT])).rows[0];
+  await pool.query(readFileSync("../../lib/db/drizzle/0052_owner_hold_to_settlement.sql","utf8"));
+  await pool.query("UPDATE v13_production_account SET kill_switch=true,execution_enabled=false WHERE id=$1",[ACCOUNT]);
+  const binding={name:"HOLD_TO_SETTLEMENT_V1",ownerId:USER,accountId:ACCOUNT,policyId:approved.id,policyHash:approved.policy_hash};
+  await pool.query("UPDATE v13_production_account SET owner_held_policy=$2 WHERE id=$1",[ACCOUNT,binding]);
+  // Match every other native SQL predicate for this isolated negative. The
+  // session's order transport stays disabled and the worker is never scheduled.
+  await pool.query("UPDATE v13_production_account SET kill_switch=false,execution_enabled=true WHERE id=$1",[ACCOUNT]);
+  const reservation=await f.reserve();
+  assert.equal(reservation.reservationPrepared,false);
+  assert.equal(reservation.reason,"emergency_exit_worker_or_position_lock_unavailable");
+  await assert.rejects(f.executor.dispatch(f.exit),/owner_hold_to_settlement/);
+  await assert.rejects(f.executor.prepareExit(f.parent,.4),/owner_hold_to_settlement/);
+  const result=(await pool.query(`SELECT i.state, p.quantity_hundredths::text qty,(SELECT count(*)::int FROM v13_production_intent
+    WHERE account_id=$1 AND kind='EXIT') sells,(SELECT count(*)::int FROM private.strata_emergency_exit_reservations
+    WHERE execution_account_id=$1) markers FROM v13_production_intent i JOIN v13_production_position p ON p.id=i.parent_id
+    WHERE i.id=$2 AND i.account_id=$1`,[ACCOUNT,f.exit])).rows;
+  assert.deepEqual(result,[{state:"PREPARED",qty:"200",sells:1,markers:0}]);
+  assert.equal(f.posts.length,baselinePosts);
+});
+
 test("owned stale PREPARED EXIT with absent marker is blocked without reducing exposure, and late reserve cannot create orphan",async()=>{
   const f=await protectiveFixture(false);
   const before=await f.executor.ledger.readAccount();

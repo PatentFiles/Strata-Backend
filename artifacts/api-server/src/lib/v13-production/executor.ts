@@ -42,7 +42,7 @@ import { preflightV13LiveMoneyEntry } from "../v13LiveMoneyEntryPreflight";
 import {verifyWalletV4FinalSignedAdmission} from "../strata/walletV4FinalSignedAdmission";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "../strata/dynamicFeeOrderRiskV4";
 import { planV13IocEntry, signalCap } from "../v13ExecutionPlanner";
-import { ProductionLedger, identity, type Account, type Intent } from "./ledger";
+import { ProductionLedger, identity, type Account, type Intent, type ReconciliationReceipt } from "./ledger";
 import { canonical, cents, digest, money, requireProof, type Exchange, type MarketEvidence, type Request, type Snapshot } from "./types";
 
 /** Only a previously saved, verified integer revision can be signed. */
@@ -62,6 +62,10 @@ export type ReconcileSchedulingContext = Readonly<{
   allowEarlyTechnicalLeaseReuse: boolean;
 }>;
 export type ReconcileSchedulingResult = {technicalRenewal: "deferred" | "settled"} | void;
+type WorkerReconcileResult = {
+  technicalRenewal?: "deferred" | "settled";
+  holdOwnedPositionToSettlement?: true;
+} | void;
 
 /** Diagnostic, process-local proof of the exact first market read boundary.
  * Not a durable receipt, a replacement permission, or an order capability.
@@ -242,7 +246,7 @@ export class ProductionExecutor {
   afterReconcile: ((snapshot: Snapshot, subtimings?:ExecutionSubtimings, scheduling?:ReconcileSchedulingContext) => Promise<ReconcileSchedulingResult>) | null = null;
   /** Sticky same-session recovery. Server-owned closure always uses native held
    * ledger reconciliation; presence suppresses authority renewal permanently. */
-  heldReconcile: ((snapshot:Snapshot,revision:string)=>Promise<{accountId:string;observationId:string}>)|null=null;
+  heldReconcile: ((snapshot:Snapshot,revision:string)=>Promise<ReconciliationReceipt>)|null=null;
   /** Public-only optional scheduling hook. Never fee/account/order authority. */
   prefetchCommittedPublicMetadata: ((hint:CommittedForwardSourceHint)=>{
     source:CommittedForwardSourceHint;pause?():void;discard(reason?:string):void;drained:Promise<void>;
@@ -424,19 +428,21 @@ export class ProductionExecutor {
   }
 
   async reconcile(): Promise<void>;
-  async reconcile(scheduling:ReconcileSchedulingContext): Promise<ReconcileSchedulingResult>;
-  async reconcile(scheduling:ReconcileSchedulingContext = Object.freeze({origin:"normal",allowEarlyTechnicalLeaseReuse:false})): Promise<ReconcileSchedulingResult> {
+  async reconcile(scheduling:ReconcileSchedulingContext): Promise<WorkerReconcileResult>;
+  async reconcile(scheduling:ReconcileSchedulingContext = Object.freeze({origin:"normal",allowEarlyTechnicalLeaseReuse:false})): Promise<WorkerReconcileResult> {
     const done=this.startTiming("reconciliation");
     let schedulingResult:ReconcileSchedulingResult=undefined;
     try {
       this.#economicReconciledSnapshot=null;
       const { account: a, earliest: floor } = await this.ledger.readReconcileAccount();
+      if (a.owner_held_policy != null) await this.ledger.verifyOwnerHeldPolicy(a);
       const signed=this.startTiming("signed_snapshot"),feedTiming=new OwnedFeedTimingCapture();
       let snapshot:Snapshot;
       try {snapshot=await feedTiming.run(()=>this.exchange.snapshot(identity(a), floor ? new Date(floor).getTime() : this.now()));signed("completed",{signedFeedReads:feedTiming.snapshot(),signedSnapshotPhases:feedTiming.snapshotPhases()});}
       catch(error){signed("rejected",{error,signedFeedReads:feedTiming.snapshot(),signedSnapshotPhases:feedTiming.snapshotPhases()});throw error;}
       const commit=this.startTiming("ledger_reconcile_commit");
-      try {const reconciliationReceipt=this.heldReconcile
+      let reconciliationReceipt: ReconciliationReceipt;
+      try {reconciliationReceipt=this.heldReconcile
           ?await this.heldReconcile(snapshot,a.revision)
           :await this.ledger.reconcile(snapshot,a.revision,this.now());
         if(!this.heldReconcile&&this.accountOwnerUserId&&this.exchange.mode==="LIVE"&&economicExitFinalityEnabled())
@@ -449,6 +455,9 @@ export class ProductionExecutor {
         catch(error){after("rejected",{error,substageTimings:subtimings.snapshot(false)});throw error;}
       }
       done("completed");
+      if (reconciliationReceipt.holdOwnedPositionToSettlement) {
+        return { ...schedulingResult, holdOwnedPositionToSettlement: true };
+      }
       return schedulingResult;
     }catch(error){this.#economicReconciledSnapshot=null;done("rejected",{error});throw error;}
   }
@@ -731,9 +740,11 @@ export class ProductionExecutor {
     const deadline=options?.deadline;
     deadline?.check();
     const lookup=deadline?boundedProtectiveFeeReadDatabase(deadline,this.ledger.pool):this.ledger.pool;
-    const parent = (await lookup.query("SELECT * FROM v13_production_intent WHERE id=$1 AND account_id=$2",
-      [parentId,this.ledger.accountId])).rows[0] as Intent|undefined;
+    const parent = (await lookup.query(`SELECT i.*, (to_jsonb(a)->>'owner_held_policy') IS NOT NULL AS hold_exit
+      FROM v13_production_intent i JOIN v13_production_account a ON a.id=i.account_id
+      WHERE i.id=$1 AND i.account_id=$2`, [parentId,this.ledger.accountId])).rows[0] as (Intent & {hold_exit:boolean})|undefined;
     requireProof(parent?.kind === "ENTRY", "production_exit_parent_missing");
+    requireProof(!parent.hold_exit, "owner_hold_to_settlement");
     if(options?.refreshHeldBeforeIntent)
       requireProof(direct&&direct.environment==="LIVE_OBSERVATION"&&this.exchange.mode==="LIVE"&&directHeldId,
         "direct_held_intent_source_mismatch");
@@ -771,6 +782,7 @@ export class ProductionExecutor {
     deadline?.check();
     return this.ledger.transaction(async (tx, a) => {
       deadline?.check();
+      requireProof(a.owner_held_policy == null, "owner_hold_to_settlement");
       await this.gate(tx, a, true);
       const p = await this.ledger.policy(tx, a);
       requireProof(a.minimum_exit_micros === Math.round(minimumExitPrice * 1_000_000), "production_exit_floor_not_approved");
@@ -860,6 +872,7 @@ export class ProductionExecutor {
       const i = (await tx.query<Intent>("SELECT * FROM v13_production_intent WHERE id=$1 AND account_id=$2 FOR UPDATE", [id, a.id])).rows[0];
       requireProof(i, "production_intent_missing");
       if (i.state !== "PREPARED") return false;
+      requireProof(i.kind !== "EXIT" || a.owner_held_policy == null, "owner_hold_to_settlement");
       requireProof(!(this.#directSource&&this.exchange.mode==="LIVE"&&i.kind==="EXIT"),"direct_live_exit_requires_signed_protective_dispatch");
       this.assertIntentSourceKind(i);
       if(i.kind==="ENTRY")this.assertEntrySourceAvailable();
@@ -894,6 +907,7 @@ export class ProductionExecutor {
     try {
       await this.ledger.transaction(async (tx, a) => {
         const i = (await tx.query<Intent>("SELECT * FROM v13_production_intent WHERE id=$1 FOR UPDATE", [id])).rows[0]!;
+        requireProof(i.kind !== "EXIT" || a.owner_held_policy == null, "owner_hold_to_settlement");
         if(i?.kind==="ENTRY"&&this.timingObserver)feeAuthorityTiming.capture=new FeeAuthorityTimingCapture();
         // Lock and recheck the durable capability/authorization before entering
         // the transport. Network quote/account proof belongs at its final

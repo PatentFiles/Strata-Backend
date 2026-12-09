@@ -6,6 +6,7 @@ import {resolve} from "node:path";
 import {pool} from "@workspace/db";
 import {dedicatedSignerFingerprint} from "./commissioning";
 import {persistAuthenticatedExitReconciliation} from "./ownerFeeEmergencyExitReconciliationCommit";
+import {reconcileUnknownProtectiveExitAfterRestart} from "./ownerFeeEmergencyExitRestartRecovery";
 import {fixture,NOW} from "./protectiveRecoveryDeadline.testSupport";
 
 const target=process.env.V13_PROTECTIVE_DEADLINE_DISPOSABLE_URL;
@@ -17,21 +18,28 @@ assert.equal(process.env.NODE_ENV,"test");
 type Stage="CONNECT"|"BEGIN"|"LOCK_TIMEOUT"|"STATEMENT_TIMEOUT"|"SELECT"|"INSERT"|"UPDATE"|"COMMIT"|"ROLLBACK";
 const stageOf=(sql:string):Stage=>sql.startsWith("SELECT")?"SELECT":sql.startsWith("INSERT")?"INSERT":sql.startsWith("UPDATE")?"UPDATE":
  sql.includes("lock_timeout")?"LOCK_TIMEOUT":sql.includes("statement_timeout")?"STATEMENT_TIMEOUT":sql as Stage;
-function instrumented(f:ReturnType<typeof fixture>,options:{expire?:Stage;rollbackFailsBefore?:boolean;commitThrows?:"before"|"after"}={}){
- const state={commits:0,evicted:false,pid:0};
+function instrumented(f:ReturnType<typeof fixture>,options:{expire?:Stage;rollbackFailsBefore?:boolean;commitThrows?:"before"|"after";
+ abortBeforeCommit?:boolean;omitCommitTag?:boolean}={}){
+ const state={commits:0,afterCommit:0,evicted:false,pid:0};
  return {state,db:{connect:async()=>{
   const c=await pool.connect();state.pid=(c as unknown as {processID:number}).processID;
   if(options.expire==="CONNECT")f.advance(3001);
   return {query:async(sql:string,args?:unknown[])=>{
    const stage=stageOf(sql);
+   if(state.commits)state.afterCommit++;
    if(stage==="ROLLBACK"&&options.rollbackFailsBefore)throw Error("synthetic_rollback_not_executed");
    if(stage==="COMMIT"){
     state.commits++;
     if(options.commitThrows==="before")throw Error("synthetic_commit_ack_lost");
+    if(options.abortBeforeCommit)await assert.rejects(c.query("SELECT 1/0"),{code:"22012"});
    }
    const result=await c.query(sql,args);
    if(stage===options.expire)f.advance(3001);
-   if(stage==="COMMIT"&&options.commitThrows==="after")throw Error("synthetic_commit_ack_lost");
+   if(stage==="COMMIT"){
+    assert.equal(result.command,options.abortBeforeCommit?"ROLLBACK":"COMMIT");
+    if(options.commitThrows==="after")throw Error("synthetic_commit_ack_lost");
+    if(options.omitCommitTag)return {rows:result.rows};
+   }
    return result;
   },release(error?:Error|boolean){state.evicted=Boolean(error);c.release(error);}};
  }}};
@@ -111,6 +119,26 @@ test("disposable PostgreSQL protective deadline admission and uncertain-commit p
     assert.equal(result.committed,false);assert.equal(result.commitState,"UNKNOWN");assert.equal(result.mayRetry,false);
     assert.equal(wrapped.state.evicted,true);
     const durable=await snapshot();assert.equal(durable.state,accepted?"RECONCILED":"UNKNOWN");assert.equal(durable.audits,accepted?1:0);
+   });
+  }
+  for(const [name,options,commitState,applied] of [
+   ["rollback tag",{abortBeforeCommit:true},"ROLLED_BACK",false],
+   ["missing tag after rollback",{abortBeforeCommit:true,omitCommitTag:true},"UNKNOWN",false],
+   ["missing tag after commit",{omitCommitTag:true},"UNKNOWN",true],
+   ["lost reply after commit",{commitThrows:"after"},"UNKNOWN",true],
+  ] as const){
+   await t.test(`restart recovery preserves native ${name} and never resends`,async()=>{
+    const f=fixture();await seed(f);const wrapped=instrumented(f,options);
+    const result=await reconcileUnknownProtectiveExitAfterRestart(f.input,{
+     readOutcome:()=>f.read(null),
+     persistReconciled:(input,observation)=>persistAuthenticatedExitReconciliation(input,observation,{db:wrapped.db}),
+    });
+    assert.equal(result.state,"UNKNOWN");assert.equal(result.reconciliationCommitState,commitState);
+    assert.equal(result.postAttempted,false);assert.equal(result.mayRetry,false);
+    assert.equal(wrapped.state.commits,1);assert.equal(wrapped.state.afterCommit,0);
+    assert.equal(wrapped.state.evicted,commitState==="UNKNOWN");
+    assert.deepEqual(await snapshot(),{state:applied?"RECONCILED":"UNKNOWN",audits:applied?1:0,
+     initial_position_fp:"3.00",quantity_hundredths:"200"});
    });
   }
   await t.test("late acknowledged actual COMMIT is reported committed but not freshness-verified",async()=>{

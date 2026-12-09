@@ -69,8 +69,8 @@ function harness(opts:{noLock?:boolean;badBaseline?:boolean;duplicate?:boolean;
   }
   if(tag==="COMMIT")phase=pendingPhase;
   if(tag==="ROLLBACK")pendingPhase=phase;
-  return {rows:[]};
- },release:()=>events.push("RELEASE")};
+  return {rows:[],command:tag};
+ },release:(error?:Error|boolean)=>events.push(error?"DISCARD":"RELEASE")};
  const db={connect:async()=>client};
  const run=async(obs=observation())=>persistAuthenticatedExitReconciliation(input,await authenticatedObservation(obs),{db});
  const runRaw=(obs:IocRecoveryObservation)=>persistAuthenticatedExitReconciliation(input,obs,{db});
@@ -98,8 +98,9 @@ test("duplicate, changed baseline or db outage leaves state unreconciled and no 
   assert.equal(result.committed,false);
   assert.equal(result.tradingAuthorized,false);
   assert.equal(result.mayRetry,false);
-  assert.ok(h.events.includes("ROLLBACK"));
-  assert.equal(h.events.at(-1),"RELEASE");
+  const commitIssued=options.failAt==="COMMIT";
+  assert.equal(h.events.includes("ROLLBACK"),!commitIssued);
+  assert.equal(h.events.at(-1),commitIssued?"DISCARD":"RELEASE");
  }
 });
 test("ambiguous fills and wrong identities never touch database",async()=>{
