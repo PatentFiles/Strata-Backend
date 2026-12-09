@@ -9,7 +9,7 @@ import {fixture,signedPorts,receipt} from "./protectiveRecoveryDeadline.testSupp
 type Stage="CONNECT"|"BEGIN"|"LOCK_TIMEOUT"|"STATEMENT_TIMEOUT"|"SELECT"|"INSERT"|"UPDATE"|"COMMIT"|"ROLLBACK"|"RELEASE";
 function database(f:ReturnType<typeof fixture>,options:{
  onStage?:(stage:Stage)=>void|Promise<void>;
- commitThrows?:"before"|"after";rollbackThrows?:"before"|"after";releaseThrows?:boolean;
+ commitThrows?:"before"|"after";commitRollsBack?:boolean;rollbackThrows?:"before"|"after";releaseThrows?:boolean;
  noLock?:boolean;badBaseline?:boolean;duplicate?:boolean;
 }={}){
  const state={durable:"UNKNOWN",audit:false,staged:false,active:false,commits:0,rollbacks:0,releases:0,evicted:false,
@@ -25,10 +25,11 @@ function database(f:ReturnType<typeof fixture>,options:{
     if(stage==="COMMIT"){
      state.stages.push(stage);state.commits++;
      if(options.commitThrows==="before")throw Error("commit_ack_lost");
+     if(options.commitRollsBack){state.staged=false;state.active=false;return {rows:[],command:"ROLLBACK"};}
      state.durable="RECONCILED";state.audit=true;state.active=false;
      await options.onStage?.(stage);
      if(options.commitThrows==="after")throw Error("commit_ack_lost");
-     return {rows:[]};
+     return {rows:[],command:"COMMIT"};
     }
     await step(stage);
     if(stage==="BEGIN")state.active=true;
@@ -42,7 +43,7 @@ function database(f:ReturnType<typeof fixture>,options:{
      if(state.active){state.staged=false;state.active=false;}
      if(options.rollbackThrows==="after")throw Error("rollback_ack_lost");
     }
-    return {rows:[]};
+    return {rows:[],command:stage};
    }};
  }};
  return {db,state};
@@ -131,7 +132,7 @@ for(const failure of ["before","after"] as const){
   const f=fixture(),observation=await f.read(null),p=database(f,{commitThrows:failure});
   const result=await persistAuthenticatedExitReconciliation(f.input,observation,{db:p.db});
   assert.equal(result.committed,false);assert.equal(result.commitState,"UNKNOWN");assert.equal(result.mayRetry,false);
-  assert.equal(p.state.commits,1);assert.equal(p.state.rollbacks,1);assert.equal(p.state.releases,1);
+  assert.equal(p.state.commits,1);assert.equal(p.state.rollbacks,0);assert.equal(p.state.releases,1);
   assert.equal(p.state.evicted,true);
   assert.equal(p.state.durable,failure==="after"?"RECONCILED":"UNKNOWN");
  });
@@ -175,9 +176,10 @@ test("rollback failure before execution evicts dirty transaction instead of retu
  assert.equal(p.state.commits,0);assert.equal(p.state.durable,"UNKNOWN");assert.equal(p.state.releases,1);
 });
 for(const path of ["restart","receipt"] as const){
- for(const scenario of ["timely","expired-before-commit","late-ack","uncertain-commit"]){
+ for(const scenario of ["timely","expired-before-commit","late-ack","uncertain-commit","rollback-tag"]){
   test(`${path} wrapper preserves deadline and commit uncertainty: ${scenario}`,async()=>{
    const f=fixture(),p=database(f,{
+    commitRollsBack:scenario==="rollback-tag",
     ...(scenario==="uncertain-commit"?{commitThrows:"after" as const}:{}),
     onStage:stage=>{
      if(scenario==="expired-before-commit"&&stage==="SELECT")f.advance(3001);
@@ -192,6 +194,10 @@ for(const path of ["restart","receipt"] as const){
    if(scenario==="late-ack"){
     assert.equal(result.reconciliationCommitState,"COMMITTED");assert.equal(result.reconciliationFreshnessVerified,false);
     assert.equal(p.state.durable,"RECONCILED");
+   }
+   if(scenario==="rollback-tag"){
+    assert.equal(result.reconciliationCommitState,"ROLLED_BACK");assert.equal(result.postAttempted,path==="receipt");
+    assert.equal(p.state.durable,"UNKNOWN");assert.equal(p.state.audit,false);assert.equal(p.state.commits,1);
    }
    if(scenario==="uncertain-commit"){assert.equal(result.reconciliationCommitState,"UNKNOWN");assert.equal(p.state.durable,"RECONCILED");}
    if(scenario==="expired-before-commit"){assert.equal(result.reconciliationCommitState,"NOT_ATTEMPTED");assert.equal(p.state.durable,"UNKNOWN");}

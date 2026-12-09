@@ -1,3 +1,4 @@
+import { heldPolicyHash, OwnerHeldPolicyScopeChanged } from "./ownerHoldToSettlement";
 import { readKalshiV2OrderAcknowledgment, type KalshiV2OrderAcknowledgment } from "../v13-production/postAcknowledgment";
 import {getOwnedFeeFailureStage} from "./ownedFeeFailureDiagnostic";
 import {logger} from "../logger";
@@ -79,7 +80,7 @@ export function accountOrderTransmission(
   return { path: ORDER_PATH, body, keyId: material.keyId.trim() };
 }
 
-export async function lockOwnedAccountPolicy(tx: PoolClient, account: Account, ownerUserId: string) {
+export async function lockOwnedAccountPolicy(tx: Pick<PoolClient, "query">, account: Account, ownerUserId: string) {
   const { rows } = await tx.query(
     `SELECT p.* FROM v13_live_money_policy p
      JOIN v13_production_account a ON a.policy_id = p.id AND a.id = p.execution_account_id
@@ -95,8 +96,21 @@ export async function lockOwnedAccountPolicy(tx: PoolClient, account: Account, o
 }
 
 class OwnedAccountLedger extends ProductionLedger {
-  constructor(pool: Pool, accountId: string, readonly ownerUserId: string) {
+  constructor(pool: Pool, accountId: string, readonly ownerUserId: string, readonly state: AccountDispatchState) {
     super(pool, accountId);
+    requireProof(state.authenticatedUserId === ownerUserId && state.ownerUserId === ownerUserId, "foreign_execution_account");
+  }
+  override async verifyOwnerHeldPolicy(account: Account, tx?: PoolClient): Promise<void> {
+    if (account.id !== this.accountId || this.state.ownerUserId !== this.ownerUserId) throw new OwnerHeldPolicyScopeChanged();
+    const expected = heldPolicyHash(account, this.state.authenticatedUserId, this.ownerUserId);
+    try {
+      const policy = await lockOwnedAccountPolicy(tx ?? this.pool, account, this.ownerUserId);
+      if (policy.policyHash !== expected) throw new OwnerHeldPolicyScopeChanged();
+    } catch (error) {
+      if (error instanceof Error && (error.message === "production_policy_missing" ||
+          error.message === "production_policy_revoked_changed_or_ambiguous")) throw new OwnerHeldPolicyScopeChanged();
+      throw error;
+    }
   }
   protected override async recoverPreparedExits(tx:PoolClient,account:Account,intents:ReconciliationIntent[],snapshot:Snapshot):Promise<void> {
     await recoverPreparedOwnedExitIntents(tx,{ownerId:this.ownerUserId,account,intents,snapshot,
@@ -217,7 +231,7 @@ export function bindAccountProductionWorker(input: {
   executionActive: false;
 } {
   const exchange = new AccountScopedExchange({ ...input.state, liveExecutionEnabled: false });
-  const ledger = new OwnedAccountLedger(input.pool, input.executionAccountId, input.ownerUserId);
+  const ledger = new OwnedAccountLedger(input.pool, input.executionAccountId, input.ownerUserId, input.state);
   const executor = new ProductionExecutor(ledger, exchange);
   executor.accountOwnerUserId = input.ownerUserId;
   const worker = new ProductionWorker(executor);
@@ -305,7 +319,7 @@ export function openOwnedExecutionSession(input: {
     input.readMarket ?? null,
     input.entriesOpen ?? null,
   );
-  const ledger = new OwnedAccountLedger(input.pool, input.executionAccountId, input.ownerUserId);
+  const ledger = new OwnedAccountLedger(input.pool, input.executionAccountId, input.ownerUserId, input.state);
   const executor = new ProductionExecutor(ledger, exchange, input.now, input.fault);
   executor.accountOwnerUserId = input.ownerUserId;
   executor.timingObserver=input.timingObserver??(event=>logger.info({event:"strata_execution_stage",...event}));

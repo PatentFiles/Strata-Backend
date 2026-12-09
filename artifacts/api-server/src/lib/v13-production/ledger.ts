@@ -10,6 +10,7 @@ import {requestQuantityHundredths} from "./requestQuantity";
 import type { Pool, PoolClient } from "@workspace/db";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { OwnerHeldPolicyScopeChanged } from "../strata/ownerHoldToSettlement";
 import { computeV13LiveMoneyPolicyHash, type V13ApprovedLiveMoneyPolicy } from "../v13LiveMoneyRisk";
 import { canonical, digest, money, requireProof, type Identity, type Snapshot, type Request } from "./types";
 
@@ -25,6 +26,7 @@ export const RECONCILE_ACCOUNT_HISTORY_SQL = `SELECT a.*,
 
 export type Account = {
   id: string; policy_id: string; subaccount: string; exchange_index: string; owner_user_id?: string | null;
+  owner_held_policy?: unknown;
   key_fingerprint: string; commissioning_digest: string | null;
   kill_switch: boolean; execution_enabled: boolean; commissioned: boolean;
   minimum_exit_micros: number | null;
@@ -66,8 +68,13 @@ export type HeldReconciliationGuard = {
   now(): number;
   deadlineMs: number;
 };
-export type HeldReconciliationReceipt = {
-  accountId: string; observationId: string; receiptId: string;
+export type ReconciliationReceipt = {
+  accountId: string;
+  observationId: string;
+  holdOwnedPositionToSettlement?: true;
+};
+export type HeldReconciliationReceipt = ReconciliationReceipt & {
+  receiptId: string;
   revision: string; financialDigest: string;
 };
 export class HeldReconciliationCommitUncertain extends Error {
@@ -163,6 +170,10 @@ export class ProductionLedger {
     const scope = this.finalSnapshotIntent.getStore();
     return this.currentTransaction() && this.wireContext.getStore()?.active && scope?.active
       ? scope.entryIntentId : null;
+  }
+  /** Only an owned ledger can interpret a scoped hold receipt. */
+  async verifyOwnerHeldPolicy(_account: Account, _tx?: PoolClient): Promise<void> {
+    throw new OwnerHeldPolicyScopeChanged();
   }
   async readAccount(): Promise<Account> {
     const { rows } = await this.query<Account>("SELECT * FROM v13_production_account WHERE id=$1", [this.accountId]);
@@ -332,7 +343,7 @@ export class ProductionLedger {
   protected async recoverPreparedExits(_tx: PoolClient, _account: Account,
     _intents: ReconciliationIntent[], _snapshot: Snapshot): Promise<void> {}
 
-  async reconcile(snapshot: Snapshot, expectedRevision: string, nowMs: number): Promise<{accountId:string;observationId:string}> {
+  async reconcile(snapshot: Snapshot, expectedRevision: string, nowMs: number): Promise<ReconciliationReceipt> {
     return this.reconcileInternal(snapshot, expectedRevision, nowMs);
   }
 
@@ -363,7 +374,7 @@ export class ProductionLedger {
   }
 
   private async heldReconciliationTransaction(
-    body: (tx: PoolClient, account: Account) => Promise<{accountId:string;observationId:string}>,
+    body: (tx: PoolClient, account: Account) => Promise<ReconciliationReceipt>,
     held: HeldReconciliationGuard & {check():number}, evidenceDigest: string,
   ): Promise<HeldReconciliationReceipt> {
     requireProof(!this.currentTransaction(), "production_held_reconciliation_nested_transaction");
@@ -419,15 +430,16 @@ export class ProductionLedger {
   }
 
   private async reconcileInternal(snapshot: Snapshot, expectedRevision: string, nowMs: number,
-    held?: HeldReconciliationGuard & {check():number}): Promise<{accountId:string;observationId:string}> {
+    held?: HeldReconciliationGuard & {check():number}): Promise<ReconciliationReceipt> {
     try {
       // transaction() returns only after COMMIT succeeds; a rejected/uncertain
       // commit never exposes a durable reconciliation pointer.
       const transact = held
-        ? (body: (tx: PoolClient, a: Account) => Promise<{accountId:string;observationId:string}>) =>
+        ? (body: (tx: PoolClient, a: Account) => Promise<ReconciliationReceipt>) =>
           this.heldReconciliationTransaction(body, held, digest(snapshot))
-        : (body: (tx: PoolClient, a: Account) => Promise<{accountId:string;observationId:string}>) => this.transaction(body);
+        : (body: (tx: PoolClient, a: Account) => Promise<ReconciliationReceipt>) => this.transaction(body);
       return await transact(async (tx, a) => {
+        if (a.owner_held_policy != null) await this.verifyOwnerHeldPolicy(a, tx);
         const economicDischarges=await readEconomicExitDischarges(tx,a.id,true);
         assertNoEconomicExitContradiction(economicDischarges,snapshot);
         const financiallyDischarged=new Set(economicDischarges.map(d=>String(d.exit_intent_id)));
@@ -676,10 +688,12 @@ export class ProductionLedger {
           blocked_reason=$4,revision=revision+1,reconciled_at=$5,evidence_digest=$6 WHERE id=$1`,
           [a.id, a.cash_micros, a.reserved_micros, a.blocked_reason,
             new Date(snapshot.observedAtMs), digest(snapshot)]);
-        return {accountId:this.accountId,observationId};
+        // Only this transaction has checked the current binding, signed exposure and local position together.
+        return {accountId:this.accountId,observationId,
+          ...(a.owner_held_policy != null && positions.length > 0 ? {holdOwnedPositionToSettlement:true as const} : {})};
       });
     } catch (error) {
-      if (!held && (error as Error).message !== "production_observation_raced") await this.freeze((error as Error).message);
+      if (!held && !(error instanceof OwnerHeldPolicyScopeChanged) && (error as Error).message !== "production_observation_raced") await this.freeze((error as Error).message);
       throw error;
     }
   }

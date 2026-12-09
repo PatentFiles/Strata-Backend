@@ -1,5 +1,5 @@
 import {readAuthenticatedProtectiveExitOutcome,protectiveHistoryReadDiagnostic,type ProtectiveHistoryDiagnosticStage} from "./ownerFeeEmergencyExitAuthenticatedRecovery";
-import {persistAuthenticatedExitReconciliation} from "./ownerFeeEmergencyExitReconciliationCommit";
+import {persistAuthenticatedExitReconciliation,type ReconciliationCommit} from "./ownerFeeEmergencyExitReconciliationCommit";
 import {reconcileIocEmergencyExit} from "./ownerFeeEmergencyExitReconcile";
 import type {EmergencyExitOrder} from "./ownerFeeEmergencyExit";
 
@@ -22,7 +22,7 @@ export async function reconcileUnknownProtectiveExitAfterRestart(input:{
  order:Readonly<EmergencyExitOrder>;
 },ports:RestartPorts={}):Promise<{state:"UNKNOWN"|"RECONCILED";reason:string;mayRetry:false;postAttempted:false;
  diagnosticStage?:RestartDiagnosticStage;
- reconciliationCommitState?:"NOT_ATTEMPTED"|"UNKNOWN"|"COMMITTED";reconciliationFreshnessVerified?:boolean}> {
+ reconciliationCommitState?:ReconciliationCommit["commitState"];reconciliationFreshnessVerified?:boolean}> {
  // Injected ports are strictly for offline unit tests, never a hosted worker.
  const hosted=Boolean(process.env.RAILWAY_ENVIRONMENT_ID||
    process.env.RAILWAY_SERVICE_ID||process.env.RAILWAY_PROJECT_ID);

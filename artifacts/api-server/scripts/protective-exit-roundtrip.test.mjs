@@ -207,6 +207,16 @@ function installExitFixture(f,spec){
   if(sql.startsWith('SELECT release_id FROM private.strata_standing_execution_reviews'))return spec.standing?rows({release_id:'standing'}):rows();
   if(sql.startsWith('SELECT r.release_id'))return spec.standing?rows({release_id:'standing'}):rows();
   if(sql==='SELECT * FROM v13_production_account WHERE id=$1 FOR UPDATE'){assert.deepEqual(Array.from(args),[account]);return rows({...f.row});}
+  const parentLookup = "SELECT i.*, (to_jsonb(a)->>'owner_held_policy') IS NOT NULL AS hold_exit " +
+    "FROM v13_production_intent i JOIN v13_production_account a ON a.id=i.account_id " +
+    "WHERE i.id=$1 AND i.account_id=$2";
+  if(sql.replace(/\s+/g,' ').trim() === parentLookup){
+   assert.equal(args.length,2);
+   const [id,accountId]=args;
+   const intent=f.intents.find(row=>row.id===id && row.account_id===accountId);
+   const scopedAccount=f.accountRows.get(accountId);
+   return intent && scopedAccount ? rows({...intent,hold_exit:scopedAccount.owner_held_policy!=null}) : rows();
+  }
   if(sql.startsWith('SELECT * FROM v13_production_intent WHERE id='))return rows(parent);
   if(sql===f.exports.OWNED_GATE_READ_SQL){
    assert.equal(args[0],account);assert.equal(args[3],owner);
@@ -353,6 +363,19 @@ for(const spec of [{name:'fresh',posts:1},{name:'expires-during-signing',sourceA
  if(spec.blocked){assert.equal(f.intents[1].state,'BLOCKED');assert.equal(f.reservations[0].state,'VOID');assert.equal(f.audits.length,1);}
  else {assert.equal(f.intents[1].state,'DISPATCHED');assert.equal(f.reservations[0].state,'UNKNOWN');assert.ok(error);}
  if(spec.posts){assert.equal(f.posts[0].reduce_only,true);assert.equal(f.posts[0].ticker,market);assert.equal(f.posts[0].count,'0.25');}
+});
+await test('the scoped parent lookup refuses foreign inventory and a selected hold before sell preparation',async()=>{
+ const f=installExitFixture(await start(fixture('false')),{});
+ const selection={positionId:parentId,market,side:'YES',quantityHundredths:'25',minimumExitMicros:400000};
+ const parent=f.intents[0];
+ parent.account_id='foreign-fixture-account';
+ await assert.rejects(f.openInput.dispatchProtectiveExit(selection),/production_exit_parent_missing/);
+ parent.account_id=account;
+ f.row.owner_held_policy={name:'HOLD_TO_SETTLEMENT_V1',ownerId:owner,accountId:account,policyId:f.row.policy_id,policyHash:f.row.policy_hash};
+ await assert.rejects(f.openInput.dispatchProtectiveExit(selection),/owner_hold_to_settlement/);
+ assert.equal(f.intents.length,1);
+ assert.equal(f.reservations.length,0);
+ assert.equal(f.posts.length,0);
 });
 await test('a changed market that no longer qualifies at the fresh held check creates no exit',async()=>{
  const f=installExitFixture(await start(fixture('false',{direct:true})),{});

@@ -2,6 +2,7 @@ import {PREPARE_ENTRY_CAPACITY_SQL} from './prepareEntryCapacity';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {ProductionExecutor} from './executor';
+import type {ReconciliationReceipt} from './ledger';
 import {ProductionWorker} from './worker';
 import {receiptFixture} from './entryQuoteEvidence.fixture';
 import {signalTraceSourceAgeMs} from './signalTraceSourceAge';
@@ -27,6 +28,7 @@ function replay(options:{producerMs:number;reconcileMs?:number;bookMs?:number;pr
  const original=JSON.stringify(source),order:string[]=[],events:StageTiming[]=[],reports:unknown[]=[],decisions:unknown[]=[];
  const counts={books:0,submits:0,writes:0,renewals:0,reconciles:0,heldReconciles:0,protected:0,discovered:0};
  const account={id:'offline-account',revision:'1',subaccount:'1',exchange_index:'2',key_fingerprint:'offline-only',minimum_exit_micros:400000};
+ const reconciliationReceipt:ReconciliationReceipt={accountId:account.id,observationId:'offline-reconciliation-observation'};
  const position={id:'offline-position',market:source.market_ticker,side:'YES',quantity_hundredths:'200'};
  const exitSource={...source,btc_price:77025,signed_buffer:-10,velocity:-38};
  const tx={query:async(sql:string)=>{
@@ -39,7 +41,7 @@ function replay(options:{producerMs:number;reconcileMs?:number;bookMs?:number;pr
   return {rows:[]};
  }};
  const ledger={accountId:account.id,readReconcileAccount:async()=>({account,earliest:null}),
-  reconcile:async()=>{counts.reconciles++;order.push('ledger-reconcile');},observe:async()=>{},
+  reconcile:async()=>{counts.reconciles++;order.push('ledger-reconcile');return reconciliationReceipt;},observe:async()=>{},
   pool:{query:async(sql:string,args:unknown[])=>{
    if(sql.includes('FROM v13_production_position'))return {rows:options.held?[position]:[]};
    if(sql.includes("WHERE evaluation_source='paper' AND market_ticker"))return {rows:[exitSource]};
@@ -68,7 +70,7 @@ function replay(options:{producerMs:number;reconcileMs?:number;bookMs?:number;pr
  executor.gate=async()=>{};
  executor.timingObserver=e=>{events.push(e);};
  executor.afterReconcile=async()=>{counts.renewals++;};
- if(options.held)executor.heldReconcile=async()=>{counts.heldReconciles++;order.push('held-reconcile');return undefined as never;};
+ if(options.held)executor.heldReconcile=async()=>{counts.heldReconciles++;order.push('held-reconcile');return reconciliationReceipt;};
  const worker=new ProductionWorker(executor,2500,error=>{reports.push(error);},()=>!options.held,
   async()=>{order.push('unknown-audit');},async()=>{counts.protected++;order.push('protect');},
   {record:async d=>{decisions.push(d);return true;},sweep:async()=>0},true);
