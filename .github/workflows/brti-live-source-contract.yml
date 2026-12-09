@@ -1,0 +1,61 @@
+name: Authenticated BRTI live-source contract
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/brti-live-source-contract.yml"
+      - "artifacts/api-server/src/lib/forwardTestFeeds.ts"
+      - "artifacts/api-server/src/lib/strata/brtiDecisionFeed.ts"
+      - "artifacts/api-server/src/lib/strata/brtiLiveRelease.ts"
+      - "artifacts/api-server/src/lib/strata/brtiLiveSourceContract.test.ts"
+      - "artifacts/api-server/src/lib/v13-production/directEntrySource.ts"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  brti-live-source-orders-disabled:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      NODE_ENV: test
+      LIVE_EXECUTION_ENABLED: "false"
+      V13_PRODUCTION_EXECUTION_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "9.15.9"
+          run_install: false
+      - name: Install exact frozen dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Validate actual API dependencies and TypeScript
+        run: |
+          pnpm exec tsc -b artifacts/api-server/tsconfig.json
+          pnpm --dir artifacts/api-server run typecheck
+      - name: Verify fresh signed BRTI provenance and preserved exits
+        run: |
+          test "$LIVE_EXECUTION_ENABLED" = false
+          test "$V13_PRODUCTION_EXECUTION_ENABLED" = false
+          pnpm --dir artifacts/api-server exec esbuild \
+            src/lib/strata/brtiLiveSourceContract.test.ts \
+            src/lib/brtiDecisionPublisherProof.test.ts \
+            src/lib/cfBenchmarksFastReference.test.ts \
+            --bundle --platform=node --format=cjs \
+            --outdir=dist/brti-live-qualification --out-extension:.js=.cjs \
+            --external:pg-native --external:pino --external:pino-pretty
+          cd artifacts/api-server
+          node --test dist/brti-live-qualification/*.cjs
+      - name: Preserve independent Warren Buffett strategy gates
+        run: pnpm --dir artifacts/api-server run test:warren-buffett
+      - name: State qualified release scope
+        if: success()
+        run: |
+          echo "BRTI source validation on $GITHUB_SHA: fresh-only, gap/replay refusal, production compile, and Warren unchanged." >> "$GITHUB_STEP_SUMMARY"
+          echo "No orders or financial state changes were exercised by this job." >> "$GITHUB_STEP_SUMMARY"
