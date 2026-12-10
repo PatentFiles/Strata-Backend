@@ -1,0 +1,39 @@
+name: Platform release diagnostics and production dependency security
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release-security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NODE_ENV: test
+      LIVE_EXECUTION_ENABLED: 'false'
+      V13_PRODUCTION_EXECUTION_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '9.15.9'
+          run_install: false
+      - run: pnpm install --frozen-lockfile
+      - name: Reject known production dependency vulnerabilities
+        run: pnpm audit --prod --audit-level moderate
+      - name: Verify diagnostics detect mismatches without leaking secrets or granting authority
+        run: pnpm --dir artifacts/api-server run test:platform-release-diagnostics
+      - name: Validate API project references and types
+        run: pnpm exec tsc -b artifacts/api-server/tsconfig.json
+      - name: Verify current BRTI release gates and build
+        run: |
+          pnpm --dir artifacts/api-server run test:live-brti-source
+          pnpm --dir artifacts/api-server run build
