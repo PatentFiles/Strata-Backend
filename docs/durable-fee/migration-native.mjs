@@ -11,12 +11,13 @@ const body={accountId:account,captureId:'1',confirmation:DURABLE_MIGRATION_CONFI
 const deps={db:pool,sha:()=>sha,scope:()=>({ownerId:owner,accountId:account}),load:async()=>({keyId:'synthetic',privateKey:'not-a-real-key'}),read:async(_,t)=>({ok:true,observedAtMs:t,historicalCoverageComplete:true,cashMicros:'25000000',orders:[],fills:[],positions:[],settlements:[]})};
 async function reset(){
  await pool.query(`DROP SCHEMA IF EXISTS private CASCADE;DROP SCHEMA IF EXISTS auth CASCADE;
- DROP TABLE IF EXISTS public.v13_production_account,public.v13_live_money_policy,public.v13_production_intent,public.v13_production_position,public.v13_production_observation CASCADE;
+ DROP TABLE IF EXISTS public.v13_production_account,public.v13_live_money_policy,public.v13_production_intent,public.v13_production_position,public.v13_production_observation,public.strata_configured_stake CASCADE;
  CREATE SCHEMA private;CREATE SCHEMA auth;CREATE TABLE auth.users(id uuid PRIMARY KEY);
  CREATE TABLE public.v13_production_account(id text PRIMARY KEY,owner_user_id uuid,policy_id text,subaccount integer,exchange_index integer,fee_artifact_digest text,commissioned boolean,execution_enabled boolean,kill_switch boolean,reserved_micros bigint,cash_micros bigint,cash_precision_verified boolean,reconciled_at timestamptz,blocked_reason text,revision bigint,key_fingerprint text,kalshi_connection_id text,commissioning_digest text);
  CREATE TABLE public.v13_live_money_policy(${Object.entries(row).map(([k,v])=>`${k} ${v instanceof Date?'timestamptz':typeof v==='number'?'integer':typeof v==='boolean'?'boolean':'text'}`).join(',')},execution_account_id text);
  CREATE TABLE public.v13_production_intent(id text,account_id text,request jsonb,created_at timestamptz,terminal boolean);
  CREATE TABLE public.v13_production_position(account_id text,quantity_hundredths bigint);
+ CREATE TABLE public.strata_configured_stake(execution_account_id text PRIMARY KEY,configured_stake_cents integer NOT NULL,revision integer NOT NULL,risk_preset_id text,risk_preset_revision integer,risk_capital_cents integer);
  CREATE TABLE public.v13_production_observation(id uuid,account_id text,kind text,payload jsonb,digest text);
  CREATE TABLE private.kalshi_account_worker_lease(execution_account_id text,owner_user_id uuid,state text,arm_requested boolean,account_kill boolean);
  CREATE TABLE private.strata_emergency_exit_reservations(execution_account_id text,state text);
@@ -24,6 +25,7 @@ async function reset(){
  CREATE TABLE private.strata_owner_sha_approvals(owner_user_id uuid,execution_account_id text,revoked_at timestamptz,release_commit_sha text);
  CREATE TABLE private.strata_railway_official_fee_capture_v5(capture_id bigint PRIMARY KEY,execution_account_id text,content_sha256 text,effective_date date,canonical_url text,source_kind text,captured_at timestamptz,expires_at timestamptz,original_bytes bytea,byte_length integer,policy_version text);`);
  await pool.query('INSERT INTO auth.users VALUES($1)',[owner]);
+ await pool.query('INSERT INTO public.strata_configured_stake VALUES($1,150,1,NULL,NULL,NULL)',[account]);
  await pool.query("INSERT INTO public.v13_production_account VALUES($1,$2,$3,1,2,$4,true,false,true,0,25000000,true,clock_timestamp(),NULL,1,$5,'connection','old-commissioning')",[account,owner,row.id,digest,'b'.repeat(64)]);
  const entries=Object.entries({...row,execution_account_id:account});await pool.query(`INSERT INTO public.v13_live_money_policy(${entries.map(x=>x[0])}) VALUES(${entries.map((_,i)=>'$'+(i+1))})`,entries.map(x=>x[1]));
  await pool.query("INSERT INTO private.kalshi_account_worker_lease VALUES($1,$2,'killed',false,true)",[account,owner]);
