@@ -41,6 +41,9 @@ async function unchanged(){assert.equal(await count(),0);const a=(await pool.que
 try{
  process.env.STRATA_OWNER_SELF_RELEASE_OWNER_ID=owner;process.env.STRATA_OWNER_SELF_RELEASE_ACCOUNT_ID=account;process.env.RAILWAY_GIT_COMMIT_SHA=sha;
  await reset();const preview=await previewDurableFeeMigration(owner);assert.equal(preview.ok,true,JSON.stringify(preview));assert.equal(preview.expectedPolicyHash,row.policy_hash);assert.equal(preview.limits.maxEntryStakeCents,150);await unchanged();console.log('PASS actual native nonmutating migration-preview SQL exact preserved limits');
+ await pool.query("UPDATE public.v13_production_account SET reconciled_at=clock_timestamp()-interval '20 minutes'");
+ assert.equal((await previewDurableFeeMigration(owner)).reason,'fresh_cash_reconciliation_required');await unchanged();
+ console.log('PASS stale cash is disclosed by read-only preview before any migration attempt or consent');
  await reset();const done=await migrateOwnedDurableFeePolicy(owner,body,deps);assert.equal(done.ok,true,JSON.stringify(done));
  const policy=(await pool.query("SELECT * FROM public.v13_live_money_policy WHERE state='APPROVED'")).rows[0];
  for(const k of Object.keys(row).filter(k=>!['id','version','supersedes_policy_id','fee_policy_version','fee_source_url','policy_hash','approved_at'].includes(k)))assert.deepEqual(policy[k],row[k],k);

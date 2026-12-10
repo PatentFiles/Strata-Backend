@@ -344,7 +344,7 @@ export async function previewDurableFeeMigration(owner:string,sourceKind:string=
  const sha=deployedGitSha(),scope=await resolveOwnerSelfScope(pool,owner,sha);
  if(process.env.STRATA_DURABLE_OWNER_FEE_ENABLED!=='true'||!UUID.test(owner)||!scope||
  !ownerSelfEnrollmentAllowed(owner,scope.accountId,scope)||!/^[a-f0-9]{40}$/.test(sha))return fail('durable_migration_scope_or_feature_unavailable');
- try{const r=await pool.query(`SELECT p.*,a.id AS account_id,a.execution_enabled,a.kill_switch,a.blocked_reason,a.commissioned
+ try{const r=await pool.query(`SELECT p.*,a.id AS account_id,a.execution_enabled,a.kill_switch,a.blocked_reason,a.commissioned,a.reconciled_at,a.cash_precision_verified
  FROM public.v13_production_account a JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id
  WHERE a.owner_user_id=$1::uuid AND a.id=$2 AND a.subaccount=1 AND a.exchange_index=2 AND p.created_by=$1::text AND p.state='APPROVED'`,[owner,scope.accountId]);
  if(r.rows.length!==1)return fail('durable_migration_policy_scope_unavailable');const v=r.rows[0],old=approvedFromRow(v);
@@ -356,6 +356,11 @@ export async function previewDurableFeeMigration(owner:string,sourceKind:string=
  const priorApproval=await pool.query('SELECT 1 FROM private.strata_owner_sha_approvals WHERE owner_user_id=$1::uuid AND execution_account_id=$2 AND release_commit_sha=$3 LIMIT 1',[owner,scope.accountId,sha]);
  if(priorApproval.rows.length)return fail('durable_migration_fresh_release_sha_required');
  if(v.execution_enabled!==false||v.kill_switch!==true||v.blocked_reason!=null||v.commissioned!==true)return fail('stopped_unblocked_commissioned_account_required');
+ // The preview must expose the same freshness requirement as the mutation,
+ // before the owner consents and creates a one-use migration attempt.
+ const cashAt=safeTime(v.reconciled_at),now=Date.now();
+ if(v.cash_precision_verified!==true||!Number.isFinite(cashAt)||cashAt>now+10_000||now-cashAt>15*60_000)
+  return fail('fresh_cash_reconciliation_required');
  const c=await pool.query(`SELECT capture_id::text,content_sha256,captured_at,expires_at,effective_date::text FROM private.strata_railway_official_fee_capture_v5
  WHERE execution_account_id=$1 AND captured_at<=clock_timestamp() AND expires_at>clock_timestamp()+interval '45 seconds'
  ORDER BY captured_at DESC,capture_id DESC LIMIT 1`,[scope.accountId]);
