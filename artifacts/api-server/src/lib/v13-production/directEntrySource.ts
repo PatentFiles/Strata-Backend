@@ -185,6 +185,15 @@ export class DirectEntrySource{
   }
   this.#lastBrti=event;
  }
+ /** Advisory receipt from THIS worker source only, after the genuine reader
+  * and current-event check. It is not an order capability or a fresh price API. */
+ readConsumedBrtiDiagnostic(){
+  const e=this.#lastBrti;if(!this.#usesBrti||!e)return null;
+  return Object.freeze({channel:'cfbenchmarks_value_5hz' as const,indexId:'BRTI' as const,
+   generation:e.generation,continuity:e.continuity,sid:e.sid,seq:e.seq,
+   providerAtMs:e.sourceTimestampMs,upstreamAtMs:e.upstreamReceivedAtMs,receivedAtMs:e.receivedAtMs,
+   checkedAtMs:Date.now(),current:isCurrentDecisionBrti(e),tradingAuthority:false as const});
+ }
  #clearHeld(){this.#heldPrior=null;this.#heldPoints=[];}
  private constructor(scope:DirectScope,environment:Environment,private readonly feeds:ForwardTestFeeds,private readonly clock:()=>number,private readonly auditPolicy:LiveDecisionPolicy={}){
   requireProof(typeof scope.accountId==="string"&&scope.accountId.length>0&&scope.accountId.length<=128&&

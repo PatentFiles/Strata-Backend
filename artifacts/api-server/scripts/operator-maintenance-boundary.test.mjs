@@ -30,3 +30,20 @@ test('operator task is not imported by the API entrypoint and has no write HTTP 
  assert.match(source,/commitCommissioningCashEvidence/);
  assert.doesNotMatch(source,/holdForOwnerArm|authorizeOwnerShaRelease|startPrepared|executeOwnerTopup|startServer/);
 });
+
+test('BRTI image worker probe refuses missing scope before network and isolates all account authority',()=>{
+ const root=mkdtempSync(join(tmpdir(),'strata-brti-proof-boundary-'));
+ try{
+  const outfile=join(root,'brti.cjs');
+  buildSync({entryPoints:['src/operatorBrtiWorkerProofMain.ts'],bundle:true,platform:'node',format:'cjs',outfile,external:['pg-native','pdfjs-dist','pdfjs-dist/*','pino','pino-pretty'],logLevel:'silent'});
+  const env={};for(const k of ['PATH','Path','SystemRoot','WINDIR','TEMP','TMP'])if(process.env[k])env[k]=process.env[k];
+  for(const args of [[],['--orders-disabled-worker-proof','--expected-sha','a'.repeat(40)]]){
+   const result=spawnSync(process.execPath,[outfile,...args],{env,encoding:'utf8',timeout:10000});
+   assert.equal(result.status,1);assert.match(result.stderr,/brti_worker_image_proof_failed/);
+   assert.doesNotMatch(result.stderr,/private_key|password|ECONNREFUSED/);
+  }
+  const source=readFileSync('src/operatorBrtiWorkerProofMain.ts','utf8');
+  assert.doesNotMatch(readFileSync('src/index.ts','utf8'),/operatorBrtiWorkerProofMain/);
+  for(const text of ['worker_probe_write_transport_denied','worker_probe_other_provider_denied','worker_probe_database_denied','worker_probe_order_dispatch_denied','fixtureAccount:true','customerAccountStarted:false','ProductionWorker','source.capture'])assert.ok(source.includes(text),text);
+ }finally{rmSync(root,{recursive:true,force:true});}
+});

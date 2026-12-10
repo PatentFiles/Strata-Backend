@@ -1,3 +1,8 @@
+import {UPLOADED_FEE_MIGRATION_CONFIRM as UPLOADED_MIGRATION_CONFIRM} from './platformFeeUploadMode';
+import {historicalUploadUpgradeAllowed} from './durableFeeMigration';
+import {approvedFromRow} from './ownerStakePolicyAmendment';
+import {ProductionExecutor} from '../v13-production/executor';
+import {publishPlatformUploadedFeeSchedule} from './platformUploadedFeeSchedule';
 import {verifyDurableProtectiveAuthority} from './durableFeeConsumers';
 import {durableFeeStatus,revokeDurableFeeEntry} from './durableFeeLifecycle';
 import {reauthorizeDurableFeeRelease,durableFeeReauthorizationPreview,durableFeeReauthorizationOutcome,cancelDurableFeeReauthorization,DURABLE_REAUTH_CONFIRM,DURABLE_REAUTH_CANCEL} from './durableFeeReauthorization';
@@ -198,5 +203,54 @@ test('historical baseline full chain, consent, source separation and atomicity',
  await t.test('new conflicting capture after qualification latches and blocks activation',async()=>{const b=await reset();assert.ok(b);await pool.query("INSERT INTO private.strata_railway_official_fee_capture_v5 VALUES(1,$1,repeat('f',64),'2026-07-07','https://kalshi.com/docs/kalshi-fee-schedule.pdf','railway_canonical_https_direct',now(),now()+interval '55 minutes',$2,$3,'issuer_pdf_55m_signed_api_recheck_v2')",[account,bytes,bytes.length]);assert.equal((await pool.query('SELECT known_publication_change FROM private.strata_durable_owner_fee_state')).rows[0].known_publication_change,true);assert.equal((await activateOwnerSelfAccount(owner,b,deps)).ok,false);assert.equal((await state()).a.kill_switch,true);});
  await t.test('two simultaneous historical activation requests commit only once',async()=>{const b=await reset();assert.ok(b);const result=await Promise.all([activateOwnerSelfAccount(owner,b,deps),activateOwnerSelfAccount(owner,b,deps)]);assert.equal(result.filter(r=>r.ok).length,1,JSON.stringify(result));const st=await state();assert.equal(st.count,1);assert.equal(st.w.fencing_token,'8');assert.equal(st.w.arm_requested,false);});
  await t.test('missing current API applicability blocks historical qualification',async()=>{await reset();const denied=async()=>verifyDurableOwnerFee(pool,{owner,account,sha,policyHash:hash},market,'ENTRY',{fetcher:async()=>new Response('{}',{status:503})});const before=(await pool.query('SELECT count(*) FROM private.strata_protective_release_qualification')).rows[0].count;const r=await qualifyProtectiveRelease(owner,{db:pool,sha:()=>sha,readFeeds:((m:typeof signer.material,at:number)=>signer.read(m,at,[],true)) as never,verifyDurableFee:denied as never});assert.equal(r.ok,false);assert.equal((await pool.query('SELECT count(*) FROM private.strata_protective_release_qualification')).rows[0].count,before);});
+ await t.test('historical fixed-$15 policy upgrades through existing uploaded-schedule migration without changing financial terms',async()=>{
+  await reset(false,true);
+  const fixed={...legacyPolicy,capitalLimitCents:4500,maxEntryStakeCents:1500,maxEntryAllInCents:1500,maxDailyLossCents:4500,maxTotalLossCents:4500};
+  const fixedHash=computeV13LiveMoneyPolicyHash(fixed);
+  await pool.query('UPDATE public.v13_live_money_policy SET capital_limit_cents=4500,max_entry_stake_cents=1500,max_entry_all_in_cents=1500,max_daily_loss_cents=4500,max_total_loss_cents=4500,policy_hash=$1',[fixedHash]);
+  await pool.query('UPDATE public.v13_production_account SET cash_micros=100000000,initial_cash_micros=100000000');signer.setCashDollars('100.0000');
+  await pool.query(`ALTER TABLE public.strata_configured_stake ADD COLUMN risk_preset_id text,ADD COLUMN risk_preset_revision int,ADD COLUMN risk_capital_cents int,ADD COLUMN revision int;
+   UPDATE public.strata_configured_stake SET configured_stake_cents=1500,risk_preset_id='strata-fixed-15-no-loss-cap-v1',risk_preset_revision=1,risk_capital_cents=4500,revision=3`);
+  const first=await migrateOwnedDurableFeePolicy(owner,{...migrationBody(),expectedPolicyHash:fixedHash},migrationDeps);assert.equal(first.ok,true,JSON.stringify(first));
+  const beforePolicy=(await pool.query(`SELECT p.* FROM public.v13_production_account a JOIN public.v13_live_money_policy p ON p.id=a.policy_id`)).rows[0];
+  const beforeStake=(await pool.query('SELECT * FROM public.strata_configured_stake')).rows;
+  const beforeMoney=(await pool.query('SELECT cash_micros,initial_cash_micros,reserved_micros,execution_enabled,kill_switch FROM public.v13_production_account')).rows;
+  // Install the actual administrator-upload migration on this disposable DB.
+  await pool.query(`ALTER TABLE auth.users ADD COLUMN email text,ADD COLUMN email_confirmed_at timestamptz,ADD COLUMN banned_until timestamptz;
+   CREATE TABLE public.profiles(id uuid PRIMARY KEY,role text);
+   CREATE TABLE private.role_assignments(email text,role text);
+   CREATE TABLE private.strata_platform_official_fee_capture_v1(content_sha256 text);
+   UPDATE auth.users SET email='fixture-admin@example.invalid',email_confirmed_at=now();
+   INSERT INTO public.profiles SELECT id,'ADMIN' FROM auth.users;
+   INSERT INTO private.role_assignments VALUES('fixture-admin@example.invalid','ADMIN')`);
+  await pool.query(readFileSync(root+'/lib/db/owner-self-release/007_platform_uploaded_fee_schedule.sql','utf8'));
+  process.env.STRATA_PLATFORM_FEE_UPLOAD_ENABLED='true';
+  try{
+   const publication=await publishPlatformUploadedFeeSchedule(owner,bytes);assert.equal(publication.ok,true,JSON.stringify(publication));
+   const target='platform-upload-'+sourceDigest,policy=approvedFromRow(beforePolicy)!;
+   assert.equal(await historicalUploadUpgradeAllowed(pool,owner,account,policy,target),true);
+   assert.equal(await historicalUploadUpgradeAllowed(pool,'22222222-2222-4222-8222-222222222222',account,policy,target),false);
+   const newSha='e'.repeat(40),newModel='abababab-abab-4bab-8bab-abababababab';
+   const body={...migrationBody(),modelId:newModel,expectedSha:newSha,expectedPolicyId:beforePolicy.id,expectedPolicyHash:beforePolicy.policy_hash,
+    expectedPolicyVersion:beforePolicy.version,baselineId:target,confirmation:UPLOADED_MIGRATION_CONFIRM};
+   const d={...migrationDeps,sha:()=>newSha};
+   // Repository attestation is not consent to the administrator publication.
+   assert.equal((await migrateOwnedDurableFeePolicy(owner,{...body,modelId:'acacacac-acac-4cac-8cac-acacacacacac',confirmation:HISTORICAL_MIGRATION_CONFIRM},d)).ok,false);
+   assert.deepEqual((await pool.query('SELECT cash_micros,initial_cash_micros,reserved_micros,execution_enabled,kill_switch FROM public.v13_production_account')).rows,beforeMoney);
+   const migrated=await migrateOwnedDurableFeePolicy(owner,body,d);assert.equal(migrated.ok,true,JSON.stringify(migrated));
+   const after=(await pool.query(`SELECT p.* FROM public.v13_production_account a JOIN public.v13_live_money_policy p ON p.id=a.policy_id`)).rows[0];
+   for(const k of ['capital_limit_cents','max_entry_stake_cents','max_entry_all_in_cents','max_daily_loss_cents','max_total_loss_cents','max_open_positions','max_quote_age_ms','max_fee_evidence_age_ms','strategy_version','strategy_parameter_set_id','strategy_parameter_hash','entry_policy_version','require_full_depth','entry_time_in_force','entry_limit_source'])assert.deepEqual(after[k],beforePolicy[k],k);
+   assert.deepEqual((await pool.query('SELECT * FROM public.strata_configured_stake')).rows,beforeStake);
+   assert.deepEqual((await pool.query('SELECT cash_micros,initial_cash_micros,reserved_micros,execution_enabled,kill_switch FROM public.v13_production_account')).rows,beforeMoney);
+   const gate=(ProductionExecutor.prototype as unknown as {isNoLossCapStake:Function}).isNoLossCapStake;
+   assert.equal(gate.call({accountOwnerUserId:owner,exchange:{mode:'LIVE'}},{cents:1500,revision:3,presetId:'strata-fixed-15-no-loss-cap-v1',presetRevision:1,capitalCents:4500},approvedFromRow(after)),true);
+   const receipt=await durableMigrationOutcome(owner,newModel,newSha,pool);assert.equal(receipt.outcome,'RECORDED');
+   if(receipt.outcome==='RECORDED'){assert.equal(receipt.baselineId,target);assert.equal(receipt.confirmation,UPLOADED_MIGRATION_CONFIRM);assert.equal(receipt.sourceAuthenticityVerified,false);assert.equal(receipt.tradingAuthorized,false);}
+   assert.equal(await historicalUploadUpgradeAllowed(pool,owner,account,approvedFromRow(after)!,target),false,'uploaded policy cannot be recursively replaced');
+   assert.equal((await pool.query('SELECT count(*) n FROM private.strata_durable_owner_fee_model')).rows[0].n,'2');
+   assert.equal((await pool.query('SELECT count(*) n FROM public.v13_production_event')).rows[0].n,'0');
+   console.info('HISTORICAL_TO_ACTIVE_UPLOAD_FIXED_15_CAPITAL_45_NO_LOSS_MODE_PRESERVED_NO_ORDERS');
+  }finally{process.env.STRATA_PLATFORM_FEE_UPLOAD_ENABLED='false';}
+ });
  await t.test('all stages remained off live network',()=>{assert.equal(unexpectedNetwork,0);});
 }finally{await pool.end();}});

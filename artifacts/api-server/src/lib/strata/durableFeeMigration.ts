@@ -1,3 +1,4 @@
+import {currentExpectedHistoryRequests} from './retainedZeroFillOrderEvidence';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {assertOwnerArmFence} from './ownerArmContext';
 import {platformFeeUploadEnabled,isUploadedBaselineId,UPLOADED_FEE_MIGRATION_CONFIRM,UPLOADED_FEE_PROVENANCE} from "./platformFeeUploadMode";
@@ -57,6 +58,22 @@ async function readMigrationSource(db:Q,owner:string,account:string,b:Row){
  const conflict=await db.query('SELECT 1 FROM private.strata_railway_official_fee_capture_v5 WHERE execution_account_id=$1 AND content_sha256<>$2 LIMIT 1',[account,source.digest]);
  if(conflict.rows.length)return null;return source;
 }
+/** Reuse the existing atomic migration for a historical repository model ->
+ * active administrator-published schedule. The stored fee-version string alone
+ * cannot distinguish these sources. No other durable policy is replaced here. */
+export async function historicalUploadUpgradeAllowed(db:Q,owner:string,account:string,
+ old:NonNullable<ReturnType<typeof approvedFromRow>>,targetBaseline:unknown,lock=false):Promise<boolean>{
+ if(!platformFeeUploadEnabled()||old.feePolicyVersion!==HISTORICAL_FEE_VERSION||
+   !isUploadedBaselineId(targetBaseline)||!old.feeSourceUrl?.startsWith('strata-durable-owner-fee://'))return false;
+ const r=await db.query(`SELECT m.historical_baseline_id,m.source_kind FROM private.strata_durable_owner_fee_model m
+ WHERE m.owner_user_id=$1::uuid AND m.execution_account_id=$2 AND m.approved_policy_hash=$3
+ AND 'strata-durable-owner-fee://'||m.model_id::text=$4 AND m.policy_version=$5
+ AND m.formula_version=$6${lock?' FOR SHARE OF m':''}`,
+ [owner,account,old.policyHash,old.feeSourceUrl,old.feePolicyVersion,old.feeFormulaVersion]);
+ return r.rows.length===1&&r.rows[0].source_kind===HISTORICAL_SOURCE_KIND&&
+  r.rows[0].historical_baseline_id===HISTORICAL_BASELINE_ID;
+}
+
 /** Explicit owner mutation. Transaction fences account, policies, fee grant and in-flight orders. */
 async function executeClaimedDurableFeeMigration(ownerId:string,raw:unknown,deps:Inputs={}):Promise<Result>{
  if(process.env.NODE_ENV!=='test'&&Object.keys(deps).length)return fail('production_override_forbidden');
@@ -120,7 +137,11 @@ async function executeClaimedDurableFeeMigration(ownerId:string,raw:unknown,deps
    return fail('proven_never_posted_provider_record_conflict');
  if(excluded.size>0&&feeds.historicalCoverageComplete!==true)
    return fail('authenticated_exchange_history_incomplete');
- const flat=v3MigrationFlatHistoryCheck(mapped,history!.expectedRequests);
+ let expected:Request[];
+ try{expected=currentExpectedHistoryRequests(history!,mapped);}catch{return fail('retained_zero_fill_history_unverified');}
+ if((history!.retainedZeroFillOrders?.length||history!.economicDischarges?.length)&&feeds.historicalCoverageComplete!==true)
+   return fail('authenticated_exchange_history_incomplete');
+ const flat=v3MigrationFlatHistoryCheck(mapped,expected);
  if(!flat.ok)return fail(flat.reason);
  try{
   tx=await db.connect();
@@ -183,7 +204,9 @@ async function executeClaimedDurableFeeMigration(ownerId:string,raw:unknown,deps
   if(!old||old.policyHash!==computeV13LiveMoneyPolicyHash(old)||
      old.policyHash!==b.expectedPolicyHash||old.version!==b.expectedPolicyVersion)
    return fail("approved_policy_hash_or_version_changed");
-  if(isDurableFeeVersion(old.feePolicyVersion))return fail('already_using_durable_fee_policy');
+  if(isDurableFeeVersion(old.feePolicyVersion)&&
+    !(uploadedBody(b)&&await historicalUploadUpgradeAllowed(tx,ownerId,id,old,b.baselineId,true)))
+   return fail('already_using_durable_fee_policy');
   const source=await readMigrationSource(tx,ownerId,id,b);
   if(!source||source.digest!==captureDigest)return fail('durable_migration_capture_changed_or_expired');
   // Copy all approved limits exactly. This migration changes fee authority,
@@ -321,15 +344,23 @@ export async function previewDurableFeeMigration(owner:string,sourceKind:string=
  const sha=deployedGitSha(),scope=await resolveOwnerSelfScope(pool,owner,sha);
  if(process.env.STRATA_DURABLE_OWNER_FEE_ENABLED!=='true'||!UUID.test(owner)||!scope||
  !ownerSelfEnrollmentAllowed(owner,scope.accountId,scope)||!/^[a-f0-9]{40}$/.test(sha))return fail('durable_migration_scope_or_feature_unavailable');
- try{const r=await pool.query(`SELECT p.*,a.id AS account_id,a.execution_enabled,a.kill_switch,a.blocked_reason,a.commissioned
+ try{const r=await pool.query(`SELECT p.*,a.id AS account_id,a.execution_enabled,a.kill_switch,a.blocked_reason,a.commissioned,a.reconciled_at,a.cash_precision_verified
  FROM public.v13_production_account a JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id
  WHERE a.owner_user_id=$1::uuid AND a.id=$2 AND a.subaccount=1 AND a.exchange_index=2 AND p.created_by=$1::text AND p.state='APPROVED'`,[owner,scope.accountId]);
  if(r.rows.length!==1)return fail('durable_migration_policy_scope_unavailable');const v=r.rows[0],old=approvedFromRow(v);
  if(!old||old.policyHash!==computeV13LiveMoneyPolicyHash(old))return fail('durable_migration_previous_policy_unverified');
- if(isDurableFeeVersion(old.feePolicyVersion))return fail('already_using_durable_fee_policy');
+ const currentUpload=sourceKind===UPLOADED_FEE_PROVENANCE?await readActiveUploadedFeeSchedule():null;
+ if(isDurableFeeVersion(old.feePolicyVersion)&&
+   !(currentUpload&&await historicalUploadUpgradeAllowed(pool,owner,scope.accountId,old,currentUpload.baselineId)))
+   return fail('already_using_durable_fee_policy');
  const priorApproval=await pool.query('SELECT 1 FROM private.strata_owner_sha_approvals WHERE owner_user_id=$1::uuid AND execution_account_id=$2 AND release_commit_sha=$3 LIMIT 1',[owner,scope.accountId,sha]);
  if(priorApproval.rows.length)return fail('durable_migration_fresh_release_sha_required');
  if(v.execution_enabled!==false||v.kill_switch!==true||v.blocked_reason!=null||v.commissioned!==true)return fail('stopped_unblocked_commissioned_account_required');
+ // The preview must expose the same freshness requirement as the mutation,
+ // before the owner consents and creates a one-use migration attempt.
+ const cashAt=safeTime(v.reconciled_at),now=Date.now();
+ if(v.cash_precision_verified!==true||!Number.isFinite(cashAt)||cashAt>now+10_000||now-cashAt>15*60_000)
+  return fail('fresh_cash_reconciliation_required');
  const c=await pool.query(`SELECT capture_id::text,content_sha256,captured_at,expires_at,effective_date::text FROM private.strata_railway_official_fee_capture_v5
  WHERE execution_account_id=$1 AND captured_at<=clock_timestamp() AND expires_at>clock_timestamp()+interval '45 seconds'
  ORDER BY captured_at DESC,capture_id DESC LIMIT 1`,[scope.accountId]);
@@ -337,11 +368,18 @@ export async function previewDurableFeeMigration(owner:string,sourceKind:string=
  const uploaded=sourceKind===UPLOADED_FEE_PROVENANCE;
  const historical=uploaded||sourceKind===HISTORICAL_SOURCE_KIND;
  if((uploaded&&!platformFeeUploadEnabled())||(!historical&&(platformFeeUploadEnabled()||sourceKind!=='FRESH_CANONICAL_CAPTURE')))return fail('durable_source_kind_invalid');
- const baseline=uploaded?await readActiveUploadedFeeSchedule():historical?await readHistoricalBaselineBytes():null;
+ const baseline=uploaded?currentUpload:historical?await readHistoricalBaselineBytes():null;
  if(historical&&!baseline)return fail('historical_baseline_disabled_or_unverified_bytes');
  if(historical){const conflict=await pool.query('SELECT 1 FROM private.strata_railway_official_fee_capture_v5 WHERE execution_account_id=$1 AND content_sha256<>$2 LIMIT 1',[scope.accountId,baseline!.digest]);if(conflict.rows.length)return fail('historical_baseline_conflicts_with_known_capture');}
  if(!historical&&!capture)return fail('genuine_current_capture_missing');
- return {ok:true as const,ownerId:owner,accountId:scope.accountId,sha,expectedPolicyId:old.id,expectedPolicyHash:old.policyHash,expectedPolicyVersion:old.version,
+ const stake=(await pool.query(`SELECT to_jsonb(s) AS saved FROM public.strata_configured_stake s
+ WHERE s.execution_account_id=$1`,[scope.accountId])).rows;
+ if(stake.length!==1)return fail('durable_migration_saved_stake_unverified');
+ const saved=stake[0].saved as Row;
+ const savedRisk={presetId:saved.risk_preset_id??null,presetRevision:saved.risk_preset_revision??null,
+  capitalBudgetCents:saved.risk_capital_cents??null,configuredStakeCents:saved.configured_stake_cents,
+  stakeRevision:saved.revision??null};
+ return {ok:true as const,savedRisk,ownerId:owner,accountId:scope.accountId,sha,expectedPolicyId:old.id,expectedPolicyHash:old.policyHash,expectedPolicyVersion:old.version,
  sourceKind:historical?HISTORICAL_SOURCE_KIND:sourceKind,baselineId:historical?(uploaded?"platform-upload-"+baseline!.digest:HISTORICAL_BASELINE_ID):null,sourceAuthenticityVerified:!historical,
  candidateBaseline:historical?{baselineId:uploaded?"platform-upload-"+baseline!.digest:HISTORICAL_BASELINE_ID,digest:baseline!.digest,effectiveDate:baseline!.effectiveDate,sourceKind:HISTORICAL_SOURCE_KIND,sourceAuthenticityVerified:false,publicationKnownCurrent:false}:null,
  candidateCapture:historical?null:{captureId:capture.capture_id,digest:capture.content_sha256,capturedAt:capture.captured_at,expiresAt:capture.expires_at,effectiveDate:capture.effective_date},
