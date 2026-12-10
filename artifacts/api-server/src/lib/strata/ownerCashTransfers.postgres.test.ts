@@ -10,6 +10,7 @@ import {prepareOwnerTopup,executeOwnerTopup,reconcileOwnerTopup,ownerTopupStatus
 import {readOwnerTopupPrepareReadiness} from './ownerTopupPrepareReadiness';
 import {saveAutoRule,readAutoRule,processAutoRule,AUTO_CONFIRMATION} from './autoProfitWithdrawals';
 import {getScopedKalshiJson} from '../kalshiAccountClient';
+import {closeVerifiedShardMaintenance,CLOSE_SHARD_ONLY} from './operatorShardMaintenanceRecovery';
 const url=process.env.V13_DISPOSABLE_DATABASE_URL;
 assert.ok(url&&url===process.env.DATABASE_URL&&/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(url));
 const Native=pool.constructor as new(o:{connectionString:string;max:number})=>Pool;
@@ -248,6 +249,63 @@ test('real-schema owner cash movement: floor, one-use sends, exact receipts, led
   // Newly prepared transfer is a DIFFERENT consent/ID; no auto transfer.
   assert.equal((await prepareOwnerTopup(pool as never,owner,500,{get})).state,'prepared');
   assert.equal(postCount,1);
+ });
+ const closeCase=async()=>{
+  await seed();primary=0n;
+  const p=await prepareOwnerTopup(pool as never,owner,500,{get});
+  await executeOwnerTopup(pool as never,owner,{attemptId:p.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get,post:topupPost as never});
+  cashier+=1120000n; // Independent source-account activity after the exact completed shard.
+  const leg=(await setup.query('SELECT exchange_transfer_id FROM private.kalshi_owner_topup_legs WHERE id=$1',[p.attemptId])).rows[0];
+  return {ownerId:owner,accountId:account,planId:p.planId!,attemptId:p.attemptId!,providerTransferId:leg.exchange_transfer_id,
+   operator:'offline-authorized-operator',reason:'Cancel unfinished bot funding; preserve verified shard and all account history.',confirmation:CLOSE_SHARD_ONLY,apply:true};
+ };
+ await t.test('operator closes completed shard despite unrelated source drift, preserves cash/history and never sends again',async()=>{
+  const input=await closeCase(),before=await read();
+  const otherBefore=(await setup.query('SELECT * FROM public.v13_production_account WHERE id=$1',[foreign])).rows[0];
+  assert.equal((await reconcileOwnerTopup(pool as never,owner,{get})).reason,'shard_complete_but_signed_cash_mismatch');
+  const preview=await closeVerifiedShardMaintenance(pool,{...input,apply:false},get);
+  assert.equal(preview.ok,true);assert.equal((await read()).blocked_reason,'owner_topup_maintenance');
+  const result=await closeVerifiedShardMaintenance(pool,input,get);assert.equal(result.ok,true,JSON.stringify(result));
+  const after=await read();assert.equal(after.blocked_reason,null);assert.equal(after.kill_switch,true);assert.equal(after.execution_enabled,false);
+  for(const k of ['cash_micros','initial_cash_micros','net_funding_micros','policy_id','reserved_micros'] as const)assert.equal(after[k],before[k]);
+  assert.equal((await setup.query('SELECT state FROM private.kalshi_owner_topups WHERE id=$1',[input.planId])).rows[0].state,'cancelled');
+  assert.equal((await setup.query('SELECT state FROM private.kalshi_owner_topup_legs WHERE id=$1',[input.attemptId])).rows[0].state,'completed');
+  assert.equal((await setup.query('SELECT count(*)::int n FROM private.kalshi_owner_topup_legs WHERE topup_id=$1',[input.planId])).rows[0].n,1);
+  assert.equal((await setup.query('SELECT count(*)::int n FROM private.strata_owner_cash_flow_receipt')).rows[0].n,0);
+  assert.equal((await setup.query('SELECT count(*)::int n FROM public.v13_production_event')).rows[0].n,0);
+  assert.deepEqual((await setup.query('SELECT * FROM public.v13_production_account WHERE id=$1',[foreign])).rows[0],otherBefore);
+  const replay=await closeVerifiedShardMaintenance(pool,input,get);assert.equal(replay.alreadyRecorded,true);assert.equal(postCount,1);
+ });
+ await t.test('operator recovery refuses wrong tenant, pending receipt, missing client ID and altered destination or bot cash',async()=>{
+  const input=await closeCase();
+  await assert.rejects(closeVerifiedShardMaintenance(pool,{...input,ownerId:other},get));
+  await assert.rejects(closeVerifiedShardMaintenance(pool,{...input,confirmation:'wrong'},get));
+  const r=transfers.get(input.providerTransferId)!;r.status='pending';
+  await assert.rejects(closeVerifiedShardMaintenance(pool,input,get));r.status='complete';
+  omitShardClientId=true;await assert.rejects(closeVerifiedShardMaintenance(pool,input,get));omitShardClientId=false;
+  primary++;await assert.rejects(closeVerifiedShardMaintenance(pool,input,get));primary--;
+  bot++;await assert.rejects(closeVerifiedShardMaintenance(pool,input,get));bot--;
+  assert.equal((await read()).blocked_reason,'owner_topup_maintenance');assert.equal(postCount,1);
+ });
+ await t.test('operator recovery refuses any prepared next leg or independently observed bot transfer',async()=>{
+  let input=await closeCase();
+  cashier-=1120000n;const next=await reconcileOwnerTopup(pool as never,owner,{get});assert.equal(next.state,'prepared');
+  await assert.rejects(closeVerifiedShardMaintenance(pool,input,get));assert.equal(postCount,1);
+  input=await closeCase();
+  const withHiddenTransfer:typeof get=async(c,p,q)=>p.endsWith('/subaccounts/transfers')
+   ?{transfers:[{transfer_id:'independent-transfer',from_subaccount:0,to_subaccount:1,exchange_index:2,amount_cents:500,created_ts:Math.floor(Date.now()/1000)}],cursor:''}:get(c,p,q);
+  await assert.rejects(closeVerifiedShardMaintenance(pool,input,withHiddenTransfer));
+  assert.equal((await read()).blocked_reason,'owner_topup_maintenance');assert.equal(postCount,1);
+ });
+ await t.test('operator COMMIT interruption stays uncertain and receipt readback prevents double recovery',async()=>{
+  const input=await closeCase();
+  const interrupted={query:pool.query.bind(pool),connect:async()=>{
+   const tx=await pool.connect();return {release:()=>tx.release(),query:async(sql:string,args?:unknown[])=>{
+    const result=await tx.query(sql,args);if(sql==='COMMIT')throw Error('synthetic_commit_response_loss');return result;
+   }};
+  }} as unknown as Pool;
+  const uncertain=await closeVerifiedShardMaintenance(interrupted,input,get);assert.equal(uncertain.ok,false);assert.equal(uncertain.uncertain,true);
+  const readback=await closeVerifiedShardMaintenance(pool,input,get);assert.equal(readback.alreadyRecorded,true);assert.equal(postCount,1);
  });
  await t.test('automatic rule is opt-in; excess mode uses saved floor and rejects underfunded retention',async()=>{
  await seed();assert.equal((await readAutoRule(owner)).enabled,false);await processAutoRule(owner);assert.equal(postCount,0);
