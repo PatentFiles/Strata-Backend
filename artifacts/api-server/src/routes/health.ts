@@ -6,6 +6,7 @@ import { buildReleaseIdentity } from "../../../../lib/v13-strategy/build-release
 import { deployedGitSha } from "../lib/strata/deployedGitSha";
 
 import {BUILD_PROVENANCE} from '../lib/buildProvenance';
+import {platformReleaseDiagnostics} from '../lib/strata/platformReleaseDiagnostics';
 const router: IRouter = Router();
 const processRelease = BUILD_RELEASE.provenance !== "unavailable"
   ? BUILD_RELEASE
@@ -25,7 +26,11 @@ router.get("/healthz", (_req, res) => {
       executionAuthority: "NONE",
     },
   });
-  res.json({ ...data, deployedGitSha: deployedGitSha(), build:BUILD_PROVENANCE });
+  // Liveness is not trading readiness. Return only allowlisted, non-secret
+  // pin comparisons so stale startup overrides are visible after each deploy.
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ...data, deployedGitSha: deployedGitSha(), build:BUILD_PROVENANCE,
+    platformRelease: platformReleaseDiagnostics() });
 });
 
 export default router;
