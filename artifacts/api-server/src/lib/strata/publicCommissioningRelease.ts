@@ -154,7 +154,7 @@ async function finishRelease(owner:string,sha:string,scope:Current){
      JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=o.account_id
        AND w.owner_user_id=$1::uuid AND w.state='released' AND w.account_kill=false AND w.arm_requested=false
      WHERE o.account_id=$2 AND o.kind='OWNER_SELF_ACCOUNT_ACTIVATED'
-       AND o.payload->>'ownerId'=$1 AND o.payload->>'accountId'=$2 AND o.payload->>'sha'=$3
+       AND o.payload->>'ownerId'=$1::text AND o.payload->>'accountId'=$2 AND o.payload->>'sha'=$3
        AND o.payload->>'policyHash'=$4 AND o.payload->>'reviewId'=$5 AND o.payload->>'qualificationId'=$6
      LIMIT 2`,[owner,account,sha,policyHash,standing.reviewId,standing.reviewQualificationId]);
    restoreRecordedActivation=canRestoreRecordedActivationForArm(fence,armScope,receipts.rows.length);
