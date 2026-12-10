@@ -2,6 +2,9 @@ import {ownerRenewalFailureDiagnostics} from './ownerRenewalFailureDiagnostics';
 // Keep the new proof-unit matrix on the existing credential-fenced PG16/17
 // renewal CI path, without requiring a separate unconfigured workflow.
 import './reconciledReleaseRenewalHistory.test';
+import './retainedZeroFillOrderEvidence.test';
+import {reconciliationObservation} from '../v13-production/reconciliationObservation';
+import type {Snapshot} from '../v13-production/types';
 import {readFileSync} from 'node:fs';import {resolve} from 'node:path';
 import {getTableColumns} from 'drizzle-orm';import {v13ProductionEventTable} from '@workspace/db';
 import test from 'node:test';import assert from 'node:assert/strict';import {generateKeyPairSync,randomUUID} from 'node:crypto';
@@ -289,13 +292,39 @@ test('commissioned never-posted release renewal, actual PostgreSQL',async t=>{tr
   await clearApproval();const parallel=await Promise.all([candidate(),candidate()]);assert.ok(parallel.every(r=>r.ok),JSON.stringify(parallel));assert.equal(await count(),1);
   for(const delta of [15001,-1]){await clearApproval();let moved=false;const start=Date.now();clock=()=>start+(moved?delta:0);afterRead=async()=>{moved=true;};assert.equal((await candidate()).ok,false);assert.equal(await count(),0);clock=()=>Date.now();afterRead=async()=>{};}
   await clearApproval();
-  const zeroId='zero-fill-entry',zeroRequest={...request,clientOrderId:'v13p-'+zeroId};
+  const zeroId='zero-fill-entry',zeroRequest={...request,side:'YES' as const,action:'BUY' as const,timeInForce:'IOC' as const,clientOrderId:'v13p-'+zeroId};
   await db.query(`INSERT INTO public.v13_production_intent(id,account_id,request,decision,state,terminal,reserved_micros,filled_hundredths,kind,market,side,parent_id,cancel_attempted,exchange_order_id,policy_hash,fee_fingerprint,capability_digest,client_order_id)
    VALUES($1,'a',$2,'{}','TERMINAL',true,0,0,'ENTRY',$3,'YES',NULL,false,'zero-fill-order',$4,$4,$5,$6)`,[zeroId,zeroRequest,market,hash,digest({id:zeroId,request:zeroRequest,decision:{},policyHash:hash,fee:hash}),zeroRequest.clientOrderId]);
   await db.query("INSERT INTO public.v13_production_position(id,account_id,quantity_hundredths,basis_micros,realized_pnl_micros,market,side) VALUES($1,'a',0,0,0,$2,'YES')",[zeroId,market]);
   const originalFeeds=extraFeeds;
   extraFeeds={...extraFeeds,orders:[...(extraFeeds.orders as unknown[]),{order_id:'zero-fill-order',client_order_id:zeroRequest.clientOrderId,ticker:market,book_side:'bid',action:'buy',status:'canceled',initial_count_fp:'2.00',fill_count_fp:'0.00',yes_price_dollars:'0.5000'}]};
   assert.equal((await candidate()).ok,true,'zero-fill terminal entry retains its zero position');await clearApproval();
+  // A venue archive may omit a terminal zero-fill order. Restore historical
+  // facts only when the ENTIRE old snapshot matches its immutable commitment.
+  const savedWithZero=extraFeeds,sourceAt=Date.now()-1000,identity={subaccount:1,exchangeIndex:2,keyFingerprint:fingerprint};
+  const zeroDecision={identity};
+  await db.query('UPDATE public.v13_production_intent SET decision=$1,capability_digest=$2,created_at=$3,dispatch_at=$4 WHERE id=$5',
+   [zeroDecision,digest({id:zeroId,request:zeroRequest,decision:zeroDecision,policyHash:hash,fee:hash}),new Date(sourceAt-1000),new Date(sourceAt-900),zeroId]);
+  const originalSnapshot:Snapshot={identity,observedAtMs:sourceAt,historyFromMs:0,authenticated:true,complete:true,cashExact:true,
+   cashMicros:'25000000',unexplainedCashActivity:false,positions:[],fills:[],settlements:[],
+   orders:[{orderId:'zero-fill-order',request:zeroRequest,terminal:true,filledHundredths:'0'}]};
+  const originalSummary=reconciliationObservation(originalSnapshot);
+  const archive={version:1,intentId:zeroId,accountId:'a',ownerId:owner,authority:'OPERATOR_HISTORY_RECOVERY_ONLY',tradingAuthorized:false,
+   sourceObservationId:'zero-fill-source',sourceObservationDigest:digest(originalSummary),sourceSnapshotDigest:digest(originalSnapshot),snapshot:originalSnapshot};
+  await db.query("INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest,observed_at) VALUES('zero-fill-source','a','RECONCILIATION',$1,$2,$3)",[originalSummary,digest(originalSummary),new Date(sourceAt+10)]);
+  extraFeeds=originalFeeds;
+  assert.equal((await candidate()).ok,false,'missing zero fill is not silently dropped without proof');assert.equal(await count(),0);
+  await db.query("INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest) VALUES('zero-fill-archive','a','TERMINAL_ZERO_FILL_ARCHIVE_V1',$1,$2)",[archive,digest(archive)]);
+  const recovered=await candidate();assert.equal(recovered.ok,true,'exact hash-backed historical zero-fill is accepted: '+JSON.stringify(recovered));await clearApproval();
+  assert.equal((await diagnostic()).authenticatedExchangeFlat,true);
+  const tampered=structuredClone(archive);tampered.snapshot.orders[0]!.filledHundredths='100';
+  await db.query("UPDATE public.v13_production_observation SET payload=$1,digest=$2 WHERE id='zero-fill-archive'",[tampered,digest(tampered)]);
+  assert.equal((await candidate()).ok,false,'rehashing a forged archive cannot replace original snapshot commitment');assert.equal(await count(),0);
+  await db.query("UPDATE public.v13_production_observation SET payload=$1,digest=$2 WHERE id='zero-fill-archive'",[archive,digest(archive)]);
+  extraFeeds=savedWithZero;assert.equal((await candidate()).ok,true,'reappearing genuine zero-fill remains in current provider evidence');await clearApproval();
+  await db.query("DELETE FROM public.v13_production_observation WHERE id IN ('zero-fill-source','zero-fill-archive')");
+  await db.query('UPDATE public.v13_production_intent SET decision=$1,capability_digest=$2 WHERE id=$3',[{},digest({id:zeroId,request:zeroRequest,decision:{},policyHash:hash,fee:hash}),zeroId]);
+  console.info('CONTENT_ADDRESSED_ZERO_FILL_ARCHIVE_NATIVE_PASS_NO_HISTORY_REWRITE');
   await db.query('DELETE FROM public.v13_production_position WHERE id=$1',[zeroId]);assert.equal((await candidate()).ok,false,'missing zero-fill entry position');assert.equal(await count(),0);
   await db.query("INSERT INTO public.v13_production_position(id,account_id,quantity_hundredths,basis_micros,realized_pnl_micros,market,side) VALUES($1,'a',0,0,0,$2,'YES')",[zeroId,market]);
   const postedExit={...zeroRequest,action:'SELL',reduceOnly:true};

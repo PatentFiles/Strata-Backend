@@ -1,3 +1,4 @@
+import {currentExpectedHistoryRequests} from './retainedZeroFillOrderEvidence';
 import {orderedOwnerReads,readEconomicHistoryBatch} from './economicRecoveryReadBatch';
 import {assertNoEconomicExitContradiction} from './economicExitDischargeScope';
 import {createHash} from 'node:crypto';
@@ -111,10 +112,11 @@ export type ReconciledReleaseHistory=Awaited<ReturnType<typeof readReconciledRel
 export function verifyReconciledReleaseRenewalSnapshot(history:ReconciledReleaseHistory,snapshot:Snapshot){
  assertNoEconomicExitContradiction(history.economicDischarges??[],snapshot);
  const excluded=new Set(history.neverPosted.map(x=>x.clientOrderId));
- requireProof(!snapshot.orders.some(o=>excluded.has(o.request.clientOrderId))&&migrationFlatHistoryCheck(snapshot,history.expectedRequests).ok,fail);
+ const currentExpected=currentExpectedHistoryRequests(history,snapshot);
+ requireProof(!snapshot.orders.some(o=>excluded.has(o.request.clientOrderId))&&migrationFlatHistoryCheck(snapshot,currentExpected).ok,fail);
  const clients=new Set(snapshot.orders.map(o=>o.request.clientOrderId));
  requireProof(clients.size===snapshot.orders.length&&new Set(snapshot.orders.map(o=>o.orderId)).size===snapshot.orders.length&&
-  history.expectedRequests.every(r=>clients.has(r.clientOrderId)),fail);
+  currentExpected.every(r=>clients.has(r.clientOrderId)),fail);
  // Bind each reservation baseline to signed inventory at its actual capture time.
  // Equal provider timestamps are ambiguous; never invent ordering against a position read.
  for(const marker of history.markers.filter(m=>m.state==='RECONCILED')){

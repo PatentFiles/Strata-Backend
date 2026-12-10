@@ -1,3 +1,4 @@
+import {currentExpectedHistoryRequests} from './retainedZeroFillOrderEvidence';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {readNeverPostedReleaseHistory} from "./neverPostedReleaseHistory";
 /**
@@ -173,10 +174,12 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  }
  const excluded=new Set(history!.neverPosted.map(x=>x.clientOrderId));
  const contradicted=mapped.orders.some(o=>excluded.has(o.request.clientOrderId));
+ let currentExpected:Request[];
+ try{currentExpected=currentExpectedHistoryRequests(history!,mapped);}catch{return no('retained_zero_fill_history_unverified',true);}
  const flat=contradicted?{ok:false as const,reason:"proven_never_posted_provider_record_conflict"}:
   history!.neverPosted.length>0&&read.historicalCoverageComplete!==true
    ?{ok:false as const,reason:"authenticated_exchange_history_incomplete"}
-   :(deps.flat??migrationFlatHistoryCheck)(mapped,history!.expectedRequests);
+   :(deps.flat??migrationFlatHistoryCheck)(mapped,currentExpected);
  const cashMatch=digits(read.cashMicros)&&read.cashMicros===String(account.cash_micros);
  const exchangeFlat=flat.ok===true;
  // Pre-funding zero accounts may collect evidence for the existing registered

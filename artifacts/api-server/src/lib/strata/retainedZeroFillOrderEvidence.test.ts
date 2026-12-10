@@ -1,0 +1,77 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {digest,type Snapshot,type Request} from '../v13-production/types';
+import {reconciliationObservation} from '../v13-production/reconciliationObservation';
+import {validateRetainedZeroFillOrder,readRetainedZeroFillOrders,currentExpectedHistoryRequests,ZERO_FILL_ARCHIVE_KIND} from './retainedZeroFillOrderEvidence';
+import {migrationFlatHistoryCheck} from './ownerApiFeePolicyMigration';
+const owner='11111111-1111-4111-8111-111111111111',account='archive-test',id='historical-zero';
+function fixture(){
+ const identity={subaccount:1,exchangeIndex:2,keyFingerprint:'f'.repeat(64)};
+ const request:Request={clientOrderId:'v13p-'+id,market:'KXBTC15M-TEST-ARCHIVE',action:'BUY',side:'YES',contracts:3,
+  limitMicros:500000,reduceOnly:false,timeInForce:'IOC'};
+ const intent={id,account_id:account,kind:'ENTRY',state:'TERMINAL',terminal:true,filled_hundredths:'0',reserved_micros:'0',
+  parent_id:null,cancel_attempted:false,exchange_order_id:'original-venue-order',request,decision:{identity},market:request.market,
+  side:request.side,client_order_id:request.clientOrderId,created_at:new Date(100000),dispatch_at:new Date(100100),
+  policy_hash:'c'.repeat(64),fee_fingerprint:'d'.repeat(64),capability_digest:''};
+ intent.capability_digest=digest({id,request,decision:intent.decision,policyHash:intent.policy_hash,fee:intent.fee_fingerprint});
+ const snapshot:Snapshot={identity,observedAtMs:101000,historyFromMs:0,complete:true,authenticated:true,cashExact:true,
+  cashMicros:'25000000',positions:[],fills:[],settlements:[],unexplainedCashActivity:false,
+  orders:[{orderId:intent.exchange_order_id,request,filledHundredths:'0',terminal:true}]};
+ const summary=reconciliationObservation(snapshot);
+ const source={id:'source-summary',account_id:account,kind:'RECONCILIATION',payload:summary,digest:digest(summary),observed_at:new Date(101010)};
+ const payload={version:1,intentId:id,ownerId:owner,accountId:account,authority:'OPERATOR_HISTORY_RECOVERY_ONLY',tradingAuthorized:false,
+  sourceObservationId:source.id,sourceObservationDigest:source.digest,sourceSnapshotDigest:summary.fullSnapshotDigest,snapshot};
+ const receipt={id:'archive-proof',account_id:account,kind:ZERO_FILL_ARCHIVE_KIND,payload,digest:digest(payload),observed_at:new Date(102000)};
+ const validate=()=>validateRetainedZeroFillOrder(intent,receipt,source,owner,account);
+ return {intent,snapshot,source,receipt,request,validate};
+}
+test('exact recovered full snapshot commitment proves only historical terminal zero fill',()=>{
+ const f=fixture(),proof=f.validate();assert.equal(proof.clientOrderId,f.request.clientOrderId);
+ assert.equal(proof.sourceSnapshotDigest,f.source.payload.fullSnapshotDigest);assert.equal(proof.sourceObservedAtMs,101000);
+ assert.equal(f.receipt.payload.tradingAuthorized,false);assert.equal(f.intent.state,'TERMINAL');
+});
+for(const [name,mutate] of [
+ ['changed reconstructed outcome',(f:ReturnType<typeof fixture>)=>{f.receipt.payload.snapshot.orders[0]!.filledHundredths='100';f.receipt.digest=digest(f.receipt.payload);}],
+ ['changed reconstructed request',(f:ReturnType<typeof fixture>)=>{f.receipt.payload.snapshot.orders[0]!.request={...f.request,limitMicros:510000};f.receipt.digest=digest(f.receipt.payload);}],
+ ['wrong owner',(f:ReturnType<typeof fixture>)=>{f.receipt.payload.ownerId='22222222-2222-4222-8222-222222222222';f.receipt.digest=digest(f.receipt.payload);}],
+ ['different source receipt',(f:ReturnType<typeof fixture>)=>{f.receipt.payload.sourceObservationDigest='0'.repeat(64);f.receipt.digest=digest(f.receipt.payload);}],
+ ['UNKNOWN local outcome',(f:ReturnType<typeof fixture>)=>{f.intent.state='UNKNOWN';f.intent.terminal=false;}],
+ ['nonzero local fill',(f:ReturnType<typeof fixture>)=>{f.intent.filled_hundredths='1';}],
+ ['reserved funds',(f:ReturnType<typeof fixture>)=>{f.intent.reserved_micros='1';}],
+ ['different venue order',(f:ReturnType<typeof fixture>)=>{f.intent.exchange_order_id='other-venue-order';}],
+ ['EXIT reinterpretation',(f:ReturnType<typeof fixture>)=>{f.intent.kind='EXIT';}],
+ ['scope changed',(f:ReturnType<typeof fixture>)=>{f.source.account_id='different-account';}],
+ ['summary is not the captured snapshot',(f:ReturnType<typeof fixture>)=>{f.source.payload.counts.orders=2;f.source.digest=digest(f.source.payload);f.receipt.payload.sourceObservationDigest=f.source.digest;f.receipt.digest=digest(f.receipt.payload);}],
+] as const)test('archive proof refuses '+name,()=>{const f=fixture();mutate(f);assert.throws(f.validate);});
+test('archive-free missing history still fails; valid archived zero fill is not inserted as fresh provider data',()=>{
+ const f=fixture(),current={...f.snapshot,observedAtMs:200000,orders:[]};
+ assert.equal(migrationFlatHistoryCheck(current,[f.request]).ok,false);
+ const expected=currentExpectedHistoryRequests({expectedRequests:[f.request],retainedZeroFillOrders:[f.validate()]},current);
+ assert.deepEqual(expected,[]);assert.equal(migrationFlatHistoryCheck(current,expected).ok,true);
+ assert.deepEqual(current.orders,[]);assert.equal(current.cashMicros,'25000000');
+});
+test('reappearing exact zero-fill order remains included; duplicates, fills, wrong ID and open status are contradictions',()=>{
+ const f=fixture(),history={expectedRequests:[f.request],retainedZeroFillOrders:[f.validate()]};
+ assert.deepEqual(currentExpectedHistoryRequests(history,{...f.snapshot,observedAtMs:200000}),[f.request]);
+ for(const change of [
+  {orders:[{...f.snapshot.orders[0]!,terminal:false}]},
+  {orders:[{...f.snapshot.orders[0]!,filledHundredths:'100'}]},
+  {orders:[{...f.snapshot.orders[0]!,orderId:'different'}]},
+  {orders:[f.snapshot.orders[0]!,f.snapshot.orders[0]!]},
+  {orders:[],fills:[{clientOrderId:f.request.clientOrderId,orderId:'other'} as Snapshot['fills'][number]]},
+ ])assert.throws(()=>currentExpectedHistoryRequests(history,{...f.snapshot,observedAtMs:200000,...change}));
+});
+test('no terminal zero-fill candidate performs no extra SQL',async()=>{
+ const result=await readRetainedZeroFillOrders({query:async()=>{throw Error('unexpected SQL');}},account,[]);
+ assert.deepEqual(result,[]);
+});
+test('native-proof query is bounded, read-only, owner scoped and locks both source and archive receipts',async()=>{
+ const f=fixture();let sql='';
+ const rows=[{...f.receipt,owner_id:owner,source_id:f.source.id,source_kind:f.source.kind,source_payload:f.source.payload,
+ source_digest:f.source.digest,source_observed_at:f.source.observed_at,has_financial_events:false,nonzero_position:false}];
+ const db={query:async(q:string,args?:unknown[])=>{sql=q;assert.equal(args?.[0],account);return {rows};}};
+ assert.equal((await readRetainedZeroFillOrders(db,account,[f.intent],true)).length,1);
+ assert.match(sql,/LIMIT 65 FOR SHARE OF r,s$/);assert.match(sql,/a.owner_user_id/);
+ rows[0]!.has_financial_events=true;await assert.rejects(readRetainedZeroFillOrders(db,account,[f.intent]));
+ rows[0]!.has_financial_events=false;rows[0]!.nonzero_position=true;await assert.rejects(readRetainedZeroFillOrders(db,account,[f.intent]));
+});
