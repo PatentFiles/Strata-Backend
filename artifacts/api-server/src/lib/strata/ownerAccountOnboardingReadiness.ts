@@ -25,7 +25,7 @@ export type OwnerOnboardingReadiness={
  funding:{historicalOrCompletedTransferRecorded:boolean;freshExchangeCashRequired:true};
  policy:{approvedRecord:boolean;configuredStakeCents:number|null};
  account:{commissioned:boolean;killSwitchOn:boolean;provisionalHold:boolean;otherFreeze:boolean};
- openingBasis:{cashMicros:string;initialCashMicros:string;cashMovementMicros:string;differenceMicros:string;repairCandidate:boolean}|null;
+ openingBasis:{cashMicros:string;initialCashMicros:string;cashMovementMicros:string;netFundingMicros:string;differenceMicros:string;repairCandidate:boolean}|null;
  nextActions:string[];
 };
 const empty=(reason:string):OwnerOnboardingReadiness=>({
@@ -125,10 +125,13 @@ export async function inspectOwnerAccountOnboardingReadiness(
   if(r.ownedAccountUnique &&
     [a.cash_micros,a.initial_cash_micros,a.cash_movement_micros].every(v=>typeof v==="string"&&/^-?\d+$/.test(v))){
    const cash=BigInt(String(a.cash_micros)),initial=BigInt(String(a.initial_cash_micros)),movement=BigInt(String(a.cash_movement_micros));
-   const difference=cash-initial-movement-BigInt(String(a.net_funding_micros??'0'));
+   const netFunding=BigInt(String(a.net_funding_micros??'0'));
+   const difference=cash-initial-movement-netFunding;
+   // The browser must receive every term of the conservation equation. Funding
+   // is neither realized P&L nor an opening-basis correction. This is read-only.
    r.openingBasis={cashMicros:String(cash),initialCashMicros:String(initial),cashMovementMicros:String(movement),
-    differenceMicros:String(difference),repairCandidate:r.account.commissioned&&r.account.killSwitchOn&&
-    r.funding.historicalOrCompletedTransferRecorded&&initial===0n&&movement===0n&&cash>0n};
+    netFundingMicros:String(netFunding),differenceMicros:String(difference),repairCandidate:r.account.commissioned&&r.account.killSwitchOn&&
+    r.funding.historicalOrCompletedTransferRecorded&&initial===0n&&movement===0n&&cash>0n&&netFunding===0n};
    if(difference!==0n)r.nextActions.push("verify_registered_opening_capital_before_release");
   }
   if(!r.emailVerified)r.nextActions.push("confirm_own_email_before_account_setup");
