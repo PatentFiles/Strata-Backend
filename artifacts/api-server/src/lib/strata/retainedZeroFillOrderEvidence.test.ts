@@ -1,3 +1,4 @@
+import {durableReauthorizationHistoryIsFlat} from './durableFeeReauthorization';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {digest,type Snapshot,type Request} from '../v13-production/types';
@@ -74,4 +75,16 @@ test('native-proof query is bounded, read-only, owner scoped and locks both sour
  assert.match(sql,/LIMIT 65 FOR SHARE OF r,s$/);assert.match(sql,/a.owner_user_id/);
  rows[0]!.has_financial_events=true;await assert.rejects(readRetainedZeroFillOrders(db,account,[f.intent]));
  rows[0]!.has_financial_events=false;rows[0]!.nonzero_position=true;await assert.rejects(readRetainedZeroFillOrders(db,account,[f.intent]));
+});
+
+test('fee renewal accepts only the verified omission, without rewriting the fresh snapshot',()=>{
+ const f=fixture(),snapshot={...f.snapshot,observedAtMs:200000,orders:[]};
+ const history={expectedRequests:[f.request],retainedZeroFillOrders:[f.validate()],neverPosted:[]};
+ assert.equal(durableReauthorizationHistoryIsFlat(snapshot,history,true),true);
+ assert.equal(durableReauthorizationHistoryIsFlat(snapshot,{...history,retainedZeroFillOrders:[]},true),false);
+ assert.equal(durableReauthorizationHistoryIsFlat(snapshot,history,false),false);
+ assert.equal(durableReauthorizationHistoryIsFlat({...snapshot,orders:[{...f.snapshot.orders[0]!,terminal:false}]},history,true),false);
+ assert.equal(durableReauthorizationHistoryIsFlat({...snapshot,orders:[{...f.snapshot.orders[0]!,filledHundredths:'100'}]},history,true),false);
+ assert.equal(durableReauthorizationHistoryIsFlat({...snapshot,orders:[f.snapshot.orders[0]!]},{...history,neverPosted:[{clientOrderId:f.request.clientOrderId}]},true),false);
+ assert.deepEqual(snapshot.orders,[]);
 });

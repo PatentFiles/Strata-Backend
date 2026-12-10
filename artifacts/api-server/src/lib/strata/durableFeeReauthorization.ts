@@ -1,3 +1,5 @@
+import {currentExpectedHistoryRequests} from './retainedZeroFillOrderEvidence';
+import type {Snapshot} from '../v13-production/types';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {assertOwnerArmFence} from './ownerArmContext';
 import {terminalDisarmedLease} from './terminalWorkerLease';
@@ -98,6 +100,17 @@ export async function durableFeeReauthorizationOutcome(owner:string,id:string,sh
  }catch{return unknown();}
 }
 type ReauthorizationResult=ReturnType<typeof no>|{ok:true;reason:string;authorizationId:unknown;tradingAuthorized:false;workerStarted:false;ordersSubmitted:false;retryAuthorized:false};
+/** Same validated archive projection used by signed cash reconciliation.
+ * Never synthesize an exchange observation or disregard conflicting live evidence. */
+export function durableReauthorizationHistoryIsFlat(snapshot:Snapshot,
+ history:Parameters<typeof currentExpectedHistoryRequests>[0]&{neverPosted:{clientOrderId:string}[]},
+ historicalCoverageComplete:boolean|undefined):boolean {
+ if(historicalCoverageComplete!==true)return false;
+ const excluded=new Set(history.neverPosted.map(x=>x.clientOrderId));
+ if(snapshot.orders.some(o=>excluded.has(o.request.clientOrderId)))return false;
+ try{return v3MigrationFlatHistoryCheck(snapshot,currentExpectedHistoryRequests(history,snapshot)).ok;}
+ catch{return false;}
+}
 async function execute(owner:string,b:Row,d:Deps,attemptNumber=0):Promise<ReauthorizationResult>{
  const db=d.db??pool,now=d.now??Date.now;let tx:Client|undefined,done=false,commitAttempted=false,discard:Error|undefined;
  try{
@@ -107,7 +120,7 @@ async function execute(owner:string,b:Row,d:Deps,attemptNumber=0):Promise<Reauth
  const signedMono=performance.now(),start=now(),feeds=await(d.read??readOwnedKalshiFeeds)(material,start);if(!feeds.ok)return no('durable_reauthorization_signed_history_unavailable');
  if(feeds.observedAtMs!==start||now()<start||now()-start>45000)return no('durable_reauthorization_signed_history_stale');
  const snapshot=personalAccountSnapshot({subaccount:1,exchangeIndex:2,keyFingerprint:str(m.key_fingerprint)},feeds,history.requests);if(!('identity' in snapshot))return no('durable_reauthorization_signed_history_unverified');
- const excluded=new Set(history.neverPosted.map(x=>x.clientOrderId));if(snapshot.orders.some(o=>excluded.has(o.request.clientOrderId))||(excluded.size>0&&feeds.historicalCoverageComplete!==true)||!v3MigrationFlatHistoryCheck(snapshot,history.expectedRequests).ok)return no('durable_reauthorization_history_not_flat_or_complete');
+ if(!durableReauthorizationHistoryIsFlat(snapshot,history,feeds.historicalCoverageComplete))return no('durable_reauthorization_history_not_flat_or_complete');
  const marketMono=performance.now(),marketStarted=now(),market=await(d.probe??probeCurrentKalshiFeeApi)();const fee=preparePdfFreeApiFeePolicyReview(market,now());if(!fee.ok||now()<marketStarted||now()-marketStarted>5000)return no('durable_reauthorization_fresh_market_unverified');
  tx=await db.connect();await tx.query('BEGIN ISOLATION LEVEL SERIALIZABLE');await tx.query("SET LOCAL lock_timeout='1500ms'");await tx.query("SET LOCAL statement_timeout='12000ms'");
   await assertOwnerArmFence(tx,owner);
