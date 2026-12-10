@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {BUILD_PROVENANCE} from './lib/buildProvenance';
 
+let probeStage='scope';
 /** Explicit exact-image qualification only; NOT a customer trading worker.
  * ProductionWorker.tick and DirectEntrySource.capture are the real classes.
  * Their ledger/executor ports are isolated read-only fixtures with no signer,
@@ -42,18 +43,18 @@ async function child(sha:string){
   }) as WebSocket['addEventListener'];
   return socket;
  }});
- const {pool}=await import('@workspace/db');
+ probeStage='modules';const {pool}=await import('@workspace/db');
  // Even a new accidental import cannot use the configured production database.
  pool.query=(async()=>{throw Error('worker_probe_database_denied');}) as typeof pool.query;
  pool.connect=(async()=>{throw Error('worker_probe_database_denied');}) as typeof pool.connect;
  const {startKalshiBrtiShadowFeed,readKalshiBrtiShadowStatus}=await import('./lib/kalshiBrtiShadowStream');
  const {DirectEntrySource}=await import('./lib/v13-production/directEntrySource');
  const {ProductionWorker}=await import('./lib/v13-production/worker');
- const stream=startKalshiBrtiShadowFeed();
+ probeStage='socket';const stream=startKalshiBrtiShadowFeed();
  const delay=(ms:number)=>new Promise<void>(r=>setTimeout(r,ms));
  try{
   const deadline=Date.now()+20000;while(!readKalshiBrtiShadowStatus().fastSourceFresh){assert.ok(Date.now()<deadline,'worker_probe_authenticated_feed_unavailable');await delay(100);}
-  const account='orders-disabled-brti-'+bootId,owner=randomUUID();
+  probeStage='worker_assembly';const account='orders-disabled-brti-'+bootId,owner=randomUUID();
   const source=DirectEntrySource.marketObservation({accountId:account,ownerId:owner,worker:{holderId:'orders-disabled-image-proof',fencingToken:'1',credentialFingerprint:'a'.repeat(64),releaseSha:sha}});
   const fixture={query:async(sql:string,args?:unknown[])=>{
    assert.match(sql.trim(),/^SELECT /,'worker_probe_database_write_denied');assert.equal(args?.[0],account);
@@ -67,15 +68,15 @@ async function child(sha:string){
    prepareEntry:async()=>{prepareCalls++;throw Error('worker_probe_order_preparation_denied');},
    dispatch:async()=>{dispatchCalls++;throw Error('worker_probe_order_dispatch_denied');}};
   const worker=new ProductionWorker(executor as unknown as import('./lib/v13-production/executor').ProductionExecutor,2500,()=>{},()=>true,async()=>{},undefined,null,true);
-  const requestedAtMs=Date.now();await worker.tick();const consumed=source.readConsumedBrtiDiagnostic();
+  probeStage='fresh_tick';const requestedAtMs=Date.now();await worker.tick();const consumed=source.readConsumedBrtiDiagnostic();
   assert.ok(consumed?.current&&consumed.providerAtMs>requestedAtMs&&consumed.providerAtMs>bootedAtMs,'worker_probe_no_fresh_consumption');
   assert.equal(prepareCalls,0);assert.equal(dispatchCalls,0);
   // Withhold real 5Hz frames, without inventing a price or moving any clock.
-  withheld=true;await delay(3500);assert.equal(source.readConsumedBrtiDiagnostic()?.current,false,'worker_probe_expiry_not_enforced');
+  probeStage='stale_tick';withheld=true;await delay(3500);assert.equal(source.readConsumedBrtiDiagnostic()?.current,false,'worker_probe_expiry_not_enforced');
   let staleReason='';const staleAt=Date.now();try{await worker.tick();}catch(e){staleReason=e instanceof Error?e.message:'';}
   assert.match(staleReason,/brti_decision_(timeout|unavailable|continuity_lost|stale_or_replayed)/,'worker_probe_stale_feed_not_blocked');
   const staleElapsedMs=Date.now()-staleAt;assert.ok(staleElapsedMs<5500&&droppedFastFrames>0);
-  stream.stop();let missingReason='';try{await worker.tick();}catch(e){missingReason=e instanceof Error?e.message:'';}
+  probeStage='missing_tick';stream.stop();let missingReason='';try{await worker.tick();}catch(e){missingReason=e instanceof Error?e.message:'';}
   assert.match(missingReason,/brti_decision_(unavailable|continuity_lost)/,'worker_probe_missing_feed_not_blocked');
   assert.equal(prepareCalls,0);assert.equal(dispatchCalls,0);
   console.log(JSON.stringify({event:'brti_worker_image_child_receipt',version:1,releaseSha:sha,sourceSha256:BUILD_PROVENANCE!.sourceSha256,
@@ -93,7 +94,7 @@ async function main(){
  const allowed=['PATH','Path','SystemRoot','WINDIR','TEMP','TMP','NODE_ENV','KALSHI_API_ENVIRONMENT','KALSHI_INDEX2_API_KEY_ID','KALSHI_INDEX2_PRIVATE_KEY','RAILWAY_GIT_COMMIT_SHA','STRATA_LIVE_BRTI_ENABLED','STRATA_LIVE_BRTI_SHA','STRATA_CF_BRTI_SHADOW_ENABLED','STRATA_CF_BRTI_5HZ_SHADOW_ENABLED'];
  const env=Object.fromEntries(allowed.filter(k=>process.env[k]).map(k=>[k,process.env[k]!]));const receipts:Record<string,unknown>[]=[];
  for(let n=0;n<2;n++){
-  const output=await new Promise<string>((resolve,reject)=>{const p=spawn(process.execPath,[process.argv[1]!,'--child','--expected-sha',sha],{env,stdio:['ignore','pipe','pipe']});let stdout='';let stderr='';p.stdout.on('data',b=>{stdout+=String(b);if(stdout.length>131072)p.kill();});p.stderr.on('data',b=>{stderr+=String(b);if(stderr.length>131072)p.kill();});const timer=setTimeout(()=>p.kill(),45000);p.once('error',reject);p.once('exit',code=>{clearTimeout(timer);code===0?resolve(stdout):reject(Error('worker_probe_child_failed'));});});
+  const output=await new Promise<string>((resolve,reject)=>{const p=spawn(process.execPath,[process.argv[1]!,'--child','--expected-sha',sha],{env,stdio:['ignore','pipe','pipe']});let stdout='';let stderr='';p.stdout.on('data',b=>{stdout+=String(b);if(stdout.length>131072)p.kill();});p.stderr.on('data',b=>{stderr+=String(b);if(stderr.length>131072)p.kill();});const timer=setTimeout(()=>p.kill(),45000);p.once('error',reject);p.once('exit',code=>{clearTimeout(timer);code===0?resolve(stdout):reject(Object.assign(Error('worker_probe_child_failed'),{childDiagnostic:stderr.split(/\r?\n/).flatMap(line=>{try{const v=JSON.parse(line);return v.event==='brti_worker_image_proof_failed'?[{reason:v.reason,stage:v.stage,errorType:v.errorType}]:[];}catch{return [];}})}));});});
   const rows=output.split(/\r?\n/).flatMap(line=>{try{const value=JSON.parse(line);return value.event==='brti_worker_image_child_receipt'?[value]:[];}catch{return [];}});
   assert.equal(rows.length,1,'worker_probe_receipt_missing');receipts.push(rows[0]);
  }
@@ -102,4 +103,4 @@ async function main(){
   receipts,outboundOrders:0,outboundTransfers:0,productionDatabaseAccess:false,customerWorkerStarted:false,tradingAuthority:false}));
 }
 const timer=setTimeout(()=>{console.error(JSON.stringify({event:'brti_worker_image_proof_failed',reason:'deadline'}));process.exit(1);},100000);
-main().catch(e=>{console.error(JSON.stringify({event:'brti_worker_image_proof_failed',reason:e instanceof Error&&/^worker_probe_[a-z_]+$/.test(e.message)?e.message:'scope_or_release_or_probe_check_failed',tradingAuthority:false}));process.exitCode=1;}).finally(()=>clearTimeout(timer));
+main().catch(e=>{console.error(JSON.stringify({event:'brti_worker_image_proof_failed',reason:e instanceof Error&&/^(worker_probe_|brti_decision_|direct_entry_|direct_live_)[a-z_]+$/.test(e.message)?e.message:'scope_or_release_or_probe_check_failed',stage:probeStage,errorType:e instanceof Error?e.name:'unknown',...(e.childDiagnostic?{child:e.childDiagnostic}:{}),tradingAuthority:false}));process.exitCode=1;}).finally(()=>clearTimeout(timer));
