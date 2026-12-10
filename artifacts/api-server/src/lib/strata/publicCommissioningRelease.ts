@@ -14,6 +14,7 @@ import {previewDurableFeeMigration,migrateOwnedDurableFeePolicy,DURABLE_MIGRATIO
 import {isDurableFeeVersion} from "./durableOwnerFeePolicy";
 import {parseV3FeeSource} from "./ownerFeeV3Authority";
 import {readOwnedRuntimeFeeEvidence,reportOwnedActivation} from "./personalAccountActivation";
+import {ownerArmFence} from "./ownerArmContext";
 import {prepareActivationRequest} from "./ownerCommissioningFinancialChecks";
 import {qualifyProtectiveRelease} from "./inAppProtectiveRelease";
 import {recordOwnerSelfStandingReview} from "./ownerSelfStandingReview";
@@ -125,6 +126,14 @@ async function review(owner:string,sha:string){
   ...(mode==="uploaded_durable_migration"?{feeSourceKind:UPLOADED_FEE_PROVENANCE,feeEffectiveDate,feeSourceAuthenticityVerified:false,baselineId}: {})};
  return {ok:true as const,scope,captureId,baselineId,review:{...core,scopeDigest:digest({core,keyFingerprint:a.keyFingerprint,policyId:p.id})}};
 }
+// Only the server's current ARM attempt can restore a separately recorded
+// owner activation while its account fence is closed.
+export function canRestoreRecordedActivationForArm(
+ fence:ReturnType<typeof ownerArmFence>, exact:{ownerId:string;accountId:string;sha:string}, matches:number
+){
+ return fence?.phase==="PREPARING"&&fence.ownerId===exact.ownerId&&
+  fence.accountId===exact.accountId&&fence.sha===exact.sha&&matches===1;
+}
 async function finishRelease(owner:string,sha:string,scope:Current){
  const a=scope.a,account=a.accountId,policyHash=a.policyHash;
  const exact={expectedSha:sha,accountId:account,policyHash};
@@ -133,11 +142,28 @@ async function finishRelease(owner:string,sha:string,scope:Current){
   return no("public_release_owner_scope_changed");
  if(a.killSwitchOn){
   if(a.executionEnabled||standing.grantRevoked)return no("public_release_existing_authority_requires_reconciliation");
-  if(standing.grantExists){
+  const fence=ownerArmFence(), armScope={ownerId:owner,accountId:account,sha};
+  let restoreRecordedActivation=false;
+  if(!standing.grantExists&&canRestoreRecordedActivationForArm(fence,armScope,1)&&standing.reviewId&&standing.reviewQualificationId){
+   // Require the exact immutable activation, current approval and its original
+   // owner review. Only a released worker can use this no-prior-grant branch.
+   const receipts=await pool.query(`SELECT o.id FROM public.v13_production_observation o
+     JOIN private.strata_owner_sha_approvals a ON a.approval_id::text=o.payload->>'approvalId'
+       AND a.owner_user_id=$1::uuid AND a.execution_account_id=$2 AND a.release_commit_sha=$3
+       AND a.qualification_id::text=$6 AND a.revoked_at IS NULL
+     JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=o.account_id
+       AND w.owner_user_id=$1::uuid AND w.state='released' AND w.account_kill=false AND w.arm_requested=false
+     WHERE o.account_id=$2 AND o.kind='OWNER_SELF_ACCOUNT_ACTIVATED'
+       AND o.payload->>'ownerId'=$1 AND o.payload->>'accountId'=$2 AND o.payload->>'sha'=$3
+       AND o.payload->>'policyHash'=$4 AND o.payload->>'reviewId'=$5 AND o.payload->>'qualificationId'=$6
+     LIMIT 2`,[owner,account,sha,policyHash,standing.reviewId,standing.reviewQualificationId]);
+   restoreRecordedActivation=canRestoreRecordedActivationForArm(fence,armScope,receipts.rows.length);
+  }
+  if(standing.grantExists||restoreRecordedActivation){
    // The separate public owner confirmation already binds this exact build,
    // account, policy and cash. Reuse current authority through the existing
    // stopped-account restore service; never recreate or revive a grant.
-   if(!standing.grantActive)return no('public_release_existing_authority_requires_reconciliation');
+   if(standing.grantExists&&!standing.grantActive)return no('public_release_existing_authority_requires_reconciliation');
    const restore=await ownerRestoreStatus(owner,sha);
    if(!restore.available||!('accountId' in restore)||restore.accountId!==account||restore.policyHash!==policyHash)return no(restore.reason);
    const q=await qualifyProtectiveRelease(owner);
