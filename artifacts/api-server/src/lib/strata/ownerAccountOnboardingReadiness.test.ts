@@ -108,3 +108,21 @@ test("pre-account onboarding retains verified setup roles without implying commi
  assert.match(OWNER_ONBOARDING_READ_SQL,/a\.id IS NULL OR c\.financial_account_id=a\.kalshi_connection_id/);
  assert.match(OWNER_ONBOARDING_READ_SQL,/WHERE owned\.user_id=u\.id AND owned\.provider='kalshi'\)=1/);
 });
+
+// Incident regression: funds deposited after initial commissioning are not P&L.
+test('net funding is an explicit public conservation term, never a new opening-basis repair',async()=>{
+ const result=publicOwnerAccountOnboardingReadiness(await read([{...base,blocked_reason:null,
+  cash_micros:'100107100',initial_cash_micros:'27720000',cash_movement_micros:'-2612900',net_funding_micros:'75000000'}]).run());
+ assert.deepEqual(result.openingBasis,{cashMicros:'100107100',initialCashMicros:'27720000',cashMovementMicros:'-2612900',netFundingMicros:'75000000',differenceMicros:'0',repairCandidate:false});
+ assert.equal(result.tradingAuthorized,false);assert.equal(result.ordersSubmitted,false);
+ assert.equal(result.nextActions.includes('verify_registered_opening_capital_before_release'),false);
+ const funded=await read([{...base,cash_micros:'75000000',initial_cash_micros:'0',cash_movement_micros:'0',net_funding_micros:'75000000'}]).run();
+ assert.equal(funded.openingBasis?.repairCandidate,false);assert.equal(funded.openingBasis?.differenceMicros,'0');
+});
+test('onboarding retains signed withdrawals and genuine accounting differences',async()=>{
+ for(const [funding,cash,difference] of [['-5000000','20000000','0'],['75000000','99999999','-1']]){
+  const r=await read([{...base,cash_micros:cash,initial_cash_micros:'25000000',cash_movement_micros:'0',net_funding_micros:funding}]).run();
+  assert.equal(r.openingBasis?.netFundingMicros,funding);assert.equal(r.openingBasis?.differenceMicros,difference);
+  assert.equal(r.nextActions.includes('verify_registered_opening_capital_before_release'),difference!=='0');
+ }
+});
