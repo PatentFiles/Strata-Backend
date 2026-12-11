@@ -110,7 +110,7 @@ export async function fenceOwnerUnknownForAccounting(input:Input,deps:Dependenci
     BigInt(p.nextRevision)===BigInt(p.priorRevision)+1n&&BigInt(p.nextToken)===BigInt(p.priorToken)+1n&&
     (p.supersedesFenceReceiptId===undefined||uuid(p.supersedesFenceReceiptId)&&p.attemptClaimRequired===true),
     'recovery_successor_original_fence_not_current');
-   if(p.supersedesFenceReceiptId!==undefined){
+   if(p?.supersedesFenceReceiptId!==undefined){
     const claim=await client.query(`SELECT payload,digest FROM public.v13_production_observation
      WHERE account_id=$1 AND id=$2 AND kind='OWNER_UNKNOWN_ACCOUNTING_ATTEMPT_STARTED'`,
      [accountId,'unknown-accounting-attempt:'+input.priorFenceReceiptId]);
