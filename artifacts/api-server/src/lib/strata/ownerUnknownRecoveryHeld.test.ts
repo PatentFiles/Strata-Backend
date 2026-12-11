@@ -134,6 +134,7 @@ test('unexpected failures identify only fixed recovery stages and preserve refus
  const b=fixture(),second=await b.run();
  assert.equal(first.reason,'recovery_accounting_failed');
  assert.equal(second.reason,'recovery_accounting_failed');
+ assert.ok('accountingCommitted' in first && 'accountingCommitted' in second);
  assert.equal(first.accountingCommitted,false);assert.equal(second.accountingCommitted,false);
  assert.equal(a.reads(),0);assert.equal(b.connects(),1);
  const events=warn.mock.calls.map(c=>JSON.parse(String(c.arguments[0])));
