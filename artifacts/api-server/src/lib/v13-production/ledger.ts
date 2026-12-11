@@ -526,8 +526,18 @@ export class ProductionLedger {
             requireProof(Boolean(cashBasis)===Boolean(cashProof),"production_entry_cash_bound_corrupt");
             if(cashProof){
               const pinned=(i.decision!.book as import("./types").MarketEvidence).fee;
+              if(cashProof.holdPolicyHash!==undefined){
+                // Revalidate the pinned policy identity, never reinterpret
+                // older reservations using the account's new exit mode.
+                // The account's current HOLD receipt was verified under
+                // this transaction at the reconciliation boundary.
+                requireProof(cashProof.holdPolicyHash===i.policy_hash&&
+                  a.owner_held_policy!=null&&
+                  (a.owner_held_policy as {policyHash?:unknown}).policyHash===cashProof.holdPolicyHash&&
+                  money(i.exit_fee_micros)===0n,"production_entry_hold_policy_unverified");
+              }
               requireProof(i.request.action==="BUY"&&typeof i.request.contracts==="number"&&validEntryCashRisk(pinned)&&
-                canonical(entryCashProof(pinned,i.request.contracts,cashProof.budgetCents))===canonical(cashProof)&&
+                canonical(entryCashProof(pinned,i.request.contracts,cashProof.budgetCents,cashProof.holdPolicyHash))===canonical(cashProof)&&
                 cashProof.limitMicros===i.request.limitMicros&&cashProof.feeFingerprint===i.fee_fingerprint,
                 "production_entry_cash_bound_corrupt");
               const oneFillCap=entryFillFeeUpperMicros(pinned,qty,f.priceMicros);

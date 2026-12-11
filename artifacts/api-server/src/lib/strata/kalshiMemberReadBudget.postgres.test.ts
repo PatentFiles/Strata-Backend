@@ -60,7 +60,7 @@ test('shared member admission: cold start, roles, replicas, scope, no refunds an
   const feedFetch:typeof fetch=async(url)=>{const p=new URL(String(url)).pathname;scanPaths.push(p);const payload=p.endsWith('/balance')?{subaccount:1,exchange_index:2,balance_dollars:'25.0000'}:{[p.endsWith('/positions')?'market_positions':p.split('/').at(-1)!]:[]};return new Response(JSON.stringify(payload),{status:200});};
   const scan=await readOwnedKalshiFeeds(creds,originalObservation,async(c,p,q,_f,_h,o,signal)=>{try{return await getScopedKalshiJson(c,p,q,feedFetch,'https://external-api.kalshi.com',o,signal);}catch(e){admissionFailures.push(p+':'+(e as Error).message);throw e;}},{mode:'bounded_history_reads_v1'});
   assert.equal(scan.ok,true,JSON.stringify({repeat,scan,scanPaths,admissionFailures}));if(scan.ok){assert.equal(scan.observedAtMs,originalObservation);assert.equal(scan.historicalCoverageComplete,true);}
-  assert.equal(scanPaths.length,7);assert.equal(new Set(scanPaths).size,7);assert.ok(scanPaths[0].endsWith('/balance'));
+  assert.equal(scanPaths.length,7);assert.equal(new Set(scanPaths).size,7);assert.ok(scanPaths[0].endsWith('/balance'));assert.ok(scanPaths.slice(1,3).every(p=>p.endsWith('/fills')),'both fill feeds dispatch before either order feed');
  }
  // Later pagination is independently debited, never spends a second first-page credit.
  await pool.query("UPDATE private.strata_member_read_budget SET tokens=750,measured_at=clock_timestamp()+interval '1 hour'");
@@ -78,7 +78,7 @@ test('shared member admission: cold start, roles, replicas, scope, no refunds an
  if(!p.endsWith('/balance')){active++;await new Promise(r=>setTimeout(r,530));active--;}
  return new Response(JSON.stringify(p.endsWith('/balance')?{subaccount:1,exchange_index:2,balance_dollars:'25.0000'}:{[p.split('/').at(-1)!]:[]}),{status:200});};
  const slow=await readOwnedKalshiFeeds(creds,originalObservation,async(c,p,q,_f,_h,o,signal)=>{if(p.endsWith('/settlements'))await new Promise(r=>setTimeout(r,530));return getScopedKalshiJson(c,p,q,slowFetch,'https://external-api.kalshi.com',o,signal);},{mode:'bounded_history_reads_v1'});
- assert.equal(slow.ok,false);assert.equal(slowCalls,6);assert.equal(active,0);
+ assert.equal(slow.ok,false);assert.equal(slowCalls,3);assert.equal(active,0);
  for(const canceled of [false,true]){
   await pool.query("UPDATE private.strata_member_read_budget SET tokens=0,measured_at=clock_timestamp()+interval '1 hour'");
   const controller=new AbortController();let reads=0;

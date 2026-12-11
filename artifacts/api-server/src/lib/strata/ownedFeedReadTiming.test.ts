@@ -90,7 +90,7 @@ test('snapshot sidechannel isolates concurrent calls, failure before feeds and f
  const outside=new OwnedFeedTimingCapture();outside.run(()=>recordOwnedSnapshotTiming({...summary}));assert.equal(outside.snapshotPhases(),undefined);
 });
 
-test('actual supervisor snapshot body retains signed GET order, DB sequence, authority clocks and error identity',async()=>{
+test('actual supervisor snapshot body uses fill-first signed GET order, unchanged DB sequence, authority clocks and error identity',async()=>{
  const source=readFileSync('src/lib/strata/personalExecutionSupervisor.ts','utf8');
  const body=source.split('      readSnapshot: async () => {')[1].split('      readMarket:')[0].replace(/\n      },\s*$/,'')
   .replace('const snapshotDb: { query(sql:string,params?:unknown[]):Promise<{rows:Record<string,unknown>[]}> } =','const snapshotDb =')
@@ -112,7 +112,7 @@ test('actual supervisor snapshot body retains signed GET order, DB sequence, aut
   let result:unknown,error:unknown;await capture.run(async()=>{try{result=await snapshot();}catch(e){error=e;}});
   if(failure==='none')assert.ifError(error);
   const expected=['begin','unresolved'];if(failure!=='unresolved')expected.push(transactional?'transactionalHeartbeat':'heartbeat');
-  if(!['unresolved','heartbeat'].includes(failure)){expected.push(...['balance',...(failure==='provider'?[]:['orders','historical/orders','fills','historical/fills','positions','settlements'])].map(p=>'get:/trade-api/v2/'+(p.startsWith('historical/')?p:'portfolio/'+p)));if(failure!=='provider')expected.push('requests');}
+  if(!['unresolved','heartbeat'].includes(failure)){expected.push(...['balance',...(failure==='provider'?[]:['fills','historical/fills','orders','historical/orders','positions','settlements'])].map(p=>'get:/trade-api/v2/'+(p.startsWith('historical/')?p:'portfolio/'+p)));if(failure!=='provider')expected.push('requests');}
   assert.deepEqual(calls,expected);assert.equal(clocks,failure==='unresolved'?0:failure==='heartbeat'?1:2);
   if(failure==='none'){assert.ok(result);assert.equal(capture.snapshotPhases()?.completed,true);}
   else {assert.ok(error);assert.equal(capture.snapshotPhases()?.completed,false);if(failure==='provider'||failure==='requests')assert.equal(error,sentinel);}

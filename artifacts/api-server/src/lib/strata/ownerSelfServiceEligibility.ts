@@ -1,4 +1,5 @@
 import {runtimeAuthSql} from './runtimeAuthRelation';
+import {cashAllocationPercentFromPresetId} from './sharedPresets';
 /**
  * Public self-service identity boundary. This is neither a fee grant nor
  * permission to activate a worker. Each caller must still execute its existing
@@ -33,7 +34,11 @@ export const OWNED_SELF_SERVICE_SCOPE_SQL=runtimeAuthSql(`
         ) AS conserved,
         inv.active_count,inv.role_count,inv.key_count,inv.secret_count,inv.restricted_count,
         inv.verified_count,
-        s.configured_stake_cents
+        s.configured_stake_cents,p.max_entry_stake_cents,p.max_entry_all_in_cents,
+        to_jsonb(s)->>'risk_preset_id' AS risk_preset_id,
+        NULLIF(to_jsonb(s)->>'risk_preset_revision','')::int AS risk_preset_revision,
+        NULLIF(to_jsonb(s)->>'risk_capital_cents','')::int AS risk_capital_cents,
+        NULLIF(to_jsonb(p)->>'capital_limit_cents','')::int AS capital_limit_cents
  FROM auth.users u
  JOIN public.v13_production_account a ON a.owner_user_id=u.id AND a.subaccount=1 AND a.exchange_index=2
  JOIN public.financial_accounts fa ON fa.id=a.kalshi_connection_id AND fa.user_id=u.id AND fa.provider='kalshi'
@@ -62,10 +67,24 @@ export const OWNED_SELF_SERVICE_SCOPE_SQL=runtimeAuthSql(`
    AND (SELECT count(*) FROM public.financial_accounts x WHERE x.user_id=u.id AND x.provider='kalshi')=1
    AND (SELECT count(*) FROM private.provider_connections x WHERE x.financial_account_id=fa.id)=1
    AND a.key_fingerprint ~ '^[a-f0-9]{64}$' AND p.policy_hash ~ '^[a-f0-9]{64}$'
-   AND s.configured_stake_cents BETWEEN 500 AND 2500000
+   AND s.configured_stake_cents BETWEEN 1 AND 2500000
    AND s.configured_stake_cents<=p.max_entry_stake_cents AND s.configured_stake_cents<=p.max_entry_all_in_cents
  LIMIT 2
 `);
+/** A sub-$5 effective entry is valid only for the already approved, exact
+ * selected-stake allocation. Do not lower the minimum for legacy presets or
+ * infer a risk policy from cash, a browser value or the amount alone. */
+export function validOwnerEffectiveStake(row:Row):boolean {
+ const stake=Number(row.configured_stake_cents);
+ if(!Number.isSafeInteger(stake)||stake<1||stake>2500000)return false;
+ if(stake>=500)return true; // Preserve the existing legacy admission range.
+ const pct=cashAllocationPercentFromPresetId(typeof row.risk_preset_id==='string'?row.risk_preset_id:null);
+ const budget=Number(row.risk_capital_cents);
+ return pct!==null&&row.risk_preset_revision===1&&
+   Number.isSafeInteger(budget)&&budget>=500&&budget<=2500000&&
+   budget===Number(row.capital_limit_cents)&&stake===Math.floor(budget*pct/100)&&
+   Number(row.max_entry_stake_cents)===stake&&Number(row.max_entry_all_in_cents)===stake;
+}
 export type OwnedSelfServiceScope=OwnerSelfEnrollmentScope&{
  keyFingerprint:string;policyHash:string;commissioned:boolean;executionEnabled:boolean;killSwitchOn:boolean;
  blocked:boolean;cashConserved:boolean;cashReconciled:boolean;cashMicros:string;reservedMicros:string;stakeCents:number;
@@ -88,7 +107,7 @@ export async function readOwnedSelfServiceScope(db:EligibilityQuery,owner:string
    typeof a.policy_hash!=="string"||!/^[a-f0-9]{64}$/.test(a.policy_hash)||
    (purpose==="authority"&&(a.active_count!==4||a.role_count!==4||a.key_count!==4||a.secret_count!==4||a.verified_count!==4)))return undefined;
   const stake=Number(a.configured_stake_cents),at=a.reconciled_at instanceof Date?a.reconciled_at.getTime():Date.parse(String(a.reconciled_at));
-  if(!Number.isSafeInteger(stake)||stake<500||stake>2500000||typeof a.cash_micros!=="string"||!/^\d+$/.test(a.cash_micros)||
+  if(!validOwnerEffectiveStake(a)||typeof a.cash_micros!=="string"||!/^\d+$/.test(a.cash_micros)||
     typeof a.reserved_micros!=="string"||!/^\d+$/.test(a.reserved_micros))return undefined;
   return {ownerId:owner,accountId:a.account_id,keyFingerprint:a.key_fingerprint,policyHash:a.policy_hash,
     commissioned:a.commissioned===true,executionEnabled:a.execution_enabled===true,killSwitchOn:a.kill_switch!==false,

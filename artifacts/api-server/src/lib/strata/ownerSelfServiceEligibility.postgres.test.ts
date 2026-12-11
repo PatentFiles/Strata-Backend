@@ -24,8 +24,8 @@ test("new STANDARD owners admitted independently after deployment without custom
    kalshi_connection_id uuid,policy_id text,key_fingerprint text,commissioned boolean,execution_enabled boolean,kill_switch boolean,
    blocked_reason text,cash_precision_verified boolean,cash_micros bigint,initial_cash_micros bigint,reserved_micros bigint,reconciled_at timestamptz);
  CREATE TABLE public.v13_live_money_policy(id text PRIMARY KEY,execution_account_id text,created_by text,approved_by text,state text,
-   policy_hash text,max_entry_stake_cents int,max_entry_all_in_cents int);
- CREATE TABLE public.strata_configured_stake(execution_account_id text,configured_stake_cents int);
+   policy_hash text,max_entry_stake_cents int,max_entry_all_in_cents int,capital_limit_cents int);
+ CREATE TABLE public.strata_configured_stake(execution_account_id text,configured_stake_cents int,risk_preset_id text,risk_preset_revision int,risk_capital_cents int);
  CREATE TABLE public.v13_production_event(account_id text,cash_delta_micros bigint);
  CREATE TABLE public.v13_production_intent(account_id text);
  CREATE TABLE public.v13_production_position(account_id text);
@@ -43,8 +43,8 @@ test("new STANDARD owners admitted independently after deployment without custom
   await f.query("INSERT INTO public.financial_accounts VALUES($1,$2,'kalshi')",[fa,owner]);
   await f.query("INSERT INTO private.provider_connections VALUES($1,$2,$3)",[pc,fa,primary]);
   await f.query("INSERT INTO public.v13_production_account VALUES($1,$2,1,2,$3,$4,$5,true,true,false,NULL,true,25000000,25000000,0,now())",[account,owner,fa,policy,fingerprint(owner+"restricted_execution")]);
-  await f.query("INSERT INTO public.v13_live_money_policy VALUES($1,$2,$3,$3,'APPROVED',$4,500,625)",[policy,account,owner,fingerprint(policy)]);
-  await f.query("INSERT INTO public.strata_configured_stake VALUES($1,500)",[account]);
+  await f.query("INSERT INTO public.v13_live_money_policy VALUES($1,$2,$3,$3,'APPROVED',$4,500,625,2500)",[policy,account,owner,fingerprint(policy)]);
+  await f.query("INSERT INTO public.strata_configured_stake(execution_account_id,configured_stake_cents) VALUES($1,500)",[account]);
   for(const role of ["provisioning","verification","account_setup_execution","restricted_execution"])
    await f.query("INSERT INTO private.kalshi_connection_credentials VALUES($1,$2,$3,$4,$5,$6,NULL,now(),'credential_verified')",[owner,fa,pc,role,fingerprint(owner+role),randomUUID()]);
   return {ownerId:owner,accountId:account,releaseSha:sha};
@@ -61,6 +61,17 @@ test("new STANDARD owners admitted independently after deployment without custom
  assert.equal(independentLiveRolloutAllowed(one,env,{...admitted[0]}),false);
  assert.equal(await qualifyPublicIndependentLiveScope(f,{...one,accountId:two.accountId},env),null);
  assert.equal(await qualifyPublicIndependentLiveScope(f,one,{...env,STRATA_PUBLIC_SELF_SERVICE_QUALIFIED_SHA:"b".repeat(40)}),null);
+ // Reproduce the commissioned owner's $5 selected stake at 20% ($1 entry).
+ await f.query("UPDATE public.v13_live_money_policy SET capital_limit_cents=500,max_entry_stake_cents=100,max_entry_all_in_cents=100 WHERE execution_account_id=$1",[one.accountId]);
+ await f.query("UPDATE public.strata_configured_stake SET configured_stake_cents=100,risk_preset_id='strata-cash-all-in-allocation-20pct-v1',risk_preset_revision=1,risk_capital_cents=500 WHERE execution_account_id=$1",[one.accountId]);
+ assert.equal((await readOwnedSelfServiceScope(f,a,sha,"authority",env))?.stakeCents,100);
+ for(const [field,bad,good] of [['risk_preset_id','unapproved', 'strata-cash-all-in-allocation-20pct-v1'],['risk_preset_revision',2,1],['risk_capital_cents',600,500],['configured_stake_cents',99,100]] as const){
+  await f.query("UPDATE public.strata_configured_stake SET "+field+"=$1 WHERE execution_account_id=$2",[bad,one.accountId]);
+  assert.equal(await readOwnedSelfServiceScope(f,a,sha,"authority",env),undefined,field);
+  await f.query("UPDATE public.strata_configured_stake SET "+field+"=$1 WHERE execution_account_id=$2",[good,one.accountId]);
+ }
+ await f.query("UPDATE public.strata_configured_stake SET configured_stake_cents=500,risk_preset_id=NULL,risk_preset_revision=NULL,risk_capital_cents=NULL WHERE execution_account_id=$1",[one.accountId]);
+ await f.query("UPDATE public.v13_live_money_policy SET capital_limit_cents=2500,max_entry_stake_cents=500,max_entry_all_in_cents=625 WHERE execution_account_id=$1",[one.accountId]);
  // Existing grants are not manufactured; this exercises only admission.
  const invalidations=[
   ["UPDATE auth.users SET banned_until=now()+interval '1 day' WHERE id=$1","UPDATE auth.users SET banned_until=NULL WHERE id=$1"],

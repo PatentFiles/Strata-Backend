@@ -199,3 +199,17 @@ test('whole-contract planner globally maximizes valid quantity, never raises pri
   assert.ok(r.plan.worstCaseGrossCents<=stake);assert.ok(r.plan.limitPrice<=ceiling);
  }
 });
+
+test('HOLD diagnostics report the actual entry-only cash boundary without changing the fee proof',()=>{
+ const i=input(.52,100,1500);
+ i.policy.capitalLimitCents=4500;i.policy.maxEntryAllInCents=1500;
+ i.policy.maxDailyLossCents=4500;i.policy.maxTotalLossCents=4500;
+ i.policy.policyHash=computeV13LiveMoneyPolicyHash(i.policy);
+ i.feeEvidence=entryCashRiskFeeFixture({now,market:'KXBTC15M-SIZING-TEST',side:'NO',price:.52,contracts:100,
+  policyHash:i.policy.policyHash,policyVersion:i.policy.feePolicyVersion!,sourceUrl:i.policy.feeSourceUrl!,formulaVersion:i.policy.feeFormulaVersion!});
+ i.holdPolicyHash=i.policy.policyHash;
+ const {d}=capture(i);
+ assert.equal(d.requestedContracts,15);assert.equal(d.maximumContractsUnderCashRisk,15);
+ assert.equal(d.entryCashReserveCents,1500);assert.equal(d.exitLossReserveCents,0);assert.equal(d.plannedAllInReserveCents,1500);
+ assert.ok(i.feeEvidence.cashRisk!.exitLossPerContractMicros>0);
+});

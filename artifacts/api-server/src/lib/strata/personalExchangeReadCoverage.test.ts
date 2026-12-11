@@ -10,8 +10,8 @@ import {dedicatedSignerFingerprint} from "./commissioning";
 const NOW=1793828749033;
 const ID={subaccount:1 as const,exchangeIndex:2 as const,keyFingerprint:"fixture-only"};
 const CREDS={keyId:"fixture-only",privateKey:"fixture-only"};
-const PATHS=["/trade-api/v2/portfolio/balance","/trade-api/v2/portfolio/orders",
- "/trade-api/v2/historical/orders","/trade-api/v2/portfolio/fills","/trade-api/v2/historical/fills",
+const PATHS=["/trade-api/v2/portfolio/balance","/trade-api/v2/portfolio/fills",
+ "/trade-api/v2/historical/fills","/trade-api/v2/portfolio/orders","/trade-api/v2/historical/orders",
  "/trade-api/v2/portfolio/positions","/trade-api/v2/portfolio/settlements"];
 function good(path:string):Record<string,unknown>{
  if(path===PATHS[0])return {subaccount:1,exchange_index:2,balance_dollars:"25.0000"};
@@ -34,7 +34,7 @@ for(let group=1;group<PATHS.length;group++)test(`malformed cursors in signed gro
 test("malformed cursor on a later empty page cannot hide unvisited history",async()=>{
  const calls:string[]=[];let page=0;
  const result=await readOwnedKalshiFeeds(CREDS,NOW,async(_c,path)=>{
-  calls.push(path);return path===PATHS[1]?{orders:[],cursor:++page===1?"next":42}:good(path);
+  calls.push(path);return path===PATHS[1]?{fills:[],cursor:++page===1?"next":42}:good(path);
  });
  assert.deepEqual(result,failure);assert.deepEqual(calls,[PATHS[0],PATHS[1],PATHS[1]]);
 });
@@ -55,14 +55,14 @@ test("opaque cursor is forwarded unchanged and all pages are included",async()=>
  const row={order_id:"historical-fixture",subaccount:1,exchange_index:2};
  const result=await readOwnedKalshiFeeds(CREDS,NOW,async(_c,path,query)=>{
   calls.push({path,query:query??""});
-  if(path===PATHS[1])return ++page===1?{orders:[],cursor}:{orders:[row],cursor:""};
+  if(path===PATHS[3])return ++page===1?{orders:[],cursor}:{orders:[row],cursor:""};
   return good(path);
  });
  assert.equal(result.ok,true);if(!result.ok)return;
  assert.equal(result.historicalCoverageComplete,true);assert.deepEqual(result.orders,[row]);
  assert.equal(result.observedAtMs,NOW);assert.equal(calls.length,8);
- assert.equal(calls[2].query,`?limit=200&subaccount=1&exchange_index=2&cursor=${encodeURIComponent(cursor)}`);
- assert.deepEqual(calls.map(c=>c.path),[PATHS[0],PATHS[1],...PATHS.slice(1)]);
+ assert.equal(calls[4].query,`?limit=200&subaccount=1&exchange_index=2&cursor=${encodeURIComponent(cursor)}`);
+ assert.deepEqual(calls.map(c=>c.path),[...PATHS.slice(0,4),...PATHS.slice(3)]);
 });
 
 test("only first-page archival 404 remains an explicitly incomplete diagnostic read",async()=>{
@@ -123,7 +123,7 @@ test("repeated cursors and the twenty-page cap still fail without further groups
  for(const repeated of [true,false]){
   let page=0;const calls:string[]=[];
   const result=await readOwnedKalshiFeeds(CREDS,NOW,async(_c,path)=>{
-   calls.push(path);return path===PATHS[1]?{orders:[],cursor:repeated?"same":`next-${++page}`}:good(path);
+   calls.push(path);return path===PATHS[1]?{fills:[],cursor:repeated?"same":`next-${++page}`}:good(path);
   });
   assert.deepEqual(result,failure);assert.equal(calls.length,repeated?3:21);
   assert.equal(calls.includes(PATHS[2]),false);

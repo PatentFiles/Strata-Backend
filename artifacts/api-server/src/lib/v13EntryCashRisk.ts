@@ -10,7 +10,7 @@ export type V13EntryCashRisk={version:typeof ENTRY_CASH_RISK_VERSION|typeof DIRE
  modelFingerprint:string;gridDigest:string;policyHash:string;artifactDigest:string;feeMetadataDigest:string;seriesDigest:string;entryCashDebitPerContractMicros:number;
  entryTradeFeePerContractMicros:number;exitLossPerContractMicros:number};
 export type V13EntryCashProof={version:typeof ENTRY_CASH_RISK_VERSION|typeof DIRECT_ENTRY_CASH_RISK_VERSION;contracts:number;limitMicros:number;
- modelFingerprint:string;feeFingerprint:string;budgetCents:number;entryCashDebitMicros:string;
+ modelFingerprint:string;feeFingerprint:string;budgetCents:number;holdPolicyHash?:string;entryCashDebitMicros:string;
  entryTradeFeeMicros:string;exitLossMicros:string;reservedEntryCashCents:number;reservedExitFeeCents:number;plannedAllInCents:number};
 export function cashRiskModelFingerprint(r:Omit<V13EntryCashRisk,'modelFingerprint'|'entryCashDebitPerContractMicros'|'entryTradeFeePerContractMicros'|'exitLossPerContractMicros'>):string {
  return digest({version:r.version,marketTicker:r.marketTicker,side:r.side,policyHash:r.policyHash,artifactDigest:r.artifactDigest,
@@ -45,25 +45,31 @@ export function validEntryCashRisk(fee:V13VerifiedFeeEvidence):fee is V13Verifie
  return BigInt(fee.reservedEntryFeeCents)===ceil(BigInt(r.entryTradeFeePerContractMicros)*BigInt(fee.contracts),10000n)&&
   BigInt(fee.reservedExitFeeCents)===ceil(BigInt(r.exitLossPerContractMicros)*BigInt(fee.contracts),10000n);
 }
-export function entryCashProof(fee:V13VerifiedFeeEvidence,contracts:number,budgetCents:number):V13EntryCashProof|null{
+export function entryCashProof(fee:V13VerifiedFeeEvidence,contracts:number,budgetCents:number,holdPolicyHash?:string):V13EntryCashProof|null{
  if(!Number.isSafeInteger(fee.reservedEntryFeeCents)||fee.reservedEntryFeeCents<0||
   !Number.isSafeInteger(fee.reservedExitFeeCents)||fee.reservedExitFeeCents<0||!validEntryCashRisk(fee)||
   !Number.isSafeInteger(contracts)||contracts<1||contracts>fee.contracts||
   !Number.isSafeInteger(budgetCents)||budgetCents<1)return null;
- const r=fee.cashRisk,n=BigInt(contracts),cash=BigInt(r.entryCashDebitPerContractMicros)*n,
-  trade=BigInt(r.entryTradeFeePerContractMicros)*n,exit=BigInt(r.exitLossPerContractMicros)*n;
+ const r=fee.cashRisk;
+ // A HOLD proof pins the same policy digest as the verified fee basis. The
+ // caller must separately prove the persisted, owner-scoped HOLD receipt.
+ // Never change the fee model or infer a tighter entry rounding envelope.
+ if(holdPolicyHash!==undefined&&(!hash(holdPolicyHash)||holdPolicyHash!==r.policyHash))return null;
+ const n=BigInt(contracts),cash=BigInt(r.entryCashDebitPerContractMicros)*n,
+  trade=BigInt(r.entryTradeFeePerContractMicros)*n,exit=holdPolicyHash===undefined?BigInt(r.exitLossPerContractMicros)*n:0n;
  const cashCents=Number(ceil(cash,10000n)),exitCents=Number(ceil(exit,10000n));
  if(!Number.isSafeInteger(cashCents+exitCents))return null;
  return {version:r.version,contracts,limitMicros:Math.round(fee.limitPrice*1_000_000),
   modelFingerprint:r.modelFingerprint,feeFingerprint:fee.fingerprint,budgetCents,
+  ...(holdPolicyHash!==undefined?{holdPolicyHash}:{}),
   entryCashDebitMicros:String(cash),entryTradeFeeMicros:String(trade),exitLossMicros:String(exit),
   reservedEntryCashCents:cashCents,reservedExitFeeCents:exitCents,plannedAllInCents:cashCents+exitCents};
 }
 export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V13ExecutionDirection;referenceOffer:number;
- maxStakeCents:number;bestAskDollars:string|null;askLevels:V13DepthLevel[];fee:V13VerifiedFeeEvidence;budgetCents:number;retainQualifiedReference?:boolean}):
+ maxStakeCents:number;bestAskDollars:string|null;askLevels:V13DepthLevel[];fee:V13VerifiedFeeEvidence;budgetCents:number;retainQualifiedReference?:boolean;holdPolicyHash?:string}):
  {ok:true;plan:V13IocEntryPlan;cashRisk:V13EntryCashProof;feeEvidence:V13VerifiedFeeEvidence}|{ok:false;reason:string}{
- const {fee,budgetCents}=input;
- const unit=entryCashProof(fee,1,Math.max(1,budgetCents));
+ const {fee,budgetCents,holdPolicyHash}=input;
+ const unit=entryCashProof(fee,1,Math.max(1,budgetCents),holdPolicyHash);
  if(!unit)return {ok:false,reason:'cash_risk_unproven'};
  if(fee.cashRisk!.side!==(input.direction==='UP'?'YES':'NO'))return {ok:false,reason:'cash_risk_side_mismatch'};
  if(!Number.isSafeInteger(budgetCents)||budgetCents<1)return {ok:false,reason:'no_whole_contract_affordable'};
@@ -71,7 +77,7 @@ export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V1
  const selectedTerms=grid!==undefined;
  const reprice=selectedTerms?prepareVerifiedEntryFeeRepricing(fee,grid):null;
  if(selectedTerms&&!reprice)return {ok:false,reason:'cash_risk_grid_unproven'};
- const cash=BigInt(fee.cashRisk!.entryCashDebitPerContractMicros),exit=BigInt(fee.cashRisk!.exitLossPerContractMicros),per=cash+exit;
+ const cash=BigInt(fee.cashRisk!.entryCashDebitPerContractMicros),exit=holdPolicyHash===undefined?BigInt(fee.cashRisk!.exitLossPerContractMicros):0n,per=cash+exit;
  let max=Math.min(999999999,Number(BigInt(budgetCents)*10000n/per));
  if(!selectedTerms)max=Math.min(max,fee.contracts);
  while(max>0&&ceil(cash*BigInt(max),10000n)+ceil(exit*BigInt(max),10000n)>BigInt(budgetCents))max--;
@@ -79,7 +85,7 @@ export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V1
  const direct=fee.cashRisk!.version===DIRECT_ENTRY_CASH_RISK_VERSION;
  const plan=planV13IocEntry({...input,...(direct?{maxContractsAtLimit:(price:string)=>{
   const selected=reprice?.(1,Number(price));if(!selected?.cashRisk)return null;
-  const c=BigInt(selected.cashRisk.entryCashDebitPerContractMicros),e=BigInt(selected.cashRisk.exitLossPerContractMicros);
+  const c=BigInt(selected.cashRisk.entryCashDebitPerContractMicros),e=holdPolicyHash===undefined?BigInt(selected.cashRisk.exitLossPerContractMicros):0n;
   let n=BigInt(budgetCents)*10000n/(c+e);if(n>999999999n)n=999999999n;
   while(n>0n&&ceil(c*n,10000n)+ceil(e*n,10000n)>BigInt(budgetCents))n--;
   return Number(n);
@@ -89,7 +95,7 @@ export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V1
  // terms. Never borrow a lower-price fee proof or alter an existing intent.
  let selectedFee=selectedTerms?reprice!(plan.plan.contracts,plan.plan.limitPrice):fee;
  if(!selectedFee||Math.abs(plan.plan.limitPrice-selectedFee.limitPrice)>1e-8)return {ok:false,reason:'fee_evidence_invalid_or_stale'};
- let proof=entryCashProof(selectedFee,plan.plan.contracts,budgetCents);
+ let proof=entryCashProof(selectedFee,plan.plan.contracts,budgetCents,holdPolicyHash);
  if(!proof||proof.plannedAllInCents>budgetCents)return {ok:false,reason:'cash_risk_unaffordable'};
  // For a direct live ENTRY only, keep at most one cent of movement room
  // inside the original qualified reference. The quantity is settled by the
@@ -108,7 +114,7 @@ export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V1
   if(grossCents<=input.maxStakeCents&&input.bestAskDollars&&
      pinnedEntryDepthAvailable(input.bestAskDollars,input.askLevels,selectedPlan.contracts,limitMicros)){
    const bufferedFee=reprice(selectedPlan.contracts,limit);
-   const bufferedProof=bufferedFee&&entryCashProof(bufferedFee,selectedPlan.contracts,budgetCents);
+   const bufferedProof=bufferedFee&&entryCashProof(bufferedFee,selectedPlan.contracts,budgetCents,holdPolicyHash);
    if(bufferedFee&&bufferedProof&&bufferedProof.plannedAllInCents<=budgetCents&&samePinnedCashModel(bufferedFee,selectedFee)){
     selectedFee=bufferedFee;proof=bufferedProof;
     selectedPlan={...selectedPlan,limitPrice:limit,worstCaseGrossCents:grossCents,
