@@ -1,4 +1,4 @@
-import {createOwnerUnknownRecoveryService,OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT} from './ownerUnknownRecoveryService';
+import {createOwnerUnknownRecoveryService,OWNER_UNKNOWN_NEW_ATTEMPT_CONFIRMATION,OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT} from './ownerUnknownRecoveryService';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync} from 'node:crypto';
@@ -234,6 +234,30 @@ test('isolated owner UNKNOWN recovery uses actual mapper, ledger, transaction an
    assert.equal(s.observations.filter(o=>o.kind==='OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION').length,1);
    assert.equal((await r.recover(input)).ok,false);
    assert.deepEqual(await state(),s);
+  });
+  await t.test('one fresh fence for a claimed successor; a stale or unclaimed fence cannot continue',async()=>{
+   await reset();await bindHold();
+   const original=await frozenInput();
+   const deny=run({mutate:feed=>{feed.historicalCoverageComplete=false;}});
+   const service=createOwnerUnknownRecoveryService({db:pool,now:Date.now,isScheduled:()=>false,
+    material:async()=>{throw Error('not_needed');},readFeeds:async()=>{throw Error('not_needed');}});
+   const next=(id:string)=>service.successorFence(owner,{
+    targetIntentId:target,priorFenceReceiptId:id,confirmation:OWNER_UNKNOWN_NEW_ATTEMPT_CONFIRMATION,
+    protectiveAutomationAcknowledgment:OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT});
+   const second=await next(original.fenceReceiptId);assert.ok(second.ok&&second.attemptId);
+   assert.equal((await next(second.attemptId)).ok,false);
+   assert.equal((await deny.recover({...original,fenceReceiptId:second.attemptId})).ok,false);
+   const prior=await service.receipt(owner,second.attemptId);
+   assert.ok('freshFenceAvailable' in prior&&prior.freshFenceAvailable===true);
+   const rotated=await Promise.all([next(second.attemptId),next(second.attemptId)]);
+   const fresh=rotated.filter(x=>x.ok);assert.equal(fresh.length,1);assert.ok(fresh[0]?.attemptId);
+   assert.equal((await next(original.fenceReceiptId)).ok,false);
+   const use={...original,fenceReceiptId:fresh[0].attemptId};
+   const recovery=run();assert.equal((await recovery.recover(use)).ok,true);
+   assert.equal((await recovery.recover(use)).ok,false);
+   assert.equal((await next(use.fenceReceiptId)).ok,false);
+   const s=await state();assert.equal(s.a.reserved_micros,'0');assert.equal(s.a.kill_switch,true);
+   assert.equal(s.observations.filter(o=>o.kind==='OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION').length,1);
   });
   await t.test('explicit terminal zero-fill cancellation releases reserve only through existing ledger',async()=>{
    await reset();const input=await frozenInput(),r=run({mutate:f=>{f.cashMicros='25000000';f.fills=[];f.settlements=[];
