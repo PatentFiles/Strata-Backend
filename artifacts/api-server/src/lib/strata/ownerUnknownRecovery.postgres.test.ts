@@ -10,6 +10,8 @@ import {fenceOwnerUnknownForAccounting} from './ownerUnknownRecoveryFence';
 import {createHeldUnknownAccountingRecovery} from './ownerUnknownRecoveryHeld';
 import {OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION} from './ownerUnknownRecoveryPlan';
 import {entryCashRiskFeeFixture} from '../v13-production/entryCashRisk.fixture';
+import {decodePolicy} from '../v13-production/ledger';
+import {computeV13LiveMoneyPolicyHash} from '../v13LiveMoneyRisk';
 import {entryCashProof} from '../v13EntryCashRisk';
 
 const url=process.env.V13_DISPOSABLE_DATABASE_URL;
@@ -43,8 +45,8 @@ async function schema(){
   policy_id text,subaccount bigint,exchange_index bigint,key_fingerprint text,revision bigint,
   cash_micros bigint,reserved_micros bigint,initial_cash_micros bigint,blocked_reason text,
   kill_switch boolean,execution_enabled boolean,commissioned boolean,cash_precision_verified boolean,
-  reconciled_at timestamptz,evidence_digest text);
- CREATE TABLE public.v13_live_money_policy(id text PRIMARY KEY,execution_account_id text,created_by text,state text);
+  reconciled_at timestamptz,evidence_digest text,owner_held_policy jsonb);
+ CREATE TABLE public.v13_live_money_policy(id text PRIMARY KEY,execution_account_id text,created_by text,state text,policy_hash text);
  CREATE TABLE public.financial_accounts(id uuid PRIMARY KEY,user_id uuid,provider text);
  CREATE TABLE private.provider_connections(id uuid PRIMARY KEY,financial_account_id uuid);
  CREATE TABLE private.kalshi_connection_credentials(owner_user_id uuid,financial_account_id uuid,provider_connection_id uuid,
@@ -183,10 +185,29 @@ test('isolated owner UNKNOWN recovery uses actual mapper, ledger, transaction an
    assert.equal(s.observations.filter(o=>o.kind==='OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION').length,1);
    assert.equal((await r.recover(input)).ok,false);assert.deepEqual(await state(),s,'no duplicate financial events on replay');
   });
-  await t.test('seven-contract losing settlement releases the old all-in reserve exactly once',async()=>{
+  async function bindHold(wrongHash=false){
+   const row={id:'synthetic-policy',execution_account_id:account,created_by:owner,state:'APPROVED'};
+   const policyHash=computeV13LiveMoneyPolicyHash(decodePolicy(row));
+   await pool.query('UPDATE public.v13_live_money_policy SET policy_hash=$1 WHERE id=$2',[policyHash,row.id]);
+   await pool.query('UPDATE public.v13_production_account SET owner_held_policy=$2::jsonb WHERE id=$1',
+    [account,JSON.stringify({name:'HOLD_TO_SETTLEMENT_V1',ownerId:owner,accountId:account,
+     policyId:row.id,policyHash:wrongHash?'f'.repeat(64):policyHash})]);
+   return policyHash;
+  }
+  await t.test('mismatched HOLD policy hash rolls back without releasing cash or reserve',async()=>{
+   await reset();await bindHold(true);
+   const input=await frozenInput(),before=await state(),r=run({});
+   const result=await r.recover(input);
+   assert.equal(result.ok,false);
+   const after=await state();
+   assert.deepEqual(after.a,before.a);
+   assert.deepEqual(after.i,before.i);assert.deepEqual(after.events,before.events);
+   assert.equal(after.observations.filter(o=>o.kind==='OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION').length,0);
+  });
+  await t.test('seven-contract losing settlement on a HOLD-bound account releases the old all-in reserve exactly once',async()=>{
    await reset();
    const exactRequest={...request,contracts:7,limitMicros:520000};
-   const policyHash='a'.repeat(64);
+   const policyHash=await bindHold();
    const fee=entryCashRiskFeeFixture({now:Date.now(),market:request.market,side:'NO',price:.52,contracts:7,policyHash});
    const cashRisk=entryCashProof(fee,7,1500);assert.ok(cashRisk);
    const decision={book:{fee},preflight:{cashRisk}};
@@ -206,6 +227,8 @@ test('isolated owner UNKNOWN recovery uses actual mapper, ledger, transaction an
    const result=await r.recover(input);assert.equal(result.ok,true,JSON.stringify(result));
    const s=await state();assert.equal(s.a.cash_micros,'21447500');assert.equal(s.a.reserved_micros,'0');
    assert.equal(s.a.kill_switch,true);assert.equal(s.a.execution_enabled,false);
+   const binding=await pool.query('SELECT owner_held_policy FROM public.v13_production_account WHERE id=$1',[account]);
+   assert.equal(binding.rows[0]?.owner_held_policy?.policyHash,policyHash);
    assert.deepEqual(s.i,{state:'TERMINAL',terminal:true,reserved_micros:'0',filled_hundredths:'700'});
    assert.deepEqual(s.p,{quantity_hundredths:'0',basis_micros:'0',realized_pnl_micros:'-3552500'});
    assert.equal(s.observations.filter(o=>o.kind==='OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION').length,1);
