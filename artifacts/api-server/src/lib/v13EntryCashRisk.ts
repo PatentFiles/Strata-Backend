@@ -104,13 +104,19 @@ export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V1
  let selectedPlan=plan.plan;
  const referenceTicks=Math.round(input.referenceOffer*10000);
  const chosenTicks=Math.round(selectedPlan.limitPrice*10000);
- if(input.retainQualifiedReference===true&&reprice&&
-    Math.abs(input.referenceOffer*10000-referenceTicks)<1e-8&&
-    referenceTicks>chosenTicks&&referenceTicks-chosenTicks<=100&&
-    referenceTicks/10000<=selectedPlan.maximumPrice&&
-    input.askLevels.some(level=>level.priceDollars===(referenceTicks/10000).toFixed(4))){
-  const limit=referenceTicks/10000,limitMicros=referenceTicks*100;
-  const grossCents=Math.ceil(selectedPlan.contracts*referenceTicks/100);
+ const bufferTicks=input.retainQualifiedReference===true&&reprice&&
+   Math.abs(input.referenceOffer*10000-referenceTicks)<1e-8
+  ?input.askLevels.reduce((selected,level)=>{
+    if(!/^0\.[0-9]{4}$/.test(level.priceDollars))return selected;
+    const ticks=Number(level.priceDollars.slice(2));
+    return ticks>selected&&ticks<=chosenTicks+100&&ticks<=referenceTicks&&
+      ticks/10000<=selectedPlan.maximumPrice?ticks:selected;
+   },chosenTicks):chosenTicks;
+ // A larger initial price improvement can still retain one cent, but only
+ // at a level actually visible in this PREPARE book.
+ if(bufferTicks>chosenTicks&&reprice){
+  const limit=bufferTicks/10000,limitMicros=bufferTicks*100;
+  const grossCents=Math.ceil(selectedPlan.contracts*bufferTicks/100);
   if(grossCents<=input.maxStakeCents&&input.bestAskDollars&&
      pinnedEntryDepthAvailable(input.bestAskDollars,input.askLevels,selectedPlan.contracts,limitMicros)){
    const bufferedFee=reprice(selectedPlan.contracts,limit);

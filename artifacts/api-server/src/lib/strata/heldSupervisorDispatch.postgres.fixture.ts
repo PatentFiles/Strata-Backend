@@ -706,7 +706,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'){
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
   const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
@@ -825,7 +825,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const fetchDescriptor=Object.getOwnPropertyDescriptor(processCommittedPublicMetadata,'fetchImpl')!;
  const postExit=adverse==="post_exit_resume"||adverse==="post_exit_stop";
  let refuseExitHistory=postExit,blockedExitReads=0;
- const profiled=replay!==undefined&&adverse!=="protective_cycle"&&!postExit&&!exitOverlap;
+ const profiled=replay!==undefined&&adverse!=="protective_cycle"&&!postExit&&!exitOverlap&&!bufferReplay;
  const second=adverse?.startsWith("yes_1523")===true;
  let providerAt=0,finalGateFinished=0;
  const originalMarket=AccountScopedExchange.prototype.market,originalDispatch=ProductionExecutor.prototype.dispatch;
@@ -843,7 +843,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const originalTransaction=ProductionLedger.prototype.transaction, originalWireClock=ProductionLedger.prototype.assertFinalWireClock;
  if(adverse==="wire_expiry")ProductionLedger.prototype.assertFinalWireClock=function(){
   // Isolated test thread only. Delay the synchronous, post-sign wire clock itself.
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2200);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,bufferReplay==="stale"?5050:2200);
   return originalWireClock.call(this);
  };
  const transactionTimes:Array<{phase:string,checkoutBeginAccountLockMs:number,queries:Record<string,{count:number,ms:number}>}>=[];
@@ -1011,7 +1011,9 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   };
   return c;
  }) as typeof db.connect;
- const at=Date.now();let btc=(quoteSwing||noIncident)?100010:profiled&&!second?100010:99990,cash=0,qty=0,reads=0;
+ const priceBufferReplay=Boolean(bufferReplay);
+ let bufferMockTransportAt=0;
+ const at=Date.now();let btc=priceBufferReplay?99990:(quoteSwing||noIncident)?100010:profiled&&!second?100010:99990,cash=0,qty=0,reads=0;
  let priceRefusal=priceRetry,entryBookReads=0;
  const ticker=request.market, orders:Record<string,unknown>[]=[],fills:Record<string,unknown>[]=[];
  const submitted:Array<{id:string;reduce:boolean;count:number}>=[],httpErrors:string[]=[];
@@ -1060,6 +1062,13 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      assert.ok(t.dbInjected>=840,'native PostgreSQL wait must be exercised');
      const age=Math.ceil(Math.max(Date.now()-t.oldest,t.minAgeAtDb+(performance.now()-t.dbEnd)));
      wireTail.push({oldestAgeMs:age,remainingMs:5000-age,finalDbMs:Math.ceil(t.dbEnd-t.start),dbInjectedMs:Math.ceil(t.dbInjected)});
+    }
+    if(priceBufferReplay&&!reducing){
+     bufferMockTransportAt=Date.now();
+     assert.equal(b.side,'bid');assert.equal(b.price,'0.4900');
+     assert.equal(submitted.length,0);
+     submitted.push({id:b.client_order_id,reduce:false,count});
+     return respond({message:'fixture_transport_outcome_unknown'},503);
     }
     if(quoteSwing){
      assert.equal(b.side,reducing?'bid':'ask');
@@ -1213,6 +1222,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    if(path==='/trade-api/v2/portfolio/positions')return respond({market_positions:submitted.length?[{ticker:successor,
     position_fp:((quoteSwing||noIncident?-qty:qty)/100).toFixed(2),subaccount_number:1,exchange_index:2}]:[],cursor:''});
    if(path==='/trade-api/v2/portfolio/settlements')return respond({settlements:[held.rawSettlement],cursor:''});
+   if(path.endsWith('/orderbook')&&priceBufferReplay){entryBookReads++;
+    const no=entryBookReads===2?[['0.5200','17496.83'],['0.5100','6566.09']]:
+      [[entryBookReads===1?'0.4900':'0.5100','100.00']];
+    const resp=respond({orderbook_fp:{yes_dollars:[['0.4700','100.00']],no_dollars:no}});
+    Object.defineProperty(resp,'url',{value:u.href});return resp;
+   }
    if(path.endsWith('/orderbook')&&quoteSwing){entryBookReads++;
     const yes=entryBookReads===2?[['0.5200','5800.94'],['0.5100','2198.67']]:
       [[quoteSwing==='worse'&&entryBookReads>=3?'0.5000':'0.5100','100.00']];
@@ -1348,7 +1363,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    account:(await setup.query("SELECT blocked_reason,cash_micros,reserved_micros FROM public.v13_production_account WHERE id=$1",[account])).rows,
    decisions:(await setup.query("SELECT stage,outcome,reason_code FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at DESC LIMIT 8",[account])).rows,
    intents:(await setup.query('SELECT state,kind FROM public.v13_production_intent WHERE account_id=$1',[account])).rows});
-  await until(async()=>reads>=1,describe);await pause(250);entryBookReads=0;btc=(quoteSwing||noIncident)?99990:profiled&&!second?99980:100020;
+  await until(async()=>reads>=1,describe);await pause(250);entryBookReads=0;btc=priceBufferReplay?100011:(quoteSwing||noIncident)?99990:profiled&&!second?99980:100020;
   if(profiled){
    await until(async()=>Boolean(transportReached)||Boolean(recordedFailure)||(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND state='BLOCKED'",[account,successor])).rowCount===1,describe);
    const row=(await setup.query("SELECT oldest_source_at FROM strata_direct_entry_source WHERE account_id=$1 AND market_ticker=$2",[account,successor])).rows[0];
@@ -1402,6 +1417,42 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal((await setup.query('SELECT count(*)::int n FROM public.strata_direct_entry_source WHERE account_id=$1 AND market_ticker=$2',[account,successor])).rows[0].n,1);
    process.env.STRATA_DIRECT_PRICE_RETRY_V1_SHA=sha;
    btc=99990;before=reads;await until(async()=>reads>=before+2,describe);btc=100020;
+  }
+  if(priceBufferReplay){
+   const entryRow=async()=> (await setup.query(`SELECT i.state,i.request->>'limitMicros' price,
+     i.decision->'source'->>'entry_offer' reference, i.id,
+     s.oldest_source_at, i.dispatch_at, i.reserved_micros
+     FROM v13_production_intent i JOIN strata_direct_entry_source s ON s.id=i.direct_source_id
+     WHERE i.account_id=$1 AND i.market=$2 AND i.kind='ENTRY'`,[account,successor])).rows;
+   if(adverse==="wire_expiry"){
+    await until(async()=>(await entryRow())[0]?.state==='BLOCKED',describe);
+    const rows=await entryRow();assert.equal(rows.length,1);
+    assert.equal(Number(rows[0].reference),.51);assert.equal(Number(rows[0].price),490000);
+    assert.equal(rows[0].reserved_micros,'0');assert.equal(submitted.length,0);
+    const receipt=(await setup.query(`SELECT payload->>'reason' reason
+      FROM v13_production_observation WHERE account_id=$1
+      AND kind='PROVEN_NOT_POSTED' AND payload->>'id'=$2`,[account,rows[0].id])).rows;
+    assert.equal(receipt.length,1);
+    assert.match(receipt[0].reason,/stale|expired|deadline|wire|fresh/);
+    console.log('BUFFER_STALE_REPLAY',JSON.stringify({durable,qualifier:51,sealed:49,mockTransportCalls:0,reason:receipt[0].reason}));
+    return;
+   }
+   await until(async()=>submitted.length===1&&(await entryRow())[0]?.state==='UNKNOWN',describe);
+   const rows=await entryRow();assert.equal(rows.length,1);
+   assert.equal(Number(rows[0].reference),.51);assert.equal(Number(rows[0].price),490000);
+   assert.ok(Number(rows[0].reserved_micros)>0);
+   assert.ok(new Date(rows[0].dispatch_at).getTime()-new Date(rows[0].oldest_source_at).getTime()<=5000);
+   const transportAgeMs=bufferMockTransportAt-new Date(rows[0].oldest_source_at).getTime();
+   assert.ok(transportAgeMs>=0&&transportAgeMs<=5000);
+   btc=99990;await pause(1300);btc=100011;await pause(1300);
+   assert.equal(submitted.length,1);assert.equal((await entryRow()).length,1);
+   assert.equal((await entryRow())[0].state,'UNKNOWN');
+   const stopped=await control.stop({userId:owner,accountId:account,action:'STOP'});
+   assert.equal(stopped.workerStopped,true);
+   assert.equal(submitted.length,1);
+   assert.equal((await entryRow())[0].id,rows[0].id);
+   console.log('BUFFER_NATIVE_REPLAY',JSON.stringify({durable,qualifier:51,sealed:49,mockTransportCalls:1,transportAgeMs,unknownPreserved:true,stop:stopped.workerStopped}));
+   return;
   }
   if(quoteSwing==='worse'){
    await until(async()=>(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND state='BLOCKED'",[account,successor])).rowCount===1,describe);
