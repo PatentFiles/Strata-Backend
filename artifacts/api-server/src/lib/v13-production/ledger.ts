@@ -96,6 +96,14 @@ export const FINAL_ACCOUNT_PROJECTION_SQL = `SELECT
     WHERE account_id=$1 AND quantity_hundredths>0
   ) p),'[]'::json) AS positions`;
 
+// A complete signed settlement can become visible before its payout reaches
+// the separate balance endpoint. Only the normal poll may retry and the
+// settlement timestamp, not the number of polls, bounds the grace period.
+const SETTLEMENT_CASH_VISIBILITY_WINDOW_MS = 8_000;
+class SettlementCashVisibilityPending extends Error {
+  constructor() { super("production_settlement_cash_visibility_pending"); }
+}
+
 export class ProductionLedger {
   private readonly context = new AsyncLocalStorage<PoolClient>();
   private readonly finalSnapshotIntent = new AsyncLocalStorage<{ active: boolean; entryIntentId: string | null }>();
@@ -444,6 +452,9 @@ export class ProductionLedger {
         assertNoEconomicExitContradiction(economicDischarges,snapshot);
         const financiallyDischarged=new Set(economicDischarges.map(d=>String(d.exit_intent_id)));
         const originalFreeze = a.blocked_reason;
+        const openingCash = money(a.cash_micros);
+        let newFillCount = 0;
+        const newSettlements: Snapshot["settlements"] = [];
         const block = (reason: string, overwrite = true) => {
           // Held recovery cannot certify a successful financial receipt after
           // detecting ANY new risk, even when an old freeze would mask ??=.
@@ -501,6 +512,7 @@ export class ProductionLedger {
           }
           requireProof(Number.isSafeInteger(f.priceMicros) && f.priceMicros > 0 && f.priceMicros < 1_000_000 &&
             Number.isSafeInteger(f.occurredAtMs) && f.occurredAtMs <= snapshot.observedAtMs, "production_fill_precision_or_time_invalid");
+          newFillCount++;
           const qty = money(f.quantityHundredths), gross = money(f.grossMicros), fee = money(f.feeMicros);
           requireProof(qty > 0n && fee >= 0n && gross === qty * BigInt(f.priceMicros) / 100n &&
             qty * BigInt(f.priceMicros) % 100n === 0n &&
@@ -603,6 +615,7 @@ export class ProductionLedger {
           requireProof(fee >= 0n && payout === (s.side === s.result ? money(s.quantityHundredths) * 10_000n : 0n),
             "production_settlement_payout_invalid");
           const delta = payout - fee, pnl = delta - money(pos.basis_micros);
+          newSettlements.push(s);
           a.cash_micros = String(money(a.cash_micros) + delta);
           await tx.query("UPDATE v13_production_position SET quantity_hundredths=0,basis_micros=0,realized_pnl_micros=realized_pnl_micros+$2 WHERE id=$1",
             [parent.id, String(pnl)]);
@@ -651,7 +664,26 @@ export class ProductionLedger {
           .map(p => ({ market: p.market, side: p.side, quantity_hundredths: String(money(p.quantityHundredths)) }))
           .sort((x, y) => x.market.localeCompare(y.market) || x.side.localeCompare(y.side));
         requireProof(canonical(positions) === canonical(actualPositions), "production_external_position_mismatch");
-        requireProof(money(snapshot.cashMicros) === money(a.cash_micros), "production_external_cash_mismatch");
+        if (money(snapshot.cashMicros) !== money(a.cash_micros)) {
+          const settlement = newSettlements.length === 1 ? newSettlements[0] : undefined;
+          // Roll back every provisional write; no receipt, freshness or entry
+          // authority comes from mixed evidence. Existing holds, unknown
+          // orders, missing positions, unrelated cash changes and older
+          // discrepancies still follow the ordinary hard-freeze path.
+          if (!held && a.owner_held_policy != null && originalFreeze === null &&
+              a.blocked_reason === null && positions.length === 0 && newFillCount === 0 &&
+              intents.every(i =>
+                (i.terminal && priorIntentStates.get(i.id)?.terminal === true) ||
+                (i.kind === "EXIT" && financiallyDischarged.has(i.id) && money(i.reserved_micros) === 0n)) &&
+              settlement && Number.isSafeInteger(settlement.occurredAtMs) &&
+              settlement.occurredAtMs <= nowMs &&
+              nowMs - settlement.occurredAtMs < SETTLEMENT_CASH_VISIBILITY_WINDOW_MS &&
+              money(snapshot.cashMicros) === openingCash &&
+              money(a.cash_micros) > openingCash) {
+            throw new SettlementCashVisibilityPending();
+          }
+          throw new Error("production_external_cash_mismatch");
+        }
         // A crash (or failed audit receipt) between reservation and dispatch
         // can leave a PREPARED entry outside the worker's fresh-signal window.
         // Only complete signed recovery evidence plus the original immutable
@@ -703,7 +735,7 @@ export class ProductionLedger {
           ...(a.owner_held_policy != null && positions.length > 0 ? {holdOwnedPositionToSettlement:true as const} : {})};
       });
     } catch (error) {
-      if (!held && !(error instanceof OwnerHeldPolicyScopeChanged) && (error as Error).message !== "production_observation_raced") await this.freeze((error as Error).message);
+      if (!held && !(error instanceof OwnerHeldPolicyScopeChanged) && !(error instanceof SettlementCashVisibilityPending) && (error as Error).message !== "production_observation_raced") await this.freeze((error as Error).message);
       throw error;
     }
   }
