@@ -4,7 +4,7 @@ import {generateKeyPairSync} from 'node:crypto';
 import {readOwnedKalshiFeeds,getOwnedProductionKalshiJson} from './personalExchangeRead';
 import {KalshiApiError} from '../kalshiAccountClient';
 import {historyLaneCredentialKey,inBoundedHistoryReadLane} from './boundedHistoryReadLane';
-const paths=['/portfolio/balance','/portfolio/orders','/historical/orders','/portfolio/fills','/historical/fills','/portfolio/positions','/portfolio/settlements'].map(p=>'/trade-api/v2'+p);
+const paths=['/portfolio/balance','/portfolio/fills','/historical/fills','/portfolio/orders','/historical/orders','/portfolio/positions','/portfolio/settlements'].map(p=>'/trade-api/v2'+p);
 const creds={keyId:'bounded-test',privateKey:'unused'},at=1793828749033,options={mode:'bounded_history_reads_v1'} as const;
 const good=(p:string):any=>p===paths[0]?{subaccount:1,exchange_index:2,balance_dollars:'25.0000'}:{[p===paths[5]?'market_positions':p.split('/').at(-1)!]:[]};
 const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(r=>resolve=r);return {promise,resolve};};
@@ -59,7 +59,7 @@ test('canceled queued scan never invokes signer or transport',async()=>{
 });
 test('enabled pagination preserves every page and archive404 remains explicitly incomplete',async()=>{
  for(const missing of [false,true]){let pages=0;const row={order_id:'order',subaccount:1,exchange_index:2};
- const result=await readOwnedKalshiFeeds(creds,at,async(_c,p,q)=>{if(p===paths[1])return ++pages===1?{orders:[],cursor:'a b'}:{orders:missing?[]:[row]};if(p===paths[2]){if(missing)throw new KalshiApiError('HTTP_ERROR',404);return {orders:[row]};}return good(p);},options);
+ const result=await readOwnedKalshiFeeds(creds,at,async(_c,p,q)=>{if(p===paths[3])return ++pages===1?{orders:[],cursor:'a b'}:{orders:missing?[]:[row]};if(p===paths[4]){if(missing)throw new KalshiApiError('HTTP_ERROR',404);return {orders:[row]};}return good(p);},options);
  assert.equal(result.ok,true);if(result.ok){assert.deepEqual(result.orders,missing?[]:[row]);assert.equal(result.historicalCoverageComplete,!missing);}assert.equal(pages,2);
  }
 });
@@ -150,4 +150,21 @@ test('queued prepaid jobs reject expired, closed, aborted and mode-drift context
  process.env.STRATA_MEMBER_READ_BUDGET='experimental_v1';
  await withMemberHistoryCredits('a'.repeat(64),new AbortController().signal,async()=>{const jobs=Array.from({length:7},()=>inBoundedHistoryReadLane('key',new AbortController().signal,async()=>turn()));const results=await Promise.allSettled(jobs);assert.equal(results.filter(r=>r.status==='rejected').length,1,'only six opaque permits issued');},yes);
  for(const key of ['STRATA_MEMBER_READ_BUDGET','STRATA_MEMBER_BUDGET_OWNER_ID','STRATA_MEMBER_BUDGET_ACCOUNT_ID','STRATA_MEMBER_BUDGET_CONNECTION_ID']){if(prior[key]===undefined)delete process.env[key];else process.env[key]=prior[key];}
+});
+
+test('both complete fill feeds precede every order feed, including slow archived pagination',async()=>{
+ for(const enabled of [false,true]){
+  let currentDone=false,archiveDone=false,archivePages=0;
+  const order={order_id:'incident-order',subaccount:1,exchange_index:2};
+  const fill={trade_id:'incident-fill',order_id:order.order_id,subaccount:1,exchange_index:2};
+  const result=await readOwnedKalshiFeeds(creds,at,async(_c,p)=>{
+   if(p===paths[1]){await turn();currentDone=true;return {fills:[fill]};}
+   if(p===paths[2]){await turn();if(++archivePages===1)return {fills:[],cursor:'next'};archiveDone=true;return {fills:[]};}
+   if(p===paths[3]||p===paths[4]){assert.equal(currentDone,true);assert.equal(archiveDone,true);return {orders:p===paths[3]?[order]:[]};}
+   return good(p);
+  },enabled?options:undefined);
+  assert.ok(result.ok);
+  assert.deepEqual(result.fills,[fill]);assert.deepEqual(result.orders,[order]);
+  assert.equal(archivePages,2);
+ }
 });

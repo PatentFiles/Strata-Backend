@@ -144,26 +144,39 @@ export async function readOwnedKalshiFeeds(
     primaryBalance: {},
   });
   if (!cash.ok) return cash;
-  // Legacy default remains strictly serial. Enabled lane owns whole paginated
-  // groups: failure is latched BEFORE its slot is released to queued work.
+  // Complete both fill feeds before starting either order feed. A fill
+  // observed after an earlier order scan could otherwise appear orphaned.
+  // This is not an atomic venue snapshot: missing/contradictory evidence still
+  // fails closed in the mapper and ledger. No extra GET or retry is permitted.
   let results: Array<Page|{failed:string}>;
-  const groups:[string,string[]][]=[[ORDER_PATH,["orders"]],[HISTORICAL_ORDER_PATH,["orders"]],
-    [FILL_PATH,["fills"]],[HISTORICAL_FILL_PATH,["fills"]],[POSITION_PATH,["market_positions","positions"]],[SETTLEMENT_PATH,["settlements"]]];
+  const groups:[string,string[]][]=[[FILL_PATH,["fills"]],[HISTORICAL_FILL_PATH,["fills"]],
+    [ORDER_PATH,["orders"]],[HISTORICAL_ORDER_PATH,["orders"]],[POSITION_PATH,["market_positions","positions"]],[SETTLEMENT_PATH,["settlements"]]];
   if(signal){
-    const gather=()=>Promise.allSettled(groups.map(([path,keys])=>inBoundedHistoryReadLane(laneKey!,signal,async()=>{
-      try{const result=await pages(get,creds,path,keys);if("failed" in result)fail(result.failed);signal.throwIfAborted();return result;}
-      catch(error){fail(classifyOwnedKalshiReadFailure(error));throw error;}
-    }).catch(error=>{fail(classifyOwnedKalshiReadFailure(error));throw error;})));
-    let settled:Awaited<ReturnType<typeof gather>>;
-    try{settled=memberReadBudgetEnabled()?await withMemberHistoryCredits(dedicatedSignerFingerprint(creds.keyId,creds.privateKey),signal,gather):await gather();}
-    catch(error){fail(classifyOwnedKalshiReadFailure(error));return {ok:false,reason:failure!};}
+    const gather=async(batch:typeof groups)=>{
+      const settled=await Promise.allSettled(batch.map(([path,keys])=>inBoundedHistoryReadLane(laneKey!,signal,async()=>{
+        try{const result=await pages(get,creds,path,keys);if("failed" in result)fail(result.failed);signal.throwIfAborted();return result;}
+        catch(error){fail(classifyOwnedKalshiReadFailure(error));throw error;}
+      }).catch(error=>{fail(classifyOwnedKalshiReadFailure(error));throw error;})));
+      if(failure)throw Error(failure);
+      if(settled.some(r=>r.status!=="fulfilled"))throw Error("kalshi_read_failed");
+      return settled.map(r=>(r as PromiseFulfilledResult<Page|{failed:string}>).value);
+    };
+    try{
+      // Keep the deployed single 60-token admission and its original 500ms
+      // dispatch deadline. Never mint fresh tickets from stale prepaid credits.
+      const ordered=async()=>{
+        const fillResults=await gather(groups.slice(0,2));
+        signal.throwIfAborted();
+        const remaining=await gather(groups.slice(2));
+        return [...fillResults,...remaining];
+      };
+      results=memberReadBudgetEnabled()?await withMemberHistoryCredits(dedicatedSignerFingerprint(creds.keyId,creds.privateKey),signal,ordered):await ordered();
+    }catch(error){fail(classifyOwnedKalshiReadFailure(error));return {ok:false,reason:failure!};}
     if(failure)return {ok:false,reason:failure};
-    if(settled.some(r=>r.status!=="fulfilled"))return {ok:false,reason:"kalshi_read_failed"};
-    results=settled.map(r=>(r as PromiseFulfilledResult<Page|{failed:string}>).value);
   }else{
     results=[];for(const [path,keys] of groups){const result=await pages(get,creds,path,keys);if("failed" in result)return {ok:false,reason:result.failed};results.push(result);}
   }
-  const [orders,archivedOrders,fills,archivedFills,positions,settlements]=results as Page[];
+  const [fills,archivedFills,orders,archivedOrders,positions,settlements]=results as Page[];
   const currentEmpty = orders.rows.length === 0 && fills.rows.length === 0 &&
     settlements.rows.length === 0 && !openPositions(positions.rows);
   if ((archivedOrders.unavailable || archivedFills.unavailable) && !currentEmpty) {
