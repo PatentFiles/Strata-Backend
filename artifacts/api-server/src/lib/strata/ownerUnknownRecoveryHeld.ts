@@ -279,8 +279,11 @@ export function createHeldUnknownAccountingRecovery(deps:Dependencies){
    typeof deps.readFeeds!=='function'||!deps.db||typeof deps.db.connect!=='function')
    return no('recovery_dependencies_unavailable',{accountingCommitted:false});
   let ledger:HeldAccountingLedger|null=null,claimResponseUnknown=false;
+  let stage:'initial_fence_read'|'claim'|'signer'|'signed_feed'|'snapshot_map'|'fence_readback'|
+   'settlement_validation'|'recovery_plan'|'ledger_transaction'='initial_fence_read';
   try{
    const before=await captureHeld(deps.db,input,deps);
+   stage='claim';
    requireProof(before.claimRequired,'recovery_legacy_fence_requires_successor');
    {
     // Claim once at the server before loading the signer or reading the
@@ -303,31 +306,38 @@ export function createHeldUnknownAccountingRecovery(deps:Dependencies){
     requireProof(claimed.rows.length===1,'recovery_accounting_already_claimed_or_fence_changed');
    }
    // Load the restricted signer only after the committed killed-context gate.
+   stage='signer';
    let material=await deps.material(deps.db,{owner_id:input.ownerId,
     kalshi_connection_id:String(before.account.kalshi_connection_id),key_fingerprint:String(before.account.key_fingerprint)});
    requireProof(material&&dedicatedSignerFingerprint(material.keyId,material.privateKey)===before.account.key_fingerprint,
     'recovery_restricted_signer_unverified');
    const started=deps.now();requireProof(validClock(started)&&started>=before.readCompletedAtMs,'recovery_clock_invalid');
+   stage='signed_feed';
    let feed:Awaited<ReturnType<Dependencies['readFeeds']>>;
    try{feed=await deps.readFeeds(material!,started);}finally{material=null;}
    requireProof(feed.ok,'recovery_signed_feed_unavailable');if(!feed.ok)throw Error('recovery_signed_feed_unavailable');
    requireProof(feed.observedAtMs===started&&feed.historicalCoverageComplete===true,'recovery_complete_signed_feed_required');
+   stage='snapshot_map';
    const snapshot=personalAccountSnapshot(identity(before.account),feed,before.intents.map(i=>i.request as Request));
    requireProof('identity' in snapshot,'recovery_signed_history_mapping_failed');
    if(!('identity' in snapshot))throw Error('recovery_signed_history_mapping_failed');
+   stage='fence_readback';
    const after=await captureHeld(deps.db,input,deps);
    requireProof(hash(before.intents)===hash(after.intents)&&hash(before.discharges)===hash(after.discharges),
     'recovery_history_or_discharge_changed');
+   stage='settlement_validation';
    assertNoEconomicExitContradiction(before.discharges,snapshot);
    assertEconomicDischargeSettlements(before.discharges,snapshot);
    const dischargedIds=new Set(before.discharges.map(d=>d.exit_intent_id));
    // The pure new-entry planner must not treat a discharged transport as
    // terminal; it projects it out only after checking live signed evidence.
    const planHistory=(intents:Row[])=>intents.filter(i=>i.kind!=='EXIT'||!dischargedIds.has(i.id));
+   stage='recovery_plan';
    const plan=planOwnerUnknownReconciliation({ownerId:input.ownerId,targetIntentId:input.targetIntentId,
     confirmation:input.confirmation,nowMs:deps.now(),heldBefore:before.hold,heldAfter:after.hold,
     intents:planHistory(before.intents),finalIntents:planHistory(after.intents),historicalCoverageComplete:feed.historicalCoverageComplete,snapshot});
    requireProof(plan.ok,'recovery_plan_'+plan.reason);
+   stage='ledger_transaction';
    ledger=new HeldAccountingLedger(deps.db,input,before,snapshot,deps);
    const pointer=await ledger.reconcile(snapshot,String(before.account.revision),deps.now());
    return {ok:true as const,reason:'unknown_accounting_reconciled_execution_remains_killed',
@@ -335,6 +345,11 @@ export function createHeldUnknownAccountingRecovery(deps:Dependencies){
     tradingAuthorized:false as const,riskFreezeCleared:false as const,receiptId:ledger.receiptId,
     reconciliationObservationId:pointer.observationId,accountId:pointer.accountId};
   }catch(error){
+   // Log only fixed categories. Never emit raw exceptions, exchange rows,
+   // request IDs, signer material or any account identifier.
+   try{console.warn(JSON.stringify({level:40,event:'strata_owner_unknown_accounting_refused',
+    stage,commitOutcomeUnverified:claimResponseUnknown||ledger?.commitMayHaveBeenAttempted===true}));}
+   catch{/* Observability cannot alter the recovery outcome. */}
    if(claimResponseUnknown)return no('recovery_accounting_claim_outcome_unverified',{
     accountingCommitted:false,outcomeUnknown:true,retryAuthorized:false});
    if(ledger?.commitMayHaveBeenAttempted)return no('recovery_accounting_commit_outcome_unverified',{

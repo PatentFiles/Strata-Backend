@@ -183,6 +183,35 @@ test('isolated owner UNKNOWN recovery uses actual mapper, ledger, transaction an
    assert.equal(s.observations.filter(o=>o.kind==='OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION').length,1);
    assert.equal((await r.recover(input)).ok,false);assert.deepEqual(await state(),s,'no duplicate financial events on replay');
   });
+  await t.test('seven-contract losing settlement releases the old all-in reserve exactly once',async()=>{
+   await reset();
+   const exactRequest={...request,contracts:7,limitMicros:520000};
+   const policyHash='a'.repeat(64);
+   const fee=entryCashRiskFeeFixture({now:Date.now(),market:request.market,side:'NO',price:.52,contracts:7,policyHash});
+   const cashRisk=entryCashProof(fee,7,1500);assert.ok(cashRisk);
+   const decision={book:{fee},preflight:{cashRisk}};
+   const capability=digest({id:target,request:exactRequest,decision,policyHash,fee:fee.fingerprint});
+   await pool.query(`UPDATE public.v13_production_account SET cash_micros=25000000,
+    initial_cash_micros=25000000,reserved_micros=14000000,blocked_reason=NULL WHERE id=$1`,[account]);
+   await pool.query(`UPDATE public.v13_production_intent SET request=$2,decision=$3,policy_hash=$4,
+    fee_fingerprint=$5,capability_digest=$6,reserved_micros=14000000 WHERE id=$1`,
+    [target,JSON.stringify(exactRequest),JSON.stringify(decision),policyHash,fee.fingerprint,capability]);
+   const input=await frozenInput();
+   const r=run({mutate:f=>{
+    f.cashMicros='21447500';
+    Object.assign(f.orders[0] as object,{yes_price_dollars:'0.4800',initial_count_fp:'7.00',fill_count_fp:'7.00'});
+    Object.assign(f.fills[0] as object,{count_fp:'7.00',yes_price_dollars:'0.5100',no_price_dollars:'0.4900',fee_cost:'0.1225'});
+    Object.assign(f.settlements[0] as object,{no_count_fp:'7.00'});
+   }});
+   const result=await r.recover(input);assert.equal(result.ok,true,JSON.stringify(result));
+   const s=await state();assert.equal(s.a.cash_micros,'21447500');assert.equal(s.a.reserved_micros,'0');
+   assert.equal(s.a.kill_switch,true);assert.equal(s.a.execution_enabled,false);
+   assert.deepEqual(s.i,{state:'TERMINAL',terminal:true,reserved_micros:'0',filled_hundredths:'700'});
+   assert.deepEqual(s.p,{quantity_hundredths:'0',basis_micros:'0',realized_pnl_micros:'-3552500'});
+   assert.equal(s.observations.filter(o=>o.kind==='OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION').length,1);
+   assert.equal((await r.recover(input)).ok,false);
+   assert.deepEqual(await state(),s);
+  });
   await t.test('explicit terminal zero-fill cancellation releases reserve only through existing ledger',async()=>{
    await reset();const input=await frozenInput(),r=run({mutate:f=>{f.cashMicros='25000000';f.fills=[];f.settlements=[];
     Object.assign(f.orders[0] as object,{status:'canceled',fill_count_fp:'0.00'});}});
