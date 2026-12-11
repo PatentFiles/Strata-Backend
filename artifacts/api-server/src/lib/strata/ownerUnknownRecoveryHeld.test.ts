@@ -67,7 +67,7 @@ function fixture(change=''){
   throw Error('unexpected_query');
  },connect:async()=>{connects++;throw Error('offline_positive_collection_reached_ledger_boundary');}};
  const run=createHeldUnknownAccountingRecovery({db:db as never,now:()=>clock,
-  isScheduled:()=>change==='running',material:async()=>{signers++;return change==='wrongSigner'?{...material,keyId:'other'}:material;},
+  isScheduled:()=>change==='running',material:async()=>{signers++;if(change==='signerThrows')throw Error('private-fixture-sentinel');return change==='wrongSigner'?{...material,keyId:'other'}:material;},
   readFeeds:async(creds,at)=>{
    const read=await readOwnedKalshiFeeds(creds,at,async(_c,path)=>{
     reads++;
@@ -126,4 +126,19 @@ test('discharged historical exit is projected without losing its signed contradi
   assert.equal((await disabled.run()).reason,'recovery_independent_exposure_or_transfer_pending');
   assert.equal(disabled.signers(),0);
  }finally{if(prior===undefined)delete process.env[key];else process.env[key]=prior;}
+});
+
+test('unexpected failures identify only fixed recovery stages and preserve refusal',async(t)=>{
+ const warn=t.mock.method(console,'warn',()=>{});
+ const a=fixture('signerThrows'),first=await a.run();
+ const b=fixture(),second=await b.run();
+ assert.equal(first.reason,'recovery_accounting_failed');
+ assert.equal(second.reason,'recovery_accounting_failed');
+ assert.equal(first.accountingCommitted,false);assert.equal(second.accountingCommitted,false);
+ assert.equal(a.reads(),0);assert.equal(b.connects(),1);
+ const events=warn.mock.calls.map(c=>JSON.parse(String(c.arguments[0])));
+ assert.deepEqual(events,[
+  {level:40,event:'strata_owner_unknown_accounting_refused',stage:'signer',commitOutcomeUnverified:false},
+  {level:40,event:'strata_owner_unknown_accounting_refused',stage:'ledger_transaction',commitOutcomeUnverified:false},
+ ]);
 });
