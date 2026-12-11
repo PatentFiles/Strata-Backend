@@ -187,11 +187,31 @@ test("replay 49-cent qualifying NO, 48-cent preparation, then 49-cent executable
  const maxStake=planCashBoundEntry({...input,maxStakeCents:146,retainQualifiedReference:true});
  assert.ok(maxStake.ok);assert.equal(maxStake.plan.limitPrice,.48);
  const gap=planCashBoundEntry({...input,referenceOffer:.50,askLevels:[...input.askLevels,{priceDollars:"0.5000",availableContracts:"100"}],retainQualifiedReference:true});
- assert.ok(gap.ok);assert.equal(gap.plan.limitPrice,.48);
+ assert.ok(gap.ok);assert.equal(gap.plan.limitPrice,.49);
  const missing=planCashBoundEntry({...input,askLevels:[input.askLevels[0]!],retainQualifiedReference:true});
  assert.ok(missing.ok);assert.equal(missing.plan.limitPrice,.48);
  const unaffordable=planCashBoundEntry({...input,budgetCents:199,retainQualifiedReference:true});
  assert.equal(unaffordable.ok,false);
  const cap=planCashBoundEntry({...input,fee:fixture(tapered,"NO",.60),referenceOffer:.61,bestAskDollars:"0.6000",askLevels:[{priceDollars:"0.6000",availableContracts:"4"},{priceDollars:"0.6100",availableContracts:"4"}],retainQualifiedReference:true});
  assert.ok(cap.ok);assert.equal(cap.plan.limitPrice,.60);
+});
+
+test("original Scout 51, PREPARE 48 and FINAL 49: seal one visible cent under fixed HOLD budget",async()=>{
+ const {planCashBoundEntry,pinnedEntryDepthAvailable,samePinnedCashModel}=await import('./v13EntryCashRisk');
+ const fee=fixture(tapered,"YES",.48),holdPolicyHash=fee.cashRisk!.policyHash;
+ const input={signal:"SCOUT" as const,direction:"UP" as const,referenceOffer:.51,maxStakeCents:1500,
+  bestAskDollars:"0.4800",askLevels:[{priceDollars:"0.4800",availableContracts:"17496.83"},
+   {priceDollars:"0.4900",availableContracts:"6566.09"},{priceDollars:"0.5000",availableContracts:"9017.36"}],
+  retainQualifiedReference:true,fee,budgetCents:1500,holdPolicyHash};
+ const result=planCashBoundEntry(input);
+ assert.ok(result.ok);assert.equal(result.plan.limitPrice,.49);assert.equal(result.plan.contracts,15);
+ assert.equal(result.cashRisk.plannedAllInCents,1500);
+ assert.equal(samePinnedCashModel(result.feeEvidence,fixture(tapered,"YES",.49)),true);
+ assert.equal(pinnedEntryDepthAvailable("0.4900",[{priceDollars:"0.4900",availableContracts:"15.00"}],15,result.cashRisk.limitMicros),true);
+ assert.equal(pinnedEntryDepthAvailable("0.4900",[{priceDollars:"0.4900",availableContracts:"14.99"}],15,result.cashRisk.limitMicros),false);
+ assert.equal(samePinnedCashModel(result.feeEvidence,fixture(tapered,"YES",.50)),false);
+ const noIntermediate=planCashBoundEntry({...input,askLevels:[input.askLevels[0]!,input.askLevels[2]!]});
+ assert.ok(noIntermediate.ok);assert.equal(noIntermediate.plan.limitPrice,.48);
+ const capped=planCashBoundEntry({...input,referenceOffer:.48});
+ assert.ok(capped.ok);assert.equal(capped.plan.limitPrice,.48);
 });

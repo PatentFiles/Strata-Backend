@@ -77,6 +77,11 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
+if(process.argv[2]==='src/lib/strata/qualifiedPriceBuffer.postgres.test.ts'){
+ const scenario=process.argv[3]??'';
+ if(!/^(reviewed|durable)\/(unknown|stale)$/.test(scenario))throw Error('invalid offline price buffer scenario');
+ env.STRATA_OFFLINE_BUFFER_CASE=scenario;
+}
 if(process.argv[2]==='src/lib/strata/qualifiedQuoteSwing.postgres.test.ts'){
  if(!['mixed','partial','worse','mixed-reviewed'].includes(process.argv[3]??''))throw Error('invalid offline quote swing scenario');
  env.STRATA_OFFLINE_SWING_CASE=process.argv[3];
