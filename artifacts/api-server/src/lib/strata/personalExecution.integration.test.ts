@@ -411,8 +411,10 @@ async function tradingSession(
   guardSnapshotUncertainty = false,
   maxQuoteAgeMs = 15_000,
   acknowledgeOrder = false,
+  hold = false,
 ) {
   await reset();
+  if(hold) await pool.query(readFileSync("../../lib/db/drizzle/0052_owner_hold_to_settlement.sql","utf8"));
   await pool.query(`UPDATE live_execution_config
     SET mode = 'V13_PRODUCTION', live_execution_enabled = true, manual_kill_switch = false
     WHERE id = 'singleton'`);
@@ -421,11 +423,15 @@ async function tradingSession(
   const material = { keyId: "personal-key", privateKey: pair.privateKey.export({ type: "pkcs1", format: "pem" }).toString() };
   const fingerprint = dedicatedSignerFingerprint(material.keyId, material.privateKey);
   assert.ok(fingerprint);
-  const approved = { ...policy(), executionAccountId: ACCOUNT, maxQuoteAgeMs };
+  const approved = { ...policy(), executionAccountId: ACCOUNT, maxQuoteAgeMs, ...(hold?{version:7,capitalLimitCents:4500,maxEntryStakeCents:1500,maxEntryAllInCents:1500,maxDailyLossCents:4500,maxTotalLossCents:4500}:{}) };
   approved.policyHash = computeV13LiveMoneyPolicyHash(approved);
   const keys = Object.keys(approved);
   await pool.query(`INSERT INTO v13_live_money_policy(${keys.map((key) => key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`)).join(",")})
     VALUES(${keys.map((_, index) => `$${index + 1}`).join(",")})`, Object.values(approved));
+  if(hold){
+    await pool.query("UPDATE v13_production_account SET policy_id=$2 WHERE id=$1",[ACCOUNT,approved.id]);
+    await pool.query("UPDATE v13_production_account SET owner_held_policy=$2 WHERE id=$1",[ACCOUNT,{name:"HOLD_TO_SETTLEMENT_V1",ownerId:USER,accountId:ACCOUNT,policyId:approved.id,policyHash:approved.policyHash}]);
+  }
   await pool.query(`UPDATE v13_production_account SET policy_id=$3, key_fingerprint=$4,
     commissioning_digest=$5, minimum_exit_micros=400000, fee_artifact_digest=$5, cash_precision_verified=true,
     commissioned=true, kill_switch=false, execution_enabled=true, cash_micros=$6, initial_cash_micros=$6,
@@ -2334,4 +2340,40 @@ test('batched owned gate uncertainty precedes owner and rollback remains atomic'
   await s.executor.gate(tx,a);throw Error('owned_gate_rollback_sentinel');
  }),/owned_gate_rollback_sentinel/);
  assert.equal((await pool.query('SELECT state FROM v13_production_intent WHERE id=$1',[id])).rows[0].state,'UNKNOWN');assert.equal(posts.length,0);
+});
+
+test("verified policy-v7 HOLD sizes 15 at $15, books a fractional partial IOC, then reconciles settlement without another START",async()=>{
+  const s=await tradingSession(1500,[],100_000_000,undefined,true,15_000,true,true);
+  const id=await s.executor.prepareEntry(await source(s.now));
+  const request=await requestOf(id);
+  assert.equal(request.contracts,15);
+  const reserve=async()=> (await pool.query("SELECT reserved_micros::text,exit_fee_micros::text,filled_hundredths::text,state FROM v13_production_intent WHERE id=$1",[id])).rows[0];
+  const before=await reserve();assert.equal(before.reserved_micros,"15000000");assert.equal(before.exit_fee_micros,"0");
+  await s.executor.dispatch(id);assert.equal(s.posts.length,1);
+  // An unresolved intent remains fenced, even on a HOLD policy.
+  await s.executor.reconcile();assert.equal(s.entryGate.mayEnter(true,false),false);
+  assert.equal((await reserve()).state,"UNKNOWN");
+  // Terminal IOC can have a fractional partial fill; no second POST.
+  fill(s.evidence,request,"725");s.advance(1);await s.executor.reconcile();
+  assert.equal((await reserve()).filled_hundredths,"725");assert.equal((await reserve()).exit_fee_micros,"0");
+  assert.equal(s.exchange.state.entriesAuthorized,true);
+  assert.equal(s.entryGate.mayEnter(true,false),false,"open position is not a flat account");
+  await s.executor.reconcile();
+  const events=async()=>Number((await pool.query("SELECT count(*) FROM v13_production_event WHERE intent_id=$1 AND kind='FILL'",[id])).rows[0].count);
+  assert.equal(await events(),1);
+  s.advance(1);
+  s.evidence.settlements.push({id:"hold-v7-settle",market:request.market,side:request.side,result:"NO",quantityHundredths:"725",payoutMicros:"0",feeMicros:"0",occurredAtMs:s.now});
+  s.evidence.positions=[];
+  await s.executor.reconcile();await s.executor.reconcile();
+  assert.equal((await reserve()).reserved_micros,"0");assert.equal(await events(),1);
+  assert.equal(s.entryGate.mayEnter(true,false),true);
+  assert.equal(s.exchange.state.entriesAuthorized,true);
+  assert.equal(s.posts.length,1,"no resend, sell, or settlement POST");
+  const account=(await pool.query("SELECT cash_micros::text,reserved_micros::text FROM v13_production_account WHERE id=$1",[ACCOUNT])).rows[0];
+  assert.equal(account.cash_micros,"96365000");assert.equal(account.reserved_micros,"0");
+  const pnl=(await pool.query("SELECT realized_pnl_micros::text FROM v13_production_position WHERE id=$1",[id])).rows[0];
+  assert.equal(pnl.realized_pnl_micros,"-3635000");
+  const next=await s.executor.prepareEntry(await source(s.now));assert.notEqual(next,id);
+  assert.equal((await requestOf(next)).contracts,15);
+  assert.equal(s.posts.length,1,"next entry can prepare without restart or actual order submission");
 });

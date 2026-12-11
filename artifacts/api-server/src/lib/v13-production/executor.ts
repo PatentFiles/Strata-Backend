@@ -571,6 +571,14 @@ export class ProductionExecutor {
       await observePrepareRead(diagnostics.prepareReads,'authority_gate',()=>this.gate(tx,a,false,null,false,true,diagnostics.prepareReads,direct?.environment==="LIVE_OBSERVATION"));
       subtimings.mark("policy_and_window");
       const p = await this.ledger.policy(tx, a);
+      // Only the persisted owner-scoped policy, validated under this same
+      // account/policy lock, may remove the routine exit reserve.
+      let holdPolicyHash:string|undefined;
+      if(a.owner_held_policy!=null){
+        await this.ledger.verifyOwnerHeldPolicy(a,tx);
+        requireProof(typeof p.policyHash==="string","production_hold_policy_hash_missing");
+        holdPolicyHash=p.policyHash;
+      }
       if(direct&&direct.environment==='LIVE_OBSERVATION'&&this.accountOwnerUserId&&this.exchange.mode==='LIVE')
         await assertOwnedBotAtOrder(tx,this.accountOwnerUserId,a.id,p.policyHash!,process.env.RAILWAY_GIT_COMMIT_SHA??'',direct.strategyId);
       const sourcePolicy = source.entry_policy_version ?? V13_LEGACY_ENTRY_POLICY;
@@ -646,7 +654,7 @@ export class ProductionExecutor {
         realizedDailyLossCents: Math.ceil(Number(money(b.daily_loss)) / 10_000),
         realizedTotalLossCents: Math.ceil(Number(money(b.total_loss)) / 10_000),
         noLossCap,
-        configuredStakeCents: stake.cents, requireCashRisk:this.exchange.mode==="LIVE",
+        configuredStakeCents: stake.cents, requireCashRisk:this.exchange.mode==="LIVE",holdPolicyHash,
         retainQualifiedReference:direct?.environment==='LIVE_OBSERVATION'&&this.exchange.mode==='LIVE',
       };
       const pf=preflightV13LiveMoneyEntry(preflightInput);
@@ -990,6 +998,11 @@ export class ProductionExecutor {
           if(i.kind==="ENTRY"&&this.exchange.mode==="LIVE")requireProof(pinnedCash,"production_cash_risk_unproven");
           const cashEntry=i.kind==="ENTRY"&&pinnedCash!==undefined;
           if(cashEntry){
+            if(pinnedCash.holdPolicyHash!==undefined){
+              requireProof(a.owner_held_policy!=null&&pinnedCash.holdPolicyHash===p.policyHash&&money(i.exit_fee_micros)===0n,
+                "production_pinned_hold_policy_changed");
+              await this.ledger.verifyOwnerHeldPolicy(a,tx);
+            }
             const source=i.decision.source as {market_ticker:string;signal:"SCOUT"|"CONFIRM";direction:"UP"|"DOWN";entry_offer:number};
             const preparedPlan=(i.decision.preflight as {plan:{contracts:number;limitPrice:number}}).plan;
             // Admissibility is not reoptimization. Pin the originally approved
@@ -1001,7 +1014,7 @@ export class ProductionExecutor {
               "production_pinned_entry_request_changed");
             requireProof(validEntryCashRisk(stored.fee)&&stored.fee.cashRisk.marketTicker===i.market&&stored.fee.cashRisk.side===i.side&&
               stored.fee.cashRisk.policyHash===p.policyHash&&typeof i.request.contracts==="number"&&
-              canonical(entryCashProof(stored.fee,i.request.contracts,pinnedCash.budgetCents))===canonical(pinnedCash)&&
+              canonical(entryCashProof(stored.fee,i.request.contracts,pinnedCash.budgetCents,pinnedCash.holdPolicyHash))===canonical(pinnedCash)&&
               pinnedCash.limitMicros===i.request.limitMicros&&pinnedCash.feeFingerprint===i.fee_fingerprint&&
               BigInt(pinnedCash.plannedAllInCents)*10000n===money(i.reserved_micros),"production_pinned_cash_bound_changed");
           }

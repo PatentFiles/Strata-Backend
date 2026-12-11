@@ -75,3 +75,24 @@ test('versioned EXIT scaling uses exact per-unit allowance without second basis-
  const fee=basis();fee.cashRisk!.exitLossPerContractMicros=100;
  assert.throws(()=>conservativeExitFeeMicros(fee,'100'),/production_exit_fee_quantity_invalid/);
 });
+
+test('verified HOLD policy permits 15 conservative whole contracts and rejects the sixteenth',()=>{
+ const fee=basis(.52,100),holdPolicyHash=fee.cashRisk!.policyHash;
+ const inputs={signal:'SCOUT' as const,direction:'UP' as const,referenceOffer:.52,maxStakeCents:1500,
+  bestAskDollars:'0.5200',askLevels:[{priceDollars:'0.5200',availableContracts:'100'}],fee,budgetCents:1500};
+ const historical=planCashBoundEntry(inputs);assert.ok(historical.ok);assert.equal(historical.plan.contracts,7);
+ const held=planCashBoundEntry({...inputs,holdPolicyHash});assert.ok(held.ok);
+ assert.equal(held.plan.contracts,15);assert.equal(held.plan.limitPrice,.52);
+ assert.equal(held.cashRisk.reservedEntryCashCents,1500);assert.equal(held.cashRisk.reservedExitFeeCents,0);
+ assert.equal(held.cashRisk.exitLossMicros,'0');assert.equal(held.cashRisk.plannedAllInCents,1500);
+ assert.equal(held.cashRisk.holdPolicyHash,holdPolicyHash);
+ assert.equal(entryCashProof(fee,16,1500,holdPolicyHash)!.plannedAllInCents,1600);
+ assert.equal(entryCashProof(fee,15,1500,'f'.repeat(64)),null);
+ assert.equal(planCashBoundEntry({...inputs,holdPolicyHash:'f'.repeat(64)}).ok,false);
+ const shallow=planCashBoundEntry({...inputs,holdPolicyHash,askLevels:[{priceDollars:'0.5200',availableContracts:'14.99'}]});
+ assert.ok(shallow.ok);assert.equal(shallow.plan.contracts,14);
+ const tooSmall=planCashBoundEntry({...inputs,holdPolicyHash,budgetCents:99});assert.equal(tooSmall.ok,false);
+ // The old proof and the fee basis are never changed by the HOLD choice.
+ assert.equal(entryCashProof(fee,7,1500)!.plannedAllInCents,1400);
+ assert.equal(validEntryCashRisk(fee),true);assert.equal(fee.reservedExitFeeCents,9990);
+});

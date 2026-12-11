@@ -52,6 +52,8 @@ export type V13LiveMoneyEntryPreflightInput = {
   /** Configured gross ceiling, not a minimum fill or fee-inclusive cash budget. */
   configuredStakeCents?: number;
   requireCashRisk?: boolean;
+  /** Server-only digest of the locked and verified owner HOLD receipt. */
+  holdPolicyHash?: string;
   /** Only server-owned direct live entry may pin an already qualified reference. */
   retainQualifiedReference?: boolean;
 };
@@ -110,6 +112,9 @@ export function preflightV13LiveMoneyEntry(
   )) {
     return { ok: false, reason: "live_money_configured_stake_invalid" };
   }
+  if(input.holdPolicyHash!==undefined&&(
+      input.holdPolicyHash!==input.policy.policyHash||!input.feeEvidence.cashRisk))
+    return {ok:false,reason:"live_money_hold_cash_risk_unproven"};
   if(input.requireCashRisk&&!input.feeEvidence.cashRisk)return {ok:false,reason:"live_money_cash_risk_unproven"};
   const budgetCents=input.noLossCap
     ? Math.min(input.policy.maxEntryAllInCents,input.availableCashCents,input.capitalRemainingCents)
@@ -124,7 +129,7 @@ export function preflightV13LiveMoneyEntry(
     askLevels: input.askLevels,
     retainQualifiedReference: input.retainQualifiedReference,
   };
-  const plan=input.feeEvidence.cashRisk?planCashBoundEntry({...planInput,fee:input.feeEvidence,budgetCents}):planV13IocEntry(planInput);
+  const plan=input.feeEvidence.cashRisk?planCashBoundEntry({...planInput,fee:input.feeEvidence,budgetCents,holdPolicyHash:input.holdPolicyHash}):planV13IocEntry(planInput);
   const cashRisk:V13EntryCashProof|undefined=plan.ok&&"cashRisk" in plan?plan.cashRisk as V13EntryCashProof:undefined;
   if (!plan.ok) {
     return { ok: false, reason: `live_money_${plan.reason}` };
