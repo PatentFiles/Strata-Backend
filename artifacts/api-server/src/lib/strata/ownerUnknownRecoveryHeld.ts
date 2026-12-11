@@ -1,5 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import type {Pool,PoolClient} from '@workspace/db';
+import {lockOwnedAccountPolicy} from './accountProductionSession';
+import {heldPolicyHash,OwnerHeldPolicyScopeChanged} from './ownerHoldToSettlement';
 import {ProductionLedger,type Account} from '../v13-production/ledger';
 import {transactionConnectionFence} from '../v13-production/transactionConnectionFence';
 import {requireProof,type Snapshot,type Request} from '../v13-production/types';
@@ -179,6 +181,12 @@ class HeldAccountingLedger extends ProductionLedger{
  // This narrow killed-account operation does not replace any pre-existing
  // freeze on failed evidence. The ordinary production ledger is unchanged.
  override async freeze(_reason:string):Promise<void>{}
+ override async verifyOwnerHeldPolicy(account:Account,tx?:PoolClient):Promise<void>{
+  if(!tx||account.id!==this.accountId)throw new OwnerHeldPolicyScopeChanged();
+  const expected=heldPolicyHash(account,this.input.ownerId,this.input.ownerId);
+  const policy=await lockOwnedAccountPolicy(tx,account,this.input.ownerId);
+  if(policy.policyHash!==expected)throw new OwnerHeldPolicyScopeChanged();
+ }
  override async transaction<T>(body:(tx:PoolClient,account:Account)=>Promise<T>):Promise<T>{
   return super.transaction(async(tx,a)=>{
    const connection=transactionConnectionFence(tx);
