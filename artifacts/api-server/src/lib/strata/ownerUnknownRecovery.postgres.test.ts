@@ -244,15 +244,18 @@ test('isolated owner UNKNOWN recovery uses actual mapper, ledger, transaction an
    const next=(id:string)=>service.successorFence(owner,{
     targetIntentId:target,priorFenceReceiptId:id,confirmation:OWNER_UNKNOWN_NEW_ATTEMPT_CONFIRMATION,
     protectiveAutomationAcknowledgment:OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT});
-   const second=await next(original.fenceReceiptId);assert.ok(second.ok&&second.attemptId);
-   assert.equal((await next(second.attemptId)).ok,false);
-   assert.equal((await deny.recover({...original,fenceReceiptId:second.attemptId})).ok,false);
-   const prior=await service.receipt(owner,second.attemptId);
+   const pointer=(result:Awaited<ReturnType<typeof next>>)=>{
+    assert.ok(result.ok&&'attemptId' in result&&typeof result.attemptId==='string');return result.attemptId;
+   };
+   const secondId=pointer(await next(original.fenceReceiptId));
+   assert.equal((await next(secondId)).ok,false);
+   assert.equal((await deny.recover({...original,fenceReceiptId:secondId})).ok,false);
+   const prior=await service.receipt(owner,secondId);
    assert.ok('freshFenceAvailable' in prior&&prior.freshFenceAvailable===true);
-   const rotated=await Promise.all([next(second.attemptId),next(second.attemptId)]);
-   const fresh=rotated.filter(x=>x.ok);assert.equal(fresh.length,1);assert.ok(fresh[0]?.attemptId);
+   const rotated=await Promise.all([next(secondId),next(secondId)]);
+   const fresh=rotated.filter(x=>x.ok);assert.equal(fresh.length,1);const freshId=pointer(fresh[0]!);
    assert.equal((await next(original.fenceReceiptId)).ok,false);
-   const use={...original,fenceReceiptId:fresh[0].attemptId};
+   const use={...original,fenceReceiptId:freshId};
    const recovery=run();assert.equal((await recovery.recover(use)).ok,true);
    assert.equal((await recovery.recover(use)).ok,false);
    assert.equal((await next(use.fenceReceiptId)).ok,false);
