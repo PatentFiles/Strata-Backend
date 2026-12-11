@@ -34,7 +34,8 @@ export async function readOwnerArmScope(owner:string):Promise<OwnerArmScope> {
   const sha=deployedGitSha();
   requireArm(publicSelfServiceReleaseQualified(sha),'public_self_service_release_not_qualified');
   const a=await readOwnedSelfServiceScope(pool,owner,sha);
-  requireArm(a?.commissioned,'owner_arm_complete_wallet_setup');
+  requireArm(a,'owner_arm_account_scope_unverified');
+  requireArm(a.commissioned,'owner_arm_complete_wallet_setup');
   requireArm(!a.blocked,'owner_arm_financial_hold_requires_review');
   requireArm(a.cashConserved,'owner_arm_cash_conservation_unverified');
   requireArm(a.reservedMicros==='0','owner_arm_reserved_funds_require_reconciliation');

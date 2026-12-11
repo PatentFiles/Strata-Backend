@@ -2,7 +2,7 @@ import {orderedOwnerReads} from './economicRecoveryReadBatch';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {assertOwnerArmFence} from './ownerArmContext';
 import {terminalDisarmedLease} from './terminalWorkerLease';
-import {resolveOwnerSelfScope} from './ownerSelfServiceEligibility';
+import {resolveOwnerSelfScope,validOwnerEffectiveStake} from './ownerSelfServiceEligibility';
 /**
  * Owner-only account activation, distinct from fee-source consent, technical
  * review and ARM/START. An independent administrator is NOT needed.
@@ -238,7 +238,7 @@ export async function activateOwnerSelfAccount(owner:string,raw:unknown,deps:Dep
   const local=await checks(0);
   if(local.rows.length!==1)return no('owner_self_activation_account_state_changed');
   const stake=Number(a.configured_stake_cents),cash=BigInt(str(local.rows[0]!.cash_micros));
-  if(!Number.isSafeInteger(stake)||stake<500||stake>2500000||
+  if(!validOwnerEffectiveStake(a)||
    stake>Number(a.max_entry_stake_cents)||stake>Number(a.max_entry_all_in_cents)||
    cash<BigInt(stake)*10000n)return no('owner_self_approved_stake_or_cash_unavailable');
   const global=await checks(1);
