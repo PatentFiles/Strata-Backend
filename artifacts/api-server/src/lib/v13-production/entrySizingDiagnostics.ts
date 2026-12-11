@@ -38,7 +38,11 @@ export function captureEntrySizingDiagnostics(input:V13LiveMoneyEntryPreflightIn
   const fee=result.selectedFeeEvidence??input.feeEvidence;
   let maximumContractsUnderCashRisk:number|null=null,verifiedFeeQuantityCeiling:number|null=null;
   if(result.cashRisk&&fee.cashRisk){
-   const cashMicros=fee.cashRisk.entryCashDebitPerContractMicros,exitMicros=fee.cashRisk.exitLossPerContractMicros;
+   // The execution proof, not the unmodified fee envelope, identifies HOLD.
+   // Diagnostics must describe the same reserve mode as the admitted plan.
+   const hold=result.cashRisk.holdPolicyHash;
+   if(hold!==undefined&&(hold!==input.holdPolicyHash||hold!==input.policy.policyHash||result.cashRisk.reservedExitFeeCents!==0))return undefined;
+   const cashMicros=fee.cashRisk.entryCashDebitPerContractMicros,exitMicros=hold===undefined?fee.cashRisk.exitLossPerContractMicros:0;
    if(!integer(cashMicros,1)||!integer(exitMicros))return undefined;
    const cash=BigInt(cashMicros),exit=BigInt(exitMicros);
    let count=BigInt(riskReserveBudgetCents)*10000n/(cash+exit);
