@@ -458,8 +458,8 @@ export async function withPublicHeldReplacementFixture(options?:{
   assert.equal(held.ok,false);
   assert.equal(held.reason,'existing_position_requires_independent_protection');
   assert.deepEqual(signedPaths.slice(readStart),[
-   '/trade-api/v2/portfolio/balance','/trade-api/v2/portfolio/orders','/trade-api/v2/historical/orders',
-   '/trade-api/v2/portfolio/fills','/trade-api/v2/historical/fills','/trade-api/v2/portfolio/positions',
+   '/trade-api/v2/portfolio/balance','/trade-api/v2/portfolio/fills','/trade-api/v2/historical/fills',
+   '/trade-api/v2/portfolio/orders','/trade-api/v2/historical/orders','/trade-api/v2/portfolio/positions',
    '/trade-api/v2/portfolio/settlements',
   ]);
   assert.equal(replacement.isScheduled(owner,account),false);
