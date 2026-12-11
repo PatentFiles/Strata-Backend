@@ -57,7 +57,7 @@ test('isolated real PostgreSQL recovery locks, replay and rollback',async t=>{
  fixture=await seedSettledCashHistory(db,'a',owner,fp);scope.settlementEventId=fixture.settlementEventId;
  await t.test('read-only preview proves all 173 retained intents and leaves the account untouched',async()=>{
   const p=await previewOwnerSettledCashFreeze(owner,{db,isScheduled:()=>false,read});assert.equal(p.ok,true,JSON.stringify(p));if(!p.ok)throw Error('fixture preview');
-  assert.equal(p.retainedIntents,173);assert.equal(p.neverPostedIntents,170);assert.equal(p.postedOrders,3);assert.equal(p.fills,3);assert.equal(p.settlements,3);
+  assert.equal(p.retainedIntents,173);assert.equal(p.neverPostedIntents,170);assert.equal(p.postedOrders,3);assert.equal(p.economicallyDischargedExitIntents,0);assert.equal(p.archivedAbsentZeroFillIntents,0);assert.equal(p.fills,3);assert.equal(p.settlements,3);
   assert.equal(p.cashMicros,'26484500');assert.equal(p.openingMicros,'27720000');assert.equal(p.stakeCents,500);assert.equal(p.scope.settlementEventId,scope.settlementEventId);
   assert.equal((await db.query("SELECT blocked_reason FROM public.v13_production_account")).rows[0].blocked_reason,SETTLED_CASH_FREEZE);
   assert.equal((await previewOwnerSettledCashFreeze('22222222-2222-4222-8222-222222222222',{db,isScheduled:()=>false,read})).ok,false);

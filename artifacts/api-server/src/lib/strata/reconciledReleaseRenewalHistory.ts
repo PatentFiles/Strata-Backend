@@ -175,4 +175,6 @@ export function verifyReconciledReleaseRenewalSnapshot(history:ReconciledRelease
  requireProof(new Set(history.positions.map(p=>p.id)).size===history.positions.length,fail);
  for(const p of history.positions)requireProof(BigInt(String(p.realized_pnl_micros))===(realized.get(String(p.id))??0n),fail);
  for(const [id] of realized)requireProof(history.positions.some(p=>p.id===id),fail);
+ return {economicallyDischargedExitIntents:(history.economicDischarges??[]).length,
+  archivedAbsentZeroFillIntents:history.expectedRequests.length-currentExpected.length};
 }

@@ -6,6 +6,7 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { pool } from "@workspace/db";
 import { evaluateV13Strategy, V13_CHAMPION_PARAMETER_HASH, V13_CHAMPION_PARAMETER_SET } from "@workspace/v13-strategy";
 import { computeV13LiveMoneyPolicyHash, type V13ApprovedLiveMoneyPolicy } from "../v13LiveMoneyRisk";
+import { ProductionWorker } from "../v13-production/worker";
 import { DirectEntrySource } from "../v13-production/directEntrySource";
 import { digest, type Request } from "../v13-production/types";
 import { openOwnedExecutionSession, type AccountDispatchState } from "./accountProductionSession";
@@ -72,6 +73,7 @@ async function fixture(subject: string, side: Side, enroll = true) {
     VALUES($1,$2,$3,$1,'ENTRY',$4,$5,'UNKNOWN',$6,'{}',$7,$8,$9,$10,'offline-entry',1500000,50000,$11,$11)`,
     [entry,id,evalId,ticker,side,request,policy.policyHash,sha,digest({id:entry,request,decision:{},policyHash:policy.policyHash,fee:sha}),request.clientOrderId,new Date(at-1000)]);
   await pool.query("INSERT INTO v13_production_position(id,account_id,market,side) VALUES($1,$2,$3,$4)",[entry,id,ticker,side]);
+  let signedCashOverride: string | undefined;
   let settled:Side|null=null, settlementAt=0, failReads=false, wrongShard=false, marketReads=0, attemptedSells=0, wire=0, signedGets=0;
   let recoveryCalls=0;
   let oldExit: Record<string,unknown> | undefined;
@@ -85,7 +87,7 @@ async function fixture(subject: string, side: Side, enroll = true) {
       {key:keys.publicKey,padding:constants.RSA_PKCS1_PSS_PADDING,saltLength:32},bytes));
     signedGets++;
     if(failReads)throw Error("synthetic_portfolio_unavailable");
-    if(path.endsWith("/balance"))return Response.json({...pair,balance_dollars:settled===side?"26.0000":"24.0000"});
+    if(path.endsWith("/balance"))return Response.json({...pair,balance_dollars:signedCashOverride??(settled===side?"26.0000":"24.0000")});
     if(path.includes("/historical/"))return Response.json({orders:[],fills:[],cursor:""});
     if(path.endsWith("/orders"))return Response.json({orders:[{...pair,order_id:"offline-entry",client_order_id:request.clientOrderId,ticker,
       status:"executed",side:side.toLowerCase(),action:"buy",book_side:side==="YES"?"bid":"ask",yes_price_dollars:"0.5000",
@@ -141,7 +143,8 @@ async function fixture(subject: string, side: Side, enroll = true) {
     reportOldExit:(row:Record<string,unknown>)=>{oldExit=row;},
     afterNextSnapshot:(hook:()=>Promise<void>)=>{afterSnapshot=hook;},
     tally:()=>({marketReads,attemptedSells,wire,signedGets,recoveryCalls}),
-    settle:(result:Side)=>{settled=result;settlementAt=now();},wrongShard:(v:boolean)=>{wrongShard=v;},failReads:(v:boolean)=>{failReads=v;}};
+    observeCash:(dollars?:string)=>{signedCashOverride=dollars;},
+    settle:(result:Side,at=now())=>{settled=result;settlementAt=at;},wrongShard:(v:boolean)=>{wrongShard=v;},failReads:(v:boolean)=>{failReads=v;}};
 }
 
 test("owner-scoped hold-to-settlement on the worker and signed ledger",async t=>{
@@ -153,6 +156,109 @@ test("owner-scoped hold-to-settlement on the worker and signed ledger",async t=>
     .setIssuer(issuer+"/auth/v1").setAudience("authenticated").setExpirationTime("5m").sign(signer);
   const identify=(token:string)=>verifySupabaseAccessToken(token,{supabaseUrl:issuer,keys:jwks});
   const authenticated=(await identify(await jwt(owner))).subject,foreign=(await identify(await jwt(other))).subject;
+  await t.test("settlement visibility skew rolls back, reconciles once, and reaches the next same-worker entry evaluation",async()=>{
+    const f=await fixture(authenticated,"YES"),session=f.open();
+    let observations=0,entryOpen=true;
+    const open=now()-10000;
+    session.executor.bindIndependentLiveSource(DirectEntrySource.isolatedSimulation({accountId:f.id,ownerId:authenticated},{
+      btc:async()=>{observations++;const at=new Date(now());return {price:100010,providerAt:at,receivedAt:at};},
+      market:async()=>({ticker:"KXBTC15M-OFFLINE-NEXT",target:100000,startsAt:new Date(open),endsAt:new Date(open+900000),
+        yesBid:.49,yesAsk:.50,noBid:.49,noAsk:.50,yesPrice:.50,noPrice:.50,result:null,status:"active",fetchedAt:new Date(now())}),
+      book:async()=>{throw Error("book_not_needed_for_non_crossing");},
+    },now));
+    // Real evaluation with synthetic noncrossing quotes; transports remain disabled.
+    const worker=new ProductionWorker(session.executor,2500,()=>{},()=>entryOpen);
+    await worker.tick(); assert.equal(observations,0);
+    const before=await f.financial();
+    f.settle("YES");f.observeCash("24.0000");
+    for(let i=0;i<2;i++){
+      await assert.rejects(worker.tick(),/production_settlement_cash_visibility_pending/);
+      assert.deepEqual(await f.financial(),before);
+    }
+    assert.equal((await session.executor.ledger.readAccount()).blocked_reason,null);
+    assert.equal(observations,0);
+    f.observeCash();
+    await worker.tick();const after=await f.financial();
+    assert.deepEqual(after,{qty:"0",basis:"0",pnl:"1000000",cash:"26000000",reserve:"0",settlements:1,sells:0,markers:0});
+    assert.equal(observations,1);
+    await worker.tick();assert.deepEqual(await f.financial(),after);
+    assert.equal(observations,2);
+    entryOpen=false;
+    await worker.tick();assert.equal(observations,2);
+    assert.deepEqual(await f.financial(),after);
+    assert.equal(session.exchange.submitAttempts,0);assert.equal(f.tally().wire,0);
+  });
+  await pool.query("TRUNCATE v13_production_account,v13_live_money_policy,forward_test_evaluations CASCADE");
+  for(const [caseName,cash,age] of [["unexplained mismatch","24.0100",0],["expired skew","24.0000",8100],["existing freeze","24.0000",0]] as const){
+    await t.test(caseName+" freezes without accounting writes",async()=>{
+      const f=await fixture(authenticated,"YES"),s=f.open();
+      await f.tick(s);const before=await f.financial();
+      if(caseName==="existing freeze")await s.executor.ledger.freeze("production_external_cash_mismatch");
+      f.settle("YES",now()-age);f.observeCash(cash);
+      await assert.rejects(s.worker.tick(),/production_external_cash_mismatch/);
+      assert.deepEqual(await f.financial(),before);
+      assert.equal((await s.executor.ledger.readAccount()).blocked_reason,"production_external_cash_mismatch");
+      assert.equal(s.exchange.submitAttempts,0);assert.equal(f.tally().wire,0);
+    });
+    await pool.query("TRUNCATE v13_production_account,v13_live_money_policy,forward_test_evaluations CASCADE");
+  }
+  await t.test("historical EXIT only defers with verified economic discharge",async()=>{
+    // Stub only the independent SQL canonical predicate. This fixture
+    // exercises the already validated receipt through the real ledger; the
+    // separate economicDischargeFullCycle suite verifies the native predicate.
+    await pool.query(`CREATE TABLE private.strata_economic_exit_discharge(
+      execution_account_id text, request_id uuid, owner_user_id uuid, exit_intent_id uuid,
+      entry_intent_id uuid, reservation_id uuid, settlement_event_id text, settlement_digest text,
+      booking_request_id uuid, booking_digest text, client_order_id text, exit_request jsonb,
+      exit_capability_digest text, payload jsonb, payload_digest text);
+      CREATE FUNCTION private.strata_has_economic_exit_discharge(a text,c text) RETURNS boolean
+      LANGUAGE sql AS 'SELECT EXISTS(SELECT FROM private.strata_economic_exit_discharge WHERE execution_account_id=a AND client_order_id=c)';`);
+    const beforeFlag=process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+    process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED="true";
+    try {
+      for(const verified of [false,true]){
+        const f=await fixture(authenticated,"YES"),s=f.open();
+        await s.executor.reconcile();
+        const oldMarket="KXBTC15M-OFFLINE-OLD",oldEvaluation=randomUUID(),parentId=randomUUID(),exitId=randomUUID(),reservationId=randomUUID(),
+          bookingRequestId=randomUUID(),requestId=randomUUID(),clientId="v13p-"+exitId;
+        const oldBuy={...f.request,market:oldMarket,clientOrderId:"v13p-"+parentId},oldExit={...oldBuy,clientOrderId:clientId,action:"SELL",reduceOnly:true};
+        await pool.query(`INSERT INTO forward_test_evaluations(id,evaluated_at,market_ticker,btc_price,target,signed_buffer,absolute_buffer,
+          seconds_remaining,feed_freshness,fresh_cross,crossing_consumed,signal,direction,qualifying_trigger,reason,position_was_open,
+          velocity,up_offer,down_offer,btc_provider_age_ms,btc_receive_age_ms,market_age_ms,strategy_parameter_set_id,strategy_parameter_hash)
+          SELECT $1,evaluated_at,$2,btc_price,target,signed_buffer,absolute_buffer,seconds_remaining,feed_freshness,
+            fresh_cross,crossing_consumed,signal,direction,qualifying_trigger,reason,position_was_open,
+            velocity,up_offer,down_offer,btc_provider_age_ms,btc_receive_age_ms,market_age_ms,strategy_parameter_set_id,strategy_parameter_hash
+          FROM forward_test_evaluations WHERE id=$3`,[oldEvaluation,oldMarket,f.evalId]);
+        await pool.query(`INSERT INTO v13_production_intent(id,account_id,evaluation_id,crossing_key,kind,market,side,state,request,
+          decision,policy_hash,fee_fingerprint,capability_digest,client_order_id,terminal,reserved_micros,exit_fee_micros)
+          VALUES($1,$2,$8,$1,'ENTRY',$3,'YES','BLOCKED',$4,'{}',$5,$6,$6,$7,true,0,0)`,
+          [parentId,f.id,oldMarket,oldBuy,f.policy.policyHash,sha,oldBuy.clientOrderId,oldEvaluation]);
+        await pool.query("INSERT INTO v13_production_position(id,account_id,market,side) VALUES($1,$2,$3,'YES')",[parentId,f.id,oldMarket]);
+        await pool.query(`INSERT INTO v13_production_intent(id,account_id,parent_id,kind,market,side,state,request,
+          decision,policy_hash,fee_fingerprint,capability_digest,client_order_id,dispatch_at,reserved_micros,exit_fee_micros)
+          VALUES($1,$2,$3,'EXIT',$4,'YES','UNKNOWN',$5,'{}',$6,$7,$7,$8,now(),0,0)`,
+          [exitId,f.id,parentId,oldMarket,oldExit,f.policy.policyHash,sha,clientId]);
+        if(verified){
+          const payload={accountId:f.id,ownerId:authenticated,exitId,parentId,reservationId,
+            settlementEventId:"fixture-old-settlement",settlementDigest:sha,bookingRequestId,bookingDigest:sha,
+            exitRequest:oldExit,exitCapabilityDigest:sha,transportOutcome:"UNKNOWN",tradingAuthorized:false};
+          await pool.query(`INSERT INTO private.strata_economic_exit_discharge VALUES
+            ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+            [f.id,requestId,authenticated,exitId,parentId,reservationId,payload.settlementEventId,sha,
+             bookingRequestId,sha,clientId,oldExit,sha,payload,digest(payload)]);
+        }
+        const before=await f.financial();f.settle("YES");f.observeCash("24.0000");
+        await assert.rejects(s.executor.reconcile(),verified?/production_settlement_cash_visibility_pending/:/production_external_cash_mismatch/);
+        assert.deepEqual(await f.financial(),before);
+        assert.equal((await s.executor.ledger.readAccount()).blocked_reason,verified?null:"production_external_cash_mismatch");
+        assert.equal(s.exchange.submitAttempts,0);assert.equal(f.tally().wire,0);
+        await pool.query("TRUNCATE v13_production_account,v13_live_money_policy,forward_test_evaluations,private.strata_economic_exit_discharge CASCADE");
+      }
+    } finally {
+      if(beforeFlag===undefined)delete process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+      else process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED=beforeFlag;
+    }
+  });
   for(const side of ["YES","NO"] as const){
    await t.test(side+" recross, momentum, signed settlement, repeat after restart",async()=>{
     const f=await fixture(authenticated,side);const session=f.open();

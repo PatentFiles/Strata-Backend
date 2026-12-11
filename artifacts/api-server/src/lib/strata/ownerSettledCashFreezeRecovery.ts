@@ -71,7 +71,9 @@ async function prove(tx:PoolClient,a:Account,owner:string,deps:Deps,lock:boolean
  // Map all retained requests to detect provider contradictions of no-send proof.
  const snapshot=personalAccountSnapshot(identity(a),feed,history.requests);
  requireProof('identity' in snapshot,'recovery_exchange_history_unreconciled');if(!('identity' in snapshot))throw Error('recovery_exchange_history_unreconciled');
- verifyReconciledReleaseRenewalSnapshot(history,snapshot);
+ const historyCounts=verifyReconciledReleaseRenewalSnapshot(history,snapshot);
+ requireProof(historyCounts.archivedAbsentZeroFillIntents>=0&&history.requests.length===history.neverPosted.length+snapshot.orders.length+
+  historyCounts.economicallyDischargedExitIntents+historyCounts.archivedAbsentZeroFillIntents,'recovery_retained_history_unverified');
  const ledger=new ProductionLedger(deps.db??pool,id);
  await ledger.finalAccountProof(tx,a,snapshot,now());await ledger.assertConservation(tx,a);
  const settlement=selected?snapshot.settlements.find(s=>`settlement:${s.id}`===selected):
@@ -87,7 +89,7 @@ async function prove(tx:PoolClient,a:Account,owner:string,deps:Deps,lock:boolean
   current[0]!.policy_id===a.policy_id&&current[0]!.key_fingerprint===a.key_fingerprint&&
   settledCashRecoveryAccountEligible(current[0]!,owner),'recovery_account_changed');
  requireProof(now()>=observed&&now()-observed<=5000&&!deps.isScheduled(owner,id),'recovery_signed_evidence_expired_or_worker_running');
- return {snapshot,observed,lease,settlement:settlement!,settlementEventId,history};
+ return {snapshot,observed,lease,settlement:settlement!,settlementEventId,history,historyCounts};
 }
 
 /** No financial writes, audit insertion, approval, or authority change. */
@@ -102,7 +104,7 @@ export async function previewOwnerSettledCashFreeze(owner:string,deps:Deps){
   return {ok:true as const,reason:'settled_cash_recovery_preview',ownerId:owner,viewerIsOwner:true,
    scope:{accountId:a.id,expectedRevision:String(a.revision),settlementEventId:proof.settlementEventId,subaccount:1,exchangeIndex:2},
    cashMicros:String(a.cash_micros),openingMicros:String(a.initial_cash_micros),stakeCents:stake[0]!.configured_stake_cents as number,
-   retainedIntents:proof.history.requests.length,neverPostedIntents:proof.history.neverPosted.length,postedOrders:proof.snapshot.orders.length,
+   retainedIntents:proof.history.requests.length,neverPostedIntents:proof.history.neverPosted.length,postedOrders:proof.snapshot.orders.length,...proof.historyCounts,
    fills:proof.snapshot.fills.length,settlements:proof.snapshot.settlements.length,openPositions:0,
    settlementAt:new Date(proof.settlement.occurredAtMs).toISOString(),observedAt:new Date(proof.observed).toISOString(),
    ordersSubmitted:false,workerStarted:false,tradingAuthorized:false,riskFreezeCleared:false};
