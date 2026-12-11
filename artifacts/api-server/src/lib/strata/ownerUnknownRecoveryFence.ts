@@ -22,6 +22,15 @@ const no=(reason:string,attemptId:string|null=null,outcomeUnknown=false)=>({
  riskFreezeCleared:false as const,accountingCommitted:false as const,reservationsReleased:false as const,
 });
 
+/** Match the server's durable one-shot claim; never accept browser evidence. */
+export function verifiedAccountingAttemptClaim(row:Row|undefined,ownerId:string,accountId:string,targetIntentId:string,fenceReceiptId:string){
+ const expected={ownerId,accountId,targetIntentId,fenceReceiptId,
+  kind:'OWNER_UNKNOWN_ACCOUNTING_ATTEMPT_STARTED',tradingAuthorized:false};
+ const digest=ownerUnknownEvidenceDigest(expected);
+ return row?.digest===digest&&row.payload!==null&&typeof row.payload==='object'&&!Array.isArray(row.payload)
+  &&ownerUnknownEvidenceDigest(row.payload)===digest;
+}
+
 export async function fenceOwnerUnknownForAccounting(input:Input,deps:Dependencies){
  if(!uuid(input.ownerId)||!uuid(input.targetIntentId)||
    input.confirmation!==OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION||
@@ -73,11 +82,12 @@ export async function fenceOwnerUnknownForAccounting(input:Input,deps:Dependenci
   requireProof(deps.isScheduled(input.ownerId,accountId)===false,'recovery_worker_not_proven_stopped');
   // Under the account/lease/target locks even the original endpoint can issue
   // only one initial fence for this incident. Changing browsers cannot rotate
-  // a settled or consumed attempt out of the durable journal.
+  // a settled or consumed attempt out of the durable journal. Each verified
+  // predecessor can have at most one successor; never use a stale generation.
   const priorIncidents=await client.query(`SELECT id FROM public.v13_production_observation
    WHERE account_id=$1 AND kind='OWNER_UNKNOWN_ACCOUNTING_KILL_FENCE'
     AND payload->>'targetIntentId'=$2
-    AND ($3::text IS NULL OR payload ? 'supersedesFenceReceiptId') LIMIT 1`,
+    AND ($3::text IS NULL OR payload->>'supersedesFenceReceiptId'=$3::text) LIMIT 1`,
    [accountId,input.targetIntentId,input.priorFenceReceiptId??null]);
   requireProof(priorIncidents.rows.length===0,'recovery_fence_generation_already_recorded');
   if(input.priorFenceReceiptId!==undefined){
@@ -98,7 +108,16 @@ export async function fenceOwnerUnknownForAccounting(input:Input,deps:Dependenci
     p.nextToken===lease.fencing_token&&p.financialStateChanged===false&&p.tradingAuthorized===false&&
     uint(p.priorRevision)&&uint(p.priorToken)&&typeof p.nextRevision==='string'&&typeof p.nextToken==='string'&&
     BigInt(p.nextRevision)===BigInt(p.priorRevision)+1n&&BigInt(p.nextToken)===BigInt(p.priorToken)+1n&&
-    p.supersedesFenceReceiptId===undefined,'recovery_successor_original_fence_not_current');
+    (p.supersedesFenceReceiptId===undefined||uuid(p.supersedesFenceReceiptId)&&p.attemptClaimRequired===true),
+    'recovery_successor_original_fence_not_current');
+   if(p?.supersedesFenceReceiptId!==undefined){
+    const claim=await client.query(`SELECT payload,digest FROM public.v13_production_observation
+     WHERE account_id=$1 AND id=$2 AND kind='OWNER_UNKNOWN_ACCOUNTING_ATTEMPT_STARTED'`,
+     [accountId,'unknown-accounting-attempt:'+input.priorFenceReceiptId]);
+    requireProof(claim.rows.length===1&&verifiedAccountingAttemptClaim(
+     claim.rows[0],input.ownerId,accountId,input.targetIntentId,input.priorFenceReceiptId),
+     'recovery_successor_prior_claim_unverified');
+   }
    const receipts=await client.query(`SELECT id FROM public.v13_production_observation
     WHERE account_id=$1 AND kind='OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION'
      AND payload->>'targetIntentId'=$2 LIMIT 1`,[accountId,input.targetIntentId]);

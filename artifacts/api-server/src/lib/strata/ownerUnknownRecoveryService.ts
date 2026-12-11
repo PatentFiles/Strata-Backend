@@ -1,4 +1,4 @@
-import {fenceOwnerUnknownForAccounting} from './ownerUnknownRecoveryFence';
+import {fenceOwnerUnknownForAccounting,verifiedAccountingAttemptClaim} from './ownerUnknownRecoveryFence';
 import {createHeldUnknownAccountingRecovery} from './ownerUnknownRecoveryHeld';
 import {unresolvedEconomicExposureSQL} from './economicExitDischargeScope';
 import {OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION,ownerUnknownEvidenceDigest} from './ownerUnknownRecoveryPlan';
@@ -97,6 +97,10 @@ export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependenc
      w.state AS lease_state,w.account_kill,w.arm_requested,w.fencing_token::text,
      i.id AS target_intent_id,i.state AS intent_state,i.terminal AS intent_terminal,
      i.reserved_micros::text AS intent_reserved_micros,
+     claim.payload AS claim_payload,claim.digest AS claim_digest,
+     NOT EXISTS(SELECT 1 FROM public.v13_production_observation done
+      WHERE done.account_id=a.id AND done.kind='OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION'
+       AND done.payload->>'targetIntentId'=i.id::text) AS no_committed_recovery,
      NOT EXISTS(SELECT 1 FROM public.v13_production_position p WHERE p.account_id=a.id
       AND p.quantity_hundredths<>0) AS local_positions_flat,
      NOT EXISTS(SELECT 1 FROM public.v13_production_intent j WHERE j.account_id=a.id
@@ -106,6 +110,8 @@ export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependenc
      JOIN public.v13_production_account a ON a.id=o.account_id AND a.owner_user_id=$1::uuid
      JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
      JOIN public.v13_production_intent i ON i.account_id=a.id AND i.id=o.payload->>'targetIntentId'
+     LEFT JOIN public.v13_production_observation claim ON claim.account_id=a.id
+      AND claim.id='unknown-accounting-attempt:'||o.id AND claim.kind='OWNER_UNKNOWN_ACCOUNTING_ATTEMPT_STARTED'
      WHERE o.id=$2 AND o.kind IN ('OWNER_UNKNOWN_ACCOUNTING_KILL_FENCE','OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION')`,
      [ownerId,receiptId]);
     if (result.rows.length !== 1) return {...fail('recovery_receipt_not_observed'),accountingCommitted:null,outcomeUnknown:true,retryAuthorized:false};
@@ -149,6 +155,9 @@ export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependenc
      ...(currentVerified&&!accounting?{
       ...(p.attemptClaimRequired!==true?{successorRequired:true as const}:{}),
       ...(uuid(p.supersedesFenceReceiptId)?{supersedesFenceReceiptId:p.supersedesFenceReceiptId}:{}),
+      ...(uuid(p.supersedesFenceReceiptId)&&r.no_committed_recovery===true&&
+       verifiedAccountingAttemptClaim({payload:r.claim_payload,digest:r.claim_digest},ownerId,String(r.account_id),
+        String(r.target_intent_id),receiptId)?{freshFenceAvailable:true as const}:{}),
      }:{}),
      currentStateMatchesReceipt:unchanged,executionRemainsKilled:killed,
      localAccountingTerminalAndFlat:terminalFlat,ordersSubmitted:false,workerStarted:false,
