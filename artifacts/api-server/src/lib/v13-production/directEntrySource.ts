@@ -31,6 +31,15 @@ const simulationEnvironment=()=>process.env.NODE_ENV==="test"&&!process.env.RAIL
  /^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??"");
 export type DirectWorkerPin=Readonly<{holderId:string;fencingToken:string;credentialFingerprint:string;releaseSha:string}>;
 export type DirectScope=Readonly<{accountId:string;ownerId:string|null;worker?:DirectWorkerPin}>;
+// Opt-in review hook. There is no production caller or transport path.
+export type V2RecrossProducerWitness=Readonly<{kind:"V2_RECROSS_READ_ONLY"}>;
+const recrossProducerWitnesses=new WeakMap<V2RecrossProducerWitness,{sourceJson:string;prevProviderMs:number;prevReceivedMs:number}>();
+export function readRecrossProducerWitness(witness:V2RecrossProducerWitness){
+ const evidence=recrossProducerWitnesses.get(witness);
+ return evidence?{source:JSON.parse(evidence.sourceJson) as DirectEvaluation,
+   prevProviderMs:evidence.prevProviderMs,prevReceivedMs:evidence.prevReceivedMs}:null;
+}
+
 type TransferredPosition=Readonly<{
  positionId:string;credentialId:string;financialAccountId:string;providerConnectionId:string;
  vaultSecretId:string;feeDigest:string;policyHash:string;
@@ -348,7 +357,7 @@ export class DirectEntrySource{
  }
  #now(){const n=this.clock();requireProof(time(n)&&n>=this.#lastClock,"direct_entry_clock_regressed");this.#lastClock=n;return n;}
  #seal(bytes:string){return createHmac("sha256",this.#secret).update(bytes,"utf8").digest("hex");}
- async capture(db:Query,signal?:AbortSignal,afterCommit?:(hint:DirectCommittedMetadataSource)=>void):Promise<string|null>{
+ async capture(db:Query,signal?:AbortSignal,afterCommit?:(hint:DirectCommittedMetadataSource)=>void,afterBlockedV2?:(witness:V2RecrossProducerWitness)=>void):Promise<string|null>{
   requireProof(!this.#transferredPosition,"held_only_worker_cannot_open_entries");
   if(this.#running)return null;this.#running=true;
   const audit:Pick<LiveDecisionInput,"outcome"|"reasonCode"|"reasonDetail"|"market"|"direction"|"signal"|"sourceId"|"facts">={
@@ -493,6 +502,13 @@ export class DirectEntrySource{
     "ON CONFLICT DO NOTHING RETURNING id",
     [id,account,ticker,crossing,new Date(observed),new Date(oldest),new Date(close),bytes,sourceHash,this.#scope.ownerId]);
    if(r.rows.length!==1||r.rows[0].id!==id){
+    if(afterBlockedV2&&!source.price_retry_of&&source.fresh_cross&&continuous&&this.#scope.worker&&this.#scope.ownerId&&
+      !process.env.RAILWAY_ENVIRONMENT_ID&&!process.env.RAILWAY_SERVICE_ID&&!process.env.RAILWAY_PROJECT_ID&&
+      /^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??"")){
+     const w=Object.freeze({kind:"V2_RECROSS_READ_ONLY"} as const);
+     recrossProducerWitnesses.set(w,{sourceJson:JSON.stringify(source),prevProviderMs:prior.point.provider,prevReceivedMs:prior.point.received});
+     try{afterBlockedV2(w);}catch{/* optional read-only observer cannot affect existing admission */}
+    }
     audit.outcome="BLOCKED";audit.reasonCode="crossing_already_consumed";
     audit.reasonDetail="Existing immutable entry-source claim prevented a duplicate crossing.";
     return null;

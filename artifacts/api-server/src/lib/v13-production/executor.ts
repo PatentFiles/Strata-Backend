@@ -5,7 +5,8 @@ import {captureEconomicProtectiveEvidence} from '../strata/economicExitProtectiv
 import {economicExitFinalityEnabled} from '../strata/economicExitDischargeScope';
 import {readEconomicRuntimeEvidence} from '../strata/economicExitRuntimeEvidence';
 import {OWNED_GATE_READ_SQL} from "./ownedGateRead";
-import {DirectEntrySource,assertDirectEntryQuoteEvidence,assertWarrenWindowAtSend,type DirectEvaluation,type DirectCommittedMetadataSource} from "./directEntrySource";
+import {DirectEntrySource,assertDirectEntryQuoteEvidence,assertWarrenWindowAtSend,type DirectEvaluation,type DirectCommittedMetadataSource,readRecrossProducerWitness,type V2RecrossProducerWitness} from "./directEntrySource";
+import {isCurrentDecisionBrti} from "../brtiDecisionEvents";
 import {encodeProductionOrder} from "./transport";
 import {readPrepareEntryCapacity} from "./prepareEntryCapacity";
 import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID, cashAllocationPercentFromPresetId, isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
@@ -196,6 +197,87 @@ export class ProductionExecutor {
       throw error;
     }
   }
+  /** Orders-disabled review integration only. It does not write a v13 intent,
+   * reserve money, issue a wire token, or take a production caller. */
+  async prepareTerminalZeroV2Review(input:{enabled?:boolean;v2Id:string;witness:V2RecrossProducerWitness}){
+    if(input.enabled!==true||process.env.RAILWAY_ENVIRONMENT_ID||process.env.RAILWAY_SERVICE_ID||
+       process.env.RAILWAY_PROJECT_ID||!/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??""))
+       return {status:"DISABLED" as const,executionAuthority:"NONE" as const};
+    const observed=readRecrossProducerWitness(input.witness), source=observed?.source;
+    requireProof(source?.brti&&isCurrentDecisionBrti(source.brti)&&this.#directSource?.environment==="LIVE_OBSERVATION",
+      "v2_prepare_current_brti_required");
+    const side=source.direction==="UP"?"YES":"NO";
+    const book=await this.exchange.market(source.market_ticker,side,undefined,"ENTRY");
+    return this.ledger.transaction(async(tx,a)=>{
+      const [v]=(await tx.query(`SELECT * FROM strata_terminal_zero_candidate.verified_v2_source
+         WHERE id=$1 AND account_id=$2 AND market=$3 AND producer_observation_id=$4`,
+        [input.v2Id,a.id,source.market_ticker,source.id])).rows;
+      requireProof(v&&v.body_digest===digest(v.body)&&v.body?.schema==="TERMINAL_ZERO_RECROSS_SOURCE_V2"&&
+        v.body?.executionAuthority==="NONE"&&v.body.quoteDigest===source.direct_quote_evidence.normalizedBookDigest&&
+        v.body.entryOffer===source.entry_offer&&v.body.ownerId===a.owner_user_id&&
+        v.body.releaseSha===source.worker_pin?.releaseSha&&v.body.fencingToken===source.worker_pin?.fencingToken&&
+        source.worker_pin?.credentialFingerprint===a.key_fingerprint,
+        "v2_prepare_source_scope_mismatch");
+      const [active]=(await tx.query(`SELECT 1 FROM private.kalshi_account_worker_lease l
+        JOIN strata_terminal_zero_candidate.eligibility e ON e.account_id=l.execution_account_id AND e.owner_id=l.owner_user_id
+        WHERE l.execution_account_id=$1 AND l.owner_user_id=$2 AND l.holder_id=$3 AND l.fencing_token=$4
+          AND l.credential_fingerprint=$5 AND l.state='owned' AND NOT l.account_kill AND l.arm_requested
+          AND l.heartbeat_at<=clock_timestamp() AND l.heartbeat_at>clock_timestamp()-interval '5 seconds'
+          AND e.market=$6 AND e.policy_hash=$7 AND e.release_sha=$8 AND e.review_id=$9
+          AND e.enabled AND e.expires_at>clock_timestamp() FOR SHARE OF l,e`,
+        [a.id,a.owner_user_id,source.worker_pin?.holderId,source.worker_pin?.fencingToken,a.key_fingerprint,
+          source.market_ticker,v.body.policyHash,v.body.releaseSha,v.body.reviewId])).rows;
+      requireProof(active,"v2_prepare_lease_or_review_missing");
+      const [current]=(await tx.query(`SELECT 1 FROM public.v13_production_observation o
+        JOIN public.v13_production_intent i ON i.id=$3 AND i.account_id=o.account_id
+        WHERE o.id=$1 AND o.account_id=$2 AND o.kind='RECONCILIATION'
+          AND o.payload->>'fullSnapshotDigest'=$4
+          AND o.payload->'authenticated'='true'::jsonb AND o.payload->'complete'='true'::jsonb
+          AND o.payload->'counts'->'nonzeroPositions'='0'::jsonb AND o.payload->'counts'->'nonterminalOrders'='0'::jsonb
+          AND i.kind='ENTRY' AND i.state='TERMINAL' AND i.terminal AND i.filled_hundredths=0 AND i.reserved_micros=0
+          AND i.exchange_order_id IS NOT NULL AND i.market=$5`,
+        [v.current_receipt_id,a.id,v.original_intent_id,a.evidence_digest,source.market_ticker])).rows;
+      requireProof(current&&a.reserved_micros==="0"&&!a.blocked_reason,"v2_prepare_current_flat_receipt_missing");
+      await this.gate(tx,a,false,null,false,true,undefined,true);
+      const p=await this.ledger.policy(tx,a);
+      requireProof(p.policyHash===v.body.policyHash&&p.entryPolicyVersion===source.entry_policy_version,
+        "v2_prepare_policy_changed");
+      const now=this.now();
+      this.assertLiveSourceQuote(source);
+      requireProof(source.brti&&isCurrentDecisionBrti(source.brti)&&now-source.original_oldest_ms<=p.maxQuoteAgeMs,
+        "v2_prepare_brti_expired");
+      let holdPolicyHash:string|undefined;
+      if(a.owner_held_policy!=null){await this.ledger.verifyOwnerHeldPolicy(a,tx);holdPolicyHash=p.policyHash;}
+      const cap=await readPrepareEntryCapacity((sql,args)=>tx.query(sql,args),a.id,new Date(new Date(now).toISOString().slice(0,10)));
+      const stake=await this.readConfiguredStake(tx), noLossCap=this.isNoLossCapStake(stake,p);
+      const cash=money(a.cash_micros)-money(a.reserved_micros);
+      const capital=BigInt(p.capitalLimitCents)*10_000n-money(cap.basis)-money(a.reserved_micros)-(noLossCap?0n:money(cap.total_loss));
+      requireProof(stake.cents<=p.maxEntryStakeCents&&selectedAllInCashBudgetFunded({presetId:stake.presetId,
+        selectedBudgetCents:stake.capitalCents,cashMicros:money(a.cash_micros),otherReservedMicros:money(a.reserved_micros)}),
+        "v2_prepare_stake_unfunded");
+      const f=preflightV13LiveMoneyEntry({policy:p,strategyParameterSetId:source.strategy_parameter_set_id,
+        strategyParameterHash:source.strategy_parameter_hash,signal:source.signal,direction:source.direction,
+        referenceOffer:source.entry_offer,bestAskDollars:book.bestAskDollars,askLevels:book.asks,quoteAgeMs:now-book.observedAtMs,
+        nowMs:now,feeEvidence:book.fee,availableCashCents:cents(cash),capitalRemainingCents:cents(capital),openPositions:Number(cap.open),
+        realizedDailyLossCents:Math.ceil(Number(money(cap.daily_loss))/10_000),realizedTotalLossCents:Math.ceil(Number(money(cap.total_loss))/10_000),
+        configuredStakeCents:stake.cents,requireCashRisk:true,noLossCap,holdPolicyHash,retainQualifiedReference:true});
+      requireProof(f.ok,f.ok?"":f.reason);
+      requireProof(f.plannedAllInCents<=stake.cents&&f.plannedAllInCents<=p.maxEntryAllInCents,"v2_prepare_fee_inclusive_cap_exceeded");
+      if(f.cashRisk)requireProof(book.fee.cashRisk?.marketTicker===source.market_ticker&&book.fee.cashRisk.side===side&&
+        book.fee.cashRisk.policyHash===p.policyHash,"v2_prepare_fee_identity");
+      requireProof(isCurrentDecisionBrti(source.brti)&&this.now()-source.original_oldest_ms<=p.maxQuoteAgeMs,"v2_prepare_observation_expired");
+      const inserted=await tx.query(`WITH claim AS (
+        INSERT INTO strata_terminal_zero_candidate.prepare_claim (account_id,market,source_id)
+        VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING source_id)
+        INSERT INTO strata_terminal_zero_candidate.prepared_review
+          (source_id,contracts,limit_micros,planned_all_in_cents,stake_cents,fee_fingerprint,brti_sequence,execution_authority)
+        SELECT source_id,$4,$5,$6,$7,$8,$9,'NONE' FROM claim RETURNING source_id`,
+        [a.id,source.market_ticker,input.v2Id,f.plan.contracts,Math.round(f.plan.limitPrice*1_000_000),
+          f.plannedAllInCents,stake.cents,f.feeEvidenceFingerprint,source.brti.seq]);
+      return {status:inserted.rowCount===1?"PREPARED_REVIEW_ONLY" as const:"ALREADY_CLAIMED" as const,executionAuthority:"NONE" as const};
+    },{lockTimeoutMs:1200});
+  }
+
   async captureIndependentEntry(afterCommit?:(hint:DirectCommittedMetadataSource)=>void):Promise<string|null>{
     const source=this.#directSource;
     requireProof(source,"direct_entry_source_binding_invalid");
