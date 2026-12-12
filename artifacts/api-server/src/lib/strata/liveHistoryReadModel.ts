@@ -65,8 +65,9 @@ WITH accounts AS MATERIALIZED (
  SELECT i.*,a.display_name,a.owner_user_id
  FROM public.v13_production_intent i JOIN accounts a ON a.id=i.account_id
  WHERE i.created_at BETWEEN $4::timestamptz AND $5::timestamptz
+ AND ($15::text IS DISTINCT FROM 'LIVE_DECISION')
  AND ($14::text[] IS NULL OR i.id=ANY($14::text[]))
-), ledger_rows AS (
+), ledger_rows AS MATERIALIZED (
  SELECT 'intent:'||i.id AS row_id,i.created_at AS observed_at,
    i.account_id,COALESCE(NULLIF(btrim(i.display_name),''),'Unnamed account') AS account_name,
    i.market AS market,CASE i.side WHEN 'YES' THEN 'UP' WHEN 'NO' THEN 'DOWN' END AS direction,
@@ -228,39 +229,52 @@ WITH accounts AS MATERIALIZED (
   WHERE i.kind='ENTRY' AND i.filled_hundredths>0 AND child.account_id=i.account_id
     AND (child.id=i.id OR (child.parent_id=i.id AND child.kind='EXIT'))
  ) linked ON true
-), decisions AS (
- SELECT 'decision:'||d.id::text AS row_id,d.observed_at,d.execution_account_id AS account_id,
-   COALESCE(NULLIF(btrim(a.display_name),''),'Unnamed account') AS account_name,
-   d.market_ticker AS market,d.direction,d.signal,d.outcome AS status,d.reason_code,d.reason_detail,d.strategy_version,
-   'LIVE_DECISION'::text AS record_type,0 AS submitted_orders,0::bigint AS fill_count,NULL::numeric AS net_pnl,NULL::numeric AS fees,
-   jsonb_build_object('decisionId',d.id,'stage',d.stage,'directSourceId',d.direct_source_id,
-    'releaseSha',d.release_commit_sha,'policyHash',d.policy_hash,'policyRevision',d.policy_revision,
-    'configuredStakeCents',d.configured_stake_cents,'allocationPreset',d.allocation_preset,
-    'strategyParameterHash',d.strategy_parameter_hash,'facts',d.facts,'recordedAt',d.recorded_at) AS details
+), candidates AS (
+ -- Keep the summary and sort independent of wide JSON payloads. Hydrate
+ -- observations only after the account, filters and stable cursor have won.
+ SELECT row_id,observed_at,status,reason_code,record_type,submitted_orders,fill_count,net_pnl,fees,
+   NULL::text AS decision_stage,NULL::uuid AS decision_key,direction,market,strategy_version,reason_detail
+ FROM ledger_rows
+ UNION ALL
+ SELECT 'decision:'||d.id::text,d.observed_at,d.outcome,d.reason_code,'LIVE_DECISION',0,0::bigint,NULL::numeric,NULL::numeric,
+   d.stage,d.id,d.direction,d.market_ticker,d.strategy_version,d.reason_detail
  FROM private.strata_live_decision_log_v1 d JOIN accounts a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id
  WHERE d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz
  ${intentIdsOnly?"AND false":""}
-), rows AS (
- SELECT * FROM ledger_rows UNION ALL SELECT * FROM decisions
 ), filtered AS MATERIALIZED (
- SELECT * FROM rows
+ SELECT row_id,observed_at,status,reason_code,record_type,submitted_orders,fill_count,net_pnl,fees,decision_stage,decision_key
+ FROM candidates
  WHERE ($15::text IS NULL OR record_type=$15)
  AND ($6::text IS NULL OR status=$6) AND ($7::text IS NULL OR direction=$7)
  AND ($8::text IS NULL OR position(upper($8) in upper(market))>0)
  AND ($9::text IS NULL OR strategy_version=$9)
  AND ($10::text IS NULL OR position(lower($10) in lower(coalesce(reason_code,'')||' '||coalesce(reason_detail,'')))>0)
-), page AS (
- SELECT row_id,observed_at::text AS observed_at,account_id,account_name,market,direction,signal,status,reason_code,reason_detail,
-  strategy_version,record_type,submitted_orders,fill_count::text,net_pnl::text AS net_pnl_micros,fees::text AS fee_micros,details
+), page_keys AS MATERIALIZED (
+ SELECT row_id,observed_at,decision_key
  FROM filtered WHERE ($11::timestamptz IS NULL OR (observed_at,row_id)<($11::timestamptz,$12::text))
  ORDER BY filtered.observed_at DESC,row_id DESC LIMIT $13
+), page AS (
+ SELECT l.row_id,l.observed_at::text AS observed_at,l.account_id,l.account_name,l.market,l.direction,l.signal,l.status,
+   l.reason_code,l.reason_detail,l.strategy_version,l.record_type,l.submitted_orders,l.fill_count::text,
+   l.net_pnl::text AS net_pnl_micros,l.fees::text AS fee_micros,l.details
+ FROM page_keys k JOIN ledger_rows l ON l.row_id=k.row_id WHERE k.decision_key IS NULL
+ UNION ALL
+ SELECT k.row_id,k.observed_at::text,d.execution_account_id,COALESCE(NULLIF(btrim(a.display_name),''),'Unnamed account'),
+   d.market_ticker,d.direction,d.signal,d.outcome,d.reason_code,d.reason_detail,d.strategy_version,
+   'LIVE_DECISION',0,'0'::text,NULL::text,NULL::text,
+   jsonb_build_object('decisionId',d.id,'stage',d.stage,'directSourceId',d.direct_source_id,
+    'releaseSha',d.release_commit_sha,'policyHash',d.policy_hash,'policyRevision',d.policy_revision,
+    'configuredStakeCents',d.configured_stake_cents,'allocationPreset',d.allocation_preset,
+    'strategyParameterHash',d.strategy_parameter_hash,'facts',d.facts,'recordedAt',d.recorded_at)
+ FROM page_keys k JOIN private.strata_live_decision_log_v1 d ON d.id=k.decision_key
+ JOIN accounts a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id
 ), reasons AS (
  SELECT reason_code,count(*) AS count FROM filtered WHERE reason_code IS NOT NULL AND status IN ('PASS','BLOCKED','ERROR')
  GROUP BY reason_code ORDER BY count DESC,reason_code LIMIT 10
 )
 SELECT
  COALESCE((SELECT jsonb_agg(to_jsonb(page) ORDER BY observed_at::timestamptz DESC,row_id DESC) FROM page),'[]'::jsonb) AS rows,
- (SELECT jsonb_build_object('evaluations',count(*) FILTER(WHERE record_type='LIVE_DECISION' AND details->>'stage'='OBSERVATION'),
+ (SELECT jsonb_build_object('evaluations',count(*) FILTER(WHERE record_type='LIVE_DECISION' AND decision_stage='OBSERVATION'),
   'passes',count(*) FILTER(WHERE record_type='LIVE_DECISION' AND status='PASS'),
   'blockedRecords',count(*) FILTER(WHERE status='BLOCKED'),
   'errors',count(*) FILTER(WHERE status='ERROR'),
@@ -272,7 +286,10 @@ SELECT
   'intentsWithUnavailableFees',count(*) FILTER(WHERE record_type='LEDGER_INTENT' AND fill_count>0 AND fees IS NULL))
  FROM filtered) AS summary,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('reason',reason_code,'count',count) ORDER BY count DESC,reason_code) FROM reasons),'[]'::jsonb) AS reasons,
- (SELECT min(d.observed_at)::text FROM private.strata_live_decision_log_v1 d JOIN accounts a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id) AS earliest_recorded_live_decision
+ (SELECT min(first_at)::text FROM accounts a CROSS JOIN LATERAL (
+    SELECT d.observed_at AS first_at FROM private.strata_live_decision_log_v1 d
+    WHERE d.execution_account_id=a.id AND d.owner_user_id=a.owner_user_id ORDER BY d.observed_at LIMIT 1
+  ) first_seen) AS earliest_recorded_live_decision
 `;}
 type HistoryPageRow={row_id:string;observed_at:string;[key:string]:unknown};
 export async function readLiveHistory(actor:Actor,raw:Record<string,unknown>,db:Pick<Pool,"connect">=pool){
