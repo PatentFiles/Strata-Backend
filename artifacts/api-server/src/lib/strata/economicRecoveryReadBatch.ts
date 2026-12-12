@@ -28,7 +28,7 @@ export async function orderedOwnerReads(tx:Query,batch:boolean,reads:OwnerRead[]
 
 type ReadSpec=Readonly<{name:string;table:string;scope:string;order:readonly string[];limit:number;immutable?:boolean;columns?:readonly string[];extra?:string;unscoped?:boolean}>;
 const HISTORY:readonly ReadSpec[]=[
- {name:'events',table:'public.v13_production_event',scope:'account_id',order:['event_id'],limit:3000},
+ {name:'events',table:'public.v13_production_event',immutable:true,scope:'account_id',order:['event_id'],limit:3000},
  {name:'positions',table:'public.v13_production_position',scope:'account_id',order:['id'],limit:1000},
  {name:'markers',table:'private.strata_emergency_exit_reservations',scope:'execution_account_id',order:['reservation_id'],limit:1000},
  {name:'receipts',table:'private.strata_protective_exit_reconciliations',scope:'execution_account_id',order:['reservation_id'],limit:1000},
@@ -44,8 +44,9 @@ const FAIL='economic_discharge_batch_read_unverified';
 const obj=(v:unknown):v is Row=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 /** This is transport batching, not a new recovery/authority system. The same
  * bounded account-scoped rows and xmin revisions are reread. Materialized CTE
- * dependencies retain the old table lock order. No lock is removed, no cached
- * value is accepted, and the caller keeps the original five-second deadline.
+ * dependencies retain mutable row-lock ordering. Immutable history uses SELECT
+ * only under the caller's account-first append fence. No cached value is
+ * accepted, and the original five-second evidence deadline stays unchanged.
  * All table/column names below are module constants, never request inputs. */
 function statement(specs:readonly ReadSpec[],lock:boolean,afterCleanIntents=false):string{
  const ctes=specs.map((s,i)=>`r${i} AS MATERIALIZED (
@@ -106,8 +107,8 @@ export async function readEconomicPendingMoneyBatch(db:Query,account:string,lock
  return MONEY.map(s=>r[s.name]!);
 }
 
-/** Opt-in for the discharge writer. Share locks retain the same order:
- * immutable history tables first, then the existing pending-money set. */
+/** Opt-in for the discharge writer. Account-first fencing protects immutable
+ * history appends; mutable history and pending-money SHARE locks stay ordered. */
 export async function readLockedDischargeHistoryAndMoney(db:Query,account:string){
  const r=await read(db,account,[...HISTORY,...MONEY],true);
  return {events:r.events!,positions:r.positions!,markers:r.markers!,receipts:r.receipts!,pendingMoney:MONEY.map(s=>r[s.name]!)};
@@ -138,10 +139,10 @@ export async function readLockedDischargeFullHistory(db:Query,account:string){
 // Same bounded supplemental evidence and same lock order as the sequential
 // path. IDs are parameters from the already-locked intent rows, never SQL.
 const BLOCKED_DISCHARGE:readonly ReadSpec[]=[
- {name:'observations',table:'public.v13_production_observation',scope:'account_id',order:['id'],limit:3000,
+ {name:'observations',table:'public.v13_production_observation',immutable:true,scope:'account_id',order:['id'],limit:3000,
   columns:['id','account_id','kind','payload','digest','observed_at'],
   extra:"t.kind IN ('PROVEN_NOT_POSTED','POST_ATTEMPT','POST_UNCERTAIN','CANCEL_ATTEMPT') AND t.payload->>'id'=ANY($2::text[])"},
- {name:'events',table:'public.v13_production_event',scope:'account_id',order:[],limit:0,columns:['event_id'],
+ {name:'events',table:'public.v13_production_event',immutable:true,scope:'account_id',order:[],limit:0,columns:['event_id'],
   extra:"t.intent_id=ANY($2::text[])"},
  {name:'markers',table:'private.strata_emergency_exit_reservations',scope:'execution_account_id',unscoped:true,
   order:['reservation_id'],limit:1000,extra:"NOT EXISTS(SELECT 1 FROM r1) AND t.client_order_id=ANY($3::text[])",

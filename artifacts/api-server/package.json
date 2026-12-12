@@ -116,6 +116,7 @@
     "test:member-read-budget-postgres": "node scripts/run-v13-disposable-postgres.mjs src/lib/strata/kalshiMemberReadBudget.postgres.test.ts",
     "test:audit-remediation": "node scripts/audit-remediation.test.mjs",
     "test:owner-arm-lifecycle": "node scripts/run-v13-disposable-postgres.mjs src/lib/strata/ownerArmPreparation.postgres.test.ts",
+    "test:retained-zero-fill-exit": "node scripts/run-v13-disposable-postgres.mjs src/lib/strata/retainedZeroFillExit.postgres.test.ts",
     "test:offline-regression-gaps": "node scripts/run-offline-regression-gaps.mjs",
     "test:economic-settlement": "node scripts/run-economic-settlement-tests.mjs",
     "test:economic-settlement-native": "node scripts/run-economic-settlement-tests.mjs --native",
@@ -131,7 +132,8 @@
     "test:warren-buffett": "esbuild src/lib/strategies/ownerBotCatalog.test.ts src/lib/strategies/warrenBuffett.test.ts src/lib/strategies/warrenBuffettSourceReference.test.ts --bundle --platform=node --format=cjs --outdir=dist/strategy-candidate --out-extension:.js=.cjs && node --test dist/strategy-candidate/*.cjs",
     "test:warren-buffett-native": "node scripts/run-v13-disposable-postgres.mjs src/lib/strategies/ownerBotSelection.postgres.test.ts",
     "test:warren-matched-replay": "node scripts/run-warren-matched-research.mjs test",
-    "research:warren-replay": "node scripts/run-warren-matched-research.mjs replay"
+    "research:warren-replay": "node scripts/run-warren-matched-research.mjs replay",
+    "test:owner-approved-policy-renewal": "esbuild src/lib/strategies/ownerApprovedPolicyRenewal.test.ts --bundle --platform=node --format=cjs --outfile=dist/owner-approved-policy-renewal.test.cjs && node --test dist/owner-approved-policy-renewal.test.cjs && node scripts/run-v13-disposable-postgres.mjs src/lib/strategies/ownerApprovedPolicyRenewal.postgres.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1179.0",

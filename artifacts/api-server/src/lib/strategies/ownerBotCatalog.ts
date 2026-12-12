@@ -1,3 +1,4 @@
+import {hasRecordedOwnerPolicyApproval} from './ownerApprovedPolicyRenewal';
 import {randomUUID} from 'node:crypto';
 import {WARREN_BOT,WARREN_BOT_HASH} from './warrenBotIdentity';
 export {WARREN_BOT,WARREN_BOT_HASH} from './warrenBotIdentity';
@@ -70,6 +71,10 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
  // Explicit proof for mixed-version frontend/backend rollout: older backends
  // do not expose this flag and therefore cannot authorize automatic renewal.
  const releaseOnlyReauthorization=Boolean(policyOk&&a.selected_bot&&selectionValid&&!selectionPolicyChanged&&a.selection_sha!==sha);
+ // A prior explicit owner risk SAVE is distinct from unchanged-term release renewal.
+ const savedPolicyReauthorization=Boolean(policyOk&&selectionPolicyChanged&&
+  await hasRecordedOwnerPolicyApproval(db,{owner,account:String(a.id),policyId:String(a.policy_id),
+   policyHash:String(a.policy_hash),selectedPolicyHash:String(a.selected_policy_hash)}));
  const requiresReauthorization=Boolean(a.selected_bot&&selectionValid&&
    (a.selected_policy_hash!==a.policy_hash||a.selection_sha!==sha));
  const botId=policyOk&&selectionValid?selected:null;
@@ -104,7 +109,7 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
   releaseSha:sha,policyHash:policyOk?String(a.policy_hash):null,
   selectionRevision:Number(a.selection_revision??0),currentBotId:botId,
   currentPolicyVerified:policyOk&&selectionValid&&!requiresReauthorization,requiresReauthorization,
-  releaseOnlyReauthorization,workerMayBeActive:!stopped,
+  releaseOnlyReauthorization,savedPolicyReauthorization,workerMayBeActive:!stopped,
   openPositions:Number(a.open_positions),unresolvedIntents:Number(a.unresolved_intents),
   pendingProtectiveExits:Number(a.pending_exits),
   protectiveManagementPending:protectiveStopping&&protectiveExposure,
@@ -112,7 +117,8 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
   executionAuthority:'ACCOUNT_OWNER_ONLY' as const,
    reason:eligible&&fundingStaging?'owner_bot_choice_pending_funding_reconciliation':
     eligible?(requiresReauthorization?
-    (selectionPolicyChanged?'owner_bot_changed_financial_policy_requires_review':'owner_bot_requires_exact_release_reauthorization'):
+    (selectionPolicyChanged?(savedPolicyReauthorization?'owner_bot_requires_saved_policy_reauthorization':
+     'owner_bot_changed_financial_policy_requires_review'):'owner_bot_requires_exact_release_reauthorization'):
     'owner_can_review_strategy_change'):
    !policyOk?'owner_bot_policy_not_approved':!selectionValid?'owner_bot_selection_invalid':
     !stopped?(protectiveStopping

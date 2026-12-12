@@ -20,4 +20,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y postgresql-16
       - name: Real disposable PostgreSQL owner isolation and STOP cancellation races
         working-directory: artifacts/api-server
-        run: pnpm run test:owner-arm-lifecycle
+        run: |
+          pnpm run test:owner-approved-policy-renewal
+          pnpm run test:owner-arm-lifecycle
+          pnpm run test:retained-zero-fill-exit

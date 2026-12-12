@@ -65,13 +65,14 @@ export async function readReconciledReleaseRenewalHistory(db:Query,account:strin
  const suffix=lock?' FOR SHARE':'';
  const posted=history.rows.filter(i=>!excluded.has(String(i.id))&&!discharged.has(String(i.id)));
  const contradictions=posted.length?(await db.query(`SELECT id FROM public.v13_production_observation WHERE account_id=$1
-  AND kind='PROVEN_NOT_POSTED' AND payload->>'id'=ANY($2::text[]) LIMIT 1${suffix}`,[account,posted.map(i=>String(i.id))])).rows:[];
+  AND kind='PROVEN_NOT_POSTED' AND payload->>'id'=ANY($2::text[]) LIMIT 1`,[account,posted.map(i=>String(i.id))])).rows:[];
  requireProof(contradictions.length===0,fail);
- // The ordered batch acquires the same event, position, marker and receipt
- // SHARE locks. Its native-type projection keeps the original digest stable.
+ // Only mutable position, marker and receipt rows take SHARE locks. Immutable
+ // observations/events need SELECT only; the account lock fences new appends.
+ // Native-type projection keeps the original digest stable.
  const batch=lock&&batchLockedDischargeEvidence&&economic.length
   ?await readEconomicHistoryBatch(db,account,true):null;
- const events=batch?.events??(await db.query(`SELECT e.*,e.xmin::text AS row_revision FROM public.v13_production_event e WHERE account_id=$1 ORDER BY event_id LIMIT 3001${suffix}`,[account])).rows;
+ const events=batch?.events??(await db.query(`SELECT e.*,e.xmin::text AS row_revision FROM public.v13_production_event e WHERE account_id=$1 ORDER BY event_id LIMIT 3001`,[account])).rows;
  const positions=batch?.positions??(await db.query(`SELECT p.*,p.xmin::text AS row_revision FROM public.v13_production_position p WHERE account_id=$1 ORDER BY id LIMIT 1001${suffix}`,[account])).rows;
  const markers=batch?.markers??(await db.query(`SELECT r.*,r.xmin::text AS row_revision FROM private.strata_emergency_exit_reservations r WHERE execution_account_id=$1 ORDER BY reservation_id LIMIT 1001${suffix}`,[account])).rows;
  requireProof(events.length<=3000&&events.every(e=>e.account_id===account)&&positions.length<=1000&&markers.length<=1000,fail);

@@ -115,25 +115,37 @@ test('native lossless recovery batching preserves scope, financial hashes, bound
     assert.deepEqual(out.downstream,await readLockedDischargeHistoryAndMoney(a,account));
     const conflict=await readLockedBlockedDischargeEvidence(a,account,['intent'],['exit'],['exit'],true);
     assert.equal(conflict.events.length,1);assert.equal(conflict.downstream,null);assert.equal(conflict.markers.length,0);assert.equal(conflict.localNoSends.length,0);
-    for(const sql of ["UPDATE public.v13_production_observation SET digest=digest WHERE id='a'",
-     "UPDATE public.v13_production_event SET digest=digest WHERE event_id='b'",
-     "UPDATE private.strata_emergency_exit_reservations SET state=state WHERE client_order_id='exit'",
+    for(const sql of ["UPDATE private.strata_emergency_exit_reservations SET state=state WHERE client_order_id='exit'",
      "UPDATE private.strata_protective_exit_local_no_send SET quantity_hundredths=quantity_hundredths WHERE client_order_id='exit'"]){
      await b.query('BEGIN');await b.query("SET LOCAL lock_timeout='60ms'");
      await assert.rejects(b.query(sql),{code:'55P03'});await b.query('ROLLBACK');
     }
    }finally{await b.query('ROLLBACK');await a.query('ROLLBACK');a.release();b.release();}
   });
-  await t.test('every original row lock is held until transaction completion',async()=>{
+  await t.test('mutable history and pending-money locks are held until transaction completion',async()=>{
    const a=await pool.connect(),b=await pool.connect();
    try{
     await a.query('BEGIN');await readLockedDischargeHistoryAndMoney(a,account);
-    for(const [table,scope] of [...history.map(([table,scope])=>[table,scope]),...pending.map(table=>[table,'execution_account_id'])]){
+    for(const [table,scope] of [...history.filter(([table])=>table!=='public.v13_production_event').map(([table,scope])=>[table,scope]),...pending.map(table=>[table,'execution_account_id'])]){
      await b.query('BEGIN');await b.query("SET LOCAL lock_timeout='60ms'");
      await assert.rejects(b.query(`UPDATE ${table} SET ${scope}=${scope} WHERE ${scope}=$1`,[account]),{code:'55P03'});
      await b.query('ROLLBACK');
     }
    }finally{await a.query('ROLLBACK');a.release();b.release();}
+  });
+  await t.test('immutable history reads work with actual SELECT-only permissions and grant no UPDATE',async()=>{
+   const c=await pool.connect();try{
+    await c.query('CREATE ROLE economic_history_reader NOLOGIN NOSUPERUSER NOBYPASSRLS; GRANT USAGE ON SCHEMA public,private TO economic_history_reader; GRANT SELECT ON ALL TABLES IN SCHEMA public,private TO economic_history_reader');
+    for(const table of [...history.map(([table])=>table),...pending,'private.strata_protective_exit_local_no_send','public.v13_production_intent']){
+     if(table!=='public.v13_production_event')await c.query('GRANT UPDATE ON '+table+' TO economic_history_reader');
+    }
+    await c.query('BEGIN');await c.query('SET LOCAL ROLE economic_history_reader');
+    assert.equal((await readEconomicHistoryBatch(c,account,true)).events.length,2);
+    const blocked=await readLockedBlockedDischargeEvidence(c,account,['entry','exit'],['exit'],['exit'],true);
+    assert.equal(blocked.observations.length,2);assert.equal(blocked.events.length,0);assert.ok(blocked.downstream);
+    await c.query('ROLLBACK');await c.query('BEGIN');await c.query('SET LOCAL ROLE economic_history_reader');
+    await assert.rejects(c.query('UPDATE public.v13_production_observation SET digest=digest'),{code:'42501'});
+   }finally{await c.query('ROLLBACK');c.release();}
   });
   await t.test('row limit retains the extra sentinel instead of silently treating truncated history as complete',async()=>{
    await pool.query("INSERT INTO public.v13_production_position SELECT 'many-'||n,'bounded','KXBTC15M-SYNTHETIC','YES',0,0,0 FROM generate_series(1,1002) n");

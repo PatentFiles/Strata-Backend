@@ -24,6 +24,8 @@ test('batch only parameterizes owner-derived account and retains bounds and orde
  await readEconomicHistoryBatch(db,account,true);await readEconomicPendingMoneyBatch(db,account,true);
  assert.equal(calls.length,2);
  for(const c of calls){assert.deepEqual(c.args,[account]);assert.ok(!c.sql.includes(account));assert.match(c.sql,/FOR SHARE OF t/);assert.match(c.sql,/AS MATERIALIZED/);assert.match(c.sql,/count\(\*\) FROM r0/);assert.match(c.sql,/LIMIT 1001/);}
+ const eventCte=calls[0]!.sql.slice(calls[0]!.sql.indexOf('r0 AS MATERIALIZED'),calls[0]!.sql.indexOf('r1 AS MATERIALIZED'));
+ assert.doesNotMatch(eventCte,/FOR SHARE/,'immutable events require SELECT, not UPDATE permission');
  assert.match(calls[0]!.sql,/LIMIT 3001/);assert.match(calls[0]!.sql,/ORDER BY r.event_id/);
 });
 test('missing, duplicate or malformed batch sections are not empty financial histories',async()=>{
