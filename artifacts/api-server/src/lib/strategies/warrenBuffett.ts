@@ -62,7 +62,7 @@ export class WarrenBuffettResearch {
   const times=[raw.providerAtMs,raw.receivedAtMs,raw.marketObservedAtMs];
   if(!/^KXBTC15M-[A-Za-z0-9-]+$/.test(raw.market)||!positive(raw.target)||!positive(raw.btc)||
    !time(raw.openMs)||!time(raw.closeMs)||raw.closeMs-raw.openMs!==900_000||raw.openMs>raw.nowMs||raw.closeMs<=raw.nowMs||
-   times.some(t=>!time(t)||t>raw.nowMs||raw.nowMs-t>WARREN_BUFFETT_SPEC.maximumSourceAgeMs)||raw.providerAtMs>raw.receivedAtMs){
+   times.some(t=>!time(t)||t<raw.openMs||t>raw.nowMs||raw.nowMs-t>WARREN_BUFFETT_SPEC.maximumSourceAgeMs)||raw.providerAtMs>raw.receivedAtMs){
    this.resetHistory();return answer('ERROR','market_or_feed_invalid');
   }
   const current=Object.freeze({...raw}),prior=this.previous;
@@ -108,13 +108,16 @@ export class WarrenBuffettResearch {
   if(nowMs-oldest>WARREN_BUFFETT_SPEC.maximumSourceAgeMs||nowMs>=candidate.crossing.expiresAtMs||nowMs>=observation.closeMs||
    quote.market!==observation.market||!time(quote.requestStartedAtMs)||!time(quote.receivedAtMs)||
    quote.requestStartedAtMs<observation.nowMs||quote.receivedAtMs<quote.requestStartedAtMs||quote.receivedAtMs>nowMs||
-   !offer(quote.upOffer)||!offer(quote.downOffer)){
+   !offer(quote.upOffer)||!offer(quote.downOffer)||quote.upOffer+quote.downOffer<1-Number.EPSILON){
    this.candidate=null;return answer('ERROR','quote_or_source_evidence_invalid');
   }
   const referenceOffer=candidate.direction==='UP'?quote.upOffer:quote.downOffer;
   const ceiling=candidate.signal==='SCOUT'?WARREN_BUFFETT_SPEC.entryParameters.scoutMaxOffer:WARREN_BUFFETT_SPEC.entryParameters.confirmMaxOffer;
+  // One observed candidate can price exactly one book, even on a refusal.
+  // The crossing can still qualify on another independent BTC observation.
+  this.candidate=null;
   if(referenceOffer>ceiling)return answer('PASS','market_already_repriced');
-  this.emittedMarket=observation.market;this.candidate=null;this.cross=null;
+  this.emittedMarket=observation.market;this.cross=null;
   return answer('QUALIFIED','research_signal_only',{candidate,referenceOffer});
  }
 }

@@ -18,5 +18,7 @@ test('authentic pending UP crossing can qualify without fabricating a fresh cros
 test('Warren evidence is refused for wrong identity, expired crossing or adverse velocity',()=>{
  for(const change of [{bot_spec_hash:'x'},{velocity:-5},{up_offer:0.55,entry_offer:0.55},
   {warren_crossing:{...warren().warren_crossing,crossedAtMs:now-20000,expiresAtMs:now-5000}},
-  {fresh_cross:true}])assert.throws(()=>assertAuthorizedEntrySourceReference({...warren(),...change}));
+  {fresh_cross:true},{previous_side:'unknown'},{direction:'unknown'},
+  {down_offer:0.48},{down_offer:2},{signed_buffer:'10'},
+  {market_close_ms:now+899000}])assert.throws(()=>assertAuthorizedEntrySourceReference({...warren(),...change}));
 });

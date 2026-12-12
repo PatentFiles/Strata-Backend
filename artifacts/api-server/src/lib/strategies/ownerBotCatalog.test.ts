@@ -52,6 +52,24 @@ test('no owner spoofing or guessed default for missing/ambiguous account',async(
  assert.equal((await readOwnerBotCatalog('wrong',db([row]))).ok,false);
  for(const rows of [[],[row,row]])assert.equal((await readOwnerBotCatalog(owner,db(rows))).ok,false);
 });
+test('unavailable saved Warren stays visible and permits only an explicit eligible replacement',async()=>{
+ const prior=process.env.RAILWAY_GIT_COMMIT_SHA,flag=process.env.STRATA_WARREN_BUFFETT_LIVE_ENABLED;
+ try{
+  process.env.RAILWAY_GIT_COMMIT_SHA=sha;process.env.STRATA_WARREN_BUFFETT_LIVE_ENABLED='false';
+  for(const selection_sha of [sha,'d'.repeat(40)]){
+   const r=await readOwnerBotCatalog(owner,db([{...row,selected_bot:WARREN_BOT,
+    selected_fingerprint:WARREN_BOT_HASH,selected_policy_hash:policyHash,selection_revision:1,selection_sha}]));
+   assert.ok(r.ok);
+   assert.equal(r.currentBotId,WARREN_BOT);assert.equal(r.currentPolicyVerified,false);
+   assert.equal(r.reason,'owner_bot_selected_release_unavailable');assert.equal(r.selectionEnabled,true);
+   assert.equal(r.requiresReauthorization,true);assert.equal(r.releaseOnlyReauthorization,false);
+   assert.equal(r.savedPolicyReauthorization,false);assert.equal(r.bots[1].status,'RESEARCH_ONLY');
+  }
+ }finally{
+  if(prior===undefined)delete process.env.RAILWAY_GIT_COMMIT_SHA;else process.env.RAILWAY_GIT_COMMIT_SHA=prior;
+  if(flag===undefined)delete process.env.STRATA_WARREN_BUFFETT_LIVE_ENABLED;else process.env.STRATA_WARREN_BUFFETT_LIVE_ENABLED=flag;
+ }
+});
 test('unqualified Warren cannot be enabled or silently substituted',async()=>{
  assert.equal(qualifiedWarrenRelease(sha,{} as NodeJS.ProcessEnv),false);
  const failed=await selectOwnedBot(owner,{botId:WARREN_BOT,confirmation:'wrong'},{} as never);
@@ -94,8 +112,11 @@ test('preparation rejects unapproved spoofed requests and refuses changed accoun
 
 test('only unchanged approved policy can be marked as exact-release-only reauthorization',async()=>{
  const before=process.env.RAILWAY_GIT_COMMIT_SHA;
+ const fixture={NODE_ENV:'production',STRATA_WARREN_BUFFETT_LIVE_ENABLED:'true',STRATA_WARREN_BUFFETT_LIVE_SHA:sha};
+ const saved=Object.keys(fixture).map(k=>[k,process.env[k]] as const);
  try{
-  process.env.RAILWAY_GIT_COMMIT_SHA=sha;
+  Object.assign(process.env,fixture,{RAILWAY_GIT_COMMIT_SHA:sha});
+  assert.equal(qualifiedWarrenRelease(sha),true);
   const common={...row,selected_bot:WARREN_BOT,selected_fingerprint:WARREN_BOT_HASH,
    selected_policy_hash:policyHash,selection_sha:'c'.repeat(40),selection_revision:7};
   const rotated=await readOwnerBotCatalog(owner,db([common]));
@@ -119,6 +140,7 @@ test('only unchanged approved policy can be marked as exact-release-only reautho
  }finally{
   if(before===undefined)delete process.env.RAILWAY_GIT_COMMIT_SHA;
   else process.env.RAILWAY_GIT_COMMIT_SHA=before;
+  for(const [key,value] of saved)if(value===undefined)delete process.env[key];else process.env[key]=value;
  }
 });
 

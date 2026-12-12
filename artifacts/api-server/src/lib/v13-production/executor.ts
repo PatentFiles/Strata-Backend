@@ -5,7 +5,7 @@ import {captureEconomicProtectiveEvidence} from '../strata/economicExitProtectiv
 import {economicExitFinalityEnabled} from '../strata/economicExitDischargeScope';
 import {readEconomicRuntimeEvidence} from '../strata/economicExitRuntimeEvidence';
 import {OWNED_GATE_READ_SQL} from "./ownedGateRead";
-import {DirectEntrySource,assertDirectEntryQuoteEvidence,type DirectEvaluation,type DirectCommittedMetadataSource} from "./directEntrySource";
+import {DirectEntrySource,assertDirectEntryQuoteEvidence,assertWarrenWindowAtSend,type DirectEvaluation,type DirectCommittedMetadataSource} from "./directEntrySource";
 import {encodeProductionOrder} from "./transport";
 import {readPrepareEntryCapacity} from "./prepareEntryCapacity";
 import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID, cashAllocationPercentFromPresetId, isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
@@ -1164,6 +1164,7 @@ export class ProductionExecutor {
               const wireAdmission=this.startTiming("wire_source_admission",{intentId:id,evaluationId:i.direct_source_id??i.evaluation_id});
               try {
               assertChampionSourceReference(source);
+              if(direct)assertWarrenWindowAtSend(source as DirectEvaluation,now);
               if(direct)requireProof(Number.isSafeInteger(source.original_oldest_ms)&&now>=source.original_oldest_ms&&now-source.original_oldest_ms<=5000&&now<source.market_close_ms,"direct_entry_original_source_expired");
               this.assertLiveSourceQuote(source);
               requireProof(age>=0&&age<=p.maxQuoteAgeMs&&
@@ -1204,8 +1205,9 @@ export class ProductionExecutor {
           // failures after success remain UNKNOWN unless an exact, private
           // downstream refusal proves its transport was never invoked.
           if(i.kind==="ENTRY"&&this.#directSource){
-            const s=i.decision.source as {original_oldest_ms:number;market_close_ms:number};
+            const s=i.decision.source as DirectEvaluation;
             const now=this.now();
+            assertWarrenWindowAtSend(s,now);
             requireProof(Number.isSafeInteger(s.original_oldest_ms)&&now>=s.original_oldest_ms&&now-s.original_oldest_ms<=Math.min(5000,p.maxQuoteAgeMs)&&now<s.market_close_ms,"direct_entry_original_source_expired");
           }
           if(i.kind==="EXIT"&&this.#directSource){
