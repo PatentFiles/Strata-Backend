@@ -10,7 +10,7 @@
     "test:paper-analytics-maintenance": "node --test src/lib/paperAnalyticsMaintenance.test.mjs",
     "dev": "export NODE_ENV=development && pnpm run build && pnpm run start",
     "build": "node --test scripts/retiredLegacyRuntime.test.mjs scripts/operator-maintenance-boundary.test.mjs && node ./build.mjs",
-    "start": "node -e \"process.exit(86)\"",
+    "start": "sh ../../scripts/direct-rounding-diagnostic-railway.sh hold",
     "start:telemetry-archive": "node --enable-source-maps ./dist/telemetryArchiveWorkerMain.mjs",
     "test:telemetry-archive-unit": "esbuild src/lib/telemetryArchive/archiveUnit.test.ts --bundle --platform=node --format=cjs --outfile=dist/telemetry-archive-unit.test.cjs --external:pg-native && node --test dist/telemetry-archive-unit.test.cjs",
     "test:telemetry-archive-native": "node scripts/run-v13-disposable-postgres.mjs --telemetry-archive",
