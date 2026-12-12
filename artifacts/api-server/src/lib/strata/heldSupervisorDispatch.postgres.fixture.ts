@@ -713,7 +713,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'|'terminal_zero_v2_crash'|'terminal_zero_v2_native_intent'|'terminal_zero_v2_newer_flat'){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'|'terminal_zero_v2_crash'|'terminal_zero_v2_native_intent'|'terminal_zero_v2_newer_flat'|'terminal_zero_v2_native_reserve'){
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
   const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
@@ -792,7 +792,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const prepareEconomicClock=new AsyncLocalStorage<{observedAtMs?:number}>();
  const preparedEconomic=new Map<string,number>();
  const signedWorkerSnapshots=new Map<string,Snapshot>();
- const crashV2Review=bufferReplay==='terminal_zero_v2_crash'||bufferReplay==='terminal_zero_v2_native_intent'||bufferReplay==='terminal_zero_v2_newer_flat';
+ const crashV2Review=bufferReplay==='terminal_zero_v2_crash'||bufferReplay==='terminal_zero_v2_native_intent'||bufferReplay==='terminal_zero_v2_newer_flat'||bufferReplay==='terminal_zero_v2_native_reserve';
  const prepareV2Review=bufferReplay==='terminal_zero_v2_prepare'||crashV2Review;
  const inspectTerminalZero=bufferReplay==='terminal_zero_recross'||prepareV2Review;
  const baselineCapture=DirectEntrySource.prototype.capture;

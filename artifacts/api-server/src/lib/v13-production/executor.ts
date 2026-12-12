@@ -199,11 +199,13 @@ export class ProductionExecutor {
   }
   /** Orders-disabled review integration only. It does not write a v13 intent,
    * reserve money, issue a wire token, or take a production caller. */
-  async prepareTerminalZeroV2Review(input:{enabled?:boolean;nativeIntentRehearsal?:true;v2Id:string;witness:V2RecrossProducerWitness;revalidateFlatFrom?:Snapshot}){
+  async prepareTerminalZeroV2Review(input:{enabled?:boolean;nativeIntentRehearsal?:true;nativePreparedLifecycleRehearsal?:true;v2Id:string;witness:V2RecrossProducerWitness;revalidateFlatFrom?:Snapshot}){
     if(input.enabled!==true||process.env.RAILWAY_ENVIRONMENT_ID||process.env.RAILWAY_SERVICE_ID||
        process.env.RAILWAY_PROJECT_ID||!/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??""))
        return {status:"DISABLED" as const,executionAuthority:"NONE" as const};
-    if(input.nativeIntentRehearsal===true&&process.env.STRATA_NATIVE_V2_INTENT_REHEARSAL!=="true")
+    if((input.nativeIntentRehearsal===true&&process.env.STRATA_NATIVE_V2_INTENT_REHEARSAL!=="true")||
+       (input.nativePreparedLifecycleRehearsal===true&&
+        (input.nativeIntentRehearsal!==true||process.env.STRATA_NATIVE_V2_PREPARED_REHEARSAL!=="true")))
       return {status:"DISABLED" as const,executionAuthority:"NONE" as const};
     const observed=readRecrossProducerWitness(input.witness), source=observed?.source;
     requireProof(source?.brti&&isCurrentDecisionBrti(source.brti)&&this.#directSource?.environment==="LIVE_OBSERVATION"&&
@@ -314,17 +316,30 @@ export class ProductionExecutor {
         const id=randomUUID(),clientOrderId="no-wire-v2-"+id;
         const request:Request={market:source.market_ticker,side,action:"BUY",contracts:f.plan.contracts,
           limitMicros:Math.round(f.plan.limitPrice*1_000_000),timeInForce:"IOC",reduceOnly:false,clientOrderId};
+        const preparedRehearsal=input.nativePreparedLifecycleRehearsal===true;
         const decision={source,policy:p,preflight:f,executionAuthority:"NONE",configuredStakeCents:stake.cents,
+          ...(preparedRehearsal?{rehearsalLifecycle:"PREPARED_NO_WIRE"}:{}) ,
           originalIntentId:v.original_intent_id,reconciliationId:currentReceiptId,sourceReconciliationId:v.current_receipt_id,recrossSourceId:input.v2Id};
+        const reserved=preparedRehearsal?BigInt(f.plannedAllInCents)*10_000n:0n;
+        // The recovery digest is an integrity checksum, NOT a wire permit.
+        // Neither the legacy source identity nor any signing capability exists.
+        const integrity=preparedRehearsal?digest({id,request,decision,policyHash:p.policyHash,fee:f.feeEvidenceFingerprint}):"0".repeat(64);
         const native=await tx.query(`INSERT INTO public.v13_production_intent(id,account_id,crossing_key,kind,market,side,
            request,decision,policy_hash,fee_fingerprint,capability_digest,client_order_id,reserved_micros,exit_fee_micros,
            state,terminal,recross_v2_source_id,recross_v2_original_intent_id)
-          VALUES($1,$2,$3,'ENTRY',$4,$5,$6,$7,$8,$9,repeat('0',64),$10,0,0,'BLOCKED',true,$11,$12)
+          VALUES($1,$2,$3,'ENTRY',$4,$5,$6,$7,$8,$9,$10,$11,$12,0,$13,$14,$15,$16)
           ON CONFLICT DO NOTHING RETURNING id`,
           [id,a.id,source.market_ticker+":recross-v2:"+v.original_intent_id,source.market_ticker,side,
-           JSON.stringify(request),JSON.stringify(decision),p.policyHash,f.feeEvidenceFingerprint,clientOrderId,input.v2Id,v.original_intent_id]);
+           JSON.stringify(request),JSON.stringify(decision),p.policyHash,f.feeEvidenceFingerprint,integrity,clientOrderId,String(reserved),
+           preparedRehearsal?"PREPARED":"BLOCKED",!preparedRehearsal,input.v2Id,v.original_intent_id]);
+        if(native.rowCount===1&&preparedRehearsal){
+          a.reserved_micros=String(money(a.reserved_micros)+reserved);
+          await tx.query("INSERT INTO v13_production_position(id,account_id,market,side) VALUES($1,$2,$3,$4)",[id,a.id,request.market,side]);
+          this.fault("after_reservation");
+          await this.ledger.persist(tx,a);
+        }
         await this.ledger.assertConservation(tx,a);
-        return native.rowCount===1?{status:"NATIVE_INTENT_REVIEW_ONLY" as const,id,executionAuthority:"NONE" as const}:
+        return native.rowCount===1?{status:preparedRehearsal?"NATIVE_PREPARED_NO_WIRE" as const:"NATIVE_INTENT_REVIEW_ONLY" as const,id,executionAuthority:"NONE" as const}:
           {status:"ALREADY_CLAIMED" as const,executionAuthority:"NONE" as const};
       }
       const inserted=await tx.query(`WITH claim AS (
@@ -1022,6 +1037,9 @@ export class ProductionExecutor {
     const claimed = await this.ledger.transaction(async (tx, a) => {
       const i = (await tx.query<Intent>("SELECT * FROM v13_production_intent WHERE id=$1 AND account_id=$2 FOR UPDATE", [id, a.id])).rows[0];
       requireProof(i, "production_intent_missing");
+      // Rehearsal V2 intents never acquire a dispatch claim, even PREPARED.
+      // The independent database shape also makes every wire state invalid.
+      if ((i as Intent&{recross_v2_source_id?:string|null}).recross_v2_source_id!=null) return false;
       if (i.state !== "PREPARED") return false;
       requireProof(i.kind !== "EXIT" || a.owner_held_policy == null, "owner_hold_to_settlement");
       requireProof(!(this.#directSource&&this.exchange.mode==="LIVE"&&i.kind==="EXIT"),"direct_live_exit_requires_signed_protective_dispatch");

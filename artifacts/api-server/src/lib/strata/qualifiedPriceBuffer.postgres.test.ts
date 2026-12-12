@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {runEconomicDischargeFullCycle} from './heldSupervisorDispatch.postgres.fixture';
 const [mode, outcome] = (process.env.STRATA_OFFLINE_BUFFER_CASE ?? '').split('/');
 assert.ok(mode === 'reviewed' || mode === 'durable');
-assert.ok(outcome === 'unknown' || outcome === 'stale' || outcome === 'sizing' || outcome === 'sizing52' || outcome === 'terminal_zero_recross' || outcome === 'terminal_zero_v2_prepare' || outcome === 'terminal_zero_v2_crash' || outcome === 'terminal_zero_v2_native_intent' || outcome === 'terminal_zero_v2_newer_flat');
+assert.ok(outcome === 'unknown' || outcome === 'stale' || outcome === 'sizing' || outcome === 'sizing52' || outcome === 'terminal_zero_recross' || outcome === 'terminal_zero_v2_prepare' || outcome === 'terminal_zero_v2_crash' || outcome === 'terminal_zero_v2_native_intent' || outcome === 'terminal_zero_v2_newer_flat' || outcome === 'terminal_zero_v2_native_reserve');
 // The runner strips ambient secrets, starts a disposable loopback database,
 // and denies external sockets. The only simulated POST is caught in memory.
 if(process.env.STRATA_RESTART_V2_CHECKPOINT){

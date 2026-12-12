@@ -79,9 +79,9 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
 if(process.argv[2]==='src/lib/strata/qualifiedPriceBuffer.postgres.test.ts'){
  const scenario=process.argv[3]??'';
- if(!/^(reviewed|durable)\/(unknown|stale|sizing|sizing52|terminal_zero_recross|terminal_zero_v2_prepare|terminal_zero_v2_crash|terminal_zero_v2_native_intent|terminal_zero_v2_newer_flat)$/.test(scenario))throw Error('invalid offline price buffer scenario');
+ if(!/^(reviewed|durable)\/(unknown|stale|sizing|sizing52|terminal_zero_recross|terminal_zero_v2_prepare|terminal_zero_v2_crash|terminal_zero_v2_native_intent|terminal_zero_v2_newer_flat|terminal_zero_v2_native_reserve)$/.test(scenario))throw Error('invalid offline price buffer scenario');
  env.STRATA_OFFLINE_BUFFER_CASE=scenario;
- if(['terminal_zero_v2_crash','terminal_zero_v2_native_intent','terminal_zero_v2_newer_flat'].includes(scenario.split('/')[1]))env.STRATA_OFFLINE_SIGNED_RESTART_FIXTURE=join(root,'cold-input.json');
+ if(['terminal_zero_v2_crash','terminal_zero_v2_native_intent','terminal_zero_v2_newer_flat','terminal_zero_v2_native_reserve'].includes(scenario.split('/')[1]))env.STRATA_OFFLINE_SIGNED_RESTART_FIXTURE=join(root,'cold-input.json');
 }
 if(process.argv[2]==='src/lib/strata/qualifiedQuoteSwing.postgres.test.ts'){
  if(!['mixed','partial','worse','mixed-reviewed'].includes(process.argv[3]??''))throw Error('invalid offline quote swing scenario');
@@ -143,7 +143,7 @@ try {
       ["exec", "esbuild", testFile, "--bundle", "--platform=node", "--format=cjs",
     `--outfile=${root}/acceptance.cjs`, "--external:pg-native", "--external:pdfjs-dist",
     "--external:pdfjs-dist/*", "--external:pino", "--external:pino-pretty"]);
-    if(['terminal_zero_v2_crash','terminal_zero_v2_native_intent','terminal_zero_v2_newer_flat'].includes((env.STRATA_OFFLINE_BUFFER_CASE??'').split('/')[1])){
+    if(['terminal_zero_v2_crash','terminal_zero_v2_native_intent','terminal_zero_v2_newer_flat','terminal_zero_v2_native_reserve'].includes((env.STRATA_OFFLINE_BUFFER_CASE??'').split('/')[1])){
       const killed=spawnSync(process.execPath,[`${root}/acceptance.cjs`],{cwd:api,env,encoding:'utf8',maxBuffer:16_000_000,timeout:30_000});
       process.stdout.write(killed.stdout??'');process.stderr.write(killed.stderr??'');
       const m=(killed.stdout??'').match(/^STRATA_V2_PRE_CLAIM_CHECKPOINT (.+)$/m);

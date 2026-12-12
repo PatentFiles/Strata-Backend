@@ -180,8 +180,10 @@ export async function runColdWorkerRecross(db:Pool,old:any){
      policyHash,verifiedAtMs});
    },
   };
+  const reservedRehearsal=process.env.STRATA_OFFLINE_BUFFER_CASE?.endsWith('/terminal_zero_v2_native_reserve');
+  let injectReserveFailure=false;
   const makeExecutor=(owner=ownerId,clock=Date.now)=>{
-   const exec=new ProductionExecutor(ledger,exchange,clock);
+   const exec=new ProductionExecutor(ledger,exchange,clock,stage=>{if(stage==='after_reservation'&&injectReserveFailure)throw Error('native_v2_reservation_fault_fixture');});
    exec.accountOwnerUserId=owner;
    exec.bindIndependentLiveSource(source);
    return exec;
@@ -192,6 +194,64 @@ export async function runColdWorkerRecross(db:Pool,old:any){
   // Seed the same-process economic evidence through the real reconciliation
   // path. Existing historical UNKNOWN exit receipts stay untouched.
   await executor.reconcile();
+  if(reservedRehearsal){
+   const input={...entry,nativeIntentRehearsal:true as const,nativePreparedLifecycleRehearsal:true as const};
+   assert.equal((await executor.prepareTerminalZeroV2Review(input)).status,'DISABLED');
+   await db.query(readFileSync('../../docs/qualification/terminal-zero-v2-native-intent-offline.sql','utf8'));
+   process.env.STRATA_NATIVE_V2_INTENT_REHEARSAL='true';
+   assert.equal((await executor.prepareTerminalZeroV2Review(input)).status,'DISABLED');
+   process.env.STRATA_NATIVE_V2_PREPARED_REHEARSAL='true';
+   const before=await ledger.readAccount();
+   const state=async()=> (await db.query(`SELECT i.*,p.quantity_hundredths,p.basis_micros
+      FROM public.v13_production_intent i LEFT JOIN public.v13_production_position p ON p.id=i.id
+      WHERE i.account_id=$1 AND i.market=$2 AND i.recross_v2_source_id IS NOT NULL`,[accountId,old.market])).rows;
+   const nativeAudit=async(id:string)=> (await db.query(`SELECT kind,payload FROM public.v13_production_observation
+      WHERE account_id=$1 AND payload->>'id'=$2 AND kind IN('PROVEN_NOT_POSTED','POST_ATTEMPT','POST_UNCERTAIN')`,[accountId,id])).rows;
+   injectReserveFailure=true;
+   await assert.rejects(executor.prepareTerminalZeroV2Review(input),/native_v2_reservation_fault_fixture/);
+   injectReserveFailure=false;
+   assert.deepEqual(await state(),[],'fault rolls back typed native slot');
+   const rolled=await ledger.readAccount();
+   assert.equal(rolled.revision,before.revision);assert.equal(rolled.reserved_micros,before.reserved_micros);assert.equal(rolled.cash_micros,before.cash_micros);
+   const newPositions=async()=> (await db.query(`SELECT count(*)::int n FROM public.v13_production_position p
+      WHERE p.account_id=$1 AND p.market=$2 AND p.id<>$3`,[accountId,old.market,old.original_intent_id])).rows[0].n;
+   assert.equal(await newPositions(),0,'fault rolls back its zero quantity position as well');
+   const created=await executor.prepareTerminalZeroV2Review(input);
+   assert.equal(created.status,'NATIVE_PREPARED_NO_WIRE');assert.ok('id' in created);
+   const [prepared]=await state();assert.equal(prepared.id,created.id);assert.equal(prepared.state,'PREPARED');assert.equal(prepared.terminal,false);
+   assert.equal(prepared.quantity_hundredths,'0');assert.equal(prepared.basis_micros,'0');assert.equal(prepared.dispatch_at,null);
+   assert.equal(prepared.exchange_order_id,null);assert.equal(prepared.client_order_id,'no-wire-v2-'+created.id);
+   assert.equal(prepared.decision.executionAuthority,'NONE');assert.equal(prepared.request.limitMicros,460000);
+   assert.equal(prepared.recross_v2_original_intent_id,old.original_intent_id);assert.equal(prepared.recross_v2_source_id,accepted.id);
+   const prepAmount=BigInt(prepared.reserved_micros);
+   assert.ok(prepAmount>0n&&prepAmount<=15_000_000n);
+   assert.equal(prepAmount,BigInt(prepared.decision.preflight.plannedAllInCents)*10_000n);
+   const reservedAccount=await ledger.readAccount();
+   assert.equal(BigInt(reservedAccount.reserved_micros),BigInt(before.reserved_micros)+prepAmount);
+   assert.equal(reservedAccount.cash_micros,before.cash_micros);
+   await assert.rejects(executor.prepareTerminalZeroV2Review(input),/v2_prepare_current_flat_receipt_missing/);
+   assert.equal((await state()).length,1);
+   await executor.dispatch(created.id);
+   assert.equal(wireAttempts,0);assert.equal((await state())[0].state,'PREPARED');assert.deepEqual(await nativeAudit(created.id),[]);
+   await assert.rejects(db.query("UPDATE public.v13_production_intent SET state='DISPATCHED' WHERE id=$1",[created.id]),/native_v2_review_intent_immutable/);
+   await assert.rejects(db.query("UPDATE public.v13_production_intent SET state='BLOCKED',terminal=true,reserved_micros=0 WHERE id=$1",[created.id]),/native_v2_review_intent_immutable/);
+   await new Promise(r=>setTimeout(r,Math.max(0,Date.parse(prepared.decision.source.evaluated_at)+prepared.decision.policy.maxQuoteAgeMs-Date.now()+100)));
+   const freshSigned=await freshRead(); // actual native signed PREPARED expiry and conservation transaction
+   assert.ok(freshSigned.snapshot.authenticated&&freshSigned.snapshot.complete);
+   const [expired]=await state();assert.equal(expired.id,created.id);assert.equal(expired.state,'BLOCKED');assert.equal(expired.terminal,true);
+   assert.equal(expired.reserved_micros,'0');assert.equal(expired.quantity_hundredths,'0');assert.equal(expired.dispatch_at,null);
+   const released=await ledger.readAccount();assert.equal(released.reserved_micros,before.reserved_micros);assert.equal(released.cash_micros,before.cash_micros);
+   const audit=await nativeAudit(created.id);
+   assert.equal(audit.length,1);assert.equal(audit[0].kind,'PROVEN_NOT_POSTED');assert.equal(audit[0].payload.reason,'production_prepared_entry_expired');
+   await assert.rejects(db.query("UPDATE public.v13_production_intent SET state='PREPARED',terminal=false,reserved_micros=$2 WHERE id=$1",[created.id,String(prepAmount)]),/native_v2_review_intent_immutable/);
+   await executor.dispatch(created.id);assert.equal(wireAttempts,0);assert.equal((await state()).length,1);
+   assert.equal((await db.query("SELECT count(*)::int n FROM strata_terminal_zero_candidate.prepare_claim WHERE account_id=$1",[accountId])).rows[0].n,0);
+   console.log('STRATA_V2_NATIVE_RESERVATION_RECOVERY_PASS',JSON.stringify({feeMode,atomicRollback:true,oneNativeSlot:true,
+    reservedMicros:String(prepAmount),signedExpiryReleased:true,expiredSlotRemainsConsumed:true,
+    dispatchBeforeAndAfterNoop:true,directDispatchStateDenied:true,unprovenReleaseDenied:true,
+    digestIsNotWireCapability:true,cashUnchanged:true,wireAttempts,realOrders:0,authority:'NONE'}));
+   return;
+  }
   assert.equal((await executor.prepareTerminalZeroV2Review({...entry,enabled:false})).status,'DISABLED');
   await assert.rejects(executor.prepareTerminalZeroV2Review({...entry,v2Id:old.id}),/v2_prepare_source_scope_mismatch/);
   prepareBookMode='worse';

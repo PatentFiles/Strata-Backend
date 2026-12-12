@@ -20,12 +20,20 @@ ALTER TABLE public.v13_production_intent ADD CONSTRAINT v13_production_entry_sou
    kind='ENTRY' AND parent_id IS NULL AND evaluation_id IS NULL AND direct_source_id IS NULL
    AND recross_v2_source_id IS NOT NULL AND recross_v2_original_intent_id IS NOT NULL
    AND id<>recross_v2_original_intent_id AND crossing_key=market||':recross-v2:'||recross_v2_original_intent_id
-   AND state='BLOCKED' AND terminal AND NOT cancel_attempted
-   AND reserved_micros=0 AND exit_fee_micros=0 AND filled_hundredths=0
+   AND NOT cancel_attempted AND exit_fee_micros=0 AND filled_hundredths=0
+   AND (
+    (decision->>'rehearsalLifecycle' IS NULL AND state='BLOCKED' AND terminal AND reserved_micros=0
+     AND capability_digest=repeat('0',64))
+     OR (decision->>'rehearsalLifecycle'='PREPARED_NO_WIRE' AND capability_digest~'^[a-f0-9]{64}$'
+       AND capability_digest<>repeat('0',64) AND (
+        (state='PREPARED' AND NOT terminal AND reserved_micros>0
+         AND reserved_micros=(decision->'preflight'->>'plannedAllInCents')::numeric*10000
+         AND reserved_micros<=(decision->>'configuredStakeCents')::numeric*10000)
+         OR (state='BLOCKED' AND terminal AND reserved_micros=0)))
+   )
    AND exchange_order_id IS NULL AND dispatch_at IS NULL
    AND client_order_id='no-wire-v2-'||id
    AND decision->>'executionAuthority'='NONE'
-   AND capability_digest=repeat('0',64)
  ) IS TRUE
 );
 CREATE UNIQUE INDEX v13_recross_v2_one_native_market ON public.v13_production_intent(account_id,market)
@@ -41,8 +49,22 @@ DECLARE a public.v13_production_account%ROWTYPE;
  i public.v13_production_intent%ROWTYPE;
 BEGIN
  IF TG_OP<>'INSERT' THEN
-   IF OLD.recross_v2_source_id IS NOT NULL OR (TG_OP='UPDATE' AND NEW.recross_v2_source_id IS NOT NULL)
-   THEN RAISE EXCEPTION 'native_v2_review_intent_immutable'; END IF;
+   IF OLD.recross_v2_source_id IS NOT NULL OR (TG_OP='UPDATE' AND NEW.recross_v2_source_id IS NOT NULL) THEN
+    -- Only existing signed PREPARED expiry recovery may release the local
+    -- reserve, and only when its no-post receipt was inserted in this same
+    -- transaction. Irreversible BLOCKED rows can never change or convert.
+    IF TG_OP='UPDATE' AND OLD.recross_v2_source_id IS NOT NULL
+       AND OLD.decision->>'rehearsalLifecycle'='PREPARED_NO_WIRE' AND OLD.state='PREPARED' AND NOT OLD.terminal
+       AND NEW.state='BLOCKED' AND NEW.terminal AND NEW.reserved_micros=0
+       AND (to_jsonb(NEW)-ARRAY['state','terminal','reserved_micros'])=
+           (to_jsonb(OLD)-ARRAY['state','terminal','reserved_micros'])
+       AND EXISTS(SELECT 1 FROM public.v13_production_observation o WHERE o.account_id=OLD.account_id
+         AND o.kind='PROVEN_NOT_POSTED' AND o.payload->>'id'=OLD.id
+         AND o.payload->>'reason'='production_prepared_entry_expired'
+         AND o.xmin=((pg_current_xact_id()::text::bigint % 4294967296)::text)::xid)
+    THEN RETURN NEW; END IF;
+    RAISE EXCEPTION 'native_v2_review_intent_immutable';
+   END IF;
    IF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW;
  END IF;
  IF NEW.recross_v2_source_id IS NULL THEN RETURN NEW; END IF;
@@ -62,6 +84,8 @@ BEGIN
   OR NEW.request->>'market' IS DISTINCT FROM NEW.market
   OR NEW.request->>'side' IS DISTINCT FROM NEW.side
   OR NEW.request->>'action' IS DISTINCT FROM 'BUY'
+  OR (NEW.state='PREPARED' AND NEW.decision->>'rehearsalLifecycle' IS DISTINCT FROM 'PREPARED_NO_WIRE')
+  OR (NEW.state='BLOCKED' AND NEW.decision->>'rehearsalLifecycle' IS NOT NULL)
   OR (NEW.request->>'limitMicros')::numeric > (s.body->>'entryOffer')::numeric*1000000
   OR NOT EXISTS(SELECT 1 FROM private.kalshi_account_worker_lease l WHERE l.execution_account_id=a.id
     AND l.owner_user_id=a.owner_user_id AND l.holder_id=s.body->>'holderId' AND l.fencing_token=s.fencing_token
