@@ -1,7 +1,7 @@
 /** Read-only metadata; this query never selects credential material. */
 const BINDING_SQL = `
 SELECT a.id AS "accountId", e.key_fingerprint AS "executionFingerprint",
-       v.key_fingerprint AS "verificationFingerprint", a.subaccount, a.exchange_index AS "exchangeIndex"
+       v.key_fingerprint AS "verificationFingerprint", a.subaccount::integer AS subaccount, a.exchange_index::integer AS "exchangeIndex"
 FROM public.v13_production_account a
 JOIN private.kalshi_connection_credentials e ON e.owner_user_id=a.owner_user_id
  AND e.financial_account_id=a.kalshi_connection_id AND e.key_fingerprint=a.key_fingerprint
