@@ -45,13 +45,16 @@ export async function readNeverPostedReleaseHistory(db:Query,accountId:string,lo
  const batchEvidence=diagnostic&&(preloaded||(diagnostic.batchDischargeEvidence&&discharges.length>0));
  const batch=batchEvidence?await readBlockedDischargeEvidence(db,accountId,ids,
   exits.map(i=>String(i.client_order_id)),dispatched.map(i=>String(i.client_order_id)),lock,Boolean(preloaded)):null;
+ // Observation/event history is immutable and the caller locks the owning
+ // account before a write transition. SELECT is sufficient; FOR SHARE would
+ // require prohibited UPDATE privileges on the trusted history tables.
  const observations=batch?.observations??(await db.query(`SELECT id,account_id,kind,payload,digest,observed_at,xmin::text AS row_revision
   FROM public.v13_production_observation WHERE account_id=$1
   AND kind IN ('PROVEN_NOT_POSTED','POST_ATTEMPT','POST_UNCERTAIN'${diagnostic?",'CANCEL_ATTEMPT'":''}) AND payload->>'id'=ANY($2::text[])
-  ORDER BY id LIMIT 3001 ${lock?'FOR SHARE':''}`,[accountId,ids])).rows;
+  ORDER BY id LIMIT 3001`,[accountId,ids])).rows;
  if(observations.length>3000)throw Error('release_history_bound_exceeded');
  const events=batch?.events??(await db.query(`SELECT 1 AS present FROM public.v13_production_event
-  WHERE account_id=$1 AND intent_id=ANY($2::text[]) LIMIT 1 ${lock?'FOR SHARE':''}`,[accountId,ids])).rows;
+  WHERE account_id=$1 AND intent_id=ANY($2::text[]) LIMIT 1`,[accountId,ids])).rows;
  if(events.length)throw Error('release_never_posted_financial_event_conflict');
  const markers=batch?.markers??(exits.length?(await db.query(`SELECT reservation_id,owner_user_id::text AS owner_user_id,
   execution_account_id,client_order_id,state,trading_authorized,market_ticker,reducing_side,

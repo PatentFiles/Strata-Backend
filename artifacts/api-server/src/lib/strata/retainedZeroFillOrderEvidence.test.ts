@@ -67,13 +67,13 @@ test('no terminal zero-fill candidate performs no extra SQL',async()=>{
  const result=await readRetainedZeroFillOrders({query:async()=>{throw Error('unexpected SQL');}},account,[]);
  assert.deepEqual(result,[]);
 });
-test('native-proof query is bounded, read-only, owner scoped and locks both source and archive receipts',async()=>{
+test('native-proof query is bounded, SELECT-only and owner scoped even inside a locked transition',async()=>{
  const f=fixture();let sql='';
  const rows=[{...f.receipt,owner_id:owner,source_id:f.source.id,source_kind:f.source.kind,source_payload:f.source.payload,
  source_digest:f.source.digest,source_observed_at:f.source.observed_at,has_financial_events:false,nonzero_position:false}];
  const db={query:async(q:string,args?:unknown[])=>{sql=q;assert.equal(args?.[0],account);return {rows};}};
  assert.equal((await readRetainedZeroFillOrders(db,account,[f.intent],true)).length,1);
- assert.match(sql,/LIMIT 65 FOR SHARE OF r,s$/);assert.match(sql,/a.owner_user_id/);
+ assert.match(sql,/LIMIT 65$/);assert.doesNotMatch(sql,/FOR (SHARE|UPDATE)/);assert.match(sql,/a.owner_user_id/);
  rows[0]!.has_financial_events=true;await assert.rejects(readRetainedZeroFillOrders(db,account,[f.intent]));
  rows[0]!.has_financial_events=false;rows[0]!.nonzero_position=true;await assert.rejects(readRetainedZeroFillOrders(db,account,[f.intent]));
 });
@@ -126,7 +126,7 @@ for(const [name,change] of [
 test('EXIT archive reader binds the actual parent and rejects financial events or cross-tenant receipts',async()=>{
  const f=zeroFillExitFixture();
  const row={...f.receipt,owner_id:f.owner,source_id:f.source.id,source_kind:f.source.kind,source_payload:f.source.payload,source_digest:f.source.digest,source_observed_at:f.source.observed_at,has_financial_events:false,nonzero_position:false};
- const db={query:async(sql:string,args?:unknown[])=>{assert.match(sql,/TERMINAL_ZERO_FILL_EXIT_ARCHIVE_V1/);assert.equal(args?.[0],f.account);return {rows:[row]};}};
+ const db={query:async(sql:string,args?:unknown[])=>{assert.match(sql,/TERMINAL_ZERO_FILL_EXIT_ARCHIVE_V1/);assert.doesNotMatch(sql,/FOR (SHARE|UPDATE)/);assert.equal(args?.[0],f.account);return {rows:[row]};}};
  assert.equal((await readRetainedZeroFillOrders(db,f.account,[f.parent,f.intent],true)).length,1);
  await assert.rejects(readRetainedZeroFillOrders(db,f.account,[f.intent]));
  row.has_financial_events=true;await assert.rejects(readRetainedZeroFillOrders(db,f.account,[f.parent,f.intent]));

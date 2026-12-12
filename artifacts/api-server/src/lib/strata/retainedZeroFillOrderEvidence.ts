@@ -84,10 +84,14 @@ export function validateRetainedZeroFillOrder(intent:Row,receipt:Row,source:Row,
  * proofs participate in the history digest and are revalidated under final locks.
  * No schema migration, account allowlist, state rewrite or archive deletion.
  */
-export async function readRetainedZeroFillOrders(db:Query,accountId:string,intents:Row[],lock=false):Promise<RetainedZeroFillOrder[]>{
+export async function readRetainedZeroFillOrders(db:Query,accountId:string,intents:Row[],_lock=false):Promise<RetainedZeroFillOrder[]>{
  const candidates=intents.filter(i=>(i.kind==='ENTRY'||i.kind==='EXIT')&&i.state==='TERMINAL'&&i.terminal===true&&String(i.filled_hundredths)==='0'&&
   typeof i.exchange_order_id==='string'&&i.exchange_order_id.length>0);
  if(!candidates.length)return [];
+ // These are immutable receipt/source rows. FOR SHARE would require UPDATE
+ // permission and breaks the real least-privilege API role. The caller's
+ // account-first transaction fences appends; hashes bind both immutable rows.
+ // Keep the legacy lock argument for source compatibility, not a privilege grant.
  const rows=(await db.query(`SELECT r.id,r.account_id,r.kind,r.payload,r.digest,r.observed_at,
   a.owner_user_id::text AS owner_id,s.id AS source_id,s.kind AS source_kind,s.payload AS source_payload,
   s.digest AS source_digest,s.observed_at AS source_observed_at,
@@ -97,7 +101,7 @@ export async function readRetainedZeroFillOrders(db:Query,accountId:string,inten
  FROM public.v13_production_observation r JOIN public.v13_production_account a ON a.id=r.account_id
  JOIN public.v13_production_observation s ON s.id=r.payload->>'sourceObservationId' AND s.account_id=r.account_id
  WHERE r.account_id=$1 AND r.kind IN ('TERMINAL_ZERO_FILL_ARCHIVE_V1','TERMINAL_ZERO_FILL_EXIT_ARCHIVE_V1') AND r.payload->>'intentId'=ANY($2::text[])
- ORDER BY r.id LIMIT 65${lock?' FOR SHARE OF r,s':''}`,[accountId,candidates.map(i=>String(i.id))])).rows;
+ ORDER BY r.id LIMIT 65`,[accountId,candidates.map(i=>String(i.id))])).rows;
  requireProof(rows.length<=64,FAIL);const seen=new Set<string>();
  return rows.map(r=>{
   requireProof(object(r.payload)&&typeof r.owner_id==='string'&&!r.has_financial_events&&!r.nonzero_position,FAIL);

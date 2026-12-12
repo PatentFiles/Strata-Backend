@@ -31,3 +31,8 @@ historical proof is retained, re-run current signed diagnostics for each owner.
 Owners still use ARM and explicitly START in the published matching frontend.
 Rollback reverts code, not the append-only history. Old code may conservatively
 block on the additional EXIT receipt; it must never delete it or replay orders.
+
+The proof reader needs SELECT only on immutable observation/event rows, including
+inside a locked account transition. It must not use FOR SHARE on those rows or
+grant UPDATE to compensate. Native acceptance checks both ordinary and locked
+reader calls under a non-superuser role that cannot UPDATE history.
