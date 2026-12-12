@@ -34,6 +34,7 @@ if(process.env.STRATA_RESTART_V2_CHECKPOINT){
    await assert.rejects(ProductionExecutor.prototype.prepareTerminalZeroV2Review.call(Object.create(null),{
     enabled:true,v2Id:r.id,witness:r.body
    }),/v2_prepare_current_brti_required/);
+   await (await import('./terminalZeroColdWorker.fixture')).runColdWorkerRecross(db,r);
    console.log('STRATA_V2_COLD_PROCESS_INERT_PASS',JSON.stringify({claims:0,preparations:0,oldTimestampsUnchanged:true,
     staleWitnessDenied:true,realOrders:0,executionAuthority:'NONE'}));
   } finally {await db.end();}

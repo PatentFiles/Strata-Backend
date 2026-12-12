@@ -14,7 +14,7 @@ import {parseKalshiFastBrtiTick} from '../cfBenchmarksFastReference';
 import {DirectEntrySource,type V2RecrossProducerWitness} from '../v13-production/directEntrySource';
 import {recordVerifiedRecrossSourceV2} from '../v13-production/verifiedTerminalZeroRecrossSourceV2';
 import {getScopedKalshiJson} from '../kalshiAccountClient';
-import {readFileSync} from 'node:fs';
+import {readFileSync,writeFileSync} from 'node:fs';
 import {V13_ENTRY_POLICY_VERSION} from '@workspace/v13-strategy';
 import {createOwnerUnknownRecoveryService,OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT,OWNER_UNKNOWN_NEW_ATTEMPT_CONFIRMATION} from './ownerUnknownRecoveryService';
 import {OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION} from './ownerUnknownRecoveryPlan';
@@ -1652,6 +1652,16 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
       assert.equal((await setup.query('SELECT count(*)::int n FROM strata_terminal_zero_candidate.prepare_claim')).rows[0].n,0);
       assert.equal((await setup.query('SELECT count(*)::int n FROM strata_terminal_zero_candidate.prepared_review')).rows[0].n,0);
       assert.equal(submitted.length,1,'only the original intercepted synthetic IOC was attempted');
+      const fixtureFile=process.env.STRATA_OFFLINE_SIGNED_RESTART_FIXTURE!;
+      assert.ok(process.env.V13_DISPOSABLE_DATABASE_URL?.includes('@127.0.0.1:'));
+      const replies:Record<string,unknown>={};
+      for(const [kind,names] of Object.entries({portfolio:['balance','orders','fills','positions','settlements'],historical:['orders','fills']})){
+       for(const name of names){
+        const path='/trade-api/v2/'+kind+'/'+name;
+        replies[path]=await getScopedKalshiJson(material,path,'?subaccount=1&exchange_index=2',globalThis.fetch,PERSONAL_KALSHI_HOST);
+       }
+      }
+      writeFileSync(fixtureFile,JSON.stringify({material,market,replies}),{mode:0o600,flag:'wx'});
       await new Promise<void>((resolve,reject)=>process.stdout.write('STRATA_V2_PRE_CLAIM_CHECKPOINT '+JSON.stringify({
        sourceId:record.id, accountId:account, market:successor, originalIntentId:first[0].id,
        bodyDigest:persisted[0].body_digest, oldAtMs:persisted[0].body.originalOldestAtMs,

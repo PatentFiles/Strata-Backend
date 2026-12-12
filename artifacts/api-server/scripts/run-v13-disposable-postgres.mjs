@@ -81,6 +81,7 @@ if(process.argv[2]==='src/lib/strata/qualifiedPriceBuffer.postgres.test.ts'){
  const scenario=process.argv[3]??'';
  if(!/^(reviewed|durable)\/(unknown|stale|sizing|sizing52|terminal_zero_recross|terminal_zero_v2_prepare|terminal_zero_v2_crash)$/.test(scenario))throw Error('invalid offline price buffer scenario');
  env.STRATA_OFFLINE_BUFFER_CASE=scenario;
+ if(scenario.endsWith('/terminal_zero_v2_crash'))env.STRATA_OFFLINE_SIGNED_RESTART_FIXTURE=join(root,'cold-input.json');
 }
 if(process.argv[2]==='src/lib/strata/qualifiedQuoteSwing.postgres.test.ts'){
  if(!['mixed','partial','worse','mixed-reviewed'].includes(process.argv[3]??''))throw Error('invalid offline quote swing scenario');
