@@ -202,6 +202,51 @@ export async function runColdWorkerRecross(db:Pool,old:any){
   clockOffset=5100;
   try{await assert.rejects(executor.prepareTerminalZeroV2Review(entry),/expired|stale|economic_discharge_runtime_evidence_unverified/);}
   finally{clockOffset=0;}
+  if(process.env.STRATA_OFFLINE_BUFFER_CASE?.endsWith('/terminal_zero_v2_native_intent')){
+   const nativeInput={...entry,nativeIntentRehearsal:true as const};
+   assert.equal((await executor.prepareTerminalZeroV2Review(nativeInput)).status,'DISABLED');
+   const oldIndexes=await db.query(`SELECT indexname,indexdef FROM pg_indexes WHERE schemaname='public'
+      AND tablename='v13_production_intent' AND indexname IN ('v13_production_crossing_unique','v13_production_direct_source_unique')
+      ORDER BY indexname`);
+   assert.equal(oldIndexes.rows.length,2);
+   const oldNative=(await db.query('SELECT to_jsonb(i) row FROM public.v13_production_intent i WHERE i.id=$1',[old.original_intent_id])).rows[0].row;
+   await db.query(readFileSync('../../docs/qualification/terminal-zero-v2-native-intent-offline.sql','utf8'));
+   process.env.STRATA_NATIVE_V2_INTENT_REHEARSAL='true';
+   const responses=await Promise.all([executor.prepareTerminalZeroV2Review(nativeInput),executor.prepareTerminalZeroV2Review(nativeInput)]);
+   assert.deepEqual(responses.map(r=>r.status).sort(),['ALREADY_CLAIMED','NATIVE_INTENT_REVIEW_ONLY']);
+   const native=responses.find(r=>r.status==='NATIVE_INTENT_REVIEW_ONLY');assert.ok(native&&'id' in native);
+   const {rows:[row]}=await db.query(`SELECT i.*, (SELECT count(*)::int FROM public.v13_production_position p WHERE p.id=i.id) positions,
+    (SELECT count(*)::int FROM strata_terminal_zero_candidate.prepare_claim c WHERE c.account_id=i.account_id AND c.market=i.market) shadow_claims,
+    (SELECT count(*)::int FROM public.v13_production_observation o WHERE o.account_id=i.account_id AND o.payload->>'id'=i.id
+      AND o.kind IN('POST_ATTEMPT','POST_UNCERTAIN','POST_ACK')) send_markers
+    FROM public.v13_production_intent i WHERE id=$1`,[native.id]);
+   assert.ok(row);assert.equal(row.recross_v2_source_id,accepted.id);assert.equal(row.recross_v2_original_intent_id,old.original_intent_id);
+   assert.equal(row.state,'BLOCKED');assert.equal(row.terminal,true);assert.equal(row.dispatch_at,null);assert.equal(row.exchange_order_id,null);
+   assert.equal(row.capability_digest,'0'.repeat(64));assert.equal(row.client_order_id,'no-wire-v2-'+native.id);
+   assert.equal(row.reserved_micros,'0');assert.equal(row.positions,0);assert.equal(row.shadow_claims,0);assert.equal(row.send_markers,0);
+   assert.equal(row.decision.executionAuthority,'NONE');assert.equal(row.decision.configuredStakeCents,1500);
+   assert.ok(row.decision.preflight.plannedAllInCents<=1500);assert.ok(row.request.limitMicros<=460000);
+   // Direct exercise of the real dispatch method plus the unconditionally
+   // throwing fixture transport. No production endpoint has been installed.
+   await executor.dispatch(native.id);
+   assert.equal(wireAttempts,0);
+   await assert.rejects(db.query("UPDATE public.v13_production_intent SET state='PREPARED' WHERE id=$1",[native.id]),/native_v2_review_intent_immutable/);
+   await assert.rejects(db.query('DELETE FROM public.v13_production_intent WHERE id=$1',[native.id]),/native_v2_review_intent_immutable/);
+   await assert.rejects(executor.prepareTerminalZeroV2Review(entry),/native_v2_review_claim_already_used/);
+   assert.deepEqual((await db.query(`SELECT indexname,indexdef FROM pg_indexes WHERE schemaname='public'
+      AND tablename='v13_production_intent' AND indexname IN ('v13_production_crossing_unique','v13_production_direct_source_unique')
+      ORDER BY indexname`)).rows,oldIndexes.rows);
+   const restored=(await db.query("SELECT to_jsonb(i)-'recross_v2_source_id'-'recross_v2_original_intent_id' row FROM public.v13_production_intent i WHERE i.id=$1",
+    [old.original_intent_id])).rows[0].row;
+   assert.deepEqual(restored,oldNative);
+   const after=await ledger.readAccount();
+   assert.equal(after.cash_micros,scoped.cash_micros);assert.equal(after.reserved_micros,scoped.reserved_micros);
+   console.log('STRATA_V2_NATIVE_BLOCKED_INTENT_PASS',JSON.stringify({feeMode,sourceBound:true,originalBound:true,legacyIndexesUnchanged:true,
+    originalUnchanged:true,syntheticFence:fencingToken,immutable:true,nativeSuccessors:1,shadowClaims:0,positions:0,
+    contracts:row.request.contracts,limitMicros:row.request.limitMicros,plannedAllInCents:row.decision.preflight.plannedAllInCents,
+    dispatchWasNoop:true,wireAttempts,realOrders:0,executionAuthority:'NONE'}));
+   return;
+  }
   const results=await Promise.all([executor.prepareTerminalZeroV2Review(entry),executor.prepareTerminalZeroV2Review(entry)]);
   assert.deepEqual(results.map(x=>x.status).sort(),['ALREADY_CLAIMED','PREPARED_REVIEW_ONLY']);
   const {rows:[prepared]}=await db.query(`SELECT p.*, (SELECT count(*)::int

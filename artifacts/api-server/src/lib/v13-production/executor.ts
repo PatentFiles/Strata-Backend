@@ -199,10 +199,12 @@ export class ProductionExecutor {
   }
   /** Orders-disabled review integration only. It does not write a v13 intent,
    * reserve money, issue a wire token, or take a production caller. */
-  async prepareTerminalZeroV2Review(input:{enabled?:boolean;v2Id:string;witness:V2RecrossProducerWitness}){
+  async prepareTerminalZeroV2Review(input:{enabled?:boolean;nativeIntentRehearsal?:true;v2Id:string;witness:V2RecrossProducerWitness}){
     if(input.enabled!==true||process.env.RAILWAY_ENVIRONMENT_ID||process.env.RAILWAY_SERVICE_ID||
        process.env.RAILWAY_PROJECT_ID||!/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??""))
        return {status:"DISABLED" as const,executionAuthority:"NONE" as const};
+    if(input.nativeIntentRehearsal===true&&process.env.STRATA_NATIVE_V2_INTENT_REHEARSAL!=="true")
+      return {status:"DISABLED" as const,executionAuthority:"NONE" as const};
     const observed=readRecrossProducerWitness(input.witness), source=observed?.source;
     requireProof(source?.brti&&isCurrentDecisionBrti(source.brti)&&this.#directSource?.environment==="LIVE_OBSERVATION"&&
       !!this.accountOwnerUserId&&source.owner_user_id===this.accountOwnerUserId&&source.account_id===this.ledger.accountId,
@@ -271,6 +273,29 @@ export class ProductionExecutor {
       if(f.cashRisk)requireProof(book.fee.cashRisk?.marketTicker===source.market_ticker&&book.fee.cashRisk.side===side&&
         book.fee.cashRisk.policyHash===p.policyHash&&book.fee.cashRisk.artifactDigest===a.fee_artifact_digest,"v2_prepare_fee_identity");
       requireProof(isCurrentDecisionBrti(source.brti)&&this.now()-source.original_oldest_ms<=p.maxQuoteAgeMs,"v2_prepare_observation_expired");
+      if(input.nativeIntentRehearsal===true){
+        // Same locked native create transaction and fee/stake preflight as the
+        // review preparation. This disposable variant is irreversibly BLOCKED,
+        // without a reserve, position, send capability or eligible client ID.
+        const scope=await tx.query("SELECT current_user AS who,current_database() AS db,host(inet_server_addr()) AS host");
+        requireProof(scope.rows[0]?.who==="v13_test"&&/^v13_disposable_[0-9]+$/.test(scope.rows[0]?.db)&&
+          scope.rows[0]?.host==="127.0.0.1","native_v2_rehearsal_requires_loopback");
+        const id=randomUUID(),clientOrderId="no-wire-v2-"+id;
+        const request:Request={market:source.market_ticker,side,action:"BUY",contracts:f.plan.contracts,
+          limitMicros:Math.round(f.plan.limitPrice*1_000_000),timeInForce:"IOC",reduceOnly:false,clientOrderId};
+        const decision={source,policy:p,preflight:f,executionAuthority:"NONE",configuredStakeCents:stake.cents,
+          originalIntentId:v.original_intent_id,reconciliationId:v.current_receipt_id,recrossSourceId:input.v2Id};
+        const native=await tx.query(`INSERT INTO public.v13_production_intent(id,account_id,crossing_key,kind,market,side,
+           request,decision,policy_hash,fee_fingerprint,capability_digest,client_order_id,reserved_micros,exit_fee_micros,
+           state,terminal,recross_v2_source_id,recross_v2_original_intent_id)
+          VALUES($1,$2,$3,'ENTRY',$4,$5,$6,$7,$8,$9,repeat('0',64),$10,0,0,'BLOCKED',true,$11,$12)
+          ON CONFLICT DO NOTHING RETURNING id`,
+          [id,a.id,source.market_ticker+":recross-v2:"+v.original_intent_id,source.market_ticker,side,
+           JSON.stringify(request),JSON.stringify(decision),p.policyHash,f.feeEvidenceFingerprint,clientOrderId,input.v2Id,v.original_intent_id]);
+        await this.ledger.assertConservation(tx,a);
+        return native.rowCount===1?{status:"NATIVE_INTENT_REVIEW_ONLY" as const,id,executionAuthority:"NONE" as const}:
+          {status:"ALREADY_CLAIMED" as const,executionAuthority:"NONE" as const};
+      }
       const inserted=await tx.query(`WITH claim AS (
         INSERT INTO strata_terminal_zero_candidate.prepare_claim (account_id,market,source_id)
         VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING source_id)
