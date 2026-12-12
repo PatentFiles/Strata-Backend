@@ -10,6 +10,33 @@ const obs=(i:number,d:number,override:Partial<WarrenObservation>={}):WarrenObser
 };
 const quote=(o:WarrenObservation,price=.52)=>({market:o.market,requestStartedAtMs:o.nowMs,receivedAtMs:o.nowMs+40,upOffer:price,downOffer:price});
 const run=(e:ChampionWarrenResearch,values:number[])=>values.map((d,i)=>e.observe(obs(i,d))).at(-1);
+for(const sign of [-1,1]){
+ test('persistent delayed entry requires a full second of continuing separation '+sign,()=>{
+  const e=new ChampionWarrenResearch('COMBINED',{persistentDelayed:true,includeExpiryReceipt:true});
+  assert.equal(run(e,[-sign,3*sign,10*sign])?.reason,'AWAITING_PERSISTENT_SEPARATION');
+  const at=obs(2,10*sign);
+  const next=(ms:number,d:number)=>obs(2,d*sign,{nowMs:at.nowMs+ms,providerAtMs:at.providerAtMs+ms,
+   receivedAtMs:at.receivedAtMs+ms,marketObservedAtMs:at.nowMs+ms});
+  assert.equal(e.observe(next(999,10)).status,'NO_CANDIDATE');
+  assert.equal(e.observe(next(1000,11)).status,'BOOK_REQUIRED');
+  const last=next(1000,11),result=e.price(quote(last),last.nowMs+40);
+  assert.equal(result.status,'SHADOW_MATCH');assert.equal(result.lane,'WARREN_DELAYED');
+  assert.equal(result.expiresAtMs,obs(1,3*sign).nowMs+15000);
+  assert.equal(result.executionAuthority,'NONE');
+ });
+}
+test('contraction, out-of-band ticks, and target recross interrupt confirmation',()=>{
+ for(const values of [[-1,3,11,10],[-1,3,10,17,12],[-1,3,10,-2,-10],[-1,3,10,21]]){
+  const e=new ChampionWarrenResearch('COMBINED',{persistentDelayed:true});
+  assert.equal(run(e,values)?.reason,'AWAITING_PERSISTENT_SEPARATION');
+ }
+});
+test('persistence never delays a qualifying original C52/C53 crossing',()=>{
+ const e=new ChampionWarrenResearch('COMBINED',{persistentDelayed:true});
+ assert.equal(run(e,[-1,10])?.status,'BOOK_REQUIRED');
+ const o=obs(1,10);
+ assert.equal(e.price(quote(o),o.nowMs+40).lane,'C52_C53');
+});
 test('immediate Champion keeps priority and original limit',()=>{
  const e=new ChampionWarrenResearch(),o=obs(1,10);
  assert.equal(run(e,[-1,10])?.status,'BOOK_REQUIRED');

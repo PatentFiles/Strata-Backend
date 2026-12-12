@@ -1,9 +1,10 @@
+import './ownerPolicyReleaseRenewal.test';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {pool} from '@workspace/db';
-import {beginOwnerArm,finishOwnerArm,beginPreparedStart,readOwnerArmOutcome,armTransaction,blockOwnerArm} from './ownerArmStore';
+import {beginOwnerArm,finishOwnerArm,beginPreparedStart,readOwnerArmOutcome,armTransaction,blockOwnerArm,safeArmReason} from './ownerArmStore';
 import {withOwnerArmFence,assertOwnerArmFence,cancelOwnerArmInTransaction,ownerArmFence,withoutOwnerArmFence} from './ownerArmContext';
 import {runOwnerArmStages,parseOwnerArmBody} from './ownerArmPreparation';
 import {OWNER_ARM_CONFIRM} from './ownerArmScope';
@@ -41,6 +42,17 @@ test('native owner preparation: two tenants, cancellation, duplicate requests, o
   await db.query(migration);
   const input={owner:ownerA,account:'account-a',requestId:randomUUID(),scopeDigest:digest,sha,expectedEpoch:'0'};
   const fence=await beginOwnerArm(input,db);assert.ok(fence);
+  // Reproduce the production $10 x 40% failure against the ORIGINAL migration.
+  await db.query("UPDATE public.strata_configured_stake SET configured_stake_cents=400 WHERE execution_account_id='account-a'");
+  await assert.rejects(withOwnerArmFence(fence,()=>finishOwnerArm(fence,{policyHash:policy,feeDigest:fee,fingerprint:key,stakeCents:400},db)),
+    {code:'23514',constraint:'strata_owner_arm_attempt_final_stake_cents_check'});
+  const beforeUpgrade=(await db.query('SELECT to_jsonb(r) AS row FROM private.strata_owner_arm_attempt r ORDER BY request_id')).rows;
+  const effectiveStakeMigration=readFileSync('../../supabase/migrations/20261212170852_owner_arm_effective_stake_range.sql','utf8');
+  await db.query(effectiveStakeMigration);await db.query(effectiveStakeMigration);
+  assert.deepEqual((await db.query('SELECT to_jsonb(r) AS row FROM private.strata_owner_arm_attempt r ORDER BY request_id')).rows,beforeUpgrade,
+    'migration is repeatable and never rewrites historical attempts or grants readiness');
+  await db.query("UPDATE public.strata_configured_stake SET configured_stake_cents=500 WHERE execution_account_id='account-a'");
+
   assert.equal(await beginOwnerArm(input,db),null,'duplicate is readback, never another preparation');
   assert.equal((await readOwnerArmOutcome(ownerB,input.requestId,db)).ok,false,'foreign owner cannot read receipt');
   await assert.rejects(beginOwnerArm({...input,owner:ownerB,account:'account-b'},db),/scope_changed/);
@@ -87,6 +99,24 @@ test('native owner preparation: two tenants, cancellation, duplicate requests, o
    await withoutOwnerArmFence(async()=>{await new Promise(r=>setTimeout(r,0));assert.equal(ownerArmFence(),undefined);});
    assert.equal(ownerArmFence()?.ownerId,ownerB);
   });
+
+  // Actual durable READY -> STARTING bookkeeping, not live workers or orders.
+  // Include the reported 400 cents, sub-$5 boundaries, legacy $5, and upper bound.
+  for(const stake of [1,120,200,400,499,500,2500000]) {
+    const epoch=(await db.query("SELECT owner_control_epoch::text AS epoch FROM public.v13_production_account WHERE id='account-b'")).rows[0].epoch;
+    await db.query("UPDATE public.strata_configured_stake SET configured_stake_cents=$1 WHERE execution_account_id='account-b'",[stake]);
+    const f=await beginOwnerArm({owner:ownerB,account:'account-b',requestId:randomUUID(),scopeDigest:digest,sha,expectedEpoch:epoch},db);assert.ok(f);
+    await assert.rejects(withOwnerArmFence(f,()=>finishOwnerArm(f,{policyHash:policy,feeDigest:fee,fingerprint:key,stakeCents:stake===400?401:400},db)),/final_readback_failed/);
+    for(const invalid of [0,-1,0.5,2500001,NaN])await assert.rejects(finishOwnerArm(f,{policyHash:policy,feeDigest:fee,fingerprint:key,stakeCents:invalid},db),/saved_stake_invalid/);
+    for(const invalid of [0,-1,2500001])await assert.rejects(db.query('UPDATE private.strata_owner_arm_attempt SET final_stake_cents=$2 WHERE request_id=$1',[f.requestId,invalid]),{code:'23514'});
+    await withOwnerArmFence(f,()=>finishOwnerArm(f,{policyHash:policy,feeDigest:fee,fingerprint:key,stakeCents:stake},db));
+    const r=await readOwnerArmOutcome(ownerB,f.requestId,db);assert.ok(r.ok&&r.ready);
+    const sf=await beginPreparedStart(ownerB,f.requestId,sha,db);
+    await withOwnerArmFence(sf,()=>armTransaction(db,tx=>assertOwnerArmFence(tx,ownerB)));
+    await assert.rejects(beginPreparedStart(ownerB,f.requestId,sha,db),/not_current/);
+    await blockOwnerArm(sf,'synthetic_test_completed',db);
+  }
+  console.info('EFFECTIVE_STAKE_10_DOLLARS_40_PERCENT_READY_AND_ONE_USE_START_PASSED');
  }finally{await pool.query('DROP SCHEMA IF EXISTS arm_private CASCADE;DROP SCHEMA IF EXISTS arm_public CASCADE;DROP SCHEMA IF EXISTS arm_auth CASCADE');await pool.end();}
 });
 
@@ -101,4 +131,12 @@ test('ARM orchestration is ordered, fail-closed, and has no START or transfer ph
  assert.equal(afterFailure,false);
  const valid={confirmation:OWNER_ARM_CONFIRM,requestId:randomUUID(),scopeDigest:digest};assert.ok(parseOwnerArmBody(valid));
  for(const extra of [{ownerId:ownerA},{accountId:'account-b'},{start:true},{skipReconciliation:true}])assert.equal(parseOwnerArmBody({...valid,...extra}),null);
+});
+
+
+test('ARM constraint diagnostics are specific, bounded and never leak database detail',()=>{
+ const e=Object.assign(new Error('secret SQL and account values'),{code:'23514',constraint:'strata_owner_arm_attempt_final_stake_cents_check',detail:'private'});
+ assert.equal(safeArmReason(e),'owner_arm_effective_stake_schema_outdated');
+ assert.equal(safeArmReason(Object.assign(e,{constraint:'another_check'})),'owner_arm_outcome_unconfirmed');
+ assert.equal(safeArmReason({get code(){throw Error('secret')}}),'owner_arm_outcome_unconfirmed');
 });

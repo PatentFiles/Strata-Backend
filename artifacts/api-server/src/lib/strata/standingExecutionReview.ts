@@ -1,3 +1,4 @@
+import {supersededPolicyReleaseRow} from './ownerPolicyReleaseRenewal';
 import {resolveOwnerSelfScope} from './ownerSelfServiceEligibility';
 import {ownerSelfEnrollmentAllowed,type OwnerSelfEnrollmentScope} from './ownerSelfReviewMode';
 import {standingAuthoritySql} from './ownerSelfReviewMode';
@@ -67,6 +68,7 @@ export async function standingExecutionStatus(owner:string,deps:{db?:Query;sha?:
   const grants=await db.query(`SELECT grant_id,revoked_at,policy_hash,reviewed_release_id FROM private.strata_continuous_execution_grants
    WHERE owner_user_id=$1::uuid AND execution_account_id=$2 AND release_commit_sha=$3
    ORDER BY consented_at DESC,grant_id DESC LIMIT 1`,[owner,account.id,sha]);
+  grants.rows=grants.rows.filter(g=>!supersededPolicyReleaseRow('grant',g));
   const q=await db.query(`SELECT qualification_id FROM private.strata_protective_release_qualification
    WHERE owner_user_id=$1::uuid AND execution_account_id=$2 AND release_commit_sha=$3
    AND expires_at>now()+interval '60 seconds' ORDER BY observed_at DESC LIMIT 1`,[owner,account.id,sha]);

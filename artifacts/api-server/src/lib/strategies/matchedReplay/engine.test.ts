@@ -21,6 +21,19 @@ function complete(values:number[],options:{latencyMs?:number[];oneSidedExit?:boo
 }
 const lane=(r:ReturnType<typeof replay>,variant='RETAIN_ALL',mode='REVIEWED',latency=0)=>r.lanes.find(x=>x.variant===variant&&x.feeMode===mode&&x.latencyMs===latency)!;
 const row=(r:ReturnType<typeof replay>,variant='RETAIN_ALL',mode='REVIEWED',latency=0)=>lane(r,variant,mode,latency).markets.find(x=>x.market===MARKET)!;
+test('persistence replay rejects one-tick reversals and prices sustained moves at the later book',()=>{
+ const reversal=replay(complete([-1,3,10,-2]));
+ const continuation=replay(complete([-1,3,10,11,-2]));
+ for(const mode of ['REVIEWED','DURABLE']){
+  const filtered=row(reversal,'PERSISTENT_DELAYED',mode);
+  assert.equal(filtered.entryHundredths,0);
+  assert.equal(row(reversal,'RETAIN_ALL',mode).entryHundredths,900);
+  const confirmed=row(continuation,'PERSISTENT_DELAYED',mode);
+  assert.equal(confirmed.entryHundredths,900);assert.equal(confirmed.lane,'WARREN_DELAYED');
+  assert.equal(confirmed.signalAtMs,OPEN+3001);
+  assert.equal(continuation.liveRolloutEnabled,false);
+ }
+});
 test('complete matched trajectory counts truly added market and after-cost loss, never profits from signal count',()=>{
  const r=replay(complete([-1,3,10,-2]));
  assert.equal(r.coverage[0]!.eligible,true);

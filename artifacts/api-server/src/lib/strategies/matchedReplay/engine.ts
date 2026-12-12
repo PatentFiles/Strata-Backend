@@ -234,9 +234,14 @@ export class MatchedReplay {
    if(lane.watch){this.reconsider(lane,m,o,continuous);continue;}
    let model=lane.models.get(m.ticker);
    if(!model){model=new ChampionWarrenResearch(lane.variant==='CHAMPION'?'CHAMPION_ONLY':'COMBINED',{
+    persistentDelayed:lane.variant==='PERSISTENT_DELAYED',
     momentumPolicy:lane.variant.startsWith('CLEAR')?'CLEAR':'RETAIN',
     delayedSignals:lane.variant.endsWith('CONFIRM_ONLY')?'CONFIRM_ONLY':'ALL',includeExpiryReceipt:true});lane.models.set(m.ticker,model);}
-   const observed=model.observe(o);if(observed.status!=='BOOK_REQUIRED')continue;
+   const observed=model.observe(o);
+   if(observed.status!=='BOOK_REQUIRED'){
+    if(observed.reason==='AWAITING_PERSISTENT_SEPARATION')count(this.result(lane,m.ticker).reasons,observed.reason);
+    continue;
+   }
    const book=this.books.books.get(m.ticker),quote=book&&freshBook(book,o.nowMs)?offers(book):null;
    const matched=model.priceReconstructedBook(book&&quote?{...quote,market:m.ticker,providerAtMs:book.providerAtMs,
     receivedAtMs:book.receivedAtMs,availableAtMs:book.availableAtMs}:null,o.nowMs);
@@ -549,6 +554,7 @@ export class MatchedReplay {
    assumptions:{monetaryUnit:'INTEGER_MICRO_USD',quantityUnit:'HUNDREDTH_CONTRACT',orderCount:'WHOLE_CONTRACT_IOC_WITH_FRACTIONAL_PARTIAL_FILLS',
     stakeMicros:this.experiment.stakeMicros,initialScenarioCashMicros:this.experiment.initialCashMicros,
     btcSource:'COINBASE_EXCHANGE_BTC_USD_TICKER',maximumEvidenceAgeMs:5_000,warrenConfirmationWindowMs:15_000,
+    persistentDelayed:'SAME_CROSS_SAME_BAND_NONDECREASING_SEPARATION_1000MS_PROVIDER_TIME',
     arrivalOrder:'CAPTURE_SEQUENCE_NO_REORDERING',sameMillisecondTie:'DISPATCH_BEFORE_NEW_EVENT',
     liquidityModel:'MIN_DECISION_AND_DISPATCH_DEPTH_WITH_HAIRCUT_AND_NO_REUSE',liquidityHaircutPpm:this.experiment.liquidityHaircutPpm,
     entryPolicy:'PR418_SINGLE_MATCH_PER_MARKET_WITH_NO_UNCERTAIN_RETRY',

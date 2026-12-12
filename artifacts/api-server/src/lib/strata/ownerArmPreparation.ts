@@ -1,3 +1,4 @@
+import {withApprovedPolicyReleaseRenewal} from './ownerPolicyReleaseRenewal';
 import {createHash} from 'node:crypto';
 import {pool} from '@workspace/db';
 import type {UserScopePort} from '../../routes/userExecutionRouter';
@@ -109,7 +110,7 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
         },
         reconcile:()=>refreshOwnerCommissioningCash(owner),
         fee:()=>ensureArmFee(scope,started),
-        qualify:async()=>{
+        qualify:()=>withApprovedPolicyReleaseRenewal(scope,async()=>{
           requireArm(deployedGitSha()===scope.releaseSha,'owner_arm_release_changed');
           const review=await publicReleaseAction(owner,{expectedOwnerId:owner,confirmation:REVIEW_PUBLIC_RELEASE});
           requireArm(review.ok&&review.review,review.reason);
@@ -127,7 +128,7 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
             'owner_arm_changed_financial_terms_require_review');
           const result=await publicReleaseAction(owner,{expectedOwnerId:owner,confirmation:CONFIRM_PUBLIC_RELEASE,scopeDigest:r.scopeDigest});
           return {ok:result.ok&&result.readyToTrade,reason:result.reason};
-        },
+        }),
         final:async()=>{
           const next=await readOwnerArmScope(owner);
           requireArm(unchangedArmMoney(scope,next),'owner_arm_changed_financial_terms_require_review');

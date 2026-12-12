@@ -672,7 +672,7 @@ export async function postScopedOwnerVariableTopup(
   fetchImpl: typeof fetch=fetch,
 ):Promise<{status:number;body:unknown;unreadable:boolean}>{
   if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) ||
-     !Number.isSafeInteger(amountCents) || amountCents<100 || amountCents>2500000 ||
+     !Number.isSafeInteger(amountCents) || amountCents<(kind==="shard"?1:100) || amountCents>2500000 ||
      (kind!=="shard"&&kind!=="bot"))
     throw new KalshiApiError("INVALID_RESPONSE");
   if(process.env.KALSHI_API_ENVIRONMENT!=="production" ||
