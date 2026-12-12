@@ -2,17 +2,20 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {constants,createPublicKey,verify} from 'node:crypto';
 import type {Pool,PoolClient} from 'pg';
-import {DirectEntrySource,type V2RecrossProducerWitness} from '../v13-production/directEntrySource';
+import {DirectEntrySource,assertDirectEntryQuoteEvidence,readRecrossProducerWitness,type V2RecrossProducerWitness} from '../v13-production/directEntrySource';
 import {ProductionLedger,type Account} from '../v13-production/ledger';
-import {digest,type Request} from '../v13-production/types';
+import {digest,type Request,type Exchange} from '../v13-production/types';
 import {recordVerifiedRecrossSourceV2} from '../v13-production/verifiedTerminalZeroRecrossSourceV2';
 import {ACQUIRE_LEASE_SQL,ARM_LEASE_SQL,RELEASE_LEASE_SQL} from './accountScopedExecution';
-import {readOwnedKalshiFeeds,personalAccountSnapshot} from './personalExchangeRead';
+import {readOwnedKalshiFeeds,personalAccountSnapshot,ownedMarketEvidence} from './personalExchangeRead';
 import {getScopedKalshiJson} from '../kalshiAccountClient';
 import {openDecisionBrtiConnection} from '../brtiDecisionPublisher';
 import {parseKalshiFastBrtiTick} from '../cfBenchmarksFastReference';
 import {heldPolicyHash} from './ownerHoldToSettlement';
 import {lockOwnedAccountPolicy} from './accountProductionSession';
+import {ProductionExecutor} from '../v13-production/executor';
+import {verifyReviewedApiFeeSourceStage} from './apiFeeSourceStage';
+import {verifyDurableFeeStage} from './durableFeeConsumers';
 
 export async function runColdWorkerRecross(db:Pool,old:any){
  assert.ok(process.env.V13_DISPOSABLE_DATABASE_URL?.includes('@127.0.0.1:'));
@@ -26,7 +29,8 @@ export async function runColdWorkerRecross(db:Pool,old:any){
  const requests=(await db.query('SELECT request FROM public.v13_production_intent WHERE account_id=$1',[accountId])).rows.map(r=>r.request as Request);
  const fingerprint=(await ledger.readAccount()).key_fingerprint;
  const pkey=createPublicKey(material.privateKey);
- let signedReads=0, wireAttempts=0;
+ let signedReads=0, wireAttempts=0, signedBookReads=0, feeReads=0;
+ let prepareBookMode:'normal'|'worse'|'wrong-fee'='normal';
  const originalFetch=globalThis.fetch;
  const freshRead=async()=>{
   const read=await readOwnedKalshiFeeds(material,Date.now(),(creds,path,query='',fetcher,host,owner,signal)=>
@@ -53,8 +57,21 @@ export async function runColdWorkerRecross(db:Pool,old:any){
    assert.ok(verify('sha256',Buffer.from(t+'GET'+u.pathname),{key:pkey,padding:constants.RSA_PKCS1_PSS_PADDING,saltLength:32},Buffer.from(h.get('KALSHI-ACCESS-SIGNATURE')!,'base64')));
    signedReads++;body=replies[u.pathname];
   }else if(u.pathname==='/trade-api/v2/markets'){body={markets:[market],cursor:''};}
+  else if(u.pathname==='/trade-api/v2/series/KXBTC15M'){body={series:{ticker:'KXBTC15M',exchange_index:2,fee_type:'quadratic',fee_multiplier:'1'}};}
+  else if(u.pathname==='/trade-api/v2/events/'+market.event_ticker){body={event:{event_ticker:market.event_ticker,series_ticker:'KXBTC15M',exchange_index:2,fee_type_override:null,fee_multiplier_override:null}};}
+  else if(u.pathname==='/trade-api/v2/series/fee_changes'){body={series_fee_change_arr:[],cursor:''};}
+  else if(u.pathname==='/trade-api/v2/events/fee_changes'){body={event_fee_changes:[],cursor:''};}
   else if(u.pathname==='/trade-api/v2/markets/'+market.ticker){body={market};}
-  else if(u.pathname.endsWith('/orderbook')){body={orderbook_fp:{yes_dollars:[['0.4500','100.00']],no_dollars:[['0.5400','100.00']]}};}
+  else if(u.pathname.endsWith('/orderbook')){
+   const h=new Headers(init?.headers);
+   if(h.has('KALSHI-ACCESS-KEY')){
+    assert.equal(h.get('KALSHI-ACCESS-KEY'),material.keyId);
+    assert.ok(verify('sha256',Buffer.from(h.get('KALSHI-ACCESS-TIMESTAMP')+'GET'+u.pathname),{key:pkey,
+     padding:constants.RSA_PKCS1_PSS_PADDING,saltLength:32},Buffer.from(h.get('KALSHI-ACCESS-SIGNATURE')!,'base64')));
+    signedBookReads++;
+   }
+   body={orderbook_fp:{yes_dollars:[['0.4500','100.00']],no_dollars:[[prepareBookMode==='worse'?'0.5300':'0.5400','100.00']]}};
+  }
   else throw Error('cold_rehearsal_unknown_read '+u.pathname);
   const response=new Response(JSON.stringify(body),{status:200,headers:{'content-type':'application/json'}});
   Object.defineProperty(response,'url',{value:u.href});return response;
@@ -66,6 +83,7 @@ export async function runColdWorkerRecross(db:Pool,old:any){
   // Obtain new signed reads before touching lease; this is only the fixture's
   // lease row, not a call to user ARM/START or production recovery.
   await new Promise(r=>setTimeout(r,Math.max(0,old.body.originalOldestAtMs+5100-Date.now())));
+  process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED='true';
   const prior=await freshRead();assert.equal(prior.snapshot.positions.length,0);
   const [prev]=(await db.query('SELECT * FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1',[accountId])).rows;
   const holderId='cold-disposable-restart',now=new Date().toISOString();
@@ -118,6 +136,86 @@ export async function runColdWorkerRecross(db:Pool,old:any){
   const {rows:[counts]}=await db.query(`SELECT (SELECT count(*)::int FROM public.v13_production_intent WHERE account_id=$1 AND market=$2) intents,
       (SELECT count(*)::int FROM strata_terminal_zero_candidate.prepare_claim WHERE account_id=$1 AND market=$2) attempts`,[accountId,old.market]);
   assert.deepEqual(counts,{intents:1,attempts:0});assert.equal(wireAttempts,0);
+  assert.ok(accepted.status==='VERIFIED_SOURCE_ONLY');
+  const scoped=await ledger.readAccount();
+  const policy=await lockOwnedAccountPolicy(db,scoped,ownerId);
+  const feeMode=policy.feeSourceUrl.startsWith('strata-durable-')?'durable':'reviewed';
+  if(feeMode==='durable')Object.assign(process.env,{STRATA_DURABLE_OWNER_FEE_ENABLED:'true',STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED:'true'});
+  const publicGet=(path:string)=>globalThis.fetch('https://external-api.kalshi.com'+path).then(r=>r.json());
+  const exchange:Exchange={
+   mode:'LIVE',
+   snapshot:async(identity)=>{
+    assert.deepEqual(identity,current.snapshot.identity);
+    return structuredClone(current.snapshot); // exact fresh signed mock digest, not an injected private executor cache
+   },
+   submit:async()=>{wireAttempts++;throw Error('cold_prepare_transport_disabled');},
+   cancel:async()=>{wireAttempts++;throw Error('cold_prepare_transport_disabled');},
+   market:async(ticker,side,_context,purpose)=>{
+    assert.equal(ticker,old.market);assert.equal(side,'YES');assert.equal(purpose,'ENTRY');
+    let verifiedAtMs:number;
+    if(feeMode==='reviewed'){
+     const fresh=await verifyReviewedApiFeeSourceStage(ownerId,'ORDER_ENTRY',policy.feeSourceUrl,ticker,{db});
+     assert.ok(fresh.ok,JSON.stringify(fresh));
+     assert.equal(fresh.identity.marketTicker,ticker);assert.equal(fresh.identity.sourceUrl,policy.feeSourceUrl);
+     verifiedAtMs=fresh.identity.verifiedAtMs;
+    }else{
+     const fresh=await verifyDurableFeeStage(ownerId,accountId,policy.feeSourceUrl,'ENTRY',ticker,undefined,db);
+     assert.ok(fresh.ok,JSON.stringify(fresh));
+     assert.equal(fresh.marketTicker,ticker);assert.equal(fresh.sourceDigest,scoped.fee_artifact_digest);
+     verifiedAtMs=fresh.verifiedAtMs;
+    }
+    feeReads++;
+    const observedAtMs=Date.now();
+    const [bookPayload,seriesPayload,marketPayload,eventPayload,seriesChangesPayload,eventChangesPayload]=await Promise.all([
+     getScopedKalshiJson(material,'/trade-api/v2/markets/'+ticker+'/orderbook','?depth=100',globalThis.fetch,'https://external-api.kalshi.com'),
+     publicGet('/trade-api/v2/series/KXBTC15M'),publicGet('/trade-api/v2/markets/'+ticker),publicGet('/trade-api/v2/events/'+market.event_ticker),
+     publicGet('/trade-api/v2/series/fee_changes'),publicGet('/trade-api/v2/events/fee_changes')
+    ]);
+    return ownedMarketEvidence({market:ticker,side,purpose,bookPayload,seriesPayload,marketPayload,eventPayload,seriesChangesPayload,eventChangesPayload,
+     observedAtMs,nowMs:Date.now(),configuredStakeCents:1500,policyVersion:policy.feePolicyVersion,sourceUrl:policy.feeSourceUrl,
+     formulaVersion:policy.feeFormulaVersion,artifactDigest:prepareBookMode==='wrong-fee'?'f'.repeat(64):scoped.fee_artifact_digest!,
+     policyHash,verifiedAtMs});
+   },
+  };
+  const makeExecutor=(owner=ownerId,clock=Date.now)=>{
+   const exec=new ProductionExecutor(ledger,exchange,clock);
+   exec.accountOwnerUserId=owner;
+   exec.bindIndependentLiveSource(source);
+   return exec;
+  };
+  assert.throws(()=>makeExecutor('10000000-0000-4000-8000-000000000000'),/direct_source_account_mismatch|direct_live_source_binding_invalid/);
+  let clockOffset=0;
+  const executor=makeExecutor(ownerId,()=>Date.now()+clockOffset),entry={enabled:true,v2Id:accepted.id,witness};
+  // Seed the same-process economic evidence through the real reconciliation
+  // path. Existing historical UNKNOWN exit receipts stay untouched.
+  await executor.reconcile();
+  assert.equal((await executor.prepareTerminalZeroV2Review({...entry,enabled:false})).status,'DISABLED');
+  await assert.rejects(executor.prepareTerminalZeroV2Review({...entry,v2Id:old.id}),/v2_prepare_source_scope_mismatch/);
+  prepareBookMode='worse';
+  await assert.rejects(executor.prepareTerminalZeroV2Review(entry),/live_money_|v2_prepare_fee/);
+  prepareBookMode='wrong-fee';
+  await assert.rejects(executor.prepareTerminalZeroV2Review(entry),/v2_prepare_fee_identity/);
+  prepareBookMode='normal';
+  const sourceProof=readRecrossProducerWitness(witness);
+  assert.ok(sourceProof);
+  assert.throws(()=>assertDirectEntryQuoteEvidence(sourceProof.source,Date.now()+5100),/expired/);
+  clockOffset=5100;
+  try{await assert.rejects(executor.prepareTerminalZeroV2Review(entry),/expired|stale|economic_discharge_runtime_evidence_unverified/);}
+  finally{clockOffset=0;}
+  const results=await Promise.all([executor.prepareTerminalZeroV2Review(entry),executor.prepareTerminalZeroV2Review(entry)]);
+  assert.deepEqual(results.map(x=>x.status).sort(),['ALREADY_CLAIMED','PREPARED_REVIEW_ONLY']);
+  const {rows:[prepared]}=await db.query(`SELECT p.*, (SELECT count(*)::int
+    FROM strata_terminal_zero_candidate.prepare_claim WHERE account_id=$1 AND market=$2) claims
+    FROM strata_terminal_zero_candidate.prepared_review p WHERE p.source_id=$3`,[accountId,old.market,accepted.id]);
+  assert.equal(prepared.claims,1);assert.equal(prepared.execution_authority,'NONE');assert.equal(prepared.stake_cents,1500);
+  assert.ok(prepared.planned_all_in_cents<=1500);assert.ok(prepared.limit_micros<=460000);assert.ok(prepared.contracts>0);
+  const after=await ledger.readAccount();assert.equal(after.reserved_micros,scoped.reserved_micros);assert.equal(after.cash_micros,scoped.cash_micros);
+  const sameIntentCount=(await db.query('SELECT count(*)::int n FROM public.v13_production_intent WHERE account_id=$1 AND market=$2',[accountId,old.market])).rows[0].n;
+  assert.equal(sameIntentCount,1);assert.equal(wireAttempts,0);
+  console.log('STRATA_V2_COLD_PREPARE_ATOMIC_PASS',JSON.stringify({feeMode,claims:1,preparations:1,duplicateRefused:true,
+   aboveReferenceRefused:true,expiredRefused:true,wrongFeeArtifactRefused:true,wrongOwnerRefused:true,oldSourceRefused:true,
+   unsignedFallback:false,signedBookReads,feeReads,contracts:prepared.contracts,limitMicros:prepared.limit_micros,
+   plannedAllInCents:prepared.planned_all_in_cents,stakeCents:1500,existingIntents:sameIntentCount,realOrders:0,wireAttempts,authority:'NONE'}));
   console.log('STRATA_V2_AFTER_DEATH_FRESH_FENCE_PASS',JSON.stringify({oldFence:String(old.fencing_token),fencingToken,oneNewSource:true,
    originalImmutable:true,staleRefused:true,oldFenceRefused:true,committedUnknownRefused:true,committedPartialRefused:true,signedReads,wireAttempts,realOrders:0,executionAuthority:'NONE'}));
  }finally{if(timer)clearInterval(timer);socket?.close();globalThis.fetch=originalFetch;}

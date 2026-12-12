@@ -204,7 +204,8 @@ export class ProductionExecutor {
        process.env.RAILWAY_PROJECT_ID||!/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??""))
        return {status:"DISABLED" as const,executionAuthority:"NONE" as const};
     const observed=readRecrossProducerWitness(input.witness), source=observed?.source;
-    requireProof(source?.brti&&isCurrentDecisionBrti(source.brti)&&this.#directSource?.environment==="LIVE_OBSERVATION",
+    requireProof(source?.brti&&isCurrentDecisionBrti(source.brti)&&this.#directSource?.environment==="LIVE_OBSERVATION"&&
+      !!this.accountOwnerUserId&&source.owner_user_id===this.accountOwnerUserId&&source.account_id===this.ledger.accountId,
       "v2_prepare_current_brti_required");
     const side=source.direction==="UP"?"YES":"NO";
     const book=await this.exchange.market(source.market_ticker,side,undefined,"ENTRY");
@@ -268,7 +269,7 @@ export class ProductionExecutor {
       requireProof(f.ok,f.ok?"":f.reason);
       requireProof(f.plannedAllInCents<=stake.cents&&f.plannedAllInCents<=p.maxEntryAllInCents,"v2_prepare_fee_inclusive_cap_exceeded");
       if(f.cashRisk)requireProof(book.fee.cashRisk?.marketTicker===source.market_ticker&&book.fee.cashRisk.side===side&&
-        book.fee.cashRisk.policyHash===p.policyHash,"v2_prepare_fee_identity");
+        book.fee.cashRisk.policyHash===p.policyHash&&book.fee.cashRisk.artifactDigest===a.fee_artifact_digest,"v2_prepare_fee_identity");
       requireProof(isCurrentDecisionBrti(source.brti)&&this.now()-source.original_oldest_ms<=p.maxQuoteAgeMs,"v2_prepare_observation_expired");
       const inserted=await tx.query(`WITH claim AS (
         INSERT INTO strata_terminal_zero_candidate.prepare_claim (account_id,market,source_id)
