@@ -360,6 +360,8 @@ function viewFrom(userId: string, account: ScopedAccount | null): UserExecutionV
     killSwitch: account.killSwitch,
     commissioningState: account.commissioningState,
     reconciledAt: account.reconciledAt,
+    realizedPnlCents: account.realizedPnlCents,
+    realizedPnlMicros: account.realizedPnlMicros ?? null,
     realizedDailyLossCents: 0,
     realizedTotalLossCents: 0,
     minimumExitApproved: account.minimumExitApproved,

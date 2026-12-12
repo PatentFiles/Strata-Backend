@@ -26,6 +26,7 @@ function account(owner: string | null, id: string, commissioned: boolean, cashMi
     execution_enabled: false,
     kill_switch: true,
     cash_micros: cashMicros,
+    realized_pnl_micros: owner === USER_A ? "1285100" : "-23600",
     reserved_micros: "0",
     minimum_exit_micros: 10000,
     reconciled_at: null,
@@ -153,6 +154,8 @@ test("missing migration fails closed and does not read the legacy account", asyn
   const view = await port.settings(USER_A);
   assert.equal(view.executionAccountExists, false);
   assert.equal(view.botCashCents, null);
+  assert.equal(view.realizedPnlMicros, null);
+  assert.equal(view.realizedPnlCents, null);
   assert.equal(view.legacyUnassigned, false);
   const control = await port.control(USER_A, "START");
   assert.equal(control.reason, "user_scope_not_migrated");
@@ -192,6 +195,8 @@ test("user A cannot read user B credentials, balances, stakes, or presets", asyn
   assert.equal(calls.some((call) => call.text.includes("decrypted_secrets") && call.params[0] === "vault-b"), false);
   const settings = await port.settings(USER_A);
   assert.equal(settings.botCashCents, 2500);
+  assert.equal(settings.realizedPnlCents, 128);
+  assert.equal(settings.realizedPnlMicros, "1285100");
   assert.equal(settings.ownerUserId, USER_A);
   const stake = await port.stake(USER_A, 500, 1);
   assert.equal(stake.ok, true);
