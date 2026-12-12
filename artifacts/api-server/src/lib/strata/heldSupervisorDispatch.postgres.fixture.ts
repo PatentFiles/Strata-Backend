@@ -706,7 +706,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'terminal_zero_recross'){
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
   const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
@@ -1011,7 +1011,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   };
   return c;
  }) as typeof db.connect;
- const priceBufferReplay=Boolean(bufferReplay);
+ const zeroRecross=bufferReplay==='terminal_zero_recross', priceBufferReplay=Boolean(bufferReplay);
+ let signedZeroHistoryReads=0, recrossOffer=false;
  let bufferMockTransportAt=0;
  const at=Date.now();let btc=priceBufferReplay?99990:(quoteSwing||noIncident)?100010:profiled&&!second?100010:99990,cash=0,qty=0,reads=0;
  let priceRefusal=priceRetry,entryBookReads=0;
@@ -1068,6 +1069,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      assert.equal(b.side,'bid');assert.equal(b.price,'0.4900');
      assert.equal(submitted.length,0);
      submitted.push({id:b.client_order_id,reduce:false,count});
+     if(zeroRecross){
+      orders.push({order_id:id,client_order_id:b.client_order_id,ticker:successor,book_side:'bid',
+       subaccount_number:1,exchange_index:2,created_time:orderTime,status:'canceled',
+       yes_price_dollars:b.price,initial_count_fp:b.count,fill_count_fp:'0.00',remaining_count_fp:'0.00',reduce_only:false});
+      return respond({order_id:id,client_order_id:b.client_order_id,fill_count:'0.00',remaining_count:'0.00',ts_ms:Date.now()},201);
+     }
      return respond({message:'fixture_transport_outcome_unknown'},503);
     }
     if(quoteSwing){
@@ -1212,6 +1219,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    if(refuseExitHistory&&submitted.length===2&&path==='/trade-api/v2/portfolio/balance'){blockedExitReads++;return respond({},503);}
    if(path==='/trade-api/v2/portfolio/balance')return respond({balance_dollars:(cash/1000000).toFixed(6),subaccount:1,exchange_index:2});
    if(path.includes('/historical/'))return respond({orders:[],fills:[],cursor:''});
+   if(zeroRecross&&orders.length&&method==='GET'&&path==='/trade-api/v2/portfolio/orders'){
+    const h=new Headers(init?.headers), ts=h.get('KALSHI-ACCESS-TIMESTAMP');
+    assert.equal(h.get('KALSHI-ACCESS-KEY'),material.keyId);
+    assert(verify('sha256',Buffer.from(ts+'GET'+path),{key:createPublicKey(material.privateKey),padding:constants.RSA_PKCS1_PSS_PADDING,saltLength:32},Buffer.from(h.get('KALSHI-ACCESS-SIGNATURE')!,'base64')));
+    signedZeroHistoryReads++;
+   }
    if(path==='/trade-api/v2/portfolio/orders')return respond({orders:[{
     client_order_id:o.request.clientOrderId,ticker:o.request.market,order_id:o.orderId,status:'executed',
     book_side:'ask',yes_price_dollars:'0.49',initial_count_fp:'3.00',fill_count_fp:'3.00',
@@ -1219,13 +1232,13 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    if(path==='/trade-api/v2/portfolio/fills')return respond({fills:[{
     trade_id:f.id,order_id:f.orderId,ticker:f.market,count_fp:'3.00',yes_price_dollars:'0.51',no_price_dollars:'0.49',
     fee_cost:'0.052500',created_time:new Date(f.occurredAtMs).toISOString(),subaccount_number:1,exchange_index:2},...fills],cursor:''});
-   if(path==='/trade-api/v2/portfolio/positions')return respond({market_positions:submitted.length?[{ticker:successor,
+   if(path==='/trade-api/v2/portfolio/positions')return respond({market_positions:submitted.length&&!zeroRecross?[{ticker:successor,
     position_fp:((quoteSwing||noIncident?-qty:qty)/100).toFixed(2),subaccount_number:1,exchange_index:2}]:[],cursor:''});
    if(path==='/trade-api/v2/portfolio/settlements')return respond({settlements:[held.rawSettlement],cursor:''});
    if(path.endsWith('/orderbook')&&priceBufferReplay){entryBookReads++;
-    const no=entryBookReads===2?[['0.5200','17496.83'],['0.5100','6566.09']]:
+    const no=recrossOffer?[['0.5400','100.00']]:entryBookReads===2?[['0.5200','17496.83'],['0.5100','6566.09']]:
       [[entryBookReads===1?'0.4900':'0.5100','100.00']];
-    const resp=respond({orderbook_fp:{yes_dollars:[['0.4700','100.00']],no_dollars:no}});
+    const resp=respond({orderbook_fp:{yes_dollars:[[recrossOffer?'0.4500':'0.4700','100.00']],no_dollars:no}});
     Object.defineProperty(resp,'url',{value:u.href});return resp;
    }
    if(path.endsWith('/orderbook')&&quoteSwing){entryBookReads++;
@@ -1293,7 +1306,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    STRATA_PROTECTIVE_EXIT_SIGNED_RELEASE:'true',STRATA_ECONOMIC_EXIT_FINALITY_ENABLED:'true',
    STRATA_INDEPENDENT_LIVE_SOURCE_V1:'true',
    STRATA_INDEPENDENT_LIVE_SOURCE_V1_SCOPES:JSON.stringify([{ownerId:owner,accountId:account,releaseSha:sha}])});
-  const probe=await probeCurrentKalshiFeeApi(globalThis.fetch,Date.now,successor);
+  if(zeroRecross)process.env.STRATA_LIVE_DECISION_ANALYTICS_ENABLED='true';
+   const probe=await probeCurrentKalshiFeeApi(globalThis.fetch,Date.now,successor);
   const fee=preparePdfFreeApiFeePolicyReview(probe);assert(fee.ok,JSON.stringify(fee));
   await reset(fee.reviewCandidateDigest,setup);
   if(quoteSwing==='mixed'){
@@ -1435,6 +1449,30 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(receipt.length,1);
     assert.match(receipt[0].reason,/stale|expired|deadline|wire|fresh/);
     console.log('BUFFER_STALE_REPLAY',JSON.stringify({durable,qualifier:51,sealed:49,mockTransportCalls:0,reason:receipt[0].reason}));
+    return;
+   }
+   if(zeroRecross){
+    const state=async()=> (await setup.query(`SELECT i.id,i.state,i.terminal,i.filled_hundredths,i.exchange_order_id,
+      a.blocked_reason,a.reserved_micros,
+      (SELECT count(*)::int FROM public.strata_direct_entry_source s WHERE s.account_id=a.id AND s.market_ticker=$2) sources
+      FROM public.v13_production_intent i JOIN public.v13_production_account a ON a.id=i.account_id
+      WHERE i.account_id=$1 AND i.market=$2 AND i.kind='ENTRY'`,[account,successor])).rows;
+    await until(async()=>signedZeroHistoryReads>0&&submitted.length===1&&(await state())[0]?.state==='TERMINAL',describe);
+    const first=await state();
+    assert.equal(first.length,1);assert.equal(first[0].terminal,true);assert.equal(Number(first[0].filled_hundredths),0);
+    assert.ok(first[0].exchange_order_id);assert.equal(Number(first[0].reserved_micros),0);assert.equal(first[0].blocked_reason,null);
+    recrossOffer=true;btc=99990;
+    const priorReads=reads;
+    await until(async()=>reads>=priorReads+2,describe);btc=100010;
+    const blocked=async()=> (await setup.query(`SELECT facts FROM private.strata_live_decision_log_v1
+      WHERE execution_account_id=$1 AND reason_code='crossing_already_consumed'
+      AND facts->>'qualifyingTrigger'='true' AND facts->>'freshCross'='true' AND (facts->>'entryOffer')::numeric=.46`,[account])).rows;
+    await until(async()=>(await blocked()).length>0,describe,8500);
+    assert.equal(submitted.length,1);assert.deepEqual(await state(),first);assert.equal(first[0].sources,1);
+    assert.equal(httpErrors.length,0,JSON.stringify(httpErrors));assert.equal(fills.length,0);
+    const stopped=await control.stop({userId:owner,accountId:account,action:'STOP'});
+    assert.equal(stopped.workerStopped,true);
+    console.log('STRATA_494_TERMINAL_ZERO_RECROSS',JSON.stringify({durable,signedZeroHistoryReads,venueState:'TERMINAL_ZERO',qualifiedSecondCross:46,guard:'crossing_already_consumed',ledgerIntents:1,interceptedWrites:1,realOrders:0}));
     return;
    }
    await until(async()=>submitted.length===1&&(await entryRow())[0]?.state==='UNKNOWN',describe);
