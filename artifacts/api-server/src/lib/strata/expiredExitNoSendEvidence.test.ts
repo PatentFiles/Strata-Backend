@@ -36,6 +36,14 @@ function fixture(markerPresent=false,fractional=false){
 }
 function db(f:ReturnType<typeof fixture>){return {async query(sql:string,args?:unknown[]){
  assert.doesNotMatch(sql,/\b(INSERT|UPDATE|DELETE|CALL|TRUNCATE|FOR SHARE)\b/i);
+ // Terminal zero-fill EXITs now inspect retained historical receipts as well.
+ // This fixture has none: every actual venue order must remain expected.
+ if(sql.includes("r.kind IN ('TERMINAL_ZERO_FILL_ARCHIVE_V1','TERMINAL_ZERO_FILL_EXIT_ARCHIVE_V1')")){
+  assert.deepEqual(args,[accountId,f.rows.filter(i=>(i.kind==='ENTRY'||i.kind==='EXIT')&&
+   i.state==='TERMINAL'&&i.terminal===true&&String(i.filled_hundredths)==='0'&&
+   typeof i.exchange_order_id==='string'&&i.exchange_order_id.length>0).map(i=>String(i.id))]);
+  return {rows:[]};
+ }
  if(sql.includes('v13_production_account')){assert.deepEqual(args,[owner]);return {rows:[f.account]};}
  if(sql.includes('FROM public.v13_production_intent')){assert.deepEqual(args,[accountId]);return {rows:f.rows};}
  if(sql.includes('FROM public.v13_production_observation')){assert.equal(args?.[0],accountId);return {rows:f.observations};}

@@ -1,3 +1,4 @@
+import {zeroFillExitFixture} from './retainedZeroFillExitFixture';
 import {durableReauthorizationHistoryIsFlat} from './durableFeeReauthorization';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -66,13 +67,13 @@ test('no terminal zero-fill candidate performs no extra SQL',async()=>{
  const result=await readRetainedZeroFillOrders({query:async()=>{throw Error('unexpected SQL');}},account,[]);
  assert.deepEqual(result,[]);
 });
-test('native-proof query is bounded, read-only, owner scoped and locks both source and archive receipts',async()=>{
+test('native-proof query is bounded, SELECT-only and owner scoped even inside a locked transition',async()=>{
  const f=fixture();let sql='';
  const rows=[{...f.receipt,owner_id:owner,source_id:f.source.id,source_kind:f.source.kind,source_payload:f.source.payload,
  source_digest:f.source.digest,source_observed_at:f.source.observed_at,has_financial_events:false,nonzero_position:false}];
  const db={query:async(q:string,args?:unknown[])=>{sql=q;assert.equal(args?.[0],account);return {rows};}};
  assert.equal((await readRetainedZeroFillOrders(db,account,[f.intent],true)).length,1);
- assert.match(sql,/LIMIT 65 FOR SHARE OF r,s$/);assert.match(sql,/a.owner_user_id/);
+ assert.match(sql,/LIMIT 65$/);assert.doesNotMatch(sql,/FOR (SHARE|UPDATE)/);assert.match(sql,/a.owner_user_id/);
  rows[0]!.has_financial_events=true;await assert.rejects(readRetainedZeroFillOrders(db,account,[f.intent]));
  rows[0]!.has_financial_events=false;rows[0]!.nonzero_position=true;await assert.rejects(readRetainedZeroFillOrders(db,account,[f.intent]));
 });
@@ -87,4 +88,48 @@ test('fee renewal accepts only the verified omission, without rewriting the fres
  assert.equal(durableReauthorizationHistoryIsFlat({...snapshot,orders:[{...f.snapshot.orders[0]!,filledHundredths:'100'}]},history,true),false);
  assert.equal(durableReauthorizationHistoryIsFlat({...snapshot,orders:[f.snapshot.orders[0]!]},{...history,neverPosted:[{clientOrderId:f.request.clientOrderId}]},true),false);
  assert.deepEqual(snapshot.orders,[]);
+});
+
+
+// EXIT uses its own receipt kind and a filled, same-account parent. Merely
+// changing an ENTRY kind, hashing a new payload, or seeing today's flat cash
+// cannot produce historical proof.
+
+test('exact historical zero-fill EXIT can be retained without reconstructing fresh provider data',()=>{
+ const f=zeroFillExitFixture();
+ const proof=validateRetainedZeroFillOrder(f.intent,f.receipt,f.source,f.owner,f.account,f.parent);
+ const current={...f.snapshot,observedAtMs:Date.now(),positions:[],orders:[f.snapshot.orders[1]!]};
+ const expected=currentExpectedHistoryRequests({expectedRequests:[f.request,f.parent.request],retainedZeroFillOrders:[proof]},current);
+ assert.deepEqual(expected,[f.parent.request]);assert.equal(migrationFlatHistoryCheck(current,expected).ok,true);
+ assert.equal(current.orders.length,1);assert.equal(f.intent.state,'TERMINAL');assert.equal(f.intent.filled_hundredths,'0');
+ for(const patch of [{orders:[...current.orders,{...f.snapshot.orders[0]!,terminal:false}]},
+  {fills:[...current.fills,{...current.fills[0]!,id:'unexpected',clientOrderId:f.request.clientOrderId,orderId:f.intent.exchange_order_id}]}])
+  assert.throws(()=>currentExpectedHistoryRequests({expectedRequests:[f.request,f.parent.request],retainedZeroFillOrders:[proof]},{...current,...patch}));
+});
+for(const [name,change] of [
+ ['wrong parent owner account',(f:ReturnType<typeof zeroFillExitFixture>)=>{f.parent.account_id='foreign';}],
+ ['wrong parent identity',(f:ReturnType<typeof zeroFillExitFixture>)=>{f.parent.id='different';}],
+ ['unfilled parent',(f:ReturnType<typeof zeroFillExitFixture>)=>{f.parent.filled_hundredths='0';}],
+ ['UNKNOWN exit',(f:ReturnType<typeof zeroFillExitFixture>)=>{f.intent.state='UNKNOWN';}],
+ ['partial exit fill',(f:ReturnType<typeof zeroFillExitFixture>)=>{f.intent.filled_hundredths='1';}],
+ ['reserved exit funds',(f:ReturnType<typeof zeroFillExitFixture>)=>{f.intent.reserved_micros='1';}],
+ ['entry receipt cannot approve exit',(f:ReturnType<typeof zeroFillExitFixture>)=>{f.receipt.kind=ZERO_FILL_ARCHIVE_KIND;}],
+ ['tampered original holding',(f:ReturnType<typeof zeroFillExitFixture>)=>{f.receipt.payload.snapshot.positions[0]!.quantityHundredths='0';f.receipt.digest=digest(f.receipt.payload);}],
+ ['tampered captured order',(f:ReturnType<typeof zeroFillExitFixture>)=>{f.snapshot.orders[0]!.filledHundredths='100';f.receipt.digest=digest(f.receipt.payload);}],
+ ['wrong receipt parent',(f:ReturnType<typeof zeroFillExitFixture>)=>{f.receipt.payload.parentIntentId='other';f.receipt.digest=digest(f.receipt.payload);}],
+ ['changed parent capability',(f:ReturnType<typeof zeroFillExitFixture>)=>{f.parent.capability_digest='a'.repeat(64);}],
+] as const)test('retained EXIT refuses '+name,()=>{
+ const f=zeroFillExitFixture();change(f);
+ assert.throws(()=>validateRetainedZeroFillOrder(f.intent,f.receipt,f.source,f.owner,f.account,f.parent));
+});
+
+test('EXIT archive reader binds the actual parent and rejects financial events or cross-tenant receipts',async()=>{
+ const f=zeroFillExitFixture();
+ const row={...f.receipt,owner_id:f.owner,source_id:f.source.id,source_kind:f.source.kind,source_payload:f.source.payload,source_digest:f.source.digest,source_observed_at:f.source.observed_at,has_financial_events:false,nonzero_position:false};
+ const db={query:async(sql:string,args?:unknown[])=>{assert.match(sql,/TERMINAL_ZERO_FILL_EXIT_ARCHIVE_V1/);assert.doesNotMatch(sql,/FOR (SHARE|UPDATE)/);assert.equal(args?.[0],f.account);return {rows:[row]};}};
+ assert.equal((await readRetainedZeroFillOrders(db,f.account,[f.parent,f.intent],true)).length,1);
+ await assert.rejects(readRetainedZeroFillOrders(db,f.account,[f.intent]));
+ row.has_financial_events=true;await assert.rejects(readRetainedZeroFillOrders(db,f.account,[f.parent,f.intent]));
+ row.has_financial_events=false;row.owner_id='22222222-2222-4222-8222-222222222222';
+ await assert.rejects(readRetainedZeroFillOrders(db,f.account,[f.parent,f.intent]));
 });

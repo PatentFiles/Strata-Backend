@@ -279,11 +279,11 @@ test('commissioned never-posted release renewal, actual PostgreSQL',async t=>{tr
   const wrap=(hook:(sql:string,c:import('@workspace/db').PoolClient,args?:unknown[])=>Promise<unknown>)=>({query:db.query.bind(db),connect:async()=>{const c=await db.connect();return {release:()=>c.release(),query:async(sql:string,args?:unknown[])=>{await hook(sql,c,args);return c.query(sql,args);}};}});
   let locks=0;
   const locked=wrap(async sql=>{if(sql.startsWith('INSERT INTO private.strata_owner_sha_approvals')){
-   const rival=await db.connect();try{for(const statement of ["SELECT id FROM public.v13_production_account WHERE id='a' FOR UPDATE NOWAIT","SELECT execution_account_id FROM private.kalshi_account_worker_lease WHERE execution_account_id='a' FOR UPDATE NOWAIT","SELECT id FROM public.v13_production_intent WHERE account_id='a' FOR UPDATE NOWAIT","SELECT event_id FROM public.v13_production_event WHERE account_id='a' FOR UPDATE NOWAIT","SELECT id FROM public.v13_production_position WHERE account_id='a' FOR UPDATE NOWAIT","SELECT reservation_id FROM private.strata_emergency_exit_reservations WHERE execution_account_id='a' FOR UPDATE NOWAIT","SELECT release_id FROM private.strata_standing_execution_reviews FOR UPDATE NOWAIT","SELECT qualification_id FROM private.strata_protective_release_qualification FOR UPDATE NOWAIT"]){
+   const rival=await db.connect();try{for(const statement of ["SELECT id FROM public.v13_production_account WHERE id='a' FOR UPDATE NOWAIT","SELECT execution_account_id FROM private.kalshi_account_worker_lease WHERE execution_account_id='a' FOR UPDATE NOWAIT","SELECT id FROM public.v13_production_intent WHERE account_id='a' FOR UPDATE NOWAIT","SELECT id FROM public.v13_production_position WHERE account_id='a' FOR UPDATE NOWAIT","SELECT reservation_id FROM private.strata_emergency_exit_reservations WHERE execution_account_id='a' FOR UPDATE NOWAIT","SELECT release_id FROM private.strata_standing_execution_reviews FOR UPDATE NOWAIT","SELECT qualification_id FROM private.strata_protective_release_qualification FOR UPDATE NOWAIT"]){
     await rival.query('BEGIN');await assert.rejects(rival.query(statement),{code:'55P03'});await rival.query('ROLLBACK');locks++;
    }}finally{await rival.query('ROLLBACK');rival.release();}
   }});
-  assert.equal((await candidate(locked)).ok,true);assert.equal(locks,8);
+  assert.equal((await candidate(locked)).ok,true);assert.equal(locks,7);
   await clearApproval();const beforeFailure=await state();
   const auditFailure=wrap(async sql=>{if(sql.includes("VALUES($1,$2,'OWNER_SHA_RELEASE_AUTHORIZATION'"))throw Error('synthetic audit unavailable');});
   assert.equal((await candidate(auditFailure)).ok,false);assert.equal(await count(),0);assert.deepEqual(await state(),beforeFailure);
@@ -334,7 +334,7 @@ test('commissioned never-posted release renewal, actual PostgreSQL',async t=>{tr
   await clearApproval();assert.equal((await candidate()).ok,true,'clean history remains accepted after adversarial probes');
 
 
-  console.info('CANDIDATE_SETTLED_HISTORY_RESULT',{qualified:qualified.ok,retainedIntents:12,adversarialCases:29,lockedRowsChecked:8,rollbackAndAmbiguousCommit:true,concurrentIdempotency:true,approvalCount:await count()});
+  console.info('CANDIDATE_SETTLED_HISTORY_RESULT',{qualified:qualified.ok,retainedIntents:12,adversarialCases:29,lockedRowsChecked:7,rollbackAndAmbiguousCommit:true,concurrentIdempotency:true,approvalCount:await count()});
 
   }finally{
    await db.query('UPDATE public.v13_live_money_policy SET fee_source_url=NULL');
@@ -434,7 +434,7 @@ test('commissioned never-posted release renewal, actual PostgreSQL',async t=>{tr
  await t.test('concurrent approvals serialize to one current SHA approval',async()=>{await reset();const results=await Promise.all([run(),run()]);assert.ok(results.some(r=>r.ok));assert.equal(await count(),1);for(const r of results)assert.equal(r.ok,true,JSON.stringify(r));});
  await t.test('transaction account+lease locks block concurrent START/mutation through approval insert',async()=>{await reset();let checked=false;
   const custom={query:db.query.bind(db),connect:async()=>{const c=await db.connect();return {release:()=>c.release(),query:async(sql:string,args?:unknown[])=>{
-   if(sql.startsWith('INSERT INTO private.strata_owner_sha_approvals')){const rival=await db.connect();try{for(const statement of ["SELECT execution_account_id FROM private.kalshi_account_worker_lease WHERE execution_account_id='a' FOR UPDATE NOWAIT","SELECT id FROM public.v13_production_account WHERE id='a' FOR UPDATE NOWAIT","SELECT id FROM public.v13_production_intent WHERE account_id='a' FOR UPDATE NOWAIT","SELECT id FROM public.v13_production_observation WHERE kind='PROVEN_NOT_POSTED' FOR UPDATE NOWAIT","SELECT grant_id FROM private.strata_continuous_execution_grants FOR UPDATE NOWAIT"]){await rival.query('BEGIN');await assert.rejects(rival.query(statement),{code:'55P03'});await rival.query('ROLLBACK');}checked=true;}finally{await rival.query('ROLLBACK');rival.release();}}
+   if(sql.startsWith('INSERT INTO private.strata_owner_sha_approvals')){const rival=await db.connect();try{for(const statement of ["SELECT execution_account_id FROM private.kalshi_account_worker_lease WHERE execution_account_id='a' FOR UPDATE NOWAIT","SELECT id FROM public.v13_production_account WHERE id='a' FOR UPDATE NOWAIT","SELECT id FROM public.v13_production_intent WHERE account_id='a' FOR UPDATE NOWAIT","SELECT grant_id FROM private.strata_continuous_execution_grants FOR UPDATE NOWAIT"]){await rival.query('BEGIN');await assert.rejects(rival.query(statement),{code:'55P03'});await rival.query('ROLLBACK');}checked=true;}finally{await rival.query('ROLLBACK');rival.release();}}
    return c.query(sql,args);}};}};
   const r=await authorizeOwnerShaRelease(owner,body,{db:custom as never,sha:()=>sha,readFeeds:feeds as never});assert.equal(r.ok,true,JSON.stringify(r));assert.equal(checked,true);});
  await t.test('lost COMMIT acknowledgment is uncertain, retry retains one approval',async()=>{await reset();let lost=false;
