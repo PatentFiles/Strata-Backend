@@ -1,0 +1,57 @@
+index 7f239a6..a0fee74 100644
+--- a/artifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts
++++ b/artifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts
+@@ -27,6 +27,7 @@ import {pool,type Pool} from '@workspace/db';
+ import {installRestrictedProtectiveRuntime,assertRestrictedAuthority,assertRestrictedOutcome,restrictedRuntimeDiagnostics,beginRestrictedRuntimeDiagnostics} from './restrictedProtectiveRuntime.fixture';
+ import {V13_CHAMPION_PARAMETER_SET,V13_CHAMPION_PARAMETER_HASH} from '@workspace/v13-strategy';
+ import {digest,type Request,type Snapshot} from '../v13-production/types';
++import {stageTerminalZeroCandidate} from '../v13-production/terminalZeroDurableReviewCandidate';
+ import {inspectTerminalZeroUnderWorkerLock} from '../v13-production/terminalZeroLockedShadow.fixture';
+ import {inspectFreshCommittedTerminalZero} from '../v13-production/terminalZeroVenueBoundary.fixture';
+ import {reconciliationObservation} from '../v13-production/reconciliationObservation';
+@@ -1526,6 +1527,44 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
+     assert.equal(staleFence.reason,'worker_lease_changed');
+     const wrongPolicy=await inspectTerminalZeroUnderWorkerLock(ledger,{...opts,enabled:true,scope:{...opts.scope,policyHash:'other'}});
+     assert.equal(wrongPolicy.outcome,'REFUSED');
++    await setup.query(readFileSync('../../docs/qualification/terminal-zero-durable-candidate.sql','utf8'));
++    const reviewId=randomUUID();
++    await setup.query(`INSERT INTO strata_terminal_zero_candidate.eligibility
++      (account_id,market,owner_id,policy_hash,release_sha,review_id,expires_at) VALUES($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '20 sec')`,
++      [account,successor,owner,policyHash,sha,reviewId]);
++    const current=(await setup.query(`SELECT o.id,a.evidence_digest FROM public.v13_production_account a
++      JOIN public.v13_production_observation o ON o.account_id=a.id AND o.kind='RECONCILIATION'
++       AND o.payload->>'fullSnapshotDigest'=a.evidence_digest WHERE a.id=$1 ORDER BY o.observed_at DESC LIMIT 1`,[account])).rows[0];
++    const currentSnapshot=signedWorkerSnapshots.get(current.evidence_digest);
++    assert.ok(currentSnapshot);
++    const candidate={scope:{accountId:account,ownerId:owner,market:successor,policyHash,releaseSha:sha,
++      reviewId,holderId:lease.holder_id,fencingToken:String(lease.fencing_token),originalIntentId:first[0].id,
++      orderId:first[0].exchange_order_id,priorReconciliationId:verified.observationId,reconciliationId:current.id,
++      laterCrossingId:candidateObservedId,intentId:randomUUID()},currentSnapshot,priorSnapshot:snap,now:Date.now,
++      writeInertWitness:async()=>{throw Error('unexpected_write');}};
++    assert.deepEqual(await stageTerminalZeroCandidate(ledger,candidate),{state:'DISABLED',executionAuthority:'NONE'});
++    await assert.rejects(stageTerminalZeroCandidate(ledger,{...candidate,enabled:true}),/terminal_zero_candidate_gate_refused/);
++    await setup.query('UPDATE strata_terminal_zero_candidate.eligibility SET enabled=true WHERE account_id=$1',[account]);
++    let entered=false;
++    await assert.rejects(stageTerminalZeroCandidate(ledger,{...candidate,enabled:true,writeInertWitness:async tx=>{
++     entered=true;
++     // Never mint a fake paper/unchecked source. Use the genuine first source and let existing SQL refuse an invalid new crossing binding.
++     await tx.query(`INSERT INTO public.v13_production_intent
++      (id,account_id,direct_source_id,crossing_key,kind,market,side,state,terminal,
++       request,decision,policy_hash,fee_fingerprint,capability_digest,client_order_id,reserved_micros,exit_fee_micros)
++       SELECT $2,account_id,direct_source_id,market||':terminal-zero-candidate',kind,market,side,'BLOCKED',true,
++        request,jsonb_build_object('executionAuthority','NONE','originalIntentId',id::text,'reconciliationId',$3::text,'laterCrossingId',$4::text),
++        policy_hash,fee_fingerprint,capability_digest,'v13p-'||$2,0,0
++       FROM public.v13_production_intent WHERE id=$1`,
++       [first[0].id,candidate.scope.intentId,candidate.scope.reconciliationId,candidateObservedId]);
++    }}),{code:'23505',constraint:'v13_production_direct_source_unique'});
++    assert.equal(entered,true,'claim reached existing native immutable source uniqueness');
++    await assert.rejects(stageTerminalZeroCandidate(ledger,{...candidate,enabled:true,writeInertWitness:async()=>{}}),
++      (e:any)=>e?.constraint==='claim_intent_id_fkey'||e?.message==='terminal_zero_candidate_immutable_intent_missing');
++    const claimCount=(await setup.query('SELECT count(*)::int n FROM strata_terminal_zero_candidate.claim')).rows[0].n;
++    assert.equal(claimCount,0);
++    console.log('STRATA_DURABLE_TERMINAL_ZERO_BLOCKED_SOURCE_PASS',JSON.stringify({defaultOff:true,disabledRefused:true,existingSourceUniqueRefused:true,
++      missingIntentCommitRefused:true,orphanClaims:claimCount,realOrders:0}));
+     assert.equal(submitted.length,1);assert.deepEqual(await state(),first);assert.equal(first[0].sources,1);
+     assert.equal(httpErrors.length,0,JSON.stringify(httpErrors));assert.equal(fills.length,0);
+     const stopped=await control.stop({userId:owner,accountId:account,action:'STOP'});
+
