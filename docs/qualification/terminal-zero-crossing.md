@@ -16,3 +16,7 @@ The first 50¢ IOC had a terminal zero fill. The later, distinct 46¢ YES crossi
 ### Interaction with the existing pre-intent price-refusal path
 
 Add a separate regression in which source generation one produces a price refusal without posting, source generation two produces the first actual IOC, that IOC is independently verified terminal zero, and another crossing arrives. The initial recross release must keep this case blocked unless separately qualified; do not increase the source-generation limit or count source observations as financial intents. The current native baseline test covers the ordinary first-IOC-zero path only.
+
+### Real account lock and rollback controls
+
+The scratch claim serializes contenders on a synthetic approval row; that is not the production account lock. In the actual worker fixture, hold the real account lock in session A and stage a candidate in session B. Commit STOP or a newer signed reconciliation revision with pending exposure before releasing A. B must recheck current lease, account revision and immutable signed evidence against its sealed new crossing after acquiring the lock, refuse without consuming the successor or sending anything, and preserve the existing intent. Inject rollback after tentative admission but before the new immutable intent commits; a later valid contender must not be blocked by an orphan claim. Once an intent commits with UNKNOWN, refuse further attempts. A distinct synthetic identifier alone is not a fresh crossing.
