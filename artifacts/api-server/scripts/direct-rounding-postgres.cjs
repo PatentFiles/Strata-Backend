@@ -11,12 +11,25 @@ let passed=0;function pass(s){passed++;console.log('PASS '+s);}
 async function rejects(sql,regex){try{await c.query(sql);throw Error('expected rejection '+sql);}catch(e){assert.match(e.message,regex);}}
 async function main(){await c.connect();await a.connect();await b.connect();
 const server=await c.query('SELECT current_database() AS db,current_user AS usr,host(inet_server_addr()) AS host,inet_server_port() AS port');assert.deepEqual(server.rows[0],{db:parsed.pathname.slice(1),usr:'v13_test',host:'127.0.0.1',port:Number(parsed.port)});
-await c.query(`CREATE ROLE anon;CREATE ROLE authenticated;CREATE ROLE rounding_reader;CREATE ROLE rounding_reviewer;CREATE SCHEMA private;
+await c.query(`CREATE ROLE anon;CREATE ROLE authenticated;CREATE ROLE service_role;CREATE ROLE strata_paper_runtime;CREATE ROLE strata_api_runtime;CREATE ROLE rounding_reader;CREATE ROLE rounding_reviewer;CREATE SCHEMA private;
 CREATE TABLE public.v13_production_account(id text PRIMARY KEY,owner_user_id uuid,commissioned boolean,subaccount bigint,exchange_index bigint,key_fingerprint text,kalshi_connection_id uuid);
 INSERT INTO public.v13_production_account VALUES('${id}','${owner}',true,1,2,'${'a'.repeat(64)}','${owner}');`);
-await c.query(fs.readFileSync(require('node:path').resolve(__dirname,'../../../docs/qualification/direct-rounding-authority.sql'),'utf8'));pass('migration applies on real PostgreSQL');
+await c.query(fs.readFileSync(require('node:path').resolve(__dirname,'../../../supabase/migrations/20261212015000_direct_rounding_authority_schema.sql'),'utf8'));pass('migration applies on real PostgreSQL');
 const insert=(gen,state='PENDING_REVIEW')=>`INSERT INTO private.strata_direct_rounding_authority(account_id,owner_user_id,scope_generation,documentation_policy_digest,execution_fingerprint,verification_fingerprint,state,review_record_digest,reviewed_by_user_id,issued_at,expires_at)VALUES('${id}','${owner}',${gen},'${'c'.repeat(64)}','${'a'.repeat(64)}','${'b'.repeat(64)}','${state}','${'d'.repeat(64)}','${owner}',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '1 hour')`;
 await c.query(insert(1,'APPROVED'));pass('text account approved test fixture accepted');
+await c.query('GRANT USAGE ON SCHEMA private TO strata_api_runtime, strata_paper_runtime, service_role');
+await c.query('SET ROLE strata_api_runtime');
+assert.equal((await c.query('SELECT count(*)::int n FROM private.strata_direct_rounding_authority')).rows[0].n,1);
+await rejects(insert(2),/permission denied/);
+await rejects("UPDATE private.strata_direct_rounding_authority SET state='REVOKED'",/permission denied/);
+await c.query('RESET ROLE');
+for(const role of ['strata_paper_runtime','service_role']){
+ await c.query('SET ROLE '+role);
+ await rejects('SELECT count(*) FROM private.strata_direct_rounding_authority',/permission denied/);
+ await c.query('RESET ROLE');
+}
+pass('API runtime read-only, no paper or client-side service access');
+
 await rejects(`UPDATE private.strata_direct_rounding_authority SET account_id='wrong'`,/identity is immutable/);
 await rejects(`UPDATE private.strata_direct_rounding_authority SET documentation_policy_digest='${'e'.repeat(64)}'`,/only be revoked/);
 await rejects(`DELETE FROM private.strata_direct_rounding_authority`,/cannot be deleted/);
