@@ -1,0 +1,9 @@
+{
+  "deploy": {
+    "preDeployCommand": [
+      "sh scripts/direct-rounding-diagnostic-railway.sh"
+    ],
+    "startCommand": "node -e 'process.exit(86)'",
+    "restartPolicyType": "NEVER"
+  }
+}
