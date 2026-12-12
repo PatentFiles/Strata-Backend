@@ -1,7 +1,7 @@
 import {recoverOwnerStaleLease,OWNER_STALE_LEASE_CONFIRMATION} from './ownerStaleLeaseRecovery';
 import {runtimeAuthSql} from './runtimeAuthRelation';
 import { normalizePrimaryDisplayMoney, normalizeWalletDisplayMoney } from "./primaryDisplayMoney";
-import { ownedCashProjection } from "./ownedCashPrecision";
+import { ownedCashProjection, realizedPnlProjection } from "./ownedCashPrecision";
 import {createWalletDisplayReads} from "./walletDisplayReads";
 import { randomUUID } from "node:crypto";
 import {
@@ -91,6 +91,10 @@ const ACCOUNT_SQL = `
          a.commissioned, a.execution_enabled, a.kill_switch, a.blocked_reason,
          a.cash_micros::text AS cash_micros, a.reserved_micros::text AS reserved_micros,
          a.minimum_exit_micros, a.reconciled_at,
+         -- Booked results include fees. Funding, open cost basis and unfilled orders
+         -- must never become profit, even if they change available bot cash.
+         (SELECT coalesce(sum(e.pnl_micros), 0)::text FROM public.v13_production_event e
+          WHERE e.account_id = a.id) AS realized_pnl_micros,
          p.state AS policy_state, p.version AS policy_version, p.max_entry_stake_cents,
          s.configured_stake_cents, s.revision AS stake_revision,
          s.risk_preset_id, s.risk_preset_revision, s.risk_capital_cents,
@@ -313,7 +317,7 @@ function accountFrom(userId: string, row: Record<string, unknown>): ScopedAccoun
     unresolvedOrderCount: 0,
     realizedDailyLossCents: 0,
     realizedTotalLossCents: 0,
-    realizedPnlCents: null,
+    ...realizedPnlProjection(row.realized_pnl_micros),
     minimumExitApproved: (integer(row.minimum_exit_micros) ?? 0) > 0,
     primaryCashCents: null,
     primaryPortfolioValueCents: null,
@@ -356,6 +360,8 @@ function viewFrom(userId: string, account: ScopedAccount | null): UserExecutionV
     killSwitch: account.killSwitch,
     commissioningState: account.commissioningState,
     reconciledAt: account.reconciledAt,
+    realizedPnlCents: account.realizedPnlCents,
+    realizedPnlMicros: account.realizedPnlMicros ?? null,
     realizedDailyLossCents: 0,
     realizedTotalLossCents: 0,
     minimumExitApproved: account.minimumExitApproved,

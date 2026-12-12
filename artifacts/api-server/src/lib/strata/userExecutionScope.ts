@@ -37,6 +37,7 @@ export interface ScopedAccount {
   realizedDailyLossCents: number;
   realizedTotalLossCents: number;
   realizedPnlCents: number | null;
+  realizedPnlMicros?: string | null;
   minimumExitApproved: boolean;
   primaryCashCents: number | null;
   primaryPortfolioValueCents: number | null;
@@ -80,6 +81,7 @@ export interface UserExecutionView {
   primaryPortfolioValueCents: number | null;
   botPortfolioValueCents: number | null;
   realizedPnlCents: number | null;
+  realizedPnlMicros?: string | null;
   realizedDailyLossCents: number | null;
   realizedTotalLossCents: number | null;
   minimumExitApproved: boolean;
@@ -116,6 +118,7 @@ export const READ_ONLY_TELEMETRY = [
   "fills",
   "settlements",
   "realizedPnlCents",
+  "realizedPnlMicros",
   "realizedDailyLossCents",
   "realizedTotalLossCents",
   "workerRunning",
@@ -155,6 +158,7 @@ export function emptyUserExecutionView(ownerUserId: string): UserExecutionView {
     primaryPortfolioValueCents: null,
     botPortfolioValueCents: null,
     realizedPnlCents: null,
+    realizedPnlMicros: null,
     realizedDailyLossCents: null,
     realizedTotalLossCents: null,
     minimumExitApproved: false,
@@ -225,6 +229,7 @@ export function viewForCaller(callerUserId: string, account: ScopedAccount | nul
     primaryPortfolioValueCents: account.primaryPortfolioValueCents,
     botPortfolioValueCents: account.portfolioValueCents,
     realizedPnlCents: account.realizedPnlCents,
+    realizedPnlMicros: account.realizedPnlMicros ?? null,
     realizedDailyLossCents: account.realizedDailyLossCents,
     realizedTotalLossCents: account.realizedTotalLossCents,
     minimumExitApproved: account.minimumExitApproved,

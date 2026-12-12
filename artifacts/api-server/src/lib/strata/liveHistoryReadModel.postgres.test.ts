@@ -97,6 +97,18 @@ test("cursor pages retain distinct rows",async()=>{
  const b=await readLiveHistory(admin,{scope:"all",limit:"2",from:a.from,to:a.to,cursor:a.nextCursor!});
  assert.equal(new Set([...a.rows,...b.rows].map(r=>r.row_id)).size,4);
  assert.equal(b.nextCursor,null);
+ assert.deepEqual(a.summary,b.summary);
+ assert.deepEqual(a.reasons,b.reasons);
+ const decisions=[...a.rows,...b.rows].filter(r=>r.record_type==="LIVE_DECISION");
+ assert.equal(decisions.length,2);
+ for (const row of decisions) {
+  const details=row.details as Record<string,unknown>;
+  assert.equal(details.stage,"OBSERVATION");
+  assert.equal("decision:"+details.decisionId,row.row_id);
+  assert.equal((details.facts as Record<string,unknown>).btcPrice,50000);
+  assert.equal("decision_key" in row,false);
+ }
+ assert.equal(a.summary.evaluations,2);
 });
 test("normalization strips unknown fields and arbitrary error text",()=>{
  const v=normalizeLiveDecision({...base,facts:{btcPrice:1,secret:"fixture-private-value"}})!;

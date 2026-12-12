@@ -30,6 +30,18 @@ export function ownedBalanceMicros(payload: unknown): string | null {
   return micros <= MAX_MICROS ? String(micros) : null;
 }
 
+/** Signed, lifetime ledger P&L. Keep the exact amount alongside the display
+ * cents, which truncate toward zero to match the dashboard's cash precision. */
+export function realizedPnlProjection(value: unknown) {
+  const unknownResult = { realizedPnlCents: null, realizedPnlMicros: null };
+  if (typeof value !== "string" || !/^-?\d{1,20}$/.test(value)) return unknownResult;
+  const micros = BigInt(value);
+  const wholeCents = Number(micros / 10_000n);
+  return Number.isSafeInteger(wholeCents)
+    ? { realizedPnlCents: wholeCents, realizedPnlMicros: String(micros) }
+    : unknownResult;
+}
+
 function nonnegativeMicros(value: unknown): bigint | null {
   if (typeof value !== "string" || !/^\d+$/.test(value)) return null;
   const micros = BigInt(value);

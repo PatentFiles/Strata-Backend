@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ownedBalanceMicros, ownedCashProjection } from "./ownedCashPrecision";
+import { ownedBalanceMicros, ownedCashProjection, realizedPnlProjection } from "./ownedCashPrecision";
 import { readOwnedKalshiFeeds } from "./personalExchangeRead";
 import { persistOwnedCashReconciliation, RECORD_OWNED_CASH_CONFIRMATION } from "./personalCashReconciliation";
 import { normalizeKalshiMoney } from "./kalshiUserRead";
@@ -23,6 +23,14 @@ test("legacy integer cents only when fixedpoint property is absent",()=>{
   assert.equal(ownedBalanceMicros(Object.create(null,{balance_dollars:{value:"24.4825"}})),"24482500");
   assert.equal(ownedBalanceMicros({get balance_dollars(){throw Error("getter must not execute");},balance:2500}),null);
   assert.equal(ownedBalanceMicros({get balance(){throw Error("getter must not execute");}}),null);
+});
+test("realized P&L retains signed sub-cent precision and distinguishes unknown from zero",()=>{
+  for (const [raw, expected] of [["1285100",128],["-1285100",-128],["-1",0],["0",0]] as const) {
+    assert.deepEqual(realizedPnlProjection(raw),{realizedPnlCents:expected,realizedPnlMicros:raw});
+  }
+  for (const raw of [undefined,null,"",1,"0.1","99999999999999999999"]) {
+    assert.deepEqual(realizedPnlProjection(raw),{realizedPnlCents:null,realizedPnlMicros:null});
+  }
 });
 test("cent projections do not hide tiny holds or overstate exact available cash",()=>{
   assert.deepEqual(ownedCashProjection("24482500","0"),{cashCents:2448,reservedCents:0,capitalRemainingCents:2448});
