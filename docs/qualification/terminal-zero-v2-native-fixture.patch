@@ -1,0 +1,60 @@
+index a0fee74..c384427 100644
+--- a/artifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts
++++ b/artifacts/api-server/src/lib/strata/heldSupervisorDispatch.postgres.fixture.ts
+@@ -9,7 +9,8 @@ import {processCommittedPublicMetadata} from './committedPublicMetadata';
+ import {HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,HISTORICAL_FEE_VERSION,HISTORICAL_SOURCE_KIND} from './historicalOwnerFeeBaseline';
+ import {ProductionLedger} from '../v13-production/ledger';
+ import {ProductionExecutor} from '../v13-production/executor';
+-import {DirectEntrySource} from '../v13-production/directEntrySource';
++import {DirectEntrySource,type V2RecrossProducerWitness} from '../v13-production/directEntrySource';
++import {recordVerifiedRecrossSourceV2} from '../v13-production/verifiedTerminalZeroRecrossSourceV2';
+ import {getScopedKalshiJson} from '../kalshiAccountClient';
+ import {readFileSync} from 'node:fs';
+ import {V13_ENTRY_POLICY_VERSION} from '@workspace/v13-strategy';
+@@ -790,6 +791,11 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
+  const preparedEconomic=new Map<string,number>();
+  const signedWorkerSnapshots=new Map<string,Snapshot>();
+  const inspectTerminalZero=bufferReplay==='terminal_zero_recross';
++ const baselineCapture=DirectEntrySource.prototype.capture;
++ let actualV2Witness:V2RecrossProducerWitness|undefined;
++ if(inspectTerminalZero)DirectEntrySource.prototype.capture=function(db,signal,afterCommit){
++  return baselineCapture.call(this,db,signal,afterCommit,w=>{actualV2Witness=w;});
++ };
+  if(incident||inspectTerminalZero)AccountScopedExchange.prototype.snapshot=async function(...args){
+   const result=await originalSnapshot.apply(this,args);
+   const scope=prepareEconomicClock.getStore();
+@@ -1565,6 +1571,25 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
+     assert.equal(claimCount,0);
+     console.log('STRATA_DURABLE_TERMINAL_ZERO_BLOCKED_SOURCE_PASS',JSON.stringify({defaultOff:true,disabledRefused:true,existingSourceUniqueRefused:true,
+       missingIntentCommitRefused:true,orphanClaims:claimCount,realOrders:0}));
++    assert.ok(actualV2Witness,'actual post-refusal qualified worker source must be captured');
++    await setup.query(readFileSync('../../docs/qualification/terminal-zero-verified-v2-source.sql','utf8'));
++    const v2={enabled:true,witness:actualV2Witness,accountId:account,ownerId:owner,market:successor,policyHash,releaseSha:sha,reviewId,
++      holderId:lease.holder_id,fencingToken:String(lease.fencing_token),originalIntentId:first[0].id,
++      priorReceiptId:verified.observationId,currentReceiptId:current.id,priorSnapshot:snap,currentSnapshot,now:Date.now};
++    for(const [name,opts] of [
++       ['wrong owner',{...v2,ownerId:'foreign'}],['wrong fence',{...v2,fencingToken:'-1'}],
++       ['stale',{...v2,now:()=>Date.now()+5100}],['default off',{...v2,enabled:false}],
++       ['forged witness',{...v2,witness:{kind:'V2_RECROSS_READ_ONLY'}}]
++     ] as const)assert.equal((await recordVerifiedRecrossSourceV2(ledger,opts)).status,'REFUSED',name);
++    const record=await recordVerifiedRecrossSourceV2(ledger,v2);
++    assert.equal(record.status,'VERIFIED_SOURCE_ONLY',JSON.stringify(record));
++    const replay=await recordVerifiedRecrossSourceV2(ledger,v2);
++    assert.deepEqual(replay,{status:'REFUSED',reason:'v2_crossing_already_recorded',executionAuthority:'NONE'});
++    const persisted=(await setup.query('SELECT id,body,body_digest FROM strata_terminal_zero_candidate.verified_v2_source')).rows;
++    assert.equal(persisted.length,1);assert.equal(persisted[0].body.entryOffer,.46);
++    assert.equal(persisted[0].body.executionAuthority,'NONE');assert.equal(persisted[0].body_digest,digest(persisted[0].body));
++    assert.notEqual(persisted[0].body.producerObservationId,(await setup.query('SELECT direct_source_id FROM public.v13_production_intent WHERE id=$1',[first[0].id])).rows[0].direct_source_id);
++    console.log('STRATA_VERIFIED_V2_SOURCE_ONLY_PASS',JSON.stringify({distinctSourceCount:1,price:46,negativeCases:6,authority:'NONE',realOrders:0}));
+     assert.equal(submitted.length,1);assert.deepEqual(await state(),first);assert.equal(first[0].sources,1);
+     assert.equal(httpErrors.length,0,JSON.stringify(httpErrors));assert.equal(fills.length,0);
+     const stopped=await control.stop({userId:owner,accountId:account,action:'STOP'});
+@@ -1878,6 +1903,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
+    if(feeStale){console.warn=originalWarn;Date.now=economicRawClock;}
+    if(serialAB)Error.stackTraceLimit=oldStackLimit;
+    ProductionExecutor.prototype.prepareExitWithCommittedRequest=originalPrepare;
++   DirectEntrySource.prototype.capture=baselineCapture;
+    DirectEntrySource.prototype.captureHeld=originalHeldCapture;
+    AccountScopedExchange.prototype.snapshot=originalSnapshot;
+    FinalPublicMetadataPhases.prototype.start=oldPhaseStart;ProductionLedger.prototype.assertFinalWireClock=originalWireClock;
+
