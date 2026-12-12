@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {runEconomicDischargeFullCycle} from './heldSupervisorDispatch.postgres.fixture';
 const [mode, outcome] = (process.env.STRATA_OFFLINE_BUFFER_CASE ?? '').split('/');
 assert.ok(mode === 'reviewed' || mode === 'durable');
-assert.ok(outcome === 'unknown' || outcome === 'stale');
+assert.ok(outcome === 'unknown' || outcome === 'stale' || outcome === 'sizing' || outcome === 'sizing52');
 // The runner strips ambient secrets, starts a disposable loopback database,
 // and denies external sockets. The only simulated POST is caught in memory.
 test(`same-intent price buffer ${mode} / ${outcome}`,{timeout:120000},()=>runEconomicDischargeFullCycle(
