@@ -9,7 +9,7 @@ permission to trade, deploy, change account state, or issue an approval.
 - The original browser paper dashboard is in
   [`artifacts/btc-paper-dashboard`](../artifacts/btc-paper-dashboard).
   The active external Strata frontend is maintained separately in
-  [Meta-UO/TradingApp](https://github.com/Meta-UO/TradingApp). A frontend build
+  [PatentFiles/TradingApp](https://github.com/PatentFiles/TradingApp). A frontend build
   or backend merge does not prove either published deployment is current.
 - The server paper producer is
   [`forwardTestWorker.ts`](../artifacts/api-server/src/lib/forwardTestWorker.ts).

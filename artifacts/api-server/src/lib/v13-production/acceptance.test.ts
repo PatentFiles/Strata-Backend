@@ -2561,7 +2561,7 @@ test('direct target initialization never reads a quote or consumes a crossing; s
  assert.equal((await pool.query('SELECT count(*)::int n FROM v13_production_intent')).rows[0].n,0);assert.equal(f.exchange.posts.length,0);
 });
 
-test("Warren Buffett delayed-cross: native DB + single IOC + unchanged protective exit + restart",async()=>{
+for(const late of [false,true])test(late?"Warren expires before dispatch even with a current book":"Warren Buffett delayed-cross: native DB + single IOC + unchanged protective exit + restart",async()=>{
  const f=await fixture();
  const p={...policy(),entryPolicyVersion:V13_ENTRY_POLICY_VERSION,maxQuoteAgeMs:5000};
  p.policyHash=computeV13LiveMoneyPolicyHash(p);
@@ -2587,6 +2587,22 @@ test("Warren Buffett delayed-cross: native DB + single IOC + unchanged protectiv
  await worker.tick();assert.equal(f.exchange.posts.length,0);
  f.exchange.now+=1000;btc=100003;sync();await worker.tick();assert.equal(f.exchange.posts.length,0,
   "champion passes a too-small immediate crossing; Warren may only remember it");
+ if(late){
+  const expires=f.exchange.now+15000;
+  for(const elapsed of [4000,4000,4000]){
+   f.exchange.now+=elapsed;sync();await worker.tick();
+  }
+  f.exchange.now=expires-1;btc=100010;sync();
+  const id=await f.executor.captureIndependentEntry();assert.ok(id);
+  assert.ok(await source.readExact(pool,id,expires-1));
+  // The same valid sealed receipt is one millisecond older, with no gap
+  // in the five-second quote budget, but its historical crossing expired.
+  assert.equal(await source.readExact(pool,id,expires),null);
+  f.exchange.now=expires;sync();
+  assert.equal(f.exchange.posts.length,0);
+  assert.equal((await pool.query("SELECT count(*)::int n FROM v13_production_intent")).rows[0].n,0);
+  await invariant(f.ledger);return;
+ }
  f.exchange.now+=1000;btc=100010;sync();await worker.tick();
  assert.equal(f.exchange.posts.length,1,"delayed cross emits exactly one IOC");
  assert.equal(f.exchange.posts[0]!.market,ticker);

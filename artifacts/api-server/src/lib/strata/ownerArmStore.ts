@@ -9,8 +9,16 @@ export const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}
 export const HASH = /^[a-f0-9]{64}$/;
 export const noTrading = {ordersSubmitted: false as const, workerStarted: false as const, transferAttempted: false as const};
 export const armNo = (reason: string) => ({ok: false as const, version: 'OWNER_ARM_V1' as const, reason, ...noTrading});
-export const safeArmReason = (error: unknown) => error instanceof Error && /^[a-z][a-z0-9_]{2,110}$/.test(error.message)
-  ? error.message : 'owner_arm_outcome_unconfirmed';
+/** Only an allowlisted constraint identity is exposed, never raw SQL/error detail. */
+export function safeArmReason(error: unknown): string {
+  try {
+    if (error && typeof error === 'object' && 'code' in error && error.code === '23514' &&
+      'constraint' in error && error.constraint === 'strata_owner_arm_attempt_final_stake_cents_check')
+      return 'owner_arm_effective_stake_schema_outdated';
+    if (error instanceof Error && /^[a-z][a-z0-9_]{2,110}$/.test(error.message)) return error.message;
+  } catch { /* Hostile or unavailable error metadata is never surfaced. */ }
+  return 'owner_arm_outcome_unconfirmed';
+}
 export function requireArm(value: unknown, reason: string): asserts value {
   if (!value) throw Error(reason);
 }
@@ -138,6 +146,7 @@ export async function blockOwnerArm(fence: OwnerArmFence, reason: string, db: Ar
 }
 
 export async function finishOwnerArm(fence: OwnerArmFence, expected: {policyHash:string;feeDigest:string;fingerprint:string;stakeCents:number}, db: ArmDatabase = pool) {
+  requireArm(Number.isSafeInteger(expected.stakeCents) && expected.stakeCents >= 1 && expected.stakeCents <= 2_500_000, 'owner_arm_saved_stake_invalid');
   return armTransaction(db, async tx => {
     await assertOwnerArmFence(tx,fence.ownerId);
     const current = await tx.query(`SELECT a.id FROM public.v13_production_account a

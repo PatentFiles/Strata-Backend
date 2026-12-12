@@ -19,8 +19,9 @@ const same=(a:WarrenObservation,b:WarrenObservation)=>a.target===b.target&&a.ope
  * evaluation. Never connect these outputs to an executor; matches are not orders/fills. */
 export class ChampionWarrenResearch {
  #warren:WarrenBuffettResearch|undefined;
+ #confirmation?:{crossing:WarrenCandidate['crossing'];signal:WarrenCandidate['signal'];since:number;separation:number};
  constructor(mode:'COMBINED'|'CHAMPION_ONLY'='COMBINED',private readonly options:Readonly<{
-  momentumPolicy?:'RETAIN'|'CLEAR';delayedSignals?:'ALL'|'CONFIRM_ONLY';includeExpiryReceipt?:boolean;
+  persistentDelayed?:boolean;momentumPolicy?:'RETAIN'|'CLEAR';delayedSignals?:'ALL'|'CONFIRM_ONLY';includeExpiryReceipt?:boolean;
  }>={}){
   this.#warren=mode==='COMBINED'?new WarrenBuffettResearch():undefined;
  }
@@ -29,7 +30,7 @@ export class ChampionWarrenResearch {
  #pending:Pending|undefined;
  #seen=new Map<string,number>();
  #last=0;
- #reset(){this.#priorReset();this.#warren?.invalidate();}
+ #reset(){this.#confirmation=undefined;this.#priorReset();this.#warren?.invalidate();}
  #priorReset(){this.#previous=undefined;this.#points=[];}
  observe(raw:WarrenObservation):ResearchResult {
   this.#pending=undefined;
@@ -61,8 +62,26 @@ export class ChampionWarrenResearch {
   const velocity=elapsed>0?(o.btc-first.btc)/(elapsed/60000):null;
   const input={marketTicker:o.market,btcPrice:o.btc,target:o.target,previousBuffer:prev.btc-o.target,velocity,position:null,freshness:'current' as const};
   const champion=needsV13EntryPrice(input);
-  const warren=research?.outcome==='QUOTE_REQUIRED'&&research.candidate&&!research.candidate.freshCrossAtObservation&&
+  let warren=research?.outcome==='QUOTE_REQUIRED'&&research.candidate&&!research.candidate.freshCrossAtObservation&&
    (this.options.delayedSignals!=='CONFIRM_ONLY'||research.candidate.signal==='CONFIRM')?research.candidate:undefined;
+  // Persistence is an isolated, prospective experiment. It cannot alter
+  // direct C52/C53 entries. Preserve the original expiry and require a
+  // second, independently timestamped BTC sample before requesting a book.
+  if(this.options.persistentDelayed){
+   const prior=this.#confirmation;
+   this.#confirmation=undefined;
+   if(warren){
+    const separation=Math.abs(o.btc-o.target);
+    const growing=prior&&prior.crossing===warren.crossing&&
+     prior.signal===warren.signal&&separation>=prior.separation;
+    const anchor=growing?prior.since:o.providerAtMs;
+    this.#confirmation={crossing:warren.crossing,signal:warren.signal,since:anchor,separation};
+    if(o.providerAtMs-anchor<1000){
+     if(!champion)return out('NO_CANDIDATE',{market:o.market,reason:'AWAITING_PERSISTENT_SEPARATION'});
+     warren=undefined;
+    }
+   }
+  }
   if(!champion&&!warren)return out('NO_CANDIDATE',{market:o.market});
   this.#pending={champion,warren,input,observation:o};
   const candidates:Lane[]=champion?['C52_C53']:[];if(warren)candidates.push('WARREN_DELAYED');

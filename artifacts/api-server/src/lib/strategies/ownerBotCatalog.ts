@@ -67,16 +67,20 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
  // Changing approved financial terms requires a fresh *separate* owner review.
  // Only a release SHA rotation with the exact unchanged policy is eligible
  // for automatic reauthorization from the owner's deliberate ARM click.
+ // A disabled release must leave the saved identity visible for an
+ // explicit switch back. Do not offer automatic renewal of an unqualified bot.
+ const warrenLive=qualifiedWarrenRelease(sha);
+ const unavailable=selected===WARREN_BOT&&!warrenLive;
  const selectionPolicyChanged=Boolean(a.selected_bot&&selectionValid&&a.selected_policy_hash!==a.policy_hash);
  // Explicit proof for mixed-version frontend/backend rollout: older backends
  // do not expose this flag and therefore cannot authorize automatic renewal.
- const releaseOnlyReauthorization=Boolean(policyOk&&a.selected_bot&&selectionValid&&!selectionPolicyChanged&&a.selection_sha!==sha);
+ const releaseOnlyReauthorization=Boolean(!unavailable&&policyOk&&a.selected_bot&&selectionValid&&!selectionPolicyChanged&&a.selection_sha!==sha);
  // A prior explicit owner risk SAVE is distinct from unchanged-term release renewal.
- const savedPolicyReauthorization=Boolean(policyOk&&selectionPolicyChanged&&
+ const savedPolicyReauthorization=Boolean(!unavailable&&policyOk&&selectionPolicyChanged&&
   await hasRecordedOwnerPolicyApproval(db,{owner,account:String(a.id),policyId:String(a.policy_id),
    policyHash:String(a.policy_hash),selectedPolicyHash:String(a.selected_policy_hash)}));
- const requiresReauthorization=Boolean(a.selected_bot&&selectionValid&&
-   (a.selected_policy_hash!==a.policy_hash||a.selection_sha!==sha));
+ const requiresReauthorization=Boolean(policyOk&&a.selected_bot&&selectionValid&&
+   (unavailable||a.selected_policy_hash!==a.policy_hash||a.selection_sha!==sha));
  const botId=policyOk&&selectionValid?selected:null;
  // A lease state is not sufficient on its own. An inconsistent account/lease pair
  // must never be presented as safely stopped or eligible to select a live bot.
@@ -104,7 +108,6 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
  const eligible=policyOk&&selectionValid&&stopped&&
   (a.blocked_reason===null||fundingStaging)&&
   String(a.reserved_micros)==='0'&&flat&&(fresh||fundingStaging);
- const warrenLive=qualifiedWarrenRelease(sha);
  return {ok:true as const,version:'OWNER_BOT_CATALOG_V2' as const,accountId:String(a.id),
   releaseSha:sha,policyHash:policyOk?String(a.policy_hash):null,
   selectionRevision:Number(a.selection_revision??0),currentBotId:botId,
@@ -116,6 +119,7 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
   selectionEnabled:eligible,fundingHoldSelectionOnly:fundingStaging,
   executionAuthority:'ACCOUNT_OWNER_ONLY' as const,
    reason:eligible&&fundingStaging?'owner_bot_choice_pending_funding_reconciliation':
+    eligible&&unavailable?'owner_bot_selected_release_unavailable':
     eligible?(requiresReauthorization?
     (selectionPolicyChanged?(savedPolicyReauthorization?'owner_bot_requires_saved_policy_reauthorization':
      'owner_bot_changed_financial_policy_requires_review'):'owner_bot_requires_exact_release_reauthorization'):

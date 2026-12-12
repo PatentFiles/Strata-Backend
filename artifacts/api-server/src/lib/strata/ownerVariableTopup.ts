@@ -19,7 +19,7 @@ export const OWNER_TOPUP_CONFIRM="I_AUTHORIZE_THIS_EXACT_KALSHI_TOPUP_AMOUNT_AND
 export type TopupStatus={
  ok:boolean;reason:string;planId:string|null;attemptId:string|null;
  state:"unavailable"|"prepared"|"claimed"|"uncertain"|"completed"|"failed";
- kind:"shard"|"bot"|null;amountCents:number|null;transferAttempted:boolean;
+ kind:"shard"|"bot"|null;amountCents:number|null;totalAmountCents?:number;transferAttempted:boolean;
 };
 type Row=Record<string,unknown>;
 type Conn={query(sql:string,params?:unknown[]):Promise<{rows:Row[]}>;release():void};
@@ -58,6 +58,24 @@ const dollarsMicro=(v:unknown):bigint|null=>{
 export const exactSignedCash=exactCashMicros;
 
 type Snapshot={zero:bigint;primary:bigint;bot:bigint};
+/** Count both signed primary balances, moving only the missing whole cents.
+ * Never round the bot funding amount up or infer cash from a ledger display. */
+export function ownerTopupFundingLeg(total:number,b:{zero:bigint;primary:bigint}):{kind:'shard'|'bot';amount:number}|null {
+ if(!Number.isSafeInteger(total)||total<100||total>CENTS_LIMIT||b.zero<0n||b.primary<0n)return null;
+ const target=BigInt(total)*MICROS_PER_CENT;
+ if(b.primary>=target)return {kind:'bot',amount:total};
+ const deficit=(target-b.primary+MICROS_PER_CENT-1n)/MICROS_PER_CENT;
+ if(deficit*MICROS_PER_CENT>b.zero)return null;
+ return {kind:'shard',amount:Number(deficit)};
+}
+/** Existing full-amount shard plans remain valid; never silently resize a
+ * previously prepared leg. The exact persisted leg owns provider amount. */
+function recordedTopupLeg(p:Row):number|null {
+ const total=num(p.amount_cents),amount=num(p.leg_amount_cents);
+ if(total===null||total<100||total>CENTS_LIMIT||amount===null||amount<1||amount>total)return null;
+ return p.kind==='bot'?amount===total?amount:null:p.kind==='shard'&&Number(p.leg)===1?amount:null;
+}
+
 async function balances(creds:Creds,get:Get):Promise<Snapshot|null>{
  try {
   const [z,p,b]=await Promise.all([
@@ -145,7 +163,7 @@ const output=(p:Row,reason:string,ok=false):TopupStatus=>({
  ["prepared","claimed","uncertain"].includes(str(p.state))
  ?str(p.state) as TopupStatus["state"]:"unavailable",
  kind:p.kind==="shard"?"shard":p.kind==="bot"?"bot":null,
- amountCents:num(p.amount_cents),transferAttempted:p.state!=="prepared",
+ amountCents:num(p.leg_amount_cents),...(num(p.amount_cents)!==null?{totalAmountCents:num(p.amount_cents)!}:{}),transferAttempted:p.state!=="prepared",
 });
 export async function ownerTopupStatus(db:Pool,uid:string):Promise<TopupStatus>{
  // A missing plan is a successful read-only status, not a rejected transfer.
@@ -205,10 +223,9 @@ export async function prepareOwnerTopup(db:Pool,uid:string,amount:number,deps:De
  if(snapshot.bot!==micros(who.row.cash_micros))return block("bot_cash_ledger_mismatch_reconcile_first");
  if(!await exchangeClear(who.creds,snapshot.bot,(deps.now??Date.now)(),deps.get??getScopedKalshiJson))
   return block("authenticated_exchange_exposure_unproven");
- const transferMicros=BigInt(amount)*MICROS_PER_CENT;
- const kind:"bot"|"shard"=snapshot.primary>=transferMicros?"bot":"shard";
- if((kind==="shard"&&snapshot.zero<transferMicros))
-  return block("insufficient_verified_kalshi_primary_cash");
+ const fundingLeg=ownerTopupFundingLeg(amount,snapshot);
+ if(!fundingLeg)return block("insufficient_verified_kalshi_primary_cash");
+ const {kind,amount:legAmount}=fundingLeg;
  const group=randomUUID(),legId=randomUUID();
  const client=await db.connect();let committed=false;
  try{
@@ -233,7 +250,7 @@ export async function prepareOwnerTopup(db:Pool,uid:string,amount:number,deps:De
       RETURNING id`,[group,uid,who.row.id,who.row.credential_id,
       who.row.key_fingerprint,amount,kind==="bot"?2:0,a.blocked_reason??null]);
   if(created.rows.length!==1)throw Error("topup_parent_not_persisted");
-  const stmt=insertLeg(kind,1,legId,group,amount,snapshot);
+  const stmt=insertLeg(kind,1,legId,group,legAmount,snapshot);
   await client.query(stmt.sql,stmt.args);
   const held=await client.query(`UPDATE public.v13_production_account
     SET blocked_reason='owner_topup_maintenance' WHERE id=$1 AND owner_user_id=$2::uuid
@@ -247,7 +264,7 @@ export async function prepareOwnerTopup(db:Pool,uid:string,amount:number,deps:De
  }finally{client.release();}
  return committed?{
   ok:true,reason:"topup_prepared_owner_confirmation_required",
-  state:"prepared",planId:group,attemptId:legId,kind,amountCents:amount,
+  state:"prepared",planId:group,attemptId:legId,kind,amountCents:legAmount,totalAmountCents:amount,
   transferAttempted:false,
  }:block("topup_preparation_failed_or_state_ambiguous");
 }
@@ -315,8 +332,8 @@ export async function executeOwnerTopup(db:Pool,uid:string,input:unknown,deps:De
     who.row.blocked_reason!=="owner_topup_maintenance")
    return block("topup_missing_or_not_prepared");
  const kind=p.kind==="shard"?"shard":p.kind==="bot"?"bot":null;
- const amount=num(p.amount_cents);
- if(!kind||amount===null||amount<100||amount>CENTS_LIMIT||
+ const amount=recordedTopupLeg(p);
+ if(!kind||amount===null||
     (deps.now??Date.now)()-Number(p.created_ms)>300000)
   return output(p,"topup_plan_expired_or_invalid");
  const b=await balances(who.creds,deps.get??getScopedKalshiJson);
@@ -329,11 +346,17 @@ export async function executeOwnerTopup(db:Pool,uid:string,input:unknown,deps:De
  try{
   await claim.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
   await claim.query("SET LOCAL lock_timeout='1500ms'");
+  // Transaction-local rolling-release fence. Older code cannot claim a smaller
+  // shard leg and accidentally send the full parent amount instead.
+  await claim.query("SELECT set_config('strata.topup_exact_leg_claim_v2',$1,true)",[args.attemptId+':'+amount]);
   const x=await claim.query(`UPDATE private.kalshi_owner_topup_legs l
     SET state='claimed',attempted_at=now(),updated_at=now()
     FROM private.kalshi_owner_topups p
     WHERE l.id=$1::uuid AND l.topup_id=p.id AND p.owner_user_id=$2::uuid
       AND p.state='active' AND l.state='prepared'
+      AND l.amount_cents=$3 AND p.amount_cents=$4
+      AND l.shard_zero_before_micros=$5::bigint AND l.primary_two_before_micros=$6::bigint
+      AND l.bot_two_before_micros=$7::bigint
       AND l.created_at>now()-interval '5 minutes'
       AND EXISTS(SELECT 1 FROM public.v13_production_account a
         WHERE a.id=p.execution_account_id AND a.owner_user_id=$2::uuid
@@ -346,7 +369,7 @@ export async function executeOwnerTopup(db:Pool,uid:string,input:unknown,deps:De
             WHERE q.account_id=a.id AND q.quantity_hundredths>0)
           AND NOT EXISTS(SELECT 1 FROM public.v13_production_intent i
             WHERE i.account_id=a.id AND i.state NOT IN ('TERMINAL','BLOCKED')${economicExitNotDischarged("i.account_id","i.client_order_id")}) )
-      RETURNING l.id`,[args.attemptId,uid]);
+      RETURNING l.id`,[args.attemptId,uid,amount,p.amount_cents,p.shard_zero_before_micros,p.primary_two_before_micros,p.bot_two_before_micros]);
   await claim.query("COMMIT");claimed=x.rows.length===1;
  }catch{
   try{await claim.query("ROLLBACK");}catch{/* fail closed */}
@@ -504,8 +527,8 @@ export async function reconcileOwnerTopup(db:Pool,uid:string,deps:Deps={}):Promi
     who.row.key_fingerprint!==p.authority_fingerprint)
   return output(p,"owner_or_funding_hold_unverified");
  const kind=p.kind==="shard"?"shard":p.kind==="bot"?"bot":null;
- const amount=num(p.amount_cents),secs=num(p.attempted_seconds);
- if(!kind||amount===null||secs===null||secs===0)return output(p,"receipt_identity_invalid");
+ const amount=recordedTopupLeg(p),total=num(p.amount_cents),secs=num(p.attempted_seconds);
+ if(!kind||amount===null||total===null||secs===null||secs===0)return output(p,"receipt_identity_invalid");
  const observedAtMs=Date.now();
  const before=[micros(p.shard_zero_before_micros),micros(p.primary_two_before_micros),
    micros(p.bot_two_before_micros)];
@@ -605,16 +628,19 @@ export async function reconcileOwnerTopup(db:Pool,uid:string,deps:Deps={}):Promi
       shard_zero_after_micros=$3::bigint,primary_two_after_micros=$4::bigint,
       bot_two_after_micros=$5::bigint
     WHERE id=$1::uuid AND topup_id IN(
-      SELECT id FROM private.kalshi_owner_topups WHERE owner_user_id=$2::uuid AND state='active')
-      AND state IN ('claimed','uncertain') RETURNING id`,
-      [p.attempt_id,uid,String(b.zero),String(b.primary),String(b.bot)]);
+      SELECT id FROM private.kalshi_owner_topups WHERE owner_user_id=$2::uuid AND state='active' AND amount_cents=$10)
+      AND state IN ('claimed','uncertain') AND amount_cents=$6
+      AND shard_zero_before_micros=$7::bigint AND primary_two_before_micros=$8::bigint
+      AND bot_two_before_micros=$9::bigint RETURNING id`,
+      [p.attempt_id,uid,String(b.zero),String(b.primary),String(b.bot),amount,
+        p.shard_zero_before_micros,p.primary_two_before_micros,p.bot_two_before_micros,total]);
   if(checked.rows.length!==1)throw Error("topup_already_completed");
   if(kind==="shard"){
-   const id=randomUUID();const stmt=insertLeg("bot",2,id,str(p.id),amount,b);
+   const id=randomUUID();const stmt=insertLeg("bot",2,id,str(p.id),total,b);
    await client.query(stmt.sql,stmt.args);
    result={ok:true,reason:"shard_verified_next_bot_leg_requires_new_consent",
      state:"prepared",planId:str(p.id),attemptId:id,kind:"bot",
-     amountCents:amount,transferAttempted:false};
+     amountCents:total,totalAmountCents:total,transferAttempted:false};
   }else{
    const credit=await client.query(`UPDATE public.v13_production_account
      SET reconciled_at=now(),
@@ -635,7 +661,7 @@ export async function reconcileOwnerTopup(db:Pool,uid:string,deps:Deps={}):Promi
    await recordOwnerCashFlow(client as unknown as PoolClient,account[0] as unknown as Account,{id:str(p.attempt_id),owner:uid,direction:'TOPUP',providerId:str(p.exchange_transfer_id),beforeMicros:String(before[2]),afterMicros:String(b.bot),observedAtMs,evidence:{planId:p.id,attemptId:p.attempt_id,providerId:p.exchange_transfer_id,amountCents:amount,before:before.map(String),after:{zero:String(b.zero),primary:String(b.primary),bot:String(b.bot)}}});
    result={ok:true,reason:"topup_completed_signed_cash_and_receipt_verified",
     state:"completed",planId:str(p.id),attemptId:str(p.attempt_id),
-    kind:"bot",amountCents:amount,transferAttempted:true};
+    kind:"bot",amountCents:amount,totalAmountCents:total,transferAttempted:true};
   }
   await client.query("COMMIT");
  }catch{

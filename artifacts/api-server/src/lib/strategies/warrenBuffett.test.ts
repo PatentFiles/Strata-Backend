@@ -108,6 +108,20 @@ test('late or wrong-market quotes are refused',()=>{
   const e=new WarrenBuffettResearch(),c=candidate(e,[-1,10]);assert.equal(priced(e,c,.5,.5,change).outcome,'ERROR');
  }
 });
+test('a rejected quote cannot be replaced until a new observation arrives',()=>{
+ const e=new WarrenBuffettResearch(),c=candidate(e,[-1,3,10]);
+ assert.equal(priced(e,c,.53).reason,'market_already_repriced');
+ assert.equal(priced(e,c,.50).reason,'candidate_custody_unverified');
+ const next=e.observe(snapshot(3,11)).candidate;
+ assert.ok(next);assert.equal(priced(e,next,.50).outcome,'QUALIFIED');
+});
+test('pre-open observations and crossed books are never confirmation evidence',()=>{
+ const e=new WarrenBuffettResearch();
+ assert.equal(e.observe(snapshot(0,-1,{nowMs:open+100,receivedAtMs:open+50,
+  providerAtMs:open-10,marketObservedAtMs:open+20})).outcome,'ERROR');
+ const c=candidate(e,[-1,10]);
+ assert.equal(priced(e,c,.49,.49).reason,'quote_or_source_evidence_invalid');
+});
 test('original exit classifier and immutable entry parameters are retained exactly',()=>{
  assert.equal(WARREN_BUFFETT_SPEC.entryParameters,V13_CHAMPION_PARAMETER_SET.parameters);
  assert.equal(WARREN_BUFFETT_SPEC.liveSelectable,false);assert.equal(WARREN_BUFFETT_SPEC.trainingStatus,'NOT_TRAINED');

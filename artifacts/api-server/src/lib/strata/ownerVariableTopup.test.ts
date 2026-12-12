@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {exactSignedCash,exactOwnedBotTransferReceipt,OWNER_TOPUP_CONFIRM,executeOwnerTopup,prepareOwnerTopup,ownerTopupStatus,reconcileOwnerTopup} from "./ownerVariableTopup";
+import {ownerTopupFundingLeg,exactSignedCash,exactOwnedBotTransferReceipt,OWNER_TOPUP_CONFIRM,executeOwnerTopup,prepareOwnerTopup,ownerTopupStatus,reconcileOwnerTopup} from "./ownerVariableTopup";
 import {postScopedOwnerVariableTopup} from "../kalshiAccountClient";
 import {generateKeyPairSync} from "node:crypto";
 test("exact provider USD microdollars, reject wrong identity and fractional monetary precision",()=>{
@@ -169,7 +169,7 @@ test("locked funding prepare and reconciliation exclude only canonical discharge
     const plan={id:owner,attempt_id:owner,plan_state:"active",state:"uncertain",kind:"shard",
      execution_account_id:row.id,authority_credential_id:row.credential_id,
      authority_fingerprint:row.key_fingerprint,exchange_transfer_id:"offline-transfer-id",
-     attempted_seconds:Math.floor(now/1000),amount_cents:7500,
+     attempted_seconds:Math.floor(now/1000),amount_cents:7500,leg_amount_cents:7500,leg:1,
      shard_zero_before_micros:"75010000",primary_two_before_micros:"0",bot_two_before_micros:"25100000"};
     const reconcileDb={...db,query:async(sql:string)=>({rows:sql.includes("JOIN LATERAL")?[plan]:[account]})};
     const read=async(credentials:unknown,path:string,query:string)=>{
@@ -212,4 +212,15 @@ test("locked funding prepare and reconciliation exclude only canonical discharge
    if(value===undefined)delete process.env[name];else process.env[name]=value;
   }
  }
+});
+
+
+test('funding combines primary shard cash and uses only the exact whole-cent deficit',()=>{
+ assert.deepEqual(ownerTopupFundingLeg(70000,{zero:500000000n,primary:200000000n}),{kind:'shard',amount:50000});
+ assert.deepEqual(ownerTopupFundingLeg(10000,{zero:10000n,primary:99990000n}),{kind:'shard',amount:1});
+ assert.deepEqual(ownerTopupFundingLeg(10000,{zero:10000n,primary:99999999n}),{kind:'shard',amount:1});
+ assert.deepEqual(ownerTopupFundingLeg(10000,{zero:0n,primary:100000000n}),{kind:'bot',amount:10000});
+ assert.equal(ownerTopupFundingLeg(70001,{zero:500000000n,primary:200000000n}),null);
+ assert.equal(ownerTopupFundingLeg(10000,{zero:9999n,primary:99990000n}),null);
+ for(const n of [-1,0,99,100.5,2500001,NaN])assert.equal(ownerTopupFundingLeg(n,{zero:999999999999n,primary:0n}),null);
 });

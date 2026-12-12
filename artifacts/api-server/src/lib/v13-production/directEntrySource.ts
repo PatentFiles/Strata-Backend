@@ -111,6 +111,15 @@ function top(book:ReadonlyResearchBook,market:string,cycle:number,now:number,hel
  * stake and cash-risk checks remain mandatory. No modeled paper quantity or
  * fill is execution evidence. HMAC custody is checked separately by readExact.
  */
+/** Check the original confirmation deadline against the send clock, even
+ * when the newer book and the latest BTC sample are still under five seconds.
+ * Keep the existing typed pre-transport expiry path for safe cancellation. */
+export function assertWarrenWindowAtSend(source:Pick<DirectEvaluation,'bot_strategy_id'|'warren_crossing'>,now:number):void{
+ if(source.bot_strategy_id!==WARREN_BOT)return;
+ const cross=source.warren_crossing;
+ requireProof(cross&&time(now)&&time(cross.crossedAtMs)&&time(cross.expiresAtMs)&&
+  cross.crossedAtMs<=now&&now<cross.expiresAtMs,"direct_entry_original_source_expired");
+}
 export function assertDirectEntryQuoteEvidence(value:unknown,now:number):void{
  const fail="direct_entry_quote_evidence_invalid";
  requireProof(value!==null&&typeof value==="object"&&!Array.isArray(value),fail);
@@ -133,6 +142,7 @@ export function assertDirectEntryQuoteEvidence(value:unknown,now:number):void{
   [v.btc_provider_age_ms,v.btc_receive_age_ms,v.market_age_ms].every(a=>time(a)&&a+now-evaluated<=AGE),
   "direct_entry_original_source_expired");
  assertAuthorizedEntrySourceReference(v);
+ assertWarrenWindowAtSend(v,now);
 }
 
 export type DirectCommittedMetadataSource=CommittedForwardSourceHint & Readonly<{

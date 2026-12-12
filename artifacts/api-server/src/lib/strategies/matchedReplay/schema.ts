@@ -5,7 +5,7 @@ import {V13_CHAMPION_PARAMETER_HASH} from '@workspace/v13-strategy';
 export const SCHEMA_VERSION=1;
 export const SOURCE_MAX_AGE_MS=5_000;
 export const WINDOW_MS=900_000;
-export const VARIANTS=['CHAMPION','RETAIN_ALL','CLEAR_ALL','RETAIN_CONFIRM_ONLY','CLEAR_CONFIRM_ONLY'] as const;
+export const VARIANTS=['CHAMPION','RETAIN_ALL','CLEAR_ALL','RETAIN_CONFIRM_ONLY','CLEAR_CONFIRM_ONLY','PERSISTENT_DELAYED'] as const;
 export type Variant=typeof VARIANTS[number];
 export type FeeMode='REVIEWED'|'DURABLE';
 export type Side='yes'|'no';
