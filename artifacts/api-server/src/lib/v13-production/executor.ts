@@ -199,7 +199,7 @@ export class ProductionExecutor {
   }
   /** Orders-disabled review integration only. It does not write a v13 intent,
    * reserve money, issue a wire token, or take a production caller. */
-  async prepareTerminalZeroV2Review(input:{enabled?:boolean;nativeIntentRehearsal?:true;v2Id:string;witness:V2RecrossProducerWitness}){
+  async prepareTerminalZeroV2Review(input:{enabled?:boolean;nativeIntentRehearsal?:true;v2Id:string;witness:V2RecrossProducerWitness;revalidateFlatFrom?:Snapshot}){
     if(input.enabled!==true||process.env.RAILWAY_ENVIRONMENT_ID||process.env.RAILWAY_SERVICE_ID||
        process.env.RAILWAY_PROJECT_ID||!/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??""))
        return {status:"DISABLED" as const,executionAuthority:"NONE" as const};
@@ -233,6 +233,36 @@ export class ProductionExecutor {
         [a.id,a.owner_user_id,source.worker_pin?.holderId,source.worker_pin?.fencingToken,a.key_fingerprint,
           source.market_ticker,v.body.policyHash,v.body.releaseSha,v.body.reviewId])).rows;
       requireProof(active,"v2_prepare_lease_or_review_missing");
+      let currentReceiptId=v.current_receipt_id;
+      if(input.revalidateFlatFrom!==undefined){
+        // Read-only replacement of the *receipt used by this transaction*.
+        // The previously stored source, witness and original market clock do
+        // not move. A caller cannot manufacture either authenticated snapshot.
+        const previous=structuredClone(input.revalidateFlatFrom);
+        const currentSnapshot=this.#economicReconciledSnapshot;
+        const [stored]=(await tx.query(`SELECT payload,digest FROM public.v13_production_observation
+          WHERE id=$1 AND account_id=$2 AND kind='RECONCILIATION'`,[v.current_receipt_id,a.id])).rows;
+        const originalDigest=digest(previous);
+        requireProof(stored&&stored.digest===digest(stored.payload)&&stored.payload?.fullSnapshotDigest===originalDigest&&
+          stored.payload?.observedAtMs===previous.observedAtMs,"v2_flat_revalidation_old_full_proof_mismatch");
+        const now=this.now();
+        requireProof(currentSnapshot&&currentSnapshot.authenticated&&currentSnapshot.complete&&currentSnapshot.cashExact&&
+          !currentSnapshot.unexplainedCashActivity&&currentSnapshot.positions.length===0&&
+          currentSnapshot.orders.every(o=>o.terminal)&&currentSnapshot.observedAtMs>previous.observedAtMs&&
+          currentSnapshot.observedAtMs<=now&&now-currentSnapshot.observedAtMs<=5000&&
+          a.reconciled_at?.getTime()===currentSnapshot.observedAtMs&&
+          canonical(identity(a))===canonical(currentSnapshot.identity),"v2_flat_revalidation_new_full_proof_unavailable");
+        const fullDigest=digest(currentSnapshot);
+        const normalized=(x:Snapshot)=>{const {observedAtMs:_,...economics}=x;return economics;};
+        requireProof(canonical(normalized(previous))===canonical(normalized(currentSnapshot)),
+          "v2_flat_revalidation_economics_changed");
+        const [latest]=(await tx.query(`SELECT id,payload,digest FROM public.v13_production_observation
+          WHERE account_id=$1 AND kind='RECONCILIATION' AND payload->>'fullSnapshotDigest'=$2
+          ORDER BY observed_at DESC,id DESC LIMIT 1`,[a.id,fullDigest])).rows;
+        requireProof(latest&&latest.digest===digest(latest.payload)&&latest.payload?.observedAtMs===currentSnapshot.observedAtMs,
+          "v2_flat_revalidation_new_receipt_missing");
+        currentReceiptId=latest.id;
+      }
       const [current]=(await tx.query(`SELECT 1 FROM public.v13_production_observation o
         JOIN public.v13_production_intent i ON i.id=$3 AND i.account_id=o.account_id
         WHERE o.id=$1 AND o.account_id=$2 AND o.kind='RECONCILIATION'
@@ -241,9 +271,10 @@ export class ProductionExecutor {
           AND o.payload->'counts'->'nonzeroPositions'='0'::jsonb AND o.payload->'counts'->'nonterminalOrders'='0'::jsonb
           AND i.kind='ENTRY' AND i.state='TERMINAL' AND i.terminal AND i.filled_hundredths=0 AND i.reserved_micros=0
           AND i.exchange_order_id IS NOT NULL AND i.market=$5
+          AND NOT EXISTS (SELECT 1 FROM public.v13_production_position pn WHERE pn.account_id=i.account_id AND pn.quantity_hundredths<>0)
           AND NOT EXISTS (SELECT 1 FROM public.v13_production_intent j WHERE j.account_id=i.account_id AND NOT j.terminal
             AND NOT (j.kind='EXIT' AND private.strata_has_economic_exit_discharge(j.account_id,j.client_order_id)))`,
-        [v.current_receipt_id,a.id,v.original_intent_id,a.evidence_digest,source.market_ticker])).rows;
+        [currentReceiptId,a.id,v.original_intent_id,a.evidence_digest,source.market_ticker])).rows;
       requireProof(current&&a.reserved_micros==="0"&&!a.blocked_reason,"v2_prepare_current_flat_receipt_missing");
       await this.gate(tx,a,false,null,false,true,undefined,true);
       const p=await this.ledger.policy(tx,a);
@@ -284,7 +315,7 @@ export class ProductionExecutor {
         const request:Request={market:source.market_ticker,side,action:"BUY",contracts:f.plan.contracts,
           limitMicros:Math.round(f.plan.limitPrice*1_000_000),timeInForce:"IOC",reduceOnly:false,clientOrderId};
         const decision={source,policy:p,preflight:f,executionAuthority:"NONE",configuredStakeCents:stake.cents,
-          originalIntentId:v.original_intent_id,reconciliationId:v.current_receipt_id,recrossSourceId:input.v2Id};
+          originalIntentId:v.original_intent_id,reconciliationId:currentReceiptId,sourceReconciliationId:v.current_receipt_id,recrossSourceId:input.v2Id};
         const native=await tx.query(`INSERT INTO public.v13_production_intent(id,account_id,crossing_key,kind,market,side,
            request,decision,policy_hash,fee_fingerprint,capability_digest,client_order_id,reserved_micros,exit_fee_micros,
            state,terminal,recross_v2_source_id,recross_v2_original_intent_id)

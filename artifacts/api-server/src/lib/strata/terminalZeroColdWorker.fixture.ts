@@ -142,16 +142,19 @@ export async function runColdWorkerRecross(db:Pool,old:any){
   const feeMode=policy.feeSourceUrl.startsWith('strata-durable-')?'durable':'reviewed';
   if(feeMode==='durable')Object.assign(process.env,{STRATA_DURABLE_OWNER_FEE_ENABLED:'true',STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED:'true'});
   const publicGet=(path:string)=>globalThis.fetch('https://external-api.kalshi.com'+path).then(r=>r.json());
+  let executorSnapshot=current.snapshot;
+  let runPollDuringMarket:(()=>Promise<void>)|undefined;
   const exchange:Exchange={
    mode:'LIVE',
    snapshot:async(identity)=>{
-    assert.deepEqual(identity,current.snapshot.identity);
-    return structuredClone(current.snapshot); // exact fresh signed mock digest, not an injected private executor cache
+    assert.deepEqual(identity,executorSnapshot.identity);
+    return structuredClone(executorSnapshot); // exact fresh signed mock digest, not an injected private executor cache
    },
    submit:async()=>{wireAttempts++;throw Error('cold_prepare_transport_disabled');},
    cancel:async()=>{wireAttempts++;throw Error('cold_prepare_transport_disabled');},
    market:async(ticker,side,_context,purpose)=>{
     assert.equal(ticker,old.market);assert.equal(side,'YES');assert.equal(purpose,'ENTRY');
+    const poll=runPollDuringMarket;runPollDuringMarket=undefined;if(poll)await poll();
     let verifiedAtMs:number;
     if(feeMode==='reviewed'){
      const fresh=await verifyReviewedApiFeeSourceStage(ownerId,'ORDER_ENTRY',policy.feeSourceUrl,ticker,{db});
@@ -202,8 +205,9 @@ export async function runColdWorkerRecross(db:Pool,old:any){
   clockOffset=5100;
   try{await assert.rejects(executor.prepareTerminalZeroV2Review(entry),/expired|stale|economic_discharge_runtime_evidence_unverified/);}
   finally{clockOffset=0;}
-  if(process.env.STRATA_OFFLINE_BUFFER_CASE?.endsWith('/terminal_zero_v2_native_intent')){
-   const nativeInput={...entry,nativeIntentRehearsal:true as const};
+  const newerFlatRace=process.env.STRATA_OFFLINE_BUFFER_CASE?.endsWith('/terminal_zero_v2_newer_flat');
+  if(newerFlatRace||process.env.STRATA_OFFLINE_BUFFER_CASE?.endsWith('/terminal_zero_v2_native_intent')){
+   let nativeInput={...entry,nativeIntentRehearsal:true as const,revalidateFlatFrom:newerFlatRace?current.snapshot:undefined};
    assert.equal((await executor.prepareTerminalZeroV2Review(nativeInput)).status,'DISABLED');
    const oldIndexes=await db.query(`SELECT indexname,indexdef FROM pg_indexes WHERE schemaname='public'
       AND tablename='v13_production_intent' AND indexname IN ('v13_production_crossing_unique','v13_production_direct_source_unique')
@@ -212,6 +216,47 @@ export async function runColdWorkerRecross(db:Pool,old:any){
    const oldNative=(await db.query('SELECT to_jsonb(i) row FROM public.v13_production_intent i WHERE i.id=$1',[old.original_intent_id])).rows[0].row;
    await db.query(readFileSync('../../docs/qualification/terminal-zero-v2-native-intent-offline.sql','utf8'));
    process.env.STRATA_NATIVE_V2_INTENT_REHEARSAL='true';
+   const savedSource=async()=> (await db.query("SELECT body,body_digest,current_receipt_id FROM strata_terminal_zero_candidate.verified_v2_source WHERE id=$1",[accepted.id])).rows[0];
+   const oldSource=await savedSource();
+   if(newerFlatRace){
+    const noSlot=async()=>{
+     const check=(await db.query(`SELECT
+       (SELECT count(*)::int FROM public.v13_production_intent WHERE account_id=$1 AND market=$2 AND recross_v2_source_id IS NOT NULL) native,
+       (SELECT count(*)::int FROM strata_terminal_zero_candidate.prepare_claim WHERE account_id=$1 AND market=$2) shadow`,[accountId,old.market])).rows[0];
+     assert.deepEqual(check,{native:0,shadow:0});
+     assert.deepEqual(await savedSource(),oldSource);
+    };
+    const originalSnapshot=structuredClone(current.snapshot);
+    const originalHash=digest(originalSnapshot);
+    runPollDuringMarket=async()=>{
+     const newer=await freshRead();executorSnapshot=newer.snapshot;
+     await executor.reconcile();
+     assert.ok(executorSnapshot.observedAtMs>originalSnapshot.observedAtMs);
+     assert.notEqual(digest(executorSnapshot),originalHash);
+     const {observedAtMs:_,...originalEconomics}=originalSnapshot;
+     const {observedAtMs:__,...newEconomics}=executorSnapshot;
+     assert.deepEqual(newEconomics,originalEconomics);
+    };
+    await assert.rejects(executor.prepareTerminalZeroV2Review({...nativeInput,revalidateFlatFrom:undefined}),
+     /v2_prepare_current_flat_receipt_missing/);
+    await noSlot();
+    await assert.rejects(executor.prepareTerminalZeroV2Review({...nativeInput,revalidateFlatFrom:{...originalSnapshot,cashMicros:'1'}}),
+     /v2_flat_revalidation_old_full_proof_mismatch/);
+    await db.query(`UPDATE private.kalshi_account_worker_lease SET arm_requested=false WHERE execution_account_id=$1`,[accountId]);
+    try{await assert.rejects(executor.prepareTerminalZeroV2Review(nativeInput),/v2_prepare_lease_or_review_missing/);await noSlot();}
+    finally{await db.query(`UPDATE private.kalshi_account_worker_lease SET arm_requested=true WHERE execution_account_id=$1`,[accountId]);}
+    const [priorPos]=(await db.query('SELECT quantity_hundredths FROM public.v13_production_position WHERE id=$1',[old.original_intent_id])).rows;
+    await db.query(`INSERT INTO public.v13_production_position(id,account_id,market,side,quantity_hundredths) VALUES($1,$2,$3,'YES',1)
+      ON CONFLICT(id) DO UPDATE SET quantity_hundredths=1`,[old.original_intent_id,accountId,old.market]);
+    try{await assert.rejects(executor.prepareTerminalZeroV2Review(nativeInput),/v2_prepare_current_flat_receipt_missing/);await noSlot();}
+    finally{
+     if(priorPos)await db.query('UPDATE public.v13_production_position SET quantity_hundredths=$2 WHERE id=$1',[old.original_intent_id,priorPos.quantity_hundredths]);
+     else await db.query('DELETE FROM public.v13_production_position WHERE id=$1',[old.original_intent_id]);
+    }
+    // This query is intentionally a same-fence control: no lease/share/owner
+    // changes other than staged negative fixture SQL, no V2 rewrite/renewal.
+    await noSlot();
+   }
    const responses=await Promise.all([executor.prepareTerminalZeroV2Review(nativeInput),executor.prepareTerminalZeroV2Review(nativeInput)]);
    assert.deepEqual(responses.map(r=>r.status).sort(),['ALREADY_CLAIMED','NATIVE_INTENT_REVIEW_ONLY']);
    const native=responses.find(r=>r.status==='NATIVE_INTENT_REVIEW_ONLY');assert.ok(native&&'id' in native);
@@ -225,6 +270,19 @@ export async function runColdWorkerRecross(db:Pool,old:any){
    assert.equal(row.capability_digest,'0'.repeat(64));assert.equal(row.client_order_id,'no-wire-v2-'+native.id);
    assert.equal(row.reserved_micros,'0');assert.equal(row.positions,0);assert.equal(row.shadow_claims,0);assert.equal(row.send_markers,0);
    assert.equal(row.decision.executionAuthority,'NONE');assert.equal(row.decision.configuredStakeCents,1500);
+   if(newerFlatRace){
+    assert.deepEqual(await savedSource(),oldSource);
+    assert.equal(row.decision.sourceReconciliationId,oldSource.current_receipt_id);
+    assert.notEqual(row.decision.reconciliationId,oldSource.current_receipt_id);
+    const [r]=(await db.query('SELECT payload FROM public.v13_production_observation WHERE id=$1 AND account_id=$2',
+      [row.decision.reconciliationId,accountId])).rows;
+    assert.equal(r.payload.fullSnapshotDigest,digest(executorSnapshot));
+    assert.equal(row.decision.source.original_oldest_ms,oldSource.body.originalOldestAtMs);
+    console.log('STRATA_V2_NEWER_FLAT_POLL_RACE_PASS',JSON.stringify({oldRefusedWithoutClaim:true,newSignedFullReceipt:true,
+     oldClockUnchanged:true,sourceUnchanged:true,tamperedOldProofDenied:true,stopDenied:true,changedExposureDenied:true,
+     sameFence:true,duplicateRefused:true,nativeBlocked:true,wireAttempts,realOrders:0}));
+   }
+
    assert.ok(row.decision.preflight.plannedAllInCents<=1500);assert.ok(row.request.limitMicros<=460000);
    // Direct exercise of the real dispatch method plus the unconditionally
    // throwing fixture transport. No production endpoint has been installed.
@@ -232,7 +290,7 @@ export async function runColdWorkerRecross(db:Pool,old:any){
    assert.equal(wireAttempts,0);
    await assert.rejects(db.query("UPDATE public.v13_production_intent SET state='PREPARED' WHERE id=$1",[native.id]),/native_v2_review_intent_immutable/);
    await assert.rejects(db.query('DELETE FROM public.v13_production_intent WHERE id=$1',[native.id]),/native_v2_review_intent_immutable/);
-   await assert.rejects(executor.prepareTerminalZeroV2Review(entry),/native_v2_review_claim_already_used/);
+   await assert.rejects(executor.prepareTerminalZeroV2Review({...entry,revalidateFlatFrom:nativeInput.revalidateFlatFrom}),/native_v2_review_claim_already_used/);
    assert.deepEqual((await db.query(`SELECT indexname,indexdef FROM pg_indexes WHERE schemaname='public'
       AND tablename='v13_production_intent' AND indexname IN ('v13_production_crossing_unique','v13_production_direct_source_unique')
       ORDER BY indexname`)).rows,oldIndexes.rows);
