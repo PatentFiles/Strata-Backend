@@ -52,8 +52,13 @@ function installTransport(){globalThis.fetch=async(input,init)=>{
  assert.ok(verify('sha256',Buffer.from(stamp+method+u.pathname),{key:pair.publicKey,padding:constants.RSA_PKCS1_PSS_PADDING,saltLength:32},Buffer.from(headers.get('KALSHI-ACCESS-SIGNATURE')!,'base64')));
  if(method==='GET')return Response.json(await get(creds,u.pathname,u.search));
  assert.equal(method,'POST');assert.equal(u.pathname,'/trade-api/v2/portfolio/intra_exchange_instance_transfer');const body=JSON.parse(String(init?.body));
- assert.equal(body.source_subaccount,1);assert.equal(body.destination_subaccount,0);assert.equal(body.source_exchange_shard,2);assert.equal(body.destination_exchange_shard,0);assert.equal(body.client_transfer_id,undefined);
- const id=transfer('withdraw',body.amount/100);if(ambiguous)throw Error('synthetic_response_lost_after_transfer');return Response.json({transfer_id:id});
+ assert.equal(body.source,'event_contract');assert.equal(body.destination,'event_contract');
+ assert.ok(Number.isSafeInteger(body.amount)&&body.amount>0&&body.amount%100===0);
+ const kind=body.source_subaccount===1?'withdraw':body.destination_subaccount===1?'bot':'shard';
+ assert.equal(body.source_subaccount,kind==='withdraw'?1:0);assert.equal(body.destination_subaccount,kind==='bot'?1:0);
+ assert.equal(body.source_exchange_shard,kind==='shard'?0:2);assert.equal(body.destination_exchange_shard,kind==='withdraw'?0:2);
+ if(kind==='shard')assert.match(body.client_transfer_id,/^[a-f0-9-]{36}$/);else assert.equal(body.client_transfer_id,undefined);
+ const id=transfer(kind,body.amount/100,body.client_transfer_id);if(ambiguous)throw Error('synthetic_response_lost_after_transfer');return Response.json({transfer_id:id});
 };}
 async function seed(){
  await setup.query('TRUNCATE public.v13_production_account,public.v13_live_money_policy,public.financial_accounts,auth.users,vault.secrets CASCADE');
@@ -80,7 +85,7 @@ test('real-schema owner cash movement: floor, one-use sends, exact receipts, led
  // The complete recovery migration manifest includes the terminal-failure schema.
  for(const file of ['lib/db/owner-self-release/001_explicit_owner_authority.sql','lib/db/owner-self-release/002_owner_standing_fee_v1.sql','docs/durable-fee/schema.sql','lib/db/owner-self-release/005_durable_fee_release_authorization.sql','lib/db/owner-self-release/006_capital_credit_repair.sql','lib/db/owner-self-release/007_platform_uploaded_fee_schedule.sql','lib/db/owner-self-release/008_terminal_lease_fee_renewal.sql','docs/member-read-budget/schema.sql'])await setup.query(readFileSync('../../'+file,'utf8'));
  await setup.query(`CREATE ROLE strata_paper_runtime NOLOGIN NOSUPERUSER NOBYPASSRLS; CREATE FUNCTION public.register_kalshi_credential(uuid,uuid,text,text,text) RETURNS uuid LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'registration_outside_cash_transfer_fixture'; END $$; CREATE FUNCTION vault.create_secret(text,text,text) RETURNS uuid LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'credential_creation_outside_cash_transfer_fixture'; END $$;`);
- for(const name of ['20261125183143_audit_runtime_least_privilege.sql','20261125205247_owner_arm_preparation.sql','20261126004500_economic_settlement_receipt.sql','20261126113609_economic_exit_obligation_discharge.sql','20261126183644_owner_cash_flow_accounting.sql'])await setup.query(readFileSync('../../supabase/migrations/'+name,'utf8'));
+ for(const name of ['20261125183143_audit_runtime_least_privilege.sql','20261125205247_owner_arm_preparation.sql','20261126004500_economic_settlement_receipt.sql','20261126113609_economic_exit_obligation_discharge.sql','20261126183644_owner_cash_flow_accounting.sql','20261212170852_owner_arm_effective_stake_range.sql','20261212171806_owner_topup_deficit_leg_cents.sql'])await setup.query(readFileSync('../../supabase/migrations/'+name,'utf8'));
  await setup.query('CREATE ROLE cash_runtime_test LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;GRANT strata_api_runtime TO cash_runtime_test');
  const runtimeUrl=new URL(url!);runtimeUrl.username='cash_runtime_test';const runtime=new Native({connectionString:runtimeUrl.href,max:5});
  await pool.end();pool.query=runtime.query.bind(runtime) as typeof pool.query;pool.connect=runtime.connect.bind(runtime) as typeof pool.connect;pool.end=runtime.end.bind(runtime);
@@ -139,6 +144,58 @@ test('real-schema owner cash movement: floor, one-use sends, exact receipts, led
    assert.equal((await send(quoteAll.id!)).ok,false);
    assert.equal(postCount,1);
    assert.equal((await setup.query('SELECT count(*)::int n FROM public.v13_production_event')).rows[0].n,0);
+ });
+
+ for(const requested of [15000,20000,80000])await t.test(`real restricted-role $800 balance -> $${requested/100} withdrawal; signed wire, reconciliation and zero duplicate`,async()=>{
+  await seed();bot=800000000n;
+  await setup.query('UPDATE public.v13_production_account SET cash_micros=$2,initial_cash_micros=$2 WHERE id=$1',[account,String(bot)]);
+  const beforeForeign=(await setup.query('SELECT to_jsonb(a) AS a FROM public.v13_production_account a WHERE id=$1',[foreign])).rows;
+  const q=await quote(requested);
+  const sent=await confirmManualSweep(owner,{quoteId:q.id!,confirmation:CASHIER_SWEEP_CONFIRMATION},get);
+  assert.equal(sent.state,'pending',JSON.stringify(sent));assert.equal(postCount,1);
+  assert.equal((await confirmManualSweep(other,{quoteId:q.id!,confirmation:CASHIER_SWEEP_CONFIRMATION},get)).ok,false);
+  assert.equal((await reconcileManualSweep(owner,q.id!,get)).state,'completed');
+  const a=await read();assert.equal(a.cash_micros,String(800000000n-BigInt(requested)*10000n));
+  assert.equal(a.initial_cash_micros,'800000000');assert.equal(a.net_funding_micros,String(-BigInt(requested)*10000n));
+  assert.equal(a.kill_switch,true);assert.equal(a.execution_enabled,false);
+  assert.equal((await confirmManualSweep(owner,{quoteId:q.id!,confirmation:CASHIER_SWEEP_CONFIRMATION},get)).ok,false);
+  assert.equal(postCount,1);assert.equal((await setup.query('SELECT count(*)::int n FROM public.v13_production_event')).rows[0].n,0);
+  assert.deepEqual((await setup.query('SELECT to_jsonb(a) AS a FROM public.v13_production_account a WHERE id=$1',[foreign])).rows,beforeForeign);
+ });
+ await t.test('all whole cents leaves sub-cent residue intact; emptied account can receive a new exact $100 top-up',async()=>{
+  await seed();bot=800005100n;
+  await setup.query('UPDATE public.v13_production_account SET cash_micros=$2,initial_cash_micros=$2 WHERE id=$1',[account,String(bot)]);
+  const max=await sweepAvailability(owner,0,get);assert.equal(max.maximumCents,80000);
+  const q=await quote(80000);await confirmManualSweep(owner,{quoteId:q.id!,confirmation:CASHIER_SWEEP_CONFIRMATION},get);
+  assert.equal((await reconcileManualSweep(owner,q.id!,get)).state,'completed');assert.equal((await read()).cash_micros,'5100');
+  const plan=await prepareOwnerTopup(pool as never,owner,10000,{get});assert.equal(plan.kind,'bot');
+  const sent=await executeOwnerTopup(pool as never,owner,{attemptId:plan.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get});assert.equal(sent.transferAttempted,true);
+  assert.equal((await reconcileOwnerTopup(pool as never,owner,{get})).state,'completed');assert.equal((await read()).cash_micros,'100005100');
+  assert.equal(postCount,2);assert.equal((await setup.query('SELECT count(*)::int n FROM public.v13_production_event')).rows[0].n,0);
+ });
+ await t.test('split $500 cashier + $200 primary funds a $700 top-up through two exact independently confirmed signed legs',async()=>{
+  await seed();const p=await prepareOwnerTopup(pool as never,owner,70000,{get});
+  assert.equal(p.ok,true,JSON.stringify(p));assert.equal(p.kind,'shard');assert.equal(p.amountCents,50000);assert.equal(p.totalAmountCents,70000);
+  assert.equal(postCount,0);assert.equal((await read()).cash_micros,'100000000');
+  await assert.rejects(setup.query("UPDATE private.kalshi_owner_topup_legs SET state='claimed',attempted_at=now() WHERE id=$1",[p.attemptId]),/topup_exact_leg_release_required/,
+    'old binary without exact-leg binding cannot send the parent amount during rollout or rollback');
+  assert.equal((await ownerTopupStatus(pool as never,owner)).state,'prepared');
+  const sent=await executeOwnerTopup(pool as never,owner,{attemptId:p.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get});assert.equal(sent.ok,true,JSON.stringify(sent));
+  const next=await reconcileOwnerTopup(pool as never,owner,{get});assert.equal(next.kind,'bot');assert.equal(next.amountCents,70000);assert.equal(postCount,1);
+  assert.equal((await read()).net_funding_micros,'0','first leg must never credit bot cash');
+  assert.equal((await executeOwnerTopup(pool as never,owner,{attemptId:p.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get})).ok,false);
+  await executeOwnerTopup(pool as never,owner,{attemptId:next.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get});
+  const done=await reconcileOwnerTopup(pool as never,owner,{get});assert.equal(done.state,'completed',JSON.stringify(done));
+  assert.equal((await read()).cash_micros,'800000000');assert.equal((await read()).net_funding_micros,'700000000');assert.equal(postCount,2);
+  assert.equal((await reconcileOwnerTopup(pool as never,owner,{get})).state,'completed');assert.equal(postCount,2);
+ });
+ await t.test('one-cent shard deficit completes a $100 total top-up without requiring another dollar',async()=>{
+  await seed();cashier=10000n;primary=99990000n;
+  const p=await prepareOwnerTopup(pool as never,owner,10000,{get});assert.equal(p.ok,true);assert.equal(p.amountCents,1);assert.equal(p.totalAmountCents,10000);
+  await executeOwnerTopup(pool as never,owner,{attemptId:p.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get});
+  const next=await reconcileOwnerTopup(pool as never,owner,{get});assert.equal(next.amountCents,10000);
+  await executeOwnerTopup(pool as never,owner,{attemptId:next.attemptId,confirmation:OWNER_TOPUP_CONFIRM},{get});
+  assert.equal((await reconcileOwnerTopup(pool as never,owner,{get})).state,'completed');assert.equal((await read()).cash_micros,'200000000');assert.equal(postCount,2);
  });
  await t.test('saved stake/revision change invalidates a prior quote before any POST',async()=>{
  await seed();const q=await quote();await setup.query('UPDATE public.strata_configured_stake SET configured_stake_cents=2500,revision=revision+1 WHERE execution_account_id=$1',[account]);assert.equal((await send(q.id!)).ok,false);assert.equal(postCount,0);
