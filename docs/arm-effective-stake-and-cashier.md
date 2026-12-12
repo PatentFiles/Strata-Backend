@@ -48,3 +48,14 @@ First disable new top-up POSTs if rolling back to pre-deficit software; incomple
 split plans require the matching new code to finish. Its database guard remains
 installed and fails closed. Never replay uncertain transfers or edit their amounts.
 Do not tighten the ARM receipt constraint while existing sub-$5 receipts remain.
+
+## Same-release policy revision
+Paired acceptance also found that older unrevoked standing grants blocked ARM
+after an explicit financial SAVE on the same release. The ARM coordinator now
+proves original activation, exact risk-SAVE revocation timestamps and immutable
+amendment digests before retiring only superseded policy grants. Explicit owner
+or security revocations still block. Scoped exemptions exist solely inside that
+PREPARING attempt; no old approval is unrevoked or reused for new risk. The new
+policy receives fresh technical and signed financial qualification and a new
+owner-scoped authorization. Activation readback is bound to current policy and
+unrevoked SHA approval, so old receipts cannot masquerade as new readiness.

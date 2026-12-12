@@ -1,3 +1,4 @@
+import {supersededPolicyReleaseRow} from './ownerPolicyReleaseRenewal';
 import {orderedOwnerReads} from './economicRecoveryReadBatch';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {assertOwnerArmFence} from './ownerArmContext';
@@ -75,6 +76,11 @@ export async function ownerSelfActivationOutcome(owner:string,sha:string,db:Quer
     FROM public.v13_production_observation o
     JOIN public.v13_production_account a ON a.id=o.account_id
     AND a.owner_user_id=$1::uuid
+    JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id
+     AND p.state='APPROVED' AND p.policy_hash=o.payload->>'policyHash'
+    JOIN private.strata_owner_sha_approvals oa ON oa.approval_id::text=o.payload->>'approvalId'
+     AND oa.owner_user_id=a.owner_user_id AND oa.execution_account_id=a.id AND oa.release_commit_sha=$2
+     AND oa.qualification_id::text=o.payload->>'qualificationId' AND oa.revoked_at IS NULL
     LEFT JOIN private.kalshi_account_worker_lease l ON l.execution_account_id=a.id
     AND l.owner_user_id=a.owner_user_id
     WHERE o.kind='OWNER_SELF_ACCOUNT_ACTIVATED'
@@ -304,6 +310,7 @@ export async function activateOwnerSelfAccount(owner:string,raw:unknown,deps:Dep
     AND owner_user_id=$2::uuid FOR UPDATE`,[raw.accountId,owner]]
   ]);
   const grants=await authorityReads(0);
+  grants.rows=grants.rows.filter(g=>!supersededPolicyReleaseRow('grant',g));
   if(grants.rows.length>0)return no('owner_self_existing_standing_grant_requires_reconciliation');
   // Same signed, authoritative ledger proof as the legacy final release.
   diagnosticStage='ledger_proof';
@@ -312,6 +319,7 @@ export async function activateOwnerSelfAccount(owner:string,raw:unknown,deps:Dep
   await ledger.assertConservation(tx as unknown as PoolClient,local.rows[0] as Account);
   diagnosticStage='sha_approval';
   const approvals=await authorityReads(1);
+  approvals.rows=approvals.rows.filter(a=>!supersededPolicyReleaseRow('approval',a));
   if(approvals.rows.length>1||approvals.rows.some(r=>r.revoked_at!==null))
    return no('owner_self_prior_sha_revocation_or_ambiguous_approval');
   let approvalId=approvals.rows.length?str(approvals.rows[0]!.approval_id):'';
