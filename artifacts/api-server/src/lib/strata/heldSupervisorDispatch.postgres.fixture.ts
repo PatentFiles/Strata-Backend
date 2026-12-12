@@ -713,7 +713,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'|'terminal_zero_v2_crash'){
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
   const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
@@ -792,7 +792,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const prepareEconomicClock=new AsyncLocalStorage<{observedAtMs?:number}>();
  const preparedEconomic=new Map<string,number>();
  const signedWorkerSnapshots=new Map<string,Snapshot>();
- const prepareV2Review=bufferReplay==='terminal_zero_v2_prepare';
+ const crashV2Review=bufferReplay==='terminal_zero_v2_crash';
+ const prepareV2Review=bufferReplay==='terminal_zero_v2_prepare'||crashV2Review;
  const inspectTerminalZero=bufferReplay==='terminal_zero_recross'||prepareV2Review;
  const baselineCapture=DirectEntrySource.prototype.capture;
  const baselineIndependentCapture=ProductionExecutor.prototype.captureIndependentEntry;
@@ -1647,6 +1648,18 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      assert.ok(actualV2Executor,'real worker executor not reached');
      assert.equal(record.status,'VERIFIED_SOURCE_ONLY');
      await setup.query(readFileSync('../../docs/qualification/terminal-zero-v2-prepared-review.sql','utf8'));
+     if(crashV2Review){
+      assert.equal((await setup.query('SELECT count(*)::int n FROM strata_terminal_zero_candidate.prepare_claim')).rows[0].n,0);
+      assert.equal((await setup.query('SELECT count(*)::int n FROM strata_terminal_zero_candidate.prepared_review')).rows[0].n,0);
+      assert.equal(submitted.length,1,'only the original intercepted synthetic IOC was attempted');
+      await new Promise<void>((resolve,reject)=>process.stdout.write('STRATA_V2_PRE_CLAIM_CHECKPOINT '+JSON.stringify({
+       sourceId:record.id, accountId:account, market:successor, originalIntentId:first[0].id,
+       bodyDigest:persisted[0].body_digest, oldAtMs:persisted[0].body.originalOldestAtMs,
+       incumbentFence:lease.fencing_token
+      })+'\n',error=>error?reject(error):resolve()));
+      process.kill(process.pid,'SIGKILL');
+      throw Error('process survived SIGKILL');
+     }
      const prepInput={v2Id:record.id,witness:actualV2Witness};
      assert.equal((await actualV2Executor.prepareTerminalZeroV2Review(prepInput)).status,'DISABLED');
      const prepared=await actualV2Executor.prepareTerminalZeroV2Review({...prepInput,enabled:true});

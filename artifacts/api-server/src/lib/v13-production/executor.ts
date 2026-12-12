@@ -209,13 +209,15 @@ export class ProductionExecutor {
     const side=source.direction==="UP"?"YES":"NO";
     const book=await this.exchange.market(source.market_ticker,side,undefined,"ENTRY");
     return this.ledger.transaction(async(tx,a)=>{
-      const [v]=(await tx.query(`SELECT * FROM strata_terminal_zero_candidate.verified_v2_source
-         WHERE id=$1 AND account_id=$2 AND market=$3 AND producer_observation_id=$4`,
+      const [v]=(await tx.query(`SELECT s.* FROM strata_terminal_zero_candidate.verified_v2_source s
+         WHERE s.id=$1 AND s.account_id=$2 AND s.market=$3 AND s.producer_observation_id=$4
+         AND NOT EXISTS (SELECT 1 FROM strata_terminal_zero_candidate.verified_v2_source n WHERE n.previous_source_id=s.id)`,
         [input.v2Id,a.id,source.market_ticker,source.id])).rows;
       requireProof(v&&v.body_digest===digest(v.body)&&v.body?.schema==="TERMINAL_ZERO_RECROSS_SOURCE_V2"&&
         v.body?.executionAuthority==="NONE"&&v.body.quoteDigest===source.direct_quote_evidence.normalizedBookDigest&&
         v.body.entryOffer===source.entry_offer&&v.body.ownerId===a.owner_user_id&&
         v.body.releaseSha===source.worker_pin?.releaseSha&&v.body.fencingToken===source.worker_pin?.fencingToken&&
+        String(v.fencing_token)===v.body.fencingToken&&v.body.holderId===source.worker_pin?.holderId&&
         source.worker_pin?.credentialFingerprint===a.key_fingerprint,
         "v2_prepare_source_scope_mismatch");
       const [active]=(await tx.query(`SELECT 1 FROM private.kalshi_account_worker_lease l
@@ -235,7 +237,9 @@ export class ProductionExecutor {
           AND o.payload->'authenticated'='true'::jsonb AND o.payload->'complete'='true'::jsonb
           AND o.payload->'counts'->'nonzeroPositions'='0'::jsonb AND o.payload->'counts'->'nonterminalOrders'='0'::jsonb
           AND i.kind='ENTRY' AND i.state='TERMINAL' AND i.terminal AND i.filled_hundredths=0 AND i.reserved_micros=0
-          AND i.exchange_order_id IS NOT NULL AND i.market=$5`,
+          AND i.exchange_order_id IS NOT NULL AND i.market=$5
+          AND NOT EXISTS (SELECT 1 FROM public.v13_production_intent j WHERE j.account_id=i.account_id AND NOT j.terminal
+            AND NOT (j.kind='EXIT' AND private.strata_has_economic_exit_discharge(j.account_id,j.client_order_id)))`,
         [v.current_receipt_id,a.id,v.original_intent_id,a.evidence_digest,source.market_ticker])).rows;
       requireProof(current&&a.reserved_micros==="0"&&!a.blocked_reason,"v2_prepare_current_flat_receipt_missing");
       await this.gate(tx,a,false,null,false,true,undefined,true);

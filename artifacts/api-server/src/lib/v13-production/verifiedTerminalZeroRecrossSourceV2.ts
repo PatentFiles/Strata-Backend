@@ -5,7 +5,7 @@ import {digest,type Snapshot} from './types';
 import {inspectFreshCommittedTerminalZero} from './terminalZeroVenueBoundary.fixture';
 type Args=Readonly<{enabled?:boolean; witness:V2RecrossProducerWitness; accountId:string;ownerId:string;market:string;
  policyHash:string;releaseSha:string;reviewId:string;holderId:string;fencingToken:string;originalIntentId:string;
- priorReceiptId:string;currentReceiptId:string;priorSnapshot:Snapshot;currentSnapshot:Snapshot;now:()=>number}>;
+ supersedesSourceId?:string;priorReceiptId:string;currentReceiptId:string;priorSnapshot:Snapshot;currentSnapshot:Snapshot;now:()=>number}>;
 const blocked=(reason:string)=>({status:'REFUSED' as const,reason,executionAuthority:'NONE' as const});
 const at=(t:unknown)=>t instanceof Date?t.getTime():Date.parse(String(t));
 /** Candidate persistence only. Declares no intent, ownership capability, or send permission. */
@@ -61,17 +61,35 @@ export async function recordVerifiedRecrossSourceV2(ledger:ProductionLedger,p:Ar
     reconciled_at:new Date(p.priorSnapshot.observedAtMs),evidence_digest:digest(p.priorSnapshot),cash_micros:p.priorSnapshot.cashMicros},
     at(r.prior_observation.observed_at));
   if(!current.ok||!prior.ok)return blocked('v2_terminal_zero_or_flat_unverified');
+  const [priorSource]=(await tx.query(`SELECT * FROM strata_terminal_zero_candidate.verified_v2_source
+     WHERE account_id=$1 AND market=$2 ORDER BY fencing_token DESC LIMIT 1`,[p.accountId,p.market])).rows;
+  if(priorSource){
+   if(!p.supersedesSourceId)return blocked('v2_crossing_already_recorded');
+   const freshProofAt=Math.min(w.prevProviderMs,w.prevReceivedMs,w.source.original_oldest_ms);
+   if(priorSource.id!==p.supersedesSourceId||priorSource.original_intent_id!==p.originalIntentId||
+     priorSource.body_digest!==digest(priorSource.body)||priorSource.body?.ownerId!==p.ownerId||
+     priorSource.body?.policyHash!==p.policyHash||priorSource.body?.releaseSha!==p.releaseSha||
+     priorSource.body?.reviewId!==p.reviewId||BigInt(p.fencingToken)<=BigInt(priorSource.fencing_token)||
+     p.holderId===priorSource.body?.holderId||!Number.isSafeInteger(priorSource.body?.originalOldestAtMs)||
+     !Number.isSafeInteger(priorSource.body?.observedAtMs)||
+     freshProofAt<=Math.max(priorSource.body.originalOldestAtMs,priorSource.body.observedAtMs))
+    return blocked('v2_replacement_requires_fresh_proof_and_new_fence');
+   const attempt=await tx.query(`SELECT 1 FROM strata_terminal_zero_candidate.prepare_claim
+     WHERE account_id=$1 AND market=$2
+     UNION ALL SELECT 1 FROM strata_terminal_zero_candidate.claim WHERE account_id=$1 AND market=$2 LIMIT 1`,[p.accountId,p.market]);
+   if(attempt.rowCount)return blocked('v2_replacement_attempt_already_claimed');
+  }else if(p.supersedesSourceId)return blocked('v2_replacement_prior_source_missing');
   const id=randomUUID();
   const receipt={schema:'TERMINAL_ZERO_RECROSS_SOURCE_V2',id,accountId:p.accountId,ownerId:p.ownerId,market:p.market,
-    policyHash:p.policyHash,releaseSha:p.releaseSha,reviewId:p.reviewId,fencingToken:p.fencingToken,
+    policyHash:p.policyHash,releaseSha:p.releaseSha,reviewId:p.reviewId,fencingToken:p.fencingToken,holderId:p.holderId,previousSourceId:priorSource?.id??null,
     priorReceiptId:prior.observationId,currentReceiptId:current.observationId,originalIntentId:p.originalIntentId,
     producerObservationId:w.source.id,observedAtMs:old,previousProviderAtMs:w.prevProviderMs,originalOldestAtMs:w.source.original_oldest_ms,
     direction:w.source.direction,quoteDigest:w.source.direct_quote_evidence.normalizedBookDigest,entryOffer:w.source.entry_offer,
     executionAuthority:'NONE'};
   const result=await tx.query(`INSERT INTO strata_terminal_zero_candidate.verified_v2_source
-   (id,account_id,market,original_intent_id,producer_observation_id,prior_receipt_id,current_receipt_id,body,body_digest)
-   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING RETURNING id`,
-   [id,p.accountId,p.market,p.originalIntentId,w.source.id,prior.observationId,current.observationId,JSON.stringify(receipt),digest(receipt)]);
+   (id,account_id,market,original_intent_id,producer_observation_id,prior_receipt_id,current_receipt_id,body,body_digest,fencing_token,previous_source_id)
+   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING RETURNING id`,
+   [id,p.accountId,p.market,p.originalIntentId,w.source.id,prior.observationId,current.observationId,JSON.stringify(receipt),digest(receipt),p.fencingToken,priorSource?.id??null]);
   return result.rowCount===1?{status:'VERIFIED_SOURCE_ONLY' as const,id,executionAuthority:'NONE' as const}:blocked('v2_crossing_already_recorded');
  },{lockTimeoutMs:1200});
 }

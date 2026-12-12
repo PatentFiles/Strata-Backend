@@ -79,7 +79,7 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
 if(process.argv[2]==='src/lib/strata/qualifiedPriceBuffer.postgres.test.ts'){
  const scenario=process.argv[3]??'';
- if(!/^(reviewed|durable)\/(unknown|stale|sizing|sizing52|terminal_zero_recross|terminal_zero_v2_prepare)$/.test(scenario))throw Error('invalid offline price buffer scenario');
+ if(!/^(reviewed|durable)\/(unknown|stale|sizing|sizing52|terminal_zero_recross|terminal_zero_v2_prepare|terminal_zero_v2_crash)$/.test(scenario))throw Error('invalid offline price buffer scenario');
  env.STRATA_OFFLINE_BUFFER_CASE=scenario;
 }
 if(process.argv[2]==='src/lib/strata/qualifiedQuoteSwing.postgres.test.ts'){
@@ -142,7 +142,15 @@ try {
       ["exec", "esbuild", testFile, "--bundle", "--platform=node", "--format=cjs",
     `--outfile=${root}/acceptance.cjs`, "--external:pg-native", "--external:pdfjs-dist",
     "--external:pdfjs-dist/*", "--external:pino", "--external:pino-pretty"]);
-    run(process.execPath, ["--test", `${root}/acceptance.cjs`]);
+    if((env.STRATA_OFFLINE_BUFFER_CASE??'').endsWith('/terminal_zero_v2_crash')){
+      const killed=spawnSync(process.execPath,[`${root}/acceptance.cjs`],{cwd:api,env,encoding:'utf8',maxBuffer:16_000_000,timeout:30_000});
+      process.stdout.write(killed.stdout??'');process.stderr.write(killed.stderr??'');
+      const m=(killed.stdout??'').match(/^STRATA_V2_PRE_CLAIM_CHECKPOINT (.+)$/m);
+      if(killed.error||killed.signal!=='SIGKILL'||!m)throw Error('V2 fixture did not commit and reach actual worker-process SIGKILL');
+      JSON.parse(m[1]);
+      run(process.execPath, ["--test", `${root}/acceptance.cjs`],{env:{...env,STRATA_RESTART_V2_CHECKPOINT:m[1]}});
+    }else{    run(process.execPath, ["--test", `${root}/acceptance.cjs`]);
+    }
   }
 } finally {
   if (started) {
