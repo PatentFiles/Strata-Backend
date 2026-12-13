@@ -19,7 +19,10 @@ export type ExecutionStage = "reconciliation" | "signed_snapshot" | "ledger_reco
 export type StageOutcome = "completed" | "rejected" | "eligible" | "proven_not_posted" |
  "noop_not_prepared" | "post_uncertain" | "reconciliation_required" | "http_response" | "network_error";
 export type StageContext = {accountId:string;mode:"LIVE"|"SIMULATION";evaluationId?:string|null;intentId?:string|null};
+const finalSourceGates=["brti_missing","brti_invalid","brti_expired","direct_read_unavailable","canonical_mismatch"] as const;
+export type FinalSourceGate=typeof finalSourceGates[number];
 export type StageTiming = StageContext & {stage:ExecutionStage;durationMs:number;outcome:StageOutcome;
+ finalSourceGate?:FinalSourceGate;
  releaseCommitSha:string;signedFeedReads?:OwnedFeedReadTiming;signedSnapshotPhases?:OwnedSnapshotTiming;finalMarketReads?:MarketEvidenceReadTiming;feeVerificationReads?:FeeVerificationTiming;feeAuthorityReads?:FeeAuthorityTiming;prepareReadTiming?:PrepareReadTiming;substageTimings?:readonly ExecutionSubtiming[];reconciliationObservationId?:string;finalComparison?:FinalComparisonDiagnostics;feeFailure?:FeeFailureDiagnostics;entryPrice?:EntryPriceDiagnostics;entrySizing?:EntrySizingDiagnostics;sourceAgeMs?:number;originalEvidenceAgeMs?:number;finalBookAgeMs?:number;finalAskMicros?:number;pinnedLimitMicros?:number;sourceToDecisionAgeMs?:number;preFinalOriginalSourceAgeMs?:number;reason?:string;httpStatus?:number};
 export type TimingObserver = (event:Readonly<StageTiming>)=>void|Promise<void>;
 const safeId=(value:unknown)=>typeof value==="string"&&/^[a-zA-Z0-9:_-]{1,128}$/.test(value)?value:undefined;
@@ -36,7 +39,7 @@ export function beginExecutionStage(observer:TimingObserver|null,stage:Execution
  let started=0;
  try{started=clock();}catch{/* Optional clock instrumentation is not authority. */}
  let ended=false;
- return (outcome:StageOutcome,extra:{signedFeedReads?:OwnedFeedReadTiming;signedSnapshotPhases?:OwnedSnapshotTiming;finalMarketReads?:MarketEvidenceReadTiming;feeVerificationReads?:FeeVerificationTiming;feeAuthorityReads?:FeeAuthorityTiming;prepareReadTiming?:PrepareReadTiming;substageTimings?:readonly ExecutionSubtiming[];reconciliationReceipt?:{accountId:string;observationId:string};finalComparison?:FinalComparisonDiagnostics;entryPrice?:EntryPriceDiagnostics;entrySizing?:EntrySizingDiagnostics;error?:unknown;sourceAgeMs?:number;originalEvidenceAgeMs?:number;finalBookAgeMs?:number;finalAskMicros?:number;pinnedLimitMicros?:number;sourceToDecisionAgeMs?:number;preFinalOriginalSourceAgeMs?:number;httpStatus?:number}={})=>{
+ return (outcome:StageOutcome,extra:{finalSourceGate?:FinalSourceGate;signedFeedReads?:OwnedFeedReadTiming;signedSnapshotPhases?:OwnedSnapshotTiming;finalMarketReads?:MarketEvidenceReadTiming;feeVerificationReads?:FeeVerificationTiming;feeAuthorityReads?:FeeAuthorityTiming;prepareReadTiming?:PrepareReadTiming;substageTimings?:readonly ExecutionSubtiming[];reconciliationReceipt?:{accountId:string;observationId:string};finalComparison?:FinalComparisonDiagnostics;entryPrice?:EntryPriceDiagnostics;entrySizing?:EntrySizingDiagnostics;error?:unknown;sourceAgeMs?:number;originalEvidenceAgeMs?:number;finalBookAgeMs?:number;finalAskMicros?:number;pinnedLimitMicros?:number;sourceToDecisionAgeMs?:number;preFinalOriginalSourceAgeMs?:number;httpStatus?:number}={})=>{
   if(ended)return;ended=true;
   if(!observer)return;
   try {
@@ -82,6 +85,11 @@ export function beginExecutionStage(observer:TimingObserver|null,stage:Execution
    if(stage==="prepare_entry" && isEntryPriceDiagnostics(extra.entryPrice))event.entryPrice=extra.entryPrice;
    if(stage==="prepare_entry" && isEntrySizingDiagnostics(extra.entrySizing))event.entrySizing=extra.entrySizing;
    if(stage==="final_preparation"&&outcome==="rejected"&&isFinalComparisonDiagnostics(extra.finalComparison))event.finalComparison=extra.finalComparison;
+   if(outcome==="rejected"&&((stage==="final_preparation"&&event.reason==="production_final_source_changed_or_expired")||
+     (stage==="wire_source_admission"&&event.reason==="production_final_wire_source_expired"))){
+    const gate=finalSourceGates.find(g=>g===extra.finalSourceGate);
+    if(gate)event.finalSourceGate=gate;
+   }
    const captured=Object.freeze(event);
    // In particular, never invoke user/logger code between the last freshness
    // check and synchronous raw HTTP. No observer promise is awaited.

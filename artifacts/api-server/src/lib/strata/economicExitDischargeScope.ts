@@ -47,7 +47,7 @@ export async function readEconomicExitDischarges(db:Query,account:string,_lock=f
  // Immutable rows need SELECT only; the owning account lock fences new receipt
  // insertion. Never grant UPDATE merely to issue a redundant FOR SHARE.
 
- // PREPARE alone batches the per-receipt canonical checks. Count only the
+ // PREPARE and opted-in first-entry checks batch the proofs. Count only the
  // bounded set first, so histories beyond the existing cap still skip the
  // canonical function entirely. The same account lock fences the writers.
  const sql=projectCanonical==="bounded-prepare"?`WITH selected AS MATERIALIZED (

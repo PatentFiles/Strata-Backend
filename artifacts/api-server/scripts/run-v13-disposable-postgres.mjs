@@ -90,7 +90,15 @@ if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
     if(!sha||!/^[a-f0-9]{40}$/.test(sha))throw Error('expected exact combined review revision');
     env.STRATA_COMBINED_FIXTURE_SHA=sha;
     if(process.argv[5]==="controlled-run")env.STRATA_TEST_CONTROLLED_RUN="true";
-    if(process.argv[6]!==undefined){
+    if(process.argv[5]==="controlled-run"&&/^brti-(incident|fixed|slow|gap|price|lease|credential|reserve|stop|unknown|late|fast|off)$/.test(process.argv[6]??"")){
+      env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED="false";
+      env.STRATA_DISPOSABLE_BRTI_CASE=process.argv[6].slice(5);
+      if(process.argv[7]!==undefined){
+        if(process.argv[7]!=="baseline"||!["incident","fixed","slow","gap"].includes(env.STRATA_DISPOSABLE_BRTI_CASE))
+          throw Error("unexpected baseline comparison");
+        env.STRATA_DISPOSABLE_BRTI_BASELINE="true";
+      }
+    }else if(process.argv[6]!==undefined){
       if(process.argv[5]!=="controlled-run"||process.argv[6]!=="eight-hours")throw Error("unknown run profile");
       env.STRATA_DISPOSABLE_SQL_CLOCK=join(root,"advance-eight-hours");
       // Install the JS clock before imports capture Date.now. No SQL rewriting,

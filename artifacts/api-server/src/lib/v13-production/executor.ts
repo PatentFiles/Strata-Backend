@@ -5,9 +5,10 @@ import {observePrepareRead,PrepareReadCapture} from './prepareReadTiming';
 import {captureEconomicProtectiveEvidence} from '../strata/economicExitProtectiveEvidence';
 import {economicExitFinalityEnabled} from '../strata/economicExitDischargeScope';
 import {readEconomicRuntimeEvidence} from '../strata/economicExitRuntimeEvidence';
-import {OWNED_GATE_READ_SQL} from "./ownedGateRead";
+import {OWNED_GATE_READ_SQL,OWNED_RECHECK_WITH_IDS_SQL} from "./ownedGateRead";
+import {directRunPinned} from "../strata/directPrecisionRollout";
 import {DirectEntrySource,assertDirectEntryQuoteEvidence,assertWarrenWindowAtSend,type DirectEvaluation,type DirectCommittedMetadataSource,readRecrossProducerWitness,type V2RecrossProducerWitness} from "./directEntrySource";
-import {isCurrentDecisionBrti} from "../brtiDecisionEvents";
+import {decisionBrtiStatus,isCurrentDecisionBrti} from "../brtiDecisionEvents";
 import {encodeProductionOrder} from "./transport";
 import {readPrepareEntryCapacity} from "./prepareEntryCapacity";
 import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID, cashAllocationPercentFromPresetId, isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
@@ -32,7 +33,7 @@ import {WARREN_BOT} from "../strategies/warrenBotIdentity";
 import {assessWarrenV2Entry} from "../strategies/warrenV2EntryAssessment";
 import {assertOwnedBotAtOrder} from "../strategies/ownerBotCatalog";
 import {captureEntryPriceDiagnostics, type EntryPriceDiagnostics} from "./entryPriceDiagnostics";
-import {beginExecutionStage,type TimingObserver,type ExecutionStage,type StageContext} from "./stageTiming";
+import {beginExecutionStage,type TimingObserver,type ExecutionStage,type StageContext,type FinalSourceGate} from "./stageTiming";
 import {isEntryWireClockRefusal} from "../strata/entryWireClock";
 import {isDurableFeePreTransportRefusal} from "../strata/guardedDurableFeeWire";
 import {isReviewedApiFeeWireRefusal} from "../strata/guardedReviewedApiFeeWire";
@@ -533,7 +534,7 @@ export class ProductionExecutor {
     if(!economicExitFinalityEnabled()||!snapshot||!this.accountOwnerUserId||this.exchange.mode!=="LIVE")return null;
     return readEconomicRuntimeEvidence(tx,{account:a,ownerId:this.accountOwnerUserId,snapshot,nowMs:this.now(),currentIntentId},prepareReads,batchCanonical);
   }
-  async gate(tx: PoolClient, a: Account, allowBlockedExit = false, ignoreIntentId: string | null = null, lifecycle = false, allowEconomicProof=true,prepareReads?:PrepareReadCapture,batchCanonical=false): Promise<void> {
+  async gate(tx: PoolClient, a: Account, allowBlockedExit = false, ignoreIntentId: string | null = null, lifecycle = false, allowEconomicProof=true,prepareReads?:PrepareReadCapture,batchCanonical:boolean|"first-entry"=false): Promise<void> {
     requireProof(a.commissioned && !a.kill_switch && a.execution_enabled &&
       /^[0-9a-f]{64}$/.test(a.commissioning_digest ?? "") &&
       Number(a.subaccount) === 1 && Number(a.exchange_index) === 2, "production_authority_disabled_or_uncommissioned");
@@ -547,8 +548,18 @@ export class ProductionExecutor {
     let ownedGate = this.accountOwnerUserId ? (await observePrepareRead(prepareReads,'initial_authority',()=>tx.query(OWNED_GATE_READ_SQL,
       [a.id,ignoreIntentId,lifecycle,this.accountOwnerUserId]))).rows[0] : null;
     if(ownedGate?.has_uncertain_order===true&&!lifecycle&&allowEconomicProof){
-      const proof=await this.economicUnknownProof(tx,a,ignoreIntentId,undefined,prepareReads,batchCanonical);
-      if(proof){
+      const proof=await this.economicUnknownProof(tx,a,ignoreIntentId,undefined,prepareReads,!!batchCanonical);
+      if(proof&&batchCanonical==="first-entry"){
+        // Same projection as the sequential recheck. Only discharge IDs that
+        // were just proven in THIS invocation. Unknown entries still block.
+        const facts=(await observePrepareRead(prepareReads,'rechecked_authority',()=>
+          tx.query(OWNED_RECHECK_WITH_IDS_SQL,[a.id,ignoreIntentId,true,this.accountOwnerUserId]))).rows[0];
+        const ids:unknown=facts?.remaining_ids;
+        if(facts?.has_uncertain_order===true&&Array.isArray(ids)&&ids.length>0&&ids.length<=1000&&
+          ids.every(id=>typeof id==="string"&&proof.exitIds.includes(id))){
+          ownedGate={...facts,has_uncertain_order:false};
+        }
+      }else if(proof){
         const remaining=(await observePrepareRead(prepareReads,'remaining_ids',()=>tx.query("SELECT id FROM v13_production_intent WHERE account_id=$1 AND state IN ('DISPATCHED','UNKNOWN') AND ($2::text IS NULL OR id<>$2)",[a.id,ignoreIntentId]))).rows;
         if(remaining.length>0&&remaining.every(r=>proof.exitIds.includes(r.id))){
           // lifecycle=true is only the original SQL projection here. The caller
@@ -743,7 +754,8 @@ export class ProductionExecutor {
         if(readPending){if(!finished)return null;collectReadyBook();}
         this.assertIntentSourceKind(prior.rows[0]!);return prior.rows[0]!.id;
       }
-      await observePrepareRead(diagnostics.prepareReads,'authority_gate',()=>this.gate(tx,a,false,null,false,true,diagnostics.prepareReads,direct?.environment==="LIVE_OBSERVATION"));
+      await observePrepareRead(diagnostics.prepareReads,'authority_gate',()=>this.gate(tx,a,false,null,false,true,diagnostics.prepareReads,
+        this.batchFirstEntryProofs(source,evaluationId)?"first-entry":direct?.environment==="LIVE_OBSERVATION"));
       subtimings.mark("policy_and_window");
       const p = await this.ledger.policy(tx, a);
       // Only the persisted owner-scoped policy, validated under this same
@@ -1063,6 +1075,21 @@ export class ProductionExecutor {
     return (this.finalPublicMetadata.dispatch?this.finalPublicMetadata.dispatch(id,invocation,operation):operation()).finally(()=>this.finalPublicMetadata?.finish(id,invocation));
     });
   }
+  /** This schedules reads only. Selection and all financial proofs still run.
+   * Explicitly exclude Warren, price recovery, native recross and exits. */
+  private batchFirstEntryProofs(source:Partial<DirectEvaluation>|undefined,id:string|null):boolean {
+    const sha=process.env.RAILWAY_GIT_COMMIT_SHA;
+    return this.exchange.mode==="LIVE"&&this.#directSource?.environment==="LIVE_OBSERVATION"&&
+      !!this.#nativeZero&&!!this.accountOwnerUserId&&!!this.authorizeFinalEntry&&!!id&&
+      !!sha&&process.env.STRATA_DIRECT_FIRST_READ_BATCH_SHA===sha&&directRunPinned(sha)&&
+      source?.id===id&&source.account_id===this.ledger.accountId&&source.owner_user_id===this.accountOwnerUserId&&
+      source.worker_pin?.releaseSha===sha&&source.evaluation_source==="direct_live_v1"&&
+      !!source.brti&&!source.native_zero&&!source.price_retry_of&&source.bot_strategy_id===undefined&&
+      source.crossing_key===source.market_ticker+":first";
+  }
+  private batchIntent(i:Intent):boolean {
+    return i.kind==="ENTRY"&&this.batchFirstEntryProofs(i.decision?.source as Partial<DirectEvaluation>,i.direct_source_id??null);
+  }
   private async dispatchWithPhases(id:string,invocation?:symbol,prepared?:PreparedPublicHandoff|null):Promise<void> {
     // Precommit dispatch identity BEFORE any network side effect. A crash in
     // the gap is indistinguishable from an uncertain POST, so NEVER replay it.
@@ -1082,7 +1109,7 @@ export class ProductionExecutor {
         requireProof(i.kind==="ENTRY"&&locked&&i.policy_hash===prepared.policyHash&&i.capability_digest===prepared.capability&&
           canonical(locked.source)===canonical(prepared.source),"production_prepared_public_source_changed");
       }else if(i.kind==="ENTRY"&&this.finalPublicMetadata){const context=this.phaseContext(i,invocation);if(context)this.finalPublicMetadata.start("FINAL_MARKET",context);}
-      await this.gate(tx, a, i.kind === "EXIT");
+      await this.gate(tx,a,i.kind==="EXIT",null,false,true,undefined,this.batchIntent(i)?"first-entry":false);
       const staged=i.kind==="ENTRY" ? i.decision.source as DirectEvaluation : undefined;
       if(staged?.native_zero){
         requireProof(this.#nativeZero&&this.#directSource&&i.direct_source_id&&this.authorizeFinalEntry&&
@@ -1121,7 +1148,8 @@ export class ProductionExecutor {
         // Lock and recheck the durable capability/authorization before entering
         // the transport. Network quote/account proof belongs at its final
         // pre-sign boundary; doing it here as well duplicates signed reads.
-        await this.gate(tx, a, i.kind === "EXIT", id);
+        const batchEntry=this.batchIntent(i);
+        await this.gate(tx,a,i.kind==="EXIT",id,false,true,undefined,batchEntry?"first-entry":false);
         const lockedPolicy = await this.ledger.policy(tx, a);
         requireProof(lockedPolicy.policyHash === i.policy_hash &&
           canonical(identity(a)) === canonical(i.decision.identity) &&
@@ -1142,6 +1170,7 @@ export class ProductionExecutor {
         const final = async () => {
           const finalTiming=this.startTiming("final_preparation",{intentId:id,evaluationId:i.direct_source_id??i.evaluation_id});
           let finalMarketReads:MarketEvidenceReadTiming|undefined;
+          let finalSourceGate:FinalSourceGate|undefined;
           let pendingSnapshot:Promise<{ok:true;snapshot:Snapshot}|{ok:false;error:unknown}>|undefined;
           let snapshotHistoryFloor:Date|null|undefined;
           const readFinalSnapshot=async(oldest:Date|null)=>{
@@ -1169,7 +1198,7 @@ export class ProductionExecutor {
           if(i.kind==="ENTRY")this.assertEntrySourceAvailable();
           // This intent itself is the ONLY allowed dispatched identity.
           const others = await tx.query("SELECT id FROM v13_production_intent WHERE account_id=$1 AND state IN ('DISPATCHED','UNKNOWN') AND id<>$2", [a.id, id]);
-          const economicProof=others.rows.length?await this.economicUnknownProof(tx,a,id):null;
+          const economicProof=others.rows.length?await this.economicUnknownProof(tx,a,id,undefined,undefined,batchEntry):null;
           requireProof(others.rows.length===0||economicProof!==null&&others.rows.every(r=>economicProof.exitIds.includes(r.id)),
             "production_other_uncertain_order");
           // The committed claim, account/intent locks, policy SHARE lock and first final
@@ -1185,7 +1214,7 @@ export class ProductionExecutor {
             // the transaction connection. Its authorization runs at the wire.
             if(earlyMarket.ok)this.finalPublicMetadata?.start("WIRE_FEE",phaseContext);
           }
-          await this.gate(tx, a, i.kind === "EXIT", id);
+          await this.gate(tx,a,i.kind==="EXIT",id,false,true,undefined,batchEntry?"first-entry":false);
           const p = await this.ledger.policy(tx, a);
           requireProof(p.policyHash === i.policy_hash && canonical(identity(a)) === canonical(i.decision.identity) &&
             i.capability_digest === digest({ id: i.id, request: i.request, decision: i.decision, policyHash: i.policy_hash, fee: i.fee_fingerprint }),
@@ -1282,9 +1311,9 @@ export class ProductionExecutor {
           let snapshot:Snapshot;
           if(pendingSnapshot){const outcome=await pendingSnapshot;if(!outcome.ok)throw outcome.error;snapshot=outcome.snapshot;}
           else snapshot=await readFinalSnapshot(oldest);
-          await this.ledger.finalAccountProof(tx, a, snapshot, this.now());
+          await this.ledger.finalAccountProof(tx,a,snapshot,this.now(),batchEntry?"bounded-prepare":false);
           if(economicProof){
-            const fresh=await this.economicUnknownProof(tx,a,id,snapshot);
+            const fresh=await this.economicUnknownProof(tx,a,id,snapshot,undefined,batchEntry);
             requireProof(fresh?.receiptDigest===economicProof.receiptDigest,"economic_discharge_final_receipt_changed");
           }
           // Network reads above can consume the evidence lifetime. Recheck all
@@ -1295,8 +1324,11 @@ export class ProductionExecutor {
           if (i.kind === "ENTRY") {
             this.assertIntentSourceKind(i);
             const direct=this.#directSource;
-            const source = direct?await direct.readExact(tx,i.direct_source_id!,this.now()):(await tx.query("SELECT * FROM forward_test_evaluations WHERE id=$1 FOR SHARE", [i.evaluation_id])).rows[0];
-            requireProof(auditGate(canonical(source) === canonical(i.decision.source),"source_changed") &&
+            const source = direct?await direct.readExact(tx,i.direct_source_id!,this.now(),
+              gate=>{finalSourceGate=gate;}):(await tx.query("SELECT * FROM forward_test_evaluations WHERE id=$1 FOR SHARE", [i.evaluation_id])).rows[0];
+            const sourceMatches=canonical(source)===canonical(i.decision.source);
+            if(direct&&!sourceMatches)finalSourceGate??=source==null?"direct_read_unavailable":"canonical_mismatch";
+            requireProof(auditGate(sourceMatches,"source_changed") &&
               auditGate(this.now() - new Date(source.evaluated_at).getTime() <= p.maxQuoteAgeMs &&
               ["btc_provider_age_ms", "btc_receive_age_ms", "market_age_ms"].every(k =>
                 source[k] + this.now() - new Date(source.evaluated_at).getTime() <= p.maxQuoteAgeMs),"source_stale_or_invalid"),
@@ -1377,6 +1409,15 @@ export class ProductionExecutor {
                   "native_recross_final_history_expired");
                 this.#nativeZero.assertClock(source,now);
               }
+              if(batchEntry){
+                // Async authorization after readExact also spends the original
+                // 3 s budget. Never promote another event or extend this one.
+                const status=source.brti?decisionBrtiStatus(source.brti):"missing";
+                if(status!=="current"){
+                  finalSourceGate=status==="expired"?"brti_expired":status==="invalid"?"brti_invalid":"brti_missing";
+                  throw Error("production_final_wire_source_expired");
+                }
+              }
               if(direct)assertWarrenWindowAtSend(source as DirectEvaluation,now);
               if(direct)requireProof(Number.isSafeInteger(source.original_oldest_ms)&&now>=source.original_oldest_ms&&now-source.original_oldest_ms<=5000&&now<source.market_close_ms,"direct_entry_original_source_expired");
               this.assertLiveSourceQuote(source);
@@ -1405,7 +1446,7 @@ export class ProductionExecutor {
                 finalAskMicros,
                 pinnedLimitMicros:i.request.limitMicros,sourceToDecisionAgeMs:
                 Math.max(...["btc_provider_age_ms","btc_receive_age_ms","market_age_ms"].map(k=>source[k]+age))});
-              }catch(error){wireAdmission("rejected",{error,sourceAgeMs:age,sourceToDecisionAgeMs:
+              }catch(error){wireAdmission("rejected",{error,finalSourceGate,sourceAgeMs:age,sourceToDecisionAgeMs:
                 Math.max(...["btc_provider_age_ms","btc_receive_age_ms","market_age_ms"].map(k=>source[k]+age))});throw error;}
             });
             if(direct&&this.exchange.mode==="LIVE"){
@@ -1433,7 +1474,7 @@ export class ProductionExecutor {
           if(i.kind==="ENTRY")wireScope=this.ledger.currentWireScopeToken();
           invoked = true;
           finalTiming("completed",{finalMarketReads});
-          }catch(error){if(pendingSnapshot)await pendingSnapshot;finalTiming("rejected",{error,finalComparison,finalMarketReads:finalMarketReads??getMarketEvidenceReadTiming(error)});throw error;}
+          }catch(error){if(pendingSnapshot)await pendingSnapshot;finalTiming("rejected",{error,finalSourceGate,finalComparison,finalMarketReads:finalMarketReads??getMarketEvidenceReadTiming(error)});throw error;}
           finally{if(pendingSnapshot)await pendingSnapshot;}
         };
         ProductionExecutor.#fences.add(final);

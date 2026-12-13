@@ -7,7 +7,7 @@ import type {Pool,PoolClient} from "@workspace/db";
 import {evaluateV13Strategy,needsV13EntryPrice,V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
 import {createPublicForwardTestFeeds,type ForwardTestFeeds} from "../forwardTestFeeds";
 import {createDecisionBrtiReader} from "../strata/brtiDecisionFeed";
-import {isCurrentDecisionBrti,type DecisionBrtiEvent} from "../brtiDecisionEvents";
+import {decisionBrtiStatus,isCurrentDecisionBrti,type DecisionBrtiEvent} from "../brtiDecisionEvents";
 import {liveBrtiMode} from "../strata/liveBrtiRelease";
 import {createCurrentMarketSingleFlight} from "../currentMarketSingleFlight";
 import {createPublicBookReader,type ReadonlyResearchBook} from "../forwardTestOrderbookDepth";
@@ -625,7 +625,8 @@ export class DirectEntrySource{
   requireProof(result.rowCount===1&&canonical(await this.readExact(tx,source.id,this.#now()))===canonical(source),
     "native_recross_durable_source_mismatch");
  }
- async readExact(db:Query,id:string,now:number):Promise<DirectEvaluation|null>{
+ async readExact(db:Query,id:string,now:number,
+  onBrtiRefusal?:(reason:"brti_missing"|"brti_invalid"|"brti_expired")=>void):Promise<DirectEvaluation|null>{
   if(!UUID.test(id)||!time(now))return null;
   await this.#assertDatabase(db);
   const r=await db.query(
@@ -644,7 +645,15 @@ export class DirectEntrySource{
    if(typeof producerSeal!=="string"||!HASH.test(producerSeal)||!timingSafeEqual(Buffer.from(producerSeal,"hex"),Buffer.from(this.#seal(JSON.stringify(unsigned)),"hex")))return null;
    const s=receipt.source;
    if(s.price_retry_of&&(!UUID.test(s.price_retry_of)||!this.priceRetryPermitted()||receipt.priceRetryProtocol!=="PRICE_REFUSAL_V1"))return null;
-   if(this.#usesBrti&&(!s.brti||!isCurrentDecisionBrti(s.brti)))return null;
+   if(this.#usesBrti){
+    // Take one publisher sample, exactly as isCurrentDecisionBrti does.
+    // Re-querying after the abort could misclassify a gap as an expiry.
+    const status=s.brti?decisionBrtiStatus(s.brti):"missing";
+    if(status!=="current"){
+     onBrtiRefusal?.(status==="expired"?"brti_expired":status==="invalid"?"brti_invalid":"brti_missing");
+     return null;
+    }
+   }
    if(JSON.stringify(receipt)!==bytes||receipt.version!==1||receipt.environment!==this.#environment||
     receipt.account!==this.#scope.accountId||receipt.owner!==this.#scope.ownerId||row.owner_id!==this.#scope.ownerId||
     receipt.evaluation!==id||s.id!==id||s.execution_environment!==this.#environment||

@@ -25,3 +25,11 @@ export const OWNED_GATE_READ_SQL = `
        ON a.policy_id=p.id AND a.id=p.execution_account_id
      WHERE a.id=$1 AND a.owner_user_id::text=$4::text AND p.state='APPROVED')
    ELSE '[]'::jsonb END AS policy_rows FROM master`;
+
+/** After canonical proof, re-read all remaining IDs and master/policy facts
+ * together, under the same account lock. Never accept a truncated set. */
+export const OWNED_RECHECK_WITH_IDS_SQL = `
+ SELECT facts.*,ARRAY(SELECT id::text FROM v13_production_intent
+   WHERE account_id=$1 AND state IN ('DISPATCHED','UNKNOWN')
+     AND ($2::text IS NULL OR id<>$2) LIMIT 1001) AS remaining_ids
+ FROM (${OWNED_GATE_READ_SQL}) facts`;

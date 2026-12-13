@@ -310,7 +310,7 @@ export class ProductionLedger {
     this.verifyConservation(a, totals);
   }
 
-  async finalAccountProof(tx: PoolClient, a: Account, snapshot: Snapshot, nowMs: number, projectDischargeProof=false): Promise<void> {
+  async finalAccountProof(tx: PoolClient, a: Account, snapshot: Snapshot, nowMs: number, projectDischargeProof:boolean|"bounded-prepare"=false): Promise<void> {
     requireProof(canonical(snapshot.identity) === canonical(identity(a)) && snapshot.authenticated &&
       snapshot.complete && snapshot.cashExact && !snapshot.unexplainedCashActivity &&
       snapshot.observedAtMs <= nowMs && nowMs - snapshot.observedAtMs <= 15_000 &&
