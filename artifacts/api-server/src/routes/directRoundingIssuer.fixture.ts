@@ -4,14 +4,25 @@ import {
   confirmedReviewer, currentReview, denied, exactBody, previewDirectReview,
 } from "../lib/strata/directRoundingReview";
 import {
-  type Diagnostic, isAccount, isDigest, isUser, policyDigest, retainedDiagnostic,
+  type Diagnostic, isAccount, isDigest, isUser, policyDigest, retainedDiagnostic, sha256,
 } from "../lib/strata/directRoundingReviewEvidence";
 
 // Standalone rehearsal component. No import from server startup, worker or
-// userExecutionRouter. No fallback to the runtime pool. Production issuance
-// requires independent integration and real custody of the approval role.
-import {CONFIRM_DIRECT, directDecision} from "../direct-review/decision";
-export {CONFIRM_DIRECT};
+// userExecutionRouter. This historical non-owner test rejects the real receipt.
+export const CONFIRM_DIRECT = "I_REVIEWED_THE_DIRECT_ACCOUNT_AND_ROUNDING_DOCUMENTATION_V1";
+
+function directDecision(evidence: object, previewDigest: string, generation: number,
+  issued: number, expires: number, evidenceDeadline: number,
+  confirmation: typeof CONFIRM_DIRECT = CONFIRM_DIRECT) {
+  if (!Number.isSafeInteger(issued) || !Number.isSafeInteger(expires) ||
+      !Number.isSafeInteger(evidenceDeadline) || expires > evidenceDeadline || issued >= expires ||
+      expires-issued > 2*60*60*1000 || !Number.isSafeInteger(generation) || generation<1) return null;
+  const record = JSON.stringify({
+    kind:"DIRECT_ACCOUNT_REVIEW_V1",evidence,confirmation,
+    generation,issuedAtMs:issued,expiresAtMs:expires,previewDigest,
+  });
+  return {record,digest:sha256(record)};
+}
 type Source = Readonly<{event: Diagnostic; validUntilMs: number; documentationPolicyDigest: string}>;
 const noChange = () => denied("direct_review_rejected");
 const dbTime = async (c: PoolClient) => Number((await c.query(

@@ -44,7 +44,7 @@ SELECT current_setting('transaction_read_only')='on' AND current_user=session_us
   AS registry_read_only,
   EXISTS(SELECT 1 FROM gate g WHERE g.prosecdef AND g.proowner='strata_direct_review_writer'::regrole
     AND g.proconfig @> ARRAY['search_path=pg_catalog','row_security=on'] AND cardinality(g.proconfig)=2
-    AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='19b9a6da733b8c11bbac91c5434ee85858345c8bab3fe9f0ef962d6ab196f39f')
+    AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='4a4eb5808e9e9e1997181b0d92852b935db5f7acbce990b29a39ea550028427a')
   AND EXISTS(SELECT 1 FROM pg_catalog.pg_constraint
     WHERE conrelid='private.strata_direct_review_custody_v1'::regclass
       AND convalidated AND conname='direct_review_evidence_v1'

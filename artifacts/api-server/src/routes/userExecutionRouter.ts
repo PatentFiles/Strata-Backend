@@ -356,14 +356,14 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
     next();
   });
   router.use(requireUser);
-  // AAL2 and a current confirmed ADMIN. Only the account lookup key is accepted.
+  // The retained Direct scope is visible only to its confirmed AAL2 owner.
   // The app and worker never receive an issuer connection or confirmation route.
   router.post("/rounding/direct/review", async (req, res) => {
     const actor = subject(res);
     if (!actor) return void res.status(401).json({error: "Unauthorized"});
     if (Object.keys(req.query).length) return void res.status(400).json({error: "account_id_only"});
     const result = await previewDirectReview(pool, actor.toLowerCase(), req.body);
-    const status = result.ok ? 200 : result.reason === "confirmed_administrator_required" ? 403
+    const status = result.ok ? 200 : ["confirmed_administrator_required","confirmed_owner_required"].includes(result.reason) ? 403
       : result.reason === "account_id_only" ? 400 : 409;
     res.status(status).json(sanitizePublic(result));
   });

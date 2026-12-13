@@ -9,7 +9,7 @@ type Build = {revision: string | null; dirty: boolean | null; sourceSha256: stri
 export function configuration(env: NodeJS.ProcessEnv, build: Build | null, mode: string | undefined) {
   // No socket, pool or identity lookup unless explicitly invoked. Preflight
   // never opens a listener, even if the enable switch is set.
-  if (mode !== "--preflight" && !(mode === "--serve" && env.STRATA_DIRECT_REVIEW_ENABLED === "true"))
+  if (mode !== "--preflight" && !(mode === "--serve" && env.STRATA_DIRECT_OWNER_REVIEW_ENABLED === "true"))
     return fail();
   if (env.NODE_ENV !== "production" || !build || build.dirty === true ||
       !build.revision || !/^[a-f0-9]{40}$/.test(build.revision) ||
@@ -33,7 +33,7 @@ export function configuration(env: NodeJS.ProcessEnv, build: Build | null, mode:
     options:"-c search_path=pg_catalog",connectionTimeoutMillis:4000,idleTimeoutMillis:5000,
     statement_timeout:5000,query_timeout:6500};
   const binding = Object.freeze({
-    projectId:env.RAILWAY_PROJECT_ID, environmentId:env.RAILWAY_ENVIRONMENT_ID,
+    mode:"OWNER_ONLY" as const,projectId:env.RAILWAY_PROJECT_ID, environmentId:env.RAILWAY_ENVIRONMENT_ID,
     serviceId:env.RAILWAY_SERVICE_ID, issuerRevision:build.revision,
     issuerSourceDigest:build.sourceSha256, authIssuer:origin+"/auth/v1",
     diagnostic:retainedDiagnostic, documentationPolicyDigest:policyDigest,

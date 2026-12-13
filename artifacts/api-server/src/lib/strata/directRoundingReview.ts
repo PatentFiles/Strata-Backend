@@ -24,9 +24,18 @@ export async function confirmedReviewer(c: PoolClient, actor: string, lock: bool
   return result.rows.length === 1;
 }
 
+async function confirmedOwner(c:PoolClient,actor:string,account:string){
+  if(!isUser(actor))return false;
+  const result=await c.query(runtimeAuthSql(`SELECT 1 FROM auth.users u
+    JOIN public.v13_production_account a ON a.owner_user_id=u.id AND a.id=$2::text
+    WHERE u.id=$1::uuid AND u.email_confirmed_at IS NOT NULL
+      AND (u.banned_until IS NULL OR u.banned_until<=clock_timestamp())`),[actor,account]);
+  return result.rows.length===1;
+}
+
 // Read only metadata. Requiring exactly one joined pair also rejects duplicate
 // bindings. No vault, key ID, raw response or client-supplied scope proof.
-const scopeSql = `
+const scopeSql = (own:boolean)=>`
   SELECT a.owner_user_id::text AS owner, a.id AS "accountId",
          a.kalshi_connection_id::text AS connection, e.provider_connection_id::text AS provider,
          e.key_fingerprint AS "executionFingerprint", v.key_fingerprint AS "verificationFingerprint",
@@ -35,13 +44,13 @@ const scopeSql = `
   JOIN private.kalshi_connection_credentials e
     ON e.owner_user_id=a.owner_user_id AND e.financial_account_id=a.kalshi_connection_id
    AND e.role='restricted_execution' AND e.revoked_at IS NULL
-   AND e.verified_at IS NOT NULL AND e.verification_reason='credential_verified'
+   AND e.verified_at<=clock_timestamp() AND e.verification_reason='credential_verified'
   JOIN private.kalshi_connection_credentials v
     ON v.owner_user_id=a.owner_user_id AND v.financial_account_id=a.kalshi_connection_id
    AND v.role='verification' AND v.revoked_at IS NULL
-   AND v.verified_at IS NOT NULL AND v.verification_reason='credential_verified'
+   AND v.verified_at<=clock_timestamp() AND v.verification_reason='credential_verified'
   WHERE a.id=$1 AND a.commissioned AND a.subaccount=1 AND a.exchange_index=2
-    AND a.owner_user_id<>$2::uuid AND a.key_fingerprint=e.key_fingerprint
+    AND a.owner_user_id${own?"=":"<>"}$2::uuid AND a.key_fingerprint=e.key_fingerprint
     AND e.provider_connection_id=v.provider_connection_id
   LIMIT 2`;
 
@@ -49,10 +58,13 @@ const scopeSql = `
  * lock acquired by a preceding statement on this READ COMMITTED transaction. */
 export async function currentReview(c: PoolClient, actor: string, account: string,
   event: Diagnostic, lock: boolean, evidenceValidUntilMs: number | null = null) {
-  const scoped = await c.query(scopeSql + (lock ? " FOR SHARE OF e,v" : ""), [account, actor]);
+  const own=event.receiptDigest===retainedDiagnostic.receiptDigest;
+  const query=scopeSql(own);
+  const scoped = await c.query(query + (lock ? " FOR SHARE OF e,v" : ""), [account, actor]);
   const row = scoped.rows[0];
   if (scoped.rows.length !== 1 || row.accountId !== account || !isUser(row.owner)
     || !isUser(row.provider) || !isUser(row.connection)
+    || (own&&(row.owner!==actor||account!=="strata-account-"+sha256("strata:v13:"+row.provider+":1:2").slice(0,24)))
     || (evidenceValidUntilMs !== null && (!Number.isSafeInteger(evidenceValidUntilMs) || Number(row.ms) >= evidenceValidUntilMs))
     || !matchesDiagnostic(event, {
       accountId: account, executionFingerprint: row.executionFingerprint,
@@ -72,7 +84,8 @@ export async function currentReview(c: PoolClient, actor: string, account: strin
       || (prior.state === "REVOKED" && prior.revoked === true)))) return null;
 
   const evidence = {
-    kind: "DIRECT_ACCOUNT_REVIEW_PREVIEW_V1", reviewer: actor, owner: row.owner as string,
+    ...(own?{kind:"DIRECT_ACCOUNT_OWNER_PREVIEW_V1"}:{kind:"DIRECT_ACCOUNT_REVIEW_PREVIEW_V1",reviewer:actor}),
+    owner: row.owner as string,
     accountId: account, connection: row.connection as string, provider: row.provider as string,
     subaccount: 1, exchangeIndex: 2, executionFingerprint: row.executionFingerprint as string,
     verificationFingerprint: row.verificationFingerprint as string, diagnostic: event,
@@ -91,12 +104,15 @@ export async function previewDirectReview(db: Pool, actor: string, body: unknown
     c = await db.connect();
     await c.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
     await c.query("SET LOCAL statement_timeout='3000ms'");
-    if (!await confirmedReviewer(c, actor, false)) return denied("confirmed_administrator_required");
+    const own=event.receiptDigest===retainedDiagnostic.receiptDigest;
+    const reader=c,account=body.accountId;
+    const eligible=()=>own?confirmedOwner(reader,actor,account):confirmedReviewer(reader,actor,false);
+    if (!await eligible()) return denied(own?"confirmed_owner_required":"confirmed_administrator_required");
     const review = await currentReview(c, actor, body.accountId, event, false, evidenceValidUntilMs);
-    if (!review || !await confirmedReviewer(c, actor, false)) return denied("direct_scope_unproven");
+    if (!review || !await eligible()) return denied("direct_scope_unproven");
     const {accountId, owner, previousGeneration, previousState} = review.evidence;
     return {
-      ...denied("independent_review_required"), ok: true as const,
+      ...denied(own?"owner_decision_required":"independent_review_required"), ok: true as const,
       accountId, owner, subaccount: 1, exchangeIndex: 2, previousGeneration, previousState,
       result: "NUMBERED_SUBACCOUNT_AND_BOTH_SIGNERS_MATCH",
       diagnosticSha: event.diagnosticSha, observedAtMs: event.observedAtMs,

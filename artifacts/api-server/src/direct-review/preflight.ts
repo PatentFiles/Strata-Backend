@@ -6,11 +6,10 @@ import {login,writer} from "./config";
 // mirror the existing restricted-runtime pattern. These checks confer none.
 const permissions = [
   ["private.strata_runtime_auth_user_v1", "id,email,email_confirmed_at,banned_until","id",""],
-  ["private.role_assignments","email,role","email",""],
   ["public.v13_production_account","id,owner_user_id,kalshi_connection_id,key_fingerprint,commissioned,subaccount,exchange_index","id",""],
   ["private.kalshi_connection_credentials","financial_account_id,provider_connection_id,owner_user_id,role,key_fingerprint,verified_at,verification_reason,revoked_at","id",""],
   ["private.strata_direct_review_custody_v1","*","id",""],
-  ["private.strata_direct_rounding_authority","*","state,revoked_at","account_id,owner_user_id,scope_generation,documentation_policy_digest,execution_fingerprint,verification_fingerprint,state,review_record_digest,reviewed_by_user_id,issued_at,expires_at"],
+  ["private.strata_direct_rounding_authority","*","state,revoked_at","account_id,owner_user_id,scope_generation,documentation_policy_digest,execution_fingerprint,verification_fingerprint,state,review_record_digest,reviewed_by_user_id,issued_at,expires_at,review_provenance,revoked_at"],
   ["private.strata_direct_rounding_review_audit","","","*"],
 ] as const;
 
@@ -50,7 +49,7 @@ SELECT session_user=$1 AND current_user=session_user
     WHERE w.rolname=$2 AND g.prosecdef AND g.proconfig @> ARRAY['search_path=pg_catalog','row_security=on']
       AND cardinality(g.proconfig)=2
       -- SHA-256 of the exact function body in direct-rounding-custody.sql.
-      AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='19b9a6da733b8c11bbac91c5434ee85858345c8bab3fe9f0ef962d6ab196f39f'
+      AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='4a4eb5808e9e9e1997181b0d92852b935db5f7acbce990b29a39ea550028427a'
       AND has_function_privilege($1,g.oid,'EXECUTE'))
  AND NOT EXISTS(SELECT 1 FROM runtime r,gate g WHERE has_function_privilege(r.oid,g.oid,'EXECUTE'))
  AND NOT EXISTS(SELECT 1 FROM principals p JOIN pg_catalog.pg_namespace n ON n.nspname !~ '^pg_'
@@ -68,7 +67,7 @@ SELECT session_user=$1 AND current_user=session_user
     WHERE o.relowner=p.oid OR (has_schema_privilege(p.oid,o.relnamespace,'USAGE') AND (
       has_table_privilege(p.oid,o.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES') OR
       ((p.rolname=$1 OR o.id IS NULL) AND has_any_column_privilege(p.oid,o.oid,'SELECT,INSERT,UPDATE,REFERENCES')))))
- AND (SELECT count(*) FROM objects WHERE id IS NOT NULL)=7
+ AND (SELECT count(*) FROM objects WHERE id IS NOT NULL)=6
  AND NOT EXISTS(SELECT 1 FROM objects o
     WHERE o.id IS NOT NULL AND (NOT has_schema_privilege($2,o.relnamespace,'USAGE')
       OR CASE WHEN o.relation='private.strata_runtime_auth_user_v1' THEN
@@ -90,6 +89,8 @@ SELECT session_user=$1 AND current_user=session_user
    WHERE k.conrelid='private.strata_direct_review_custody_v1'::regclass AND k.convalidated
      AND k.conname='direct_review_evidence_v1' AND k.contype='c'
      AND strpos(pg_get_constraintdef(k.oid),$4)>0 AND strpos(pg_get_constraintdef(k.oid),$5)>0)
+ AND EXISTS(SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='private.strata_direct_rounding_authority'::regclass
+   AND tgname='protect_direct_review_provenance_v1' AND tgenabled IN ('A','O'))
  AND EXISTS(SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='private.strata_direct_rounding_authority'::regclass
    AND tgname='serialize_direct_rounding_authority' AND tgenabled IN ('A','O'))
  AS permitted`;

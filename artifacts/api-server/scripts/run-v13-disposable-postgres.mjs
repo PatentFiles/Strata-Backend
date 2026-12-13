@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 const api = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const rounding = process.argv[2] === "--rounding-authority";
 const directReview = ["src/routes/directRoundingReview.postgres.test.ts",
-  "src/direct-review/trust.postgres.test.ts"].includes(process.argv[2]);
+  "src/direct-review/trust.postgres.test.ts","src/direct-review/owner.postgres.test.ts"].includes(process.argv[2]);
 const auditCursor = process.argv[2] === "--audit-cursor";
 const renewal = process.argv[2] === "--renewal";
 const recovery = ["--recovery","--settled-cash-recovery"].includes(process.argv[2]);
@@ -160,7 +160,11 @@ try {
     run(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["run", "test:v13-safety-all"], { timeout: 1_200_000 });
   } else {
     const testFile = telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
-    run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
+    if(testFile==="src/direct-review/owner.postgres.test.ts"){
+      env.STRATA_OFFLINE_ORDERS_DISABLED="true";
+      env.STRATA_RESTRICTED_RUNTIME_AUTH="true";
+      run(process.execPath,["scripts/bundle-disposable-owner.mjs",join(root,"acceptance.cjs")]);
+    } else run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
       ["exec", "esbuild", testFile, "--bundle", "--platform=node", "--format=cjs",
     `--outfile=${root}/acceptance.cjs`, "--external:pg-native", "--external:pdfjs-dist",
     "--external:pdfjs-dist/*", "--external:pino", "--external:pino-pretty"]);

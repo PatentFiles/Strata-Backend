@@ -6,7 +6,7 @@ import {
   isAccount,isDigest,isUser,matchesDiagnostic,policyDigest,retainedDiagnostic,roundingPolicy,
 } from "../lib/strata/directRoundingReviewEvidence";
 import {type IssuerScope} from "./config";
-import {APPROVE_DIRECT,directDecision} from "./decision";
+import {OWNER_APPROVE_DIRECT,OWNER_REVOKE_DIRECT,ownerDecision} from "./decision";
 import {checkIssuerRoles} from "./preflight";
 
 const noAuthority = {releaseAuthorized:false,tradingAuthorized:false} as const;
@@ -15,7 +15,7 @@ const fields = (v:unknown, names:string[]): v is Record<string,unknown> =>
   !!v && typeof v==="object" && !Array.isArray(v) && Object.keys(v).length===names.length &&
   names.every(k=>Object.hasOwn(v,k));
 type Session = {subject:string; expiresMs:number};
-type Action = "preflight"|"preview"|"confirm";
+type Action = "preflight"|"preview"|"confirm"|"revoke";
 
 async function gate(c:PoolClient, scope:IssuerScope, actor:string|null, account:string|null, decision:string|null) {
   const r=await c.query(`SELECT private.strata_direct_review_gate_v1(
@@ -26,15 +26,16 @@ async function gate(c:PoolClient, scope:IssuerScope, actor:string|null, account:
 
 async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|null,body:unknown) {
   const deny=()=>refused("direct_review_scope_unavailable");
-  const confirm=action==="confirm";
-  const keys=confirm?["accountId","confirmation","previewDigest","diagnosticDigest","documentationPolicyDigest","expiresAtMs"]:["accountId"];
-  if (scope.binding.diagnostic!==retainedDiagnostic || scope.binding.documentationPolicyDigest!==policyDigest) return deny();
+  const revoke=action==="revoke",confirm=action==="confirm"||revoke;
+  const keys=confirm?["accountId","confirmation","previewDigest","diagnosticDigest","documentationPolicyDigest",
+    ...(revoke?[]:["expiresAtMs"])]:["accountId"];
+  if (scope.binding.mode!=="OWNER_ONLY" || scope.binding.diagnostic!==retainedDiagnostic || scope.binding.documentationPolicyDigest!==policyDigest) return deny();
   const request=fields(body,keys)?body:null;
   const account=request && isAccount(request.accountId)?request.accountId:null;
   if (action!=="preflight" && (!session || !account || session.expiresMs<=Date.now())) return deny();
-  if (confirm && (!request || request.confirmation!==APPROVE_DIRECT ||
+  if (confirm && (!request || request.confirmation!==(revoke?OWNER_REVOKE_DIRECT:OWNER_APPROVE_DIRECT) ||
       request.documentationPolicyDigest!==policyDigest || request.diagnosticDigest!==retainedDiagnostic.receiptDigest ||
-      !isDigest(request.previewDigest) || !Number.isSafeInteger(request.expiresAtMs))) return deny();
+      !isDigest(request.previewDigest) || (!revoke&&!Number.isSafeInteger(request.expiresAtMs)))) return deny();
 
   let client:PoolClient|undefined;
   let committed=false, destroy=false, committing=false;
@@ -46,42 +47,46 @@ async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|nu
     if (!await checkIssuerRoles(c)) return refused("direct_review_role_preflight_refused");
     const current=await gate(c,scope,session?.subject??null,account,null);
     const e=current?.evidence;
-    if (!e || !isUser(e.reviewer) || !isUser(e.owner) || e.owner===e.reviewer ||
-        e.custodyId!==scope.custodyId || !isUser(e.approvalReference) ||
+    if (!e || e.kind!=="DIRECT_ACCOUNT_OWNER_PREVIEW_V1" || !isUser(e.owner) ||
+        e.custodyId!==scope.custodyId || !isUser(e.provider) || !isUser(e.connection) ||
+        !Number.isSafeInteger(e.previewUntilMs) || current.ms>=e.previewUntilMs ||
         e.subaccount!==1 || e.exchangeIndex!==2 || !Number.isSafeInteger(e.previousGeneration) ||
         !Number.isSafeInteger(e.evidenceValidUntilMs) || current.ms>=e.evidenceValidUntilMs ||
-        (session && (e.accountId!==account || e.reviewer!==session.subject)) ||
+        (session && (e.accountId!==account || e.owner!==session.subject)) ||
         !matchesDiagnostic(retainedDiagnostic,e,current.ms)) return deny();
     if (action==="preflight") return {ok:true as const,reason:"issuer_preflight_only",reviewRecorded:false,...noAuthority};
     // PostgreSQL hashes the same jsonb representation on both reads. The digest
-    // binds the decision reference, dedicated service, both current signers,
-    // eligibility window, actor and generation without exposing the signers.
+    // binds the owner, technical service binding, both current signers,
+    // time window and generation without exposing the signers.
     const previewDigest=current.previewDigest;
     if (!isDigest(previewDigest)) return deny();
     if (!confirm) return {
-      ok:true as const,reason:"independent_review_required",reviewRecorded:false,...noAuthority,
+      ok:true as const,reason:"owner_decision_required",reviewRecorded:false,...noAuthority,
       accountId:account,owner:e.owner,subaccount:1,exchangeIndex:2,previousGeneration:e.previousGeneration,
       previousState:e.previousState,previewDigest,diagnosticDigest:retainedDiagnostic.receiptDigest,
       observedAtMs:retainedDiagnostic.observedAtMs,diagnosticSha:retainedDiagnostic.diagnosticSha,
       result:"NUMBERED_SUBACCOUNT_AND_BOTH_SIGNERS_MATCH",documentation:roundingPolicy,
       documentationPolicyDigest:policyDigest,evidenceValidUntilMs:e.evidenceValidUntilMs,
-      confirmation:APPROVE_DIRECT,
+      previewUntilMs:e.previewUntilMs,confirmation:OWNER_APPROVE_DIRECT,
+      ...(e.previousState==="APPROVED"?{revocation:OWNER_REVOKE_DIRECT}:{}),
     };
-    if (!request || !session || request.previewDigest!==previewDigest || typeof request.expiresAtMs!=="number") return deny();
-    const generation=e.previousGeneration+1;
-    const decision=directDecision(e,previewDigest,generation,current.ms,request.expiresAtMs,e.evidenceValidUntilMs,APPROVE_DIRECT);
+    if (!request || !session || request.previewDigest!==previewDigest) return deny();
+    const generation=e.previousGeneration+1,expires=revoke?current.ms:request.expiresAtMs;
+    if(typeof expires!=="number"||(revoke&&e.previousState!=="APPROVED"))return deny();
+    const decision=ownerDecision(e,previewDigest,generation,current.ms,expires,e.evidenceValidUntilMs,revoke);
     if (!decision) return deny();
     // The database locks the account first and independently reconstructs
     // the scope under that lock. Do not commit an expired session or a
     // mismatched readback even if the write function returned successfully.
     const result=await gate(c,scope,session.subject,account,decision.record);
     if (!result || result.reviewDigest!==decision.digest || result.accountId!==account ||
-      result.generation!==generation || result.expiresAtMs!==request.expiresAtMs ||
-      !await checkIssuerRoles(c) || Date.now()>=Math.min(session.expiresMs,result.expiresAtMs)) return deny();
+      result.generation!==generation || result.provenance!==decision.provenance || result.expiresAtMs!==expires ||
+      !await checkIssuerRoles(c) || Date.now()>=Math.min(session.expiresMs,e.previewUntilMs,revoke?Infinity:expires)) return deny();
     committing=true;
     await c.query("COMMIT");
     committed=true;
-    return {ok:true as const,reason:"account_review_recorded",reviewRecorded:true,...noAuthority,
+    return {ok:true as const,reason:revoke?"owner_approval_revoked":"owner_approval_recorded",
+      provenance:decision.provenance,reviewRecorded:true,...noAuthority,
       accountId:account,generation,reviewDigest:decision.digest,expiresAtMs:result.expiresAtMs};
   } catch {
     destroy=true;
@@ -104,8 +109,8 @@ export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey) {
   app.use((_req,res,next)=>{res.setHeader("Cache-Control","private, no-store");next();});
   app.use(express.json({limit:"4kb",strict:true,inflate:false}));
   const origin=scope.binding.authIssuer.replace(/\/auth\/v1$/,"");
-  for (const action of ["preview","confirm"] as const) {
-    app.post("/rounding/direct/"+action,async(req,res)=>{
+  for (const action of ["preview","confirm","revoke"] as const) {
+    app.post("/rounding/direct/owner/"+action,async(req,res)=>{
       if (!req.is("application/json") || Object.keys(req.query).length)
         return void res.status(400).json(refused("invalid_direct_review_request"));
       const token=/^Bearer ([^\s,]+)$/i.exec(req.header("authorization")??"")?.[1];

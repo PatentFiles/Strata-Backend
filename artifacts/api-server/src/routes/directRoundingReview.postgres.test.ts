@@ -51,7 +51,7 @@ async function schema() {
     CREATE ROLE direct_review_issuer LOGIN NOBYPASSRLS;
     CREATE SCHEMA private;
     CREATE TABLE private.strata_runtime_auth_user_v1(id uuid PRIMARY KEY, email text,
-      email_confirmed_at timestamptz, lock_column int);
+      email_confirmed_at timestamptz, banned_until timestamptz, lock_column int);
     CREATE TABLE private.role_assignments(email text,role text,lock_column int);
     CREATE TABLE public.v13_production_account(id text PRIMARY KEY,owner_user_id uuid,commissioned boolean,
       subaccount bigint,exchange_index bigint,key_fingerprint text,kalshi_connection_id uuid,lock_column int);
@@ -145,17 +145,18 @@ test("Direct account review on disposable restricted roles", async t => {
     (SELECT count(*)::int FROM private.strata_direct_rounding_authority) generations,
     (SELECT count(*)::int FROM private.strata_direct_rounding_authority WHERE state='APPROVED') active`)).rows[0];
 
-  await t.test("real app route verifies AAL2, confirmed ADMIN and rejects browser identity or evidence", async () => {
+  await t.test("real app route verifies AAL2, rejects other users including ADMIN and refuses supplied proof", async () => {
     const path = "/me/rounding/direct/review";
     for (const bad of ["invalid", await token(reviewer, "aal1")]) await post(path,{accountId},bad,401);
     await post(path,{accountId},await token(other),403);
+    await post(path,{accountId},admin,403);
     for (const extra of [{reviewer}, {receipt}, {ownerUserId:owner}, {releaseSha:event.diagnosticSha}])
       await post(path, {accountId,...extra},admin,400);
     await post(path+"?reviewer=other",{accountId},admin,400);
     await post(path+"/confirm",{accountId},admin,404);
   });
   await t.test("the actual retained diagnostic cannot match a disposable account or become an approval", async () => {
-    const denied = await post("/me/rounding/direct/review",{accountId},admin,409);
+    const denied = await post("/me/rounding/direct/review",{accountId},await token(owner),409);
     assert.equal(denied?.reason, "direct_scope_unproven");
     assert.equal(denied?.reviewRecorded, false);
     assert.equal(denied?.diagnosticDigest, undefined);

@@ -1,6 +1,6 @@
 # Direct sizing and native recross qualification
 
-Isolated review baseline over [#497](https://github.com/PatentFiles/Strata-Backend/commit/4a5e65b215af04a822fd34176ad2ee962df317c5). The two inputs are [native registration](https://github.com/PatentFiles/Strata-Backend/commit/2a10327ee7fbe89c06b47f8a4d3af3733209662c) and [the disabled issuer](https://github.com/PatentFiles/Strata-Backend/commit/ccde205b9a5f76bf47cf4c1936291278c1e5433a). Neither input SHA authorizes the combined tree. Resolve the full commit of the candidate under review. Requalification is required if its bytes change.
+The [combined baseline](https://github.com/PatentFiles/Strata-Backend/commit/6119ef0ba2c7d733121ad4111b1601cdb541bdd4) passed both fee modes. This branch adds [owner-only Direct authorization](direct-rounding-issuer.md). Keep its issuer and release proofs separate. The baseline was built over [#497](https://github.com/PatentFiles/Strata-Backend/commit/4a5e65b215af04a822fd34176ad2ee962df317c5). The two inputs are [native registration](https://github.com/PatentFiles/Strata-Backend/commit/2a10327ee7fbe89c06b47f8a4d3af3733209662c) and [the disabled issuer](https://github.com/PatentFiles/Strata-Backend/commit/ccde205b9a5f76bf47cf4c1936291278c1e5433a). Neither input SHA authorizes the combined tree. Resolve the full commit of the candidate under review. Requalification is required if its bytes change.
 
 ## Evidence and limits
 
