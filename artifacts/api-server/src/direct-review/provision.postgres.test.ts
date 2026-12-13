@@ -116,9 +116,31 @@ test("managed PG17 install, binding and one-shot preflight",async t=>{
       await deny(install,/owner_review_installation_drift/);
       assert.equal(JSON.parse(run("--preflight").output).reason,"direct_review_role_preflight_refused");
     }finally{await db.query("REVOKE strata_direct_review_writer FROM postgres");}
+    if(process.env.STRATA_TEST_CONTROLLED_RUN==="true")return;
     await db.query("UPDATE private.strata_direct_review_custody_v1 SET revoked_at=clock_timestamp()");
     await deny(fixture(binding),/owner_binding_drift/);
     assert.equal(JSON.parse(run("--preflight").output).reason,"direct_review_scope_unavailable");
+    await none();
+  });
+  if(process.env.STRATA_TEST_CONTROLLED_RUN==="true")await t.test("owner-run migration and real issuer preflight require matching pins and a dedicated service",async()=>{
+    await db.query(`ALTER TABLE public.v13_production_account ADD COLUMN execution_enabled boolean,
+      ADD COLUMN kill_switch boolean, ADD COLUMN blocked_reason text, ADD COLUMN policy_id uuid,
+      ADD COLUMN fee_artifact_digest text`);
+    await db.query(readFileSync("../../supabase/migrations/20261125205247_owner_arm_preparation.sql","utf8"));
+    const pin={STRATA_DIRECT_OWNER_RUN_SHA:revision};
+    assert.equal(run("--preflight",pin).status,1);
+    await db.query(sql("direct-review-controlled-run"));
+    assert.equal(run("--preflight").status,1);
+    assert.equal(run("--preflight",{STRATA_DIRECT_OWNER_RUN_SHA:"f".repeat(40)}).status,1);
+    const ready=run("--preflight",pin);
+    assert.equal(ready.status,0,ready.output);
+    assert.deepEqual(JSON.parse(ready.output),{ok:true,reason:"issuer_preflight_only",reviewRecorded:false,executionAuthority:"NONE"});
+    assert.deepEqual((await db.query(`SELECT pg_has_role(current_user,'strata_direct_review_writer','SET') AS can_set,
+      has_schema_privilege('strata_direct_review_writer','private','CREATE') AS ddl,
+      has_function_privilege('strata_api_runtime','private.strata_direct_run_gate_v2(uuid,jsonb,uuid,text,text)','EXECUTE') AS issue
+      `)).rows,[{can_set:false,ddl:false,issue:false}]);
+    await db.query("UPDATE private.strata_direct_review_custody_v1 SET revoked_at=clock_timestamp()");
+    assert.equal(run("--preflight",pin).status,1);
     await none();
   });
 });

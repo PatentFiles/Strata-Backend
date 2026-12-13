@@ -4,8 +4,8 @@ import {pool} from '@workspace/db';
 import type {UserScopePort} from '../../routes/userExecutionRouter';
 import {deployedGitSha} from './deployedGitSha';
 import {withOwnerArmFence,type OwnerArmFence} from './ownerArmContext';
-import {armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,readOwnerArmOutcome,
-  ownerArmProgress,finishOwnerArm,blockOwnerArm,beginPreparedStart,readCurrentOwnerArm} from './ownerArmStore';
+import {type ArmDatabase,armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,readOwnerArmOutcome,
+  ownerArmProgress,finishOwnerArm,blockOwnerArm,beginPreparedStart,finishPreparedStart,readCurrentOwnerArm} from './ownerArmStore';
 import {readOwnerArmScope,holdForOwnerArm,unchangedArmMoney,OWNER_ARM_CONFIRM,OWNER_START_CONFIRM,type OwnerArmScope} from './ownerArmScope';
 import {refreshOwnerCommissioningCash} from './ownerCommissioningCashTransition';
 import {durableFeeReauthorizationPreview,reauthorizeDurableFeeRelease,durableFeeReauthorizationOutcome} from './durableFeeReauthorization';
@@ -165,12 +165,12 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
   }
 }
 
-export async function startPreparedOwner(owner:string,body:unknown,port:UserScopePort) {
+export async function startPreparedOwner(owner:string,body:unknown,port:UserScopePort,db:ArmDatabase=pool) {
   if(!UUID.test(owner)||!isRecord(body)||Object.keys(body).sort().join(',')!=='confirmation,requestId'||
     body.confirmation!==OWNER_START_CONFIRM||!UUID.test(String(body.requestId)))return armNo('owner_start_explicit_prepared_consent_required');
   let fence:OwnerArmFence|undefined;
   try {
-    fence=await beginPreparedStart(owner,String(body.requestId),deployedGitSha());
+    fence=await beginPreparedStart(owner,String(body.requestId),deployedGitSha(),db);
     const activeFence=fence;
     return await withOwnerArmFence(activeFence,async()=>{
       // Reconcile immediately before START rather than making stale cash a
@@ -180,14 +180,12 @@ export async function startPreparedOwner(owner:string,body:unknown,port:UserScop
       requireArm(cash.ok,cash.reason);
       const result=await port.control(owner,'START');
       requireArm(result.ok,result.reason??'owner_start_not_confirmed');
-      await pool.query(`UPDATE private.strata_owner_arm_attempt SET state='STARTED',stage='started',
-        reason='worker_start_recorded',updated_at=clock_timestamp()
-        WHERE request_id=$1::uuid AND owner_user_id=$2::uuid AND state='STARTING'`,[activeFence.requestId,owner]);
+      await finishPreparedStart(activeFence,db);
       return {...result,version:'OWNER_START_V1' as const,requestId:activeFence.requestId};
     });
   }catch(error){
     const reason=safeArmReason(error);
-    if(fence)await blockOwnerArm(fence,reason).catch(()=>undefined);
+    if(fence)await blockOwnerArm(fence,reason,db).catch(()=>undefined);
     // No automatic START retry: a failed transport/write acknowledgement may
     // follow a successful worker schedule. Read actual bot status and outcome.
     return {ok:false as const,version:'OWNER_START_V1' as const,reason,outcomeUnknown:true as const,requestId:String(body.requestId)};

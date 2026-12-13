@@ -1,0 +1,31 @@
+--- a/src/backend/utils/adt/timestamp.c
++++ b/src/backend/utils/adt/timestamp.c
+@@ -1616,0 +1617,16 @@
++/*
++ * Isolated test build only. Advance SQL wall clocks together after the
++ * disposable runner creates its private marker. Never change internal
++ * timeouts, authentication, lock scheduling or the host clock.
++ */
++static TimestampTz
++disposable_sql_time(TimestampTz t)
++{
++	const char *mark = getenv("STRATA_DISPOSABLE_SQL_CLOCK");
++
++	if (mark && strstr(mark, "/v13-disposable-") &&
++		strstr(mark, "/advance-eight-hours") && access(mark, F_OK) == 0)
++		return t + 8 * USECS_PER_HOUR;
++	return t;
++}
++
+@@ -1620 +1636 @@
+-	PG_RETURN_TIMESTAMPTZ(GetCurrentTransactionStartTimestamp());
++	PG_RETURN_TIMESTAMPTZ(disposable_sql_time(GetCurrentTransactionStartTimestamp()));
+@@ -1626 +1642 @@
+-	PG_RETURN_TIMESTAMPTZ(GetCurrentStatementStartTimestamp());
++	PG_RETURN_TIMESTAMPTZ(disposable_sql_time(GetCurrentStatementStartTimestamp()));
+@@ -1632 +1648 @@
+-	PG_RETURN_TIMESTAMPTZ(GetCurrentTimestamp());
++	PG_RETURN_TIMESTAMPTZ(disposable_sql_time(GetCurrentTimestamp()));
+@@ -1676 +1692 @@
+-	ts = GetCurrentTransactionStartTimestamp();
++	ts = disposable_sql_time(GetCurrentTransactionStartTimestamp());

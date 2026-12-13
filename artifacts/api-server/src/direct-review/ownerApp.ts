@@ -49,7 +49,7 @@ button:disabled{opacity:.45;cursor:default}#revoke{background:#8e3126}#logout{co
 <section id="review" hidden><h2>Owner decision</h2><div id="evidence"></div>
 <p><a href="https://docs.kalshi.com/getting_started/fee_rounding" target="_blank" rel="noreferrer noopener">Kalshi fee rounding documentation</a></p>
 <p id="clock" role="timer"></p>
-<label>Approval duration<select id="minutes"><option>15</option><option>30</option><option>60</option><option>120</option></select></label>
+<label id="duration">Approval duration<select id="minutes"><option>15</option><option>30</option><option>60</option><option>120</option></select></label>
 <label><input type="checkbox" id="ack"> I have checked this account, its Direct membership and the rounding rules.</label>
 <div><button id="approve" disabled>Approve Direct rounding</button>
 <button hidden id="revoke" disabled>Revoke my approval</button></div></section>

@@ -24,7 +24,7 @@ export async function composeDirectAccountRoundingEvidence(accountId:string,deps
   const authority=await deps.readCurrentAuthority(accountId);
   if(!authority||authority.accountId!==accountId)return fail('direct_authority_unavailable');
   const scope=structuredClone(authority),started=deps.now();
-  const placeholder={...scope,observedAtMs:started,expiresAtMs:Math.min(started+15000,scope.authorityExpiresAtMs),balanceResponseDigest:'a'.repeat(64),keyMetadataDigest:'b'.repeat(64)};
+  const placeholder={...scope,observedAtMs:started,expiresAtMs:Math.min(started+15000,scope.authorityExpiresAtMs??started+15000),balanceResponseDigest:'a'.repeat(64),keyMetadataDigest:'b'.repeat(64)};
   if(!currentDirectAccountRoundingEvidence(placeholder,scope,started))return fail('direct_authority_invalid');
   const resolvedExecution=await deps.resolveAccountCredential(accountId,'restricted_execution',scope.executionCredentialFingerprint);
   const execution=resolvedExecution?Object.freeze({keyId:resolvedExecution.keyId,privateKey:resolvedExecution.privateKey}):null;
