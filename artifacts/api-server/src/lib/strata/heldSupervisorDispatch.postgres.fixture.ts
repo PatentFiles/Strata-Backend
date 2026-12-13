@@ -7,7 +7,7 @@ import {FinalPublicMetadataPhases} from './finalPublicMetadataPhases';
 import {AccountScopedExchange} from './accountProductionSession';
 import {processCommittedPublicMetadata} from './committedPublicMetadata';
 import {HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,HISTORICAL_FEE_VERSION,HISTORICAL_SOURCE_KIND,HISTORICAL_MODEL_CONFIRM} from './historicalOwnerFeeBaseline';
-import {checkCombinedDatabase} from './directNativeCombined.fixture';
+import {checkCombinedDatabase,checkIndependentAccount} from './directNativeCombined.fixture';
 import {nativeOwner} from '../../direct-review/pair.fixture';
 import {issueDisposableOwnerDecision} from '../../direct-review/ownedNative.fixture';
 import {policyDigest as directPolicyDigest} from './directRoundingReviewEvidence';
@@ -1092,6 +1092,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  let orphanRejected=0,changedReleaseRejected=0;
  let nativeFences=0,transportMutations=0,firstClient="",nativeClient="";
  let nativeRuntime:Pool|undefined;
+ let controlObservation:Awaited<ReturnType<typeof checkIndependentAccount>>|undefined;
  const nativeFailures:string[]=[];
  let verifyOwner:(()=>Promise<void>)|undefined;
  let verifiedKeys=0,verifiedBalances=0,directReleaseRejected=0,disabledReleaseRejected=0;
@@ -1570,6 +1571,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      assert.ok(nativeOwner&&nativeOwner.accountId===account);
      const checkEmpty=await checkCombinedDatabase(setup,nativeRuntime,owner,account);
      await checkEmpty();
+     controlObservation=await checkIndependentAccount(setup,nativeRuntime,sha);
      verifyOwner=await issueDisposableOwnerDecision(setup,nativeRuntime,owner,account,sha);
      await verifyOwner();
    }
@@ -1662,7 +1664,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(transportMutations,0);assert.equal(submitted.length,0);assert.deepEqual(httpErrors,[]);assert.deepEqual(nativeFailures,[]);
     assert.equal((await setup.query("SELECT to_regnamespace('strata_terminal_zero_candidate') IS NULL no_review")).rows[0].no_review,true);
     console.log(combinedZero?"STRATA_DIRECT_NATIVE_PASS":"STRATA_NATIVE_ZERO_PASS",JSON.stringify({durable,restricted:!!nativeRuntime,nativeFences,transportMutations,orphanRejected,changedReleaseRejected,
-      ...(combinedZero?{sha,directReleaseRejected,disabledReleaseRejected,verifiedKeys,verifiedBalances,disposableProvenance:"OWNER_APPROVED",auditRows:1}:{}),
+      ...(combinedZero?{...controlObservation,sha,directReleaseRejected,disabledReleaseRejected,verifiedKeys,verifiedBalances,disposableProvenance:"OWNER_APPROVED",auditRows:1}:{}),
       signedZeroHistoryReads,recrossReserveMicros:next.reserved_micros,attempts:1,duplicateRefused:true,orders:0}));
     return;
   }

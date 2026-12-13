@@ -5,7 +5,7 @@ import { heartbeatLeaseInTransaction } from "./transactionalWorkerHeartbeat";
 import {parseDurableFeeSource,verifyDurableFeeStage} from './durableFeeConsumers';
 import {DURABLE_FEE_VERSION,isDurableFeeVersion} from './durableOwnerFeePolicy';
 import {createGuardedDurableFeeFetch} from './guardedDurableFeeWire';
-import {directPrecisionReleaseCurrent} from './directPrecisionRollout';
+import {combinedOwnerRelease,directPrecisionReleaseCurrent,directWorkerFeatures} from './directPrecisionRollout';
 import {createDirectRoundingRuntime} from './directRoundingRuntime';
 import {createDirectRoundingOwnedAdapters} from './directRoundingOwnedAdapters';
 import {releaseFailedStartLease} from "./failedStartLeaseCleanup";
@@ -780,10 +780,13 @@ export function createProductionPersonalSession(
         {policyHash,configuredStakeCents:configuredStake,policyRevision:number(loaded.row.risk_policy_revision),allocationPreset:text(loaded.row.risk_preset_id)},selectedBot):null;
     const rawOwnedTransport=directAllowed?createIndependentProductionFetch(()=>finalLedger,undefined,directRolloutScope,publicAdmission):personalProductionFetch;
     const precisionScope=Object.freeze({ownerId:input.userId,accountId:input.accountId,releaseSha:startupSha});
+    const features=await directWorkerFeatures(precisionScope,selectedBot===CHAMPION_BOT,
+      !held&&!!directSource&&directAllowed&&nativeRecrossSelected(startupSha),
+      !held&&directAllowed?options.directPrecisionSizing:undefined);
     const assertPrecisionRelease=()=>{
-      if(deployedGitSha()!==startupSha||!directPrecisionReleaseCurrent(startupSha))throw Error("direct_rounding_release_changed");
+      if(deployedGitSha()!==startupSha||features.combined!==combinedOwnerRelease()||!directPrecisionReleaseCurrent(startupSha))throw Error("direct_rounding_release_changed");
     };
-    const directRounding=!held&&directAllowed&&(await options.directPrecisionSizing?.(precisionScope))===true?createDirectRoundingRuntime(input.accountId,fingerprint,
+    const directRounding=features.precision?createDirectRoundingRuntime(input.accountId,fingerprint,
       createDirectRoundingOwnedAdapters({query:(sql,values)=>{
         const tx=finalLedger?.currentTransaction();
         return tx?tx.query(sql,values):db.query(sql,values);
@@ -1391,8 +1394,9 @@ export function createProductionPersonalSession(
       technicalRelease.completeReconciliation(eligible);
       if(!eligible)throw new Error("production_entry_release_not_current");
     };
-    if(!held&&directSource&&directAllowed&&selectedBot===CHAMPION_BOT&&nativeRecrossSelected(startupSha)){
+    if(features.recross&&directSource&&nativeRecrossSelected(startupSha)){
       session.executor.bindNativeTerminalZero(startupSha,policyHash,()=>
+        features.combined===combinedOwnerRelease()&&(!features.combined||directPrecisionReleaseCurrent(startupSha))&&
         deployedGitSha()===startupSha&&technicalRelease.mayEnter(state.entriesAuthorized,state.accountKill)&&
         state.armRequested===true&&!state.globalKill&&state.presentedToken===state.fencingToken&&!ownerDisarmRequestedLocally&&
         !workerLeaseReportedDisarmed&&!protectiveExitFailureLatched&&!protectiveExitPending&&
