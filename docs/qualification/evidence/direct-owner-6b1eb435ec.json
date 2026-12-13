@@ -1,0 +1,153 @@
+{
+  "kind": "DISPOSABLE_QUALIFICATION_ONLY",
+  "candidate": {
+    "repository": "PatentFiles/Strata-Backend",
+    "commit": "6b1eb435ece79b22f6508c87d8c2f9bc015fb1ab",
+    "tree": "b323bb7e1e97d55874923e0c6aa606936d8ee7b9",
+    "parent": "dfe5c7d6a2d28d5f1c9d821de99d16516d8eb725",
+    "branch": "review/owner-provisioning-preflight-497-20261213",
+    "changedBlobsVerified": 23,
+    "typescriptFiles": 14,
+    "typescriptErrors": 0
+  },
+  "recordedAt": "2026-12-13 04:47:45 UTC",
+  "environment": {
+    "postgresql": "17.11",
+    "node": "v24.24.0",
+    "platform": "darwin",
+    "architecture": "arm64",
+    "network": "macOS sandbox loopback only, external Node sockets denied",
+    "source": "Local git archive of exact tree with revision from GitHub. No .git directory in the build archive.",
+    "database": "Fresh disposable PostgreSQL per target. All four clusters stopped."
+  },
+  "issuer": {
+    "builds": [
+      {
+        "component": "direct-review",
+        "revision": "6b1eb435ece79b22f6508c87d8c2f9bc015fb1ab",
+        "target": "preflight-only",
+        "tree": null,
+        "bundleDigest": "915efde6ce41afd013621aef0f8398bced198aa96ff796d8201dc0c0874791d8",
+        "sourceDigest": "a50a7c56231eb962ba2ab2f4179e25edd0cf2de899b663cc86b3741e22fed501",
+        "dirty": null,
+        "executionAuthority": "NONE"
+      },
+      {
+        "component": "direct-review",
+        "revision": "6b1eb435ece79b22f6508c87d8c2f9bc015fb1ab",
+        "target": "private-owner",
+        "tree": null,
+        "bundleDigest": "9b0f2eb9305ddc138887b28988b2fdd4e0939ef8c98accb0f7ca33c0b1214f8a",
+        "sourceDigest": "a50a7c56231eb962ba2ab2f4179e25edd0cf2de899b663cc86b3741e22fed501",
+        "dirty": null,
+        "executionAuthority": "NONE"
+      }
+    ],
+    "preflightDefaults": "Unconfigured production bundle refused startup. Positive main.ts invocation used a fixture-only historical diagnostic and local database transport after checking the production SSL configuration.",
+    "gateBodySha256": "4a4eb5808e9e9e1997181b0d92852b935db5f7acbce990b29a39ea550028427a",
+    "installSQLSha256": "97e56bb25ef2147e8406fbea1a6b3bf8896fc53653d3c2a613e621a6ffdace51",
+    "technicalBindingTemplateSha256": "72e294d150e0f6f6d3f4c12c55be2ce9b8e052395faff1c2e4954e019d28c09a"
+  },
+  "railway": {
+    "projectId": "e254aec8-5b93-4938-b344-1020d5f854b4",
+    "environmentId": "76dec66a-693b-41b3-9a28-70278bad6a8f",
+    "serviceId": "264f8ac0-fceb-44ce-89ca-febcf35ba30b",
+    "state": "staged-create",
+    "deployments": 0,
+    "sourceConnected": false,
+    "config": "artifacts/api-server/railway.direct-review.json",
+    "configSha256": "c4d1f5750d65013b87b7dc65f5a7cbcd63d23e5307b98f4082166ba502da89ad",
+    "startCommand": "node artifacts/api-server/dist/direct-review.cjs --preflight",
+    "restartPolicyType": "NEVER"
+  },
+  "targets": [
+    {
+      "target": "provision",
+      "nodeTestPassesIncludingParent": 5,
+      "failed": 0,
+      "localLogSha256": "5e359ff8b5aa01f0b72ac8349ce142a4035ffe2188a3ad9ad6df9de6a8198a74"
+    },
+    {
+      "target": "client",
+      "nodeTestPassesIncludingParent": 4,
+      "failed": 0,
+      "localLogSha256": "9771a34d2045e5ef2968f46767fb1a7131eeb3ee13d3270764aa729c1fa7ad29"
+    },
+    {
+      "target": "reviewed",
+      "nodeTestPassesIncludingParent": 1,
+      "failed": 0,
+      "localLogSha256": "cc9b9ea3747f29c318339bd51aa420cc45359acd00852e7880581f646e458846",
+      "observation": {
+        "durable": false,
+        "restricted": true,
+        "nativeFences": 2,
+        "transportMutations": 0,
+        "orphanRejected": 1,
+        "changedReleaseRejected": 1,
+        "sha": "6b1eb435ece79b22f6508c87d8c2f9bc015fb1ab",
+        "directReleaseRejected": 1,
+        "verifiedKeys": 2,
+        "verifiedBalances": 2,
+        "disposableProvenance": "OWNER_APPROVED",
+        "auditRows": 1,
+        "signedZeroHistoryReads": 4,
+        "recrossReserveMicros": "14840000",
+        "attempts": 1,
+        "duplicateRefused": true,
+        "orders": 0
+      }
+    },
+    {
+      "target": "durable",
+      "nodeTestPassesIncludingParent": 1,
+      "failed": 0,
+      "localLogSha256": "00f07c78042197ee153f387cd712dff79ecd7ab11f2d1fdf5be4069ca7b1dc42",
+      "observation": {
+        "durable": true,
+        "restricted": true,
+        "nativeFences": 2,
+        "transportMutations": 0,
+        "orphanRejected": 1,
+        "changedReleaseRejected": 1,
+        "sha": "6b1eb435ece79b22f6508c87d8c2f9bc015fb1ab",
+        "directReleaseRejected": 1,
+        "verifiedKeys": 1,
+        "verifiedBalances": 1,
+        "disposableProvenance": "OWNER_APPROVED",
+        "auditRows": 1,
+        "signedZeroHistoryReads": 3,
+        "recrossReserveMicros": "14840000",
+        "attempts": 1,
+        "duplicateRefused": true,
+        "orders": 0
+      }
+    }
+  ],
+  "checks": [
+    "idempotent inert schema has only PG17 bootstrap ADMIN edges, no effective SET",
+    "missing selector and real receipt on a synthetic pair are refused",
+    "real main preflight denies absent binding, accepts exact binding and never serves",
+    "binding drift, SET membership and withdrawn service eligibility fail shut",
+    "managed PG17 install, binding and one-shot preflight",
+    "private origin only, failed MFA cannot preview, new AAL2 session stays in memory",
+    "preview is read-only and expiry clears the checkbox without issuing",
+    "fresh preview, explicit owner decision, separate withdrawal and local sign-out",
+    "private owner page with a simulated Supabase MFA provider and real SQL gate",
+    "reviewed Direct sizing on native recross under restricted runtime, no order transport",
+    "durable Direct sizing on native recross under restricted runtime, no order transport"
+  ],
+  "checksTotalIncludingParentTests": 11,
+  "notes": [
+    "The browser ran in an isolated headless Chrome profile with intercepted Supabase Auth and signed test tokens. No real owner credentials or production decision.",
+    "Native tests used the actual issuer, audit and registry reader on a synthetic commissioned account. No registry projection override. Both fee modes reached FINAL with exchange mutations blocked. UNKNOWN and the $14.84 reserve remained in the throwaway database only.",
+    "Receipt and exact binding, managed role setup, and the browser were tested independently from worker timing. No live TLS, MFA enrollment, Railway deployment, or production state proof is asserted."
+  ],
+  "production": {
+    "writes": 0,
+    "approvalsRecorded": 0,
+    "orders": 0,
+    "releaseAuthorized": false,
+    "tradingAuthorized": false
+  }
+}
