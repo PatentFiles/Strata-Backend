@@ -134,10 +134,20 @@ export class ProductionLedger {
     requireProof(this.currentTransaction()&&scope?.active,"production_wire_transaction_required");
     scope.check=check;
   }
+  #precisionWire:((token:Readonly<object>)=>void)|null=null;
+  bindDirectPrecisionWire(check:(token:Readonly<object>)=>void):void {
+    requireProof(!this.#precisionWire&&typeof check==="function","direct_precision_duplicate_binding");
+    this.#precisionWire=check;
+  }
   assertFinalWireClock():void {
     const scope=this.wireContext.getStore();
     requireProof(this.currentTransaction()&&scope?.active&&scope.check,"production_final_wire_clock_missing");
     scope.connection.assertLive();
+    if(this.#precisionWire){
+      const token=this.currentWireScopeToken();
+      requireProof(token&&scope.independentEntry,"direct_rounding_wire_authority_unverified");
+      this.#precisionWire(token);
+    }
     // Original source clock remains the final check before raw transport.
     scope.check();
   }

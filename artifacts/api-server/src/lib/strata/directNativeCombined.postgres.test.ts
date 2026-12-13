@@ -1,0 +1,16 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {runEconomicDischargeFullCycle} from "./heldSupervisorDispatch.postgres.fixture";
+
+const mode=process.env.STRATA_OFFLINE_NATIVE_ZERO;
+assert.ok(mode==="reviewed"||mode==="durable");
+assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED,"true");
+assert.equal(process.env.NODE_ENV,"test");
+assert.match(process.env.STRATA_COMBINED_FIXTURE_SHA??"",/^[a-f0-9]{40}$/);
+assert.equal(process.env.DATABASE_URL,process.env.V13_DISPOSABLE_DATABASE_URL);
+assert.match(process.env.DATABASE_URL??"",/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/);
+
+test(mode+" Direct sizing on native recross under restricted runtime, no order transport",async()=>{
+  await runEconomicDischargeFullCycle(false,"candidate",mode==="durable",undefined,true,false,true,
+    undefined,false,false,undefined,false,"direct_native_combined");
+});

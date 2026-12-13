@@ -1,0 +1,101 @@
+import type {PoolClient} from "pg";
+import {policyDigest,retainedDiagnostic} from "../lib/strata/directRoundingReviewEvidence";
+import {login,writer} from "./config";
+
+// Effective privileges include PUBLIC and inherited privileges. Lock columns
+// mirror the existing restricted-runtime pattern. These checks confer none.
+const permissions = [
+  ["private.strata_runtime_auth_user_v1", "id,email,email_confirmed_at,banned_until","id",""],
+  ["private.role_assignments","email,role","email",""],
+  ["public.v13_production_account","id,owner_user_id,kalshi_connection_id,key_fingerprint,commissioned,subaccount,exchange_index","id",""],
+  ["private.kalshi_connection_credentials","financial_account_id,provider_connection_id,owner_user_id,role,key_fingerprint,verified_at,verification_reason,revoked_at","id",""],
+  ["private.strata_direct_review_custody_v1","*","id",""],
+  ["private.strata_direct_rounding_authority","*","state,revoked_at","account_id,owner_user_id,scope_generation,documentation_policy_digest,execution_fingerprint,verification_fingerprint,state,review_record_digest,reviewed_by_user_id,issued_at,expires_at"],
+  ["private.strata_direct_rounding_review_audit","","","*"],
+] as const;
+
+const CHECK = `
+WITH expected AS (
+ SELECT relation::regclass AS id, relation, rd, upd, ins
+ FROM jsonb_to_recordset($3::jsonb) AS x(relation text,rd text,upd text,ins text)
+), principals AS (
+ SELECT oid,rolname,rolcanlogin FROM pg_catalog.pg_roles
+ WHERE rolname IN ($1,$2) AND NOT (rolinherit OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
+), objects AS (
+ SELECT c.oid,c.relnamespace,c.relowner,c.relrowsecurity,c.relkind,n.nspname,e.*
+ FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+ LEFT JOIN expected e ON e.id=c.oid
+ WHERE n.nspname NOT IN ('information_schema','pg_catalog') AND n.nspname !~ '^pg_'
+   AND c.relkind IN ('r','p','v','f','m')
+), gate AS (
+ SELECT p.oid,p.proowner,p.prosecdef,p.proconfig,p.proacl,p.prosrc FROM pg_catalog.pg_proc p
+ JOIN pg_catalog.pg_language l ON l.oid=p.prolang AND l.lanname='plpgsql'
+ WHERE p.oid='private.strata_direct_review_gate_v1(uuid,jsonb,uuid,text,text)'::regprocedure
+), runtime AS (
+ SELECT oid FROM pg_catalog.pg_roles
+ WHERE pg_has_role(oid,'strata_api_runtime','MEMBER') AND NOT rolsuper
+)
+SELECT session_user=$1 AND current_user=session_user
+ AND current_setting('transaction_isolation')='read committed'
+ AND current_setting('session_replication_role')='origin' AND current_setting('row_security')='on'
+ AND (SELECT count(*) FROM principals WHERE rolcanlogin=(rolname=$1))=2
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_auth_members
+    WHERE member IN (SELECT oid FROM principals) OR roleid IN (SELECT oid FROM principals))
+ AND EXISTS(SELECT 1 FROM runtime WHERE oid='strata_api_runtime'::regrole)
+ AND NOT EXISTS(SELECT 1 FROM principals p WHERE has_database_privilege(p.oid,current_database(),'CREATE'))
+ AND NOT EXISTS(SELECT 1 FROM gate g,
+    LATERAL pg_catalog.aclexplode(coalesce(g.proacl,acldefault('f',g.proowner))) a
+    WHERE a.grantee NOT IN (SELECT oid FROM principals) OR (a.grantee<>g.proowner AND a.is_grantable))
+ AND EXISTS(SELECT 1 FROM gate g JOIN principals w ON g.proowner=w.oid
+    WHERE w.rolname=$2 AND g.prosecdef AND g.proconfig @> ARRAY['search_path=pg_catalog','row_security=on']
+      AND cardinality(g.proconfig)=2
+      -- SHA-256 of the exact function body in direct-rounding-custody.sql.
+      AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='19b9a6da733b8c11bbac91c5434ee85858345c8bab3fe9f0ef962d6ab196f39f'
+      AND has_function_privilege($1,g.oid,'EXECUTE'))
+ AND NOT EXISTS(SELECT 1 FROM runtime r,gate g WHERE has_function_privilege(r.oid,g.oid,'EXECUTE'))
+ AND NOT EXISTS(SELECT 1 FROM principals p JOIN pg_catalog.pg_namespace n ON n.nspname !~ '^pg_'
+    WHERE has_schema_privilege(p.oid,n.oid,'CREATE') OR n.nspowner=p.oid)
+ AND NOT EXISTS(SELECT 1 FROM principals p JOIN pg_catalog.pg_proc f ON f.prosecdef
+    JOIN pg_catalog.pg_namespace n ON n.oid=f.pronamespace
+    WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND f.oid<>(SELECT oid FROM gate)
+      AND has_schema_privilege(p.oid,n.oid,'USAGE') AND has_function_privilege(p.oid,f.oid,'EXECUTE'))
+ AND NOT EXISTS(SELECT 1 FROM runtime r,objects o
+    WHERE o.relation IN ('private.strata_direct_review_custody_v1','private.strata_direct_rounding_review_audit',
+      'private.strata_direct_rounding_authority')
+      AND (has_any_column_privilege(r.oid,o.oid,'INSERT,UPDATE') OR
+        has_table_privilege(r.oid,o.oid,'DELETE,TRUNCATE,TRIGGER') OR o.relowner=r.oid))
+ AND NOT EXISTS(SELECT 1 FROM principals p,objects o
+    WHERE o.relowner=p.oid OR (has_schema_privilege(p.oid,o.relnamespace,'USAGE') AND (
+      has_table_privilege(p.oid,o.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES') OR
+      ((p.rolname=$1 OR o.id IS NULL) AND has_any_column_privilege(p.oid,o.oid,'SELECT,INSERT,UPDATE,REFERENCES')))))
+ AND (SELECT count(*) FROM objects WHERE id IS NOT NULL)=7
+ AND NOT EXISTS(SELECT 1 FROM objects o
+    WHERE o.id IS NOT NULL AND (NOT has_schema_privilege($2,o.relnamespace,'USAGE')
+      OR CASE WHEN o.relation='private.strata_runtime_auth_user_v1' THEN
+        o.relkind<>'v' OR NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger t
+          WHERE t.tgrelid=o.id AND t.tgname='strata_runtime_auth_user_no_mutation_v1'
+            AND t.tgenabled IN ('A','O') AND (t.tgtype::int & 81)=81)
+      ELSE o.relkind<>'r' OR NOT o.relrowsecurity OR
+        (o.upd IN ('id','email') AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_policy pol
+          WHERE pol.polrelid=o.id AND NOT pol.polpermissive AND pol.polcmd='w'
+            AND (SELECT oid FROM principals WHERE rolname=$2)=ANY(pol.polroles)
+            AND pg_get_expr(pol.polwithcheck,pol.polrelid)='false')) END))
+ AND NOT EXISTS(SELECT 1 FROM objects o JOIN pg_catalog.pg_attribute a ON a.attrelid=o.id
+    WHERE a.attnum>0 AND NOT a.attisdropped AND (
+      has_column_privilege($2,o.id,a.attnum,'SELECT') <> (o.rd='*' OR a.attname=ANY(string_to_array(o.rd,',')))
+      OR has_column_privilege($2,o.id,a.attnum,'UPDATE') <> (o.upd='*' OR a.attname=ANY(string_to_array(o.upd,',')))
+      OR has_column_privilege($2,o.id,a.attnum,'INSERT') <> (o.ins='*' OR a.attname=ANY(string_to_array(o.ins,',')))
+      OR has_column_privilege($2,o.id,a.attnum,'REFERENCES')))
+ AND EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k
+   WHERE k.conrelid='private.strata_direct_review_custody_v1'::regclass AND k.convalidated
+     AND k.conname='direct_review_evidence_v1' AND k.contype='c'
+     AND strpos(pg_get_constraintdef(k.oid),$4)>0 AND strpos(pg_get_constraintdef(k.oid),$5)>0)
+ AND EXISTS(SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='private.strata_direct_rounding_authority'::regclass
+   AND tgname='serialize_direct_rounding_authority' AND tgenabled IN ('A','O'))
+ AS permitted`;
+
+export async function checkIssuerRoles(c: PoolClient) {
+  const result = await c.query(CHECK,[login,writer,JSON.stringify(
+    permissions.map(([relation,rd,upd,ins])=>({relation,rd,upd,ins}))),retainedDiagnostic.receiptDigest,policyDigest]);
+  return result.rows.length===1 && result.rows[0]?.permitted===true;
+}

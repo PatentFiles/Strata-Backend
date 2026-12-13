@@ -7,6 +7,8 @@ import {FinalPublicMetadataPhases} from './finalPublicMetadataPhases';
 import {AccountScopedExchange} from './accountProductionSession';
 import {processCommittedPublicMetadata} from './committedPublicMetadata';
 import {HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,HISTORICAL_FEE_VERSION,HISTORICAL_SOURCE_KIND,HISTORICAL_MODEL_CONFIRM} from './historicalOwnerFeeBaseline';
+import {checkCombinedDatabase,observeCombinedScope} from './directNativeCombined.fixture';
+import {policyDigest as directPolicyDigest} from './directRoundingReviewEvidence';
 import {ProductionLedger} from '../v13-production/ledger';
 import {ProductionExecutor} from '../v13-production/executor';
 import {openDecisionBrtiConnection} from '../brtiDecisionPublisher';
@@ -68,7 +70,7 @@ const db=pool,owner='11111111-1111-4111-8111-111111111111',target='22222222-2222
 const financial='33333333-3333-4333-8333-333333333333',provider='44444444-4444-4444-8444-444444444444';
 const secret='55555555-5555-4555-8555-555555555555',credential='66666666-6666-4666-8666-666666666666';
 const reviewer='77777777-7777-4777-8777-777777777777',grant='88888888-8888-4888-8888-888888888888';
-const account='full-schema-synthetic',policy='full-schema-policy',hash='a'.repeat(64),sha='a'.repeat(40);
+const account='full-schema-synthetic',policy='full-schema-policy',hash='a'.repeat(64),sha=process.env.STRATA_COMBINED_FIXTURE_SHA??'a'.repeat(40);
 const material={keyId:'offline-supervisor-only',privateKey:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}).toString()};
 const fingerprint=dedicatedSignerFingerprint(material.keyId,material.privateKey)!;
 const sourceUrl='strata-api-reviewed://kxbtc15m/'+grant;
@@ -733,7 +735,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'|'terminal_zero_v2_crash'|'terminal_zero_v2_native_intent'|'terminal_zero_v2_newer_flat'|'terminal_zero_v2_native_reserve'|'native_terminal_zero'){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'|'terminal_zero_v2_crash'|'terminal_zero_v2_native_intent'|'terminal_zero_v2_newer_flat'|'terminal_zero_v2_native_reserve'|'native_terminal_zero'|'direct_native_combined'){
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
   const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
@@ -812,7 +814,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const prepareEconomicClock=new AsyncLocalStorage<{observedAtMs?:number}>();
  const preparedEconomic=new Map<string,number>();
  const signedWorkerSnapshots=new Map<string,Snapshot>();
- const nativeZero=bufferReplay==='native_terminal_zero';
+ const combinedZero=bufferReplay==='direct_native_combined';
+ const nativeZero=bufferReplay==='native_terminal_zero'||combinedZero;
  if(nativeZero){
    assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED,'true');
    assert.equal(process.env.STRATA_OFFLINE_NATIVE_ZERO,durable?'durable':'reviewed');
@@ -1062,7 +1065,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   return c;
  }) as typeof db.connect;
  const zeroRecross=inspectTerminalZero||nativeZero;
- const priceBufferReplay=Boolean(bufferReplay), sizing=bufferReplay==='sizing'||bufferReplay==='sizing52';
+ const priceBufferReplay=Boolean(bufferReplay), sizing=combinedZero||bufferReplay==='sizing'||bufferReplay==='sizing52';
  const sizing52=bufferReplay==='sizing52',sizingCents=sizing52?52:51,sizingQuantity=sizing52?2700:2800;
  const verificationMaterial=sizing?{keyId:'offline-verification-only',privateKey:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}).toString()}:null;
  let signedZeroHistoryReads=0, recrossOffer=false; const signedPostIocReadKinds=new Set<string>();
@@ -1077,7 +1080,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   expiration_time:close,expected_expiration_time:close,latest_expiration_time:close,
   yes_bid_dollars:'0.5000',yes_ask_dollars:'0.5000',no_bid_dollars:'0.5000',no_ask_dollars:'0.5000'};
  if(incident)Object.assign(market,noIncident?{yes_bid_dollars:'0.4800',yes_ask_dollars:'0.5300',no_bid_dollars:'0.4700',no_ask_dollars:'0.5200'}:{yes_ask_dollars:'0.5100',no_bid_dollars:'0.4900'});
- if(quoteSwing)Object.assign(market,{price_level_structure:'tapered_deci_cent',price_ranges:[{start:'0.0000',end:'0.1000',step:'0.0010'},{start:'0.1000',end:'0.9000',step:'0.0100'},{start:'0.9000',end:'1.0000',step:'0.0010'}]});
+ // Like the Direct-only qualification, require the complete venue tick grid.
+ if(quoteSwing||combinedZero)Object.assign(market,{price_level_structure:'tapered_deci_cent',price_ranges:[{start:'0.0000',end:'0.1000',step:'0.0010'},{start:'0.1000',end:'0.9000',step:'0.0100'},{start:'0.9000',end:'1.0000',step:'0.0010'}]});
  const held=economicSettlementFixture(at);
  // Keep the new live market distinct from the historical already-settled market.
  const successor='KXBTC15M-REHEARSAL-SUCCESSOR';market.ticker=successor;market.event_ticker=successor+'-EVENT';
@@ -1087,6 +1091,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  let nativeFences=0,transportMutations=0,firstClient="",nativeClient="";
  let nativeRuntime:Pool|undefined;
  const nativeFailures:string[]=[];
+ let combinedScope:ReturnType<typeof observeCombinedScope>|undefined,checkEmpty:(()=>Promise<void>)|undefined;
+ let verifiedKeys=0,verifiedBalances=0,directReleaseRejected=0;
  if(nativeZero){
    // Never invoke the order implementation, signer or a mutating transport.
    // The real executor supplies FINAL. The first response is available only
@@ -1122,7 +1128,23 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    AccountScopedExchange.prototype.cancel=async()=>{transportMutations++;throw Error("orders_disabled");};
    AccountScopedExchange.prototype.submit=async function(request,final){
      assert.ok(ProductionExecutor.isFinalFence(final));
-     try{await final();actualV2Executor!.ledger.assertFinalWireClock();}
+     try{
+       await final();
+       const ledger=actualV2Executor!.ledger;
+       if(combinedZero&&firstClient){
+         // Revoke just Direct after FINAL, keeping native and BRTI current.
+         process.env.STRATA_DIRECT_PRECISION_RELEASE_SHA="b".repeat(40);
+         try{assert.throws(()=>ledger.assertFinalWireClock(),/direct_rounding_release_changed/);}
+         finally{process.env.STRATA_DIRECT_PRECISION_RELEASE_SHA=sha;}
+         directReleaseRejected++;
+         const token=ledger.currentWireScopeToken;
+         try{
+           ledger.currentWireScopeToken=()=>Object.freeze({});
+           assert.throws(()=>ledger.assertFinalWireClock(),/direct_rounding_wire_authority_unverified/);
+         }finally{ledger.currentWireScopeToken=token;}
+       }
+       ledger.assertFinalWireClock();
+     }
      catch(err){nativeFailures.push((err as Error).message);throw err;}
      assert.equal(request.action,"BUY");assert.equal(request.market,successor);
      nativeFences++;
@@ -1162,6 +1184,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     const keys=path.endsWith('api_keys'), signer=keys?verificationMaterial:material,h=new Headers(init?.headers),ts=h.get('KALSHI-ACCESS-TIMESTAMP');
     assert.equal(h.get('KALSHI-ACCESS-KEY'),signer.keyId);
     assert.ok(verify('sha256',Buffer.from(ts+'GET'+path),{key:createPublicKey(signer.privateKey),padding:constants.RSA_PKCS1_PSS_PADDING,saltLength:32},Buffer.from(h.get('KALSHI-ACCESS-SIGNATURE')!,'base64')));
+    if(combinedZero){if(keys)verifiedKeys++;else verifiedBalances++;}
     return keys?respond({api_keys:[{api_key_id:material.keyId,subaccount:1,scopes:['read','write::trade']},{api_key_id:verificationMaterial.keyId,scopes:['read']}]}):
       respond({subaccount_balances:[{subaccount_number:1,exchange_index:2,balance:'25.0000',updated_ts:Date.now()}]});
    }
@@ -1355,7 +1378,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     position_fp:((quoteSwing||noIncident?-qty:qty)/100).toFixed(2),subaccount_number:1,exchange_index:2}]:[],cursor:''});
    if(path==='/trade-api/v2/portfolio/settlements')return respond({settlements:[held.rawSettlement],cursor:''});
    if(path.endsWith('/orderbook')&&priceBufferReplay){entryBookReads++;
-    const no=recrossOffer?[['0.5400','100.00']]:sizing?[[(1-sizingCents/100).toFixed(4),'100.00']]:entryBookReads===2?[['0.5200','17496.83'],['0.5100','6566.09']]:
+    const no=recrossOffer&&!combinedZero?[['0.5400','100.00']]:sizing?[[(1-sizingCents/100).toFixed(4),'100.00']]:entryBookReads===2?[['0.5200','17496.83'],['0.5100','6566.09']]:
       [[entryBookReads===1?'0.4900':'0.5100','100.00']];
     const resp=respond({orderbook_fp:{yes_dollars:[[recrossOffer?'0.4500':'0.4700','100.00']],no_dollars:no}});
     Object.defineProperty(resp,'url',{value:u.href});return resp;
@@ -1488,7 +1511,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    await setup.query('INSERT INTO vault.secrets(id) VALUES($1)',[slot]);
    await setup.query('INSERT INTO vault.decrypted_secrets(id,decrypted_secret) VALUES($1,$2)',[slot,JSON.stringify({api_key_id:verificationMaterial.keyId,private_key:verificationMaterial.privateKey})]);
    await setup.query("INSERT INTO private.kalshi_connection_credentials(id,owner_user_id,financial_account_id,provider_connection_id,role,vault_secret_id,key_fingerprint,verified_at,verification_reason) VALUES($1,$2,$3,$4,'verification',$5,$6,now(),'credential_verified')",[randomUUID(),owner,financial,provider,slot,vf]);
-   await setup.query("INSERT INTO private.strata_direct_rounding_authority(account_id,owner_user_id,scope_generation,documentation_policy_digest,execution_fingerprint,verification_fingerprint,state,review_record_digest,reviewed_by_user_id,issued_at,expires_at) VALUES($1,$2,1,$3,$4,$5,'APPROVED',$3,$6,now()-interval '5 seconds',now()+interval '1 hour')",[account,owner,hash,fingerprint,vf,reviewer]);
+   if(!combinedZero)await setup.query("INSERT INTO private.strata_direct_rounding_authority(account_id,owner_user_id,scope_generation,documentation_policy_digest,execution_fingerprint,verification_fingerprint,state,review_record_digest,reviewed_by_user_id,issued_at,expires_at) VALUES($1,$2,1,$3,$4,$5,'APPROVED',$3,$6,now()-interval '5 seconds',now()+interval '1 hour')",[account,owner,directPolicyDigest,fingerprint,vf,reviewer]);
    Object.assign(process.env,{STRATA_DIRECT_PRECISION_ACCOUNT_ID:account,STRATA_DIRECT_PRECISION_OWNER_ID:owner,STRATA_DIRECT_PRECISION_RELEASE_SHA:sha});
   }
   await seedCombinedStanding(setup,{owner,reviewer,grant,account,policyHash,sha});
@@ -1537,6 +1560,13 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      GRANT strata_api_runtime TO strata_native_registration_fixture`);
    assert.equal(process.env.STRATA_RESTRICTED_RUNTIME_AUTH,'true');
    nativeRuntime=new NativePool({connectionString:dsn.toString(),max:6});
+   if(combinedZero){
+     const vf=dedicatedSignerFingerprint(verificationMaterial!.keyId,verificationMaterial!.privateKey)!;
+     combinedScope=observeCombinedScope(nativeRuntime,owner,account,fingerprint,vf);
+     checkEmpty=await checkCombinedDatabase(setup,nativeRuntime,owner,account);
+     await checkEmpty();
+     combinedScope.begin();
+   }
    const row=(await nativeRuntime.query(`SELECT session_user AS login,rolsuper,rolbypassrls,
      has_table_privilege(session_user,'public.strata_direct_entry_source','DELETE') AS may_delete,
      pg_has_role(session_user,'strata_api_runtime','USAGE') AS runtime
@@ -1582,7 +1612,20 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(next.crossing_key,successor+':brti-zero:1');assert.notEqual(next.direct_source_id,first.direct_source_id);
     assert.equal(next.evaluation_id,null);assert.equal(next.client_order_id,'v13p-'+next.id);
     assert.equal(nativeClient,next.client_order_id);assert.notEqual(nativeClient,firstClient);
-    assert.equal(next.entry_generation,1);assert.equal(next.request.limitMicros,460000);
+    assert.equal(next.entry_generation,1);assert.equal(next.request.limitMicros,combinedZero?510000:460000);
+    if(combinedZero){
+      assert.ok(verifiedKeys>0&&verifiedBalances>0);assert.equal(directReleaseRejected,1);
+      assert.ok(combinedScope!.reads()>=5);await checkEmpty!();
+      for(const intent of [first,next]){
+        const proof=intent.decision.book.fee.cashRisk.roundingEvidence;
+        assert.equal(proof.accountId,account);assert.equal(proof.documentationPolicyDigest,directPolicyDigest);
+        assert.equal(proof.executionCredentialFingerprint,fingerprint);
+        assert.equal(proof.verificationCredentialFingerprint,dedicatedSignerFingerprint(verificationMaterial!.keyId,verificationMaterial!.privateKey));
+        assert.equal(intent.decision.source.worker_pin.releaseSha,sha);
+        assert.equal(intent.request.contracts,28);assert.equal(intent.decision.preflight.plannedAllInCents,1484);
+      }
+      assert.equal(next.reserved_micros,'14840000');
+    }
     assert.equal(next.decision.policy.capitalLimitCents,4500);assert.equal(next.owner_held_policy.name,'HOLD_TO_SETTLEMENT_V1');
     assert.equal(next.decision.policy.maxEntryAllInCents,1500);assert.equal(next.exit_fee_micros,'0');
     assert.equal(origin.kind,'NATIVE_BRTI_ZERO_V1');assert.equal(origin.originalId,first.id);
@@ -1601,7 +1644,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(orphanRejected,1);assert.equal(changedReleaseRejected,1);
     assert.equal(transportMutations,0);assert.equal(submitted.length,0);assert.deepEqual(httpErrors,[]);assert.deepEqual(nativeFailures,[]);
     assert.equal((await setup.query("SELECT to_regnamespace('strata_terminal_zero_candidate') IS NULL no_review")).rows[0].no_review,true);
-    console.log("STRATA_NATIVE_ZERO_PASS",JSON.stringify({durable,restricted:!!nativeRuntime,nativeFences,transportMutations,orphanRejected,changedReleaseRejected,
+    console.log(combinedZero?"STRATA_DIRECT_NATIVE_PASS":"STRATA_NATIVE_ZERO_PASS",JSON.stringify({durable,restricted:!!nativeRuntime,nativeFences,transportMutations,orphanRejected,changedReleaseRejected,
+      ...(combinedZero?{sha,directReleaseRejected,verifiedKeys,verifiedBalances,scopeReads:combinedScope!.reads(),registryRows:0}:{}),
       signedZeroHistoryReads,recrossReserveMicros:next.reserved_micros,attempts:1,duplicateRefused:true,orders:0}));
     return;
   }

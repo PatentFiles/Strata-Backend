@@ -79,9 +79,15 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
-if(process.argv[2]==='src/lib/strata/nativeTerminalZero.postgres.test.ts'){
+if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
+    'src/lib/strata/directNativeCombined.postgres.test.ts'].includes(process.argv[2])){
   const mode=process.argv[3];
   if(!['reviewed','durable'].includes(mode))throw Error('expected native fee mode');
+  if(process.argv[2]==='src/lib/strata/directNativeCombined.postgres.test.ts'){
+    const sha=process.argv[4];
+    if(!sha||!/^[a-f0-9]{40}$/.test(sha))throw Error('expected exact combined review revision');
+    env.STRATA_COMBINED_FIXTURE_SHA=sha;
+  }
   env.STRATA_OFFLINE_NATIVE_ZERO=mode;
   env.STRATA_OFFLINE_ORDERS_DISABLED='true';
   // The reviewed-fee SQL binds the immutable Auth view at module load.
