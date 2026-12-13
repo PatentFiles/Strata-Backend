@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {compareWarrenQuote,requiredRemainingAverage,valueWarrenSettlement,warrenNormalCdf,WARREN_SETTLEMENT_V2,WarrenSettlementTracker} from './warrenSettlementV2';
+import {compareWarrenQuote,requiredRemainingAverage,valueWarrenSettlement,valueWarrenPublishedSettlement,warrenNormalCdf,WARREN_SETTLEMENT_V2,WarrenSettlementTracker} from './warrenSettlementV2';
 const close=1_800_000_000_000,market={ticker:'KXBTC15M-FIXTURE',target:48000,openMs:close-900000,closeMs:close};
 const make=(last:number,base=48030)=>Array.from({length:100},(_,i)=>({atMs:last-(99-i)*1000,price:base+(i%2?1:-1)}));
-const now=close-16000;
+const now=close-15000;
 test('remaining average equation and valid boundaries',()=>{
  assert.equal(requiredRemainingAverage(48000,Array(45).fill(48030)),47910);
  assert.equal(requiredRemainingAverage(48000,[]),48000);
@@ -68,4 +68,38 @@ test('Warren-only tracker cannot manufacture settlement seconds or carry them ac
  assert.equal(r.ok,false);
  const noInterpolation=tracker.observe(market,{atMs:now+200,price:48030},now+200);
  assert.equal(noInterpolation.ok,false);
+});
+
+test('excluded start boundary, included closing tick; only 59 samples are available just before close',()=>{
+ const boundary=close-60000;
+ const a=valueWarrenSettlement(market,make(boundary),boundary);
+ assert.ok(a.ok);assert.equal(a.value.observedClosingSamples,0);assert.equal(a.value.remainingClosingSamples,60);
+ const b=valueWarrenSettlement(market,make(boundary+1000),boundary+1000);
+ assert.ok(b.ok);assert.equal(b.value.observedClosingSamples,1);
+ const c=valueWarrenSettlement(market,make(close-1000),close-1000);
+ assert.ok(c.ok);assert.equal(c.value.observedClosingSamples,59);assert.equal(c.value.remainingClosingSamples,1);
+});
+test('authoritative source accumulator supplies observed sum even if worker did not see every prior tick',()=>{
+ const ticks=make(now).filter((_,i)=>i%2===1);
+ const instant={indexId:'BRTI' as const,sourceTimestampMs:now,receivedAtMs:now,currentIndexUsd:String(ticks.at(-1)!.price),settlementAuthority:false as const};
+ const window={kind:'BRTI_FINAL_MINUTE_ESTIMATE' as const,indexId:'BRTI' as const,sourceTimestampMs:now,receivedAtMs:now,
+  quarterCloseTimestampMs:close,windowSize:45,windowAverageUsd:'48030',currentIndexUsd:instant.currentIndexUsd,status:'PROVISIONAL' as const};
+ const r=valueWarrenPublishedSettlement(market,ticks,instant,window,now);
+ assert.ok(r.ok);assert.equal(r.value.windowSource,'KALSHI_1HZ_ACCUMULATOR');
+ assert.equal(r.value.observedClosingSamples,45);assert.equal(r.value.requiredRemainingAverage,47910);
+ assert.equal(r.value.orderAuthority,false);assert.equal(r.value.probabilityCalibrated,false);
+ for(const bad of [null,{...window,windowSize:44},{...window,quarterCloseTimestampMs:close+900000},
+  {...window,sourceTimestampMs:now-1000},{...window,receivedAtMs:now+1}]){
+  assert.equal(valueWarrenPublishedSettlement(market,ticks,instant,bad,now).ok,false);
+ }
+ assert.equal(valueWarrenPublishedSettlement(market,ticks,instant,window,now+3001).ok,false);
+ const tracker=new WarrenSettlementTracker();
+ let latest:ReturnType<typeof valueWarrenPublishedSettlement>|undefined;
+ for(const tick of ticks){
+  const elapsed=Math.ceil((tick.atMs-(close-60000))/1000);
+  const observed={...instant,sourceTimestampMs:tick.atMs,receivedAtMs:tick.atMs,currentIndexUsd:String(tick.price)};
+  latest=tracker.observePublished(market,observed,elapsed>0?{...window,sourceTimestampMs:tick.atMs,
+   receivedAtMs:tick.atMs,currentIndexUsd:String(tick.price),windowSize:elapsed}:null,tick.atMs);
+ }
+ assert.ok(latest?.ok);assert.equal(latest.value.observedClosingSamples,45);
 });

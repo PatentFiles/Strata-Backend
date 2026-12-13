@@ -23,14 +23,17 @@ seconds before the first future closing observation excluding its innovation.
 The normal CDF gives an uncalibrated continuous-outcome YES probability.
 No estimate claims an official settlement, certainty or a verified equality rule.
 
-Use exact, ordered whole-second observations only; do not interpolate 5 Hz
-ticks, use future revisions, substitute another venue or omit a missing closing
-second. An existing Warren worker records an availability/refusal and any
-computed probability, required remaining average, volatility and gross
-probability-versus-offer difference using its actual authenticated BRTI samples.
-No extra network requests are made. Incomplete one-second coverage can make
-the estimate unavailable, which is expected. A full official one-second capture
-and sample-convention verification are needed for broad final-minute coverage.
+Kalshi's documented quarter-hour accumulator is (close - 60 seconds, close],
+with the starting boundary excluded and the closing tick included:
+https://docs.kalshi.com/websockets/cfbenchmarks-value#averaging-semantics .
+The exact-second reference evaluator follows this convention. The Warren worker
+uses the existing authenticated one-second publisher's accumulated average
+and sample count, matching the current market close, index value, source and
+receipt timestamps. It refuses missing, stale, mismatched or incomplete
+accumulation. Volatility uses actual observed timestamps; no fabricated
+seconds or historical revisions are accepted. This is an observational
+forecast, not verified settlement or an order decision. No additional network
+requests are made. The existing 5 Hz entry source and C52/C53 are untouched.
 
 ## Entry economics and sizing
 
