@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 import {runInNewContext} from "node:vm";
-import {createHash} from "node:crypto";
 import {build} from "esbuild";
+import {createHash} from "node:crypto";
 
 const entry=fileURLToPath(new URL("../src/lib/strata/sharedPersonalTradingControls.ts",import.meta.url));
 const supervisor=fileURLToPath(new URL("../src/lib/strata/personalExecutionSupervisor.ts",import.meta.url));
@@ -42,10 +42,12 @@ function construct(value,{extra={},throwDiagnostic=false}={}){
   const env=new Proxy(values,{get(target,key){envReads.push(key);return target[key];},
     set(){throw Error("environment_mutation_forbidden");}});
   const module={exports:{}};
-  // Registry provenance hashes are real; no other external module or network
-  // dependency may enter this deliberately inert construction context.
   const context={module,exports:module.exports,process:{env},calls,
-    require(name){if(name==="node:crypto")return {createHash};throw Error("configuration_test_unexpected_require");},
+    // The owner registry hashes its policy at import. Keep all other imports forbidden.
+    require(name){
+      assert.equal(name,"node:crypto");
+      return Object.freeze({createHash});
+    },
     console:{warn(...args){diagnostics.push(args);if(throwDiagnostic)throw Error("diagnostic_unavailable");}},
     Date:{now(){throw Error("eligibility_clock_forbidden_in_configuration_test");}},
     performance:{now(){throw Error("clock_forbidden_in_configuration_test");}},

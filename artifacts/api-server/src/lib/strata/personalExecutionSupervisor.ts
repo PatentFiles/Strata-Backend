@@ -5,6 +5,7 @@ import { heartbeatLeaseInTransaction } from "./transactionalWorkerHeartbeat";
 import {parseDurableFeeSource,verifyDurableFeeStage} from './durableFeeConsumers';
 import {DURABLE_FEE_VERSION,isDurableFeeVersion} from './durableOwnerFeePolicy';
 import {createGuardedDurableFeeFetch} from './guardedDurableFeeWire';
+import {combinedOwnerRelease,directPrecisionReleaseCurrent,directWorkerFeatures} from './directPrecisionRollout';
 import {createDirectRoundingRuntime} from './directRoundingRuntime';
 import {createDirectRoundingOwnedAdapters} from './directRoundingOwnedAdapters';
 import {releaseFailedStartLease} from "./failedStartLeaseCleanup";
@@ -189,7 +190,6 @@ const SIGNER_SQL = `
 
 import {containedProductionFetch,createIndependentProductionFetch,independentLiveRolloutAllowed,qualifyPublicIndependentLiveScope} from "../v13-production/liveEntryContainment";
 import {nativeRecrossSelected} from "../v13-production/nativeTerminalZero";
-import {directPrecisionReleaseQualified} from "./directPrecisionRollout";
 import {DirectEntrySource} from "../v13-production/directEntrySource";
 import {CHAMPION_BOT,readRuntimeBotChoice} from "../strategies/ownerBotCatalog";
 import {publicSelfServiceRequested} from "./ownerSelfServiceEligibility";
@@ -505,8 +505,8 @@ export function createProductionPersonalSession(
     /** Process-only experimental scheduling switches, never execution authority. */
     overlapFinalAccountSnapshot?: boolean;
     boundedHistoryReads?: boolean;
-    /** Default-off platform selection; a current owner registry is mandatory. */
-    directPrecisionSizing?: (scope:{ownerId:string;accountId:string;releaseSha:string})=>Promise<boolean>|boolean;
+    /** Scoped rollout selection only. Requires reviewed registry and current signed evidence. */
+    directPrecisionSizing?: (scope: {ownerId:string;accountId:string;releaseSha:string})=>Promise<boolean>|boolean;
     /** Server-side binding only. Grants no command or successor authority. */
     bindCooperativeHeldIncumbent?: boolean;
     /** Offline/staging composition only. The API runtime never supplies it. */
@@ -780,16 +780,13 @@ export function createProductionPersonalSession(
         {policyHash,configuredStakeCents:configuredStake,policyRevision:number(loaded.row.risk_policy_revision),allocationPreset:text(loaded.row.risk_preset_id)},selectedBot):null;
     const rawOwnedTransport=directAllowed?createIndependentProductionFetch(()=>finalLedger,undefined,directRolloutScope,publicAdmission):personalProductionFetch;
     const precisionScope=Object.freeze({ownerId:input.userId,accountId:input.accountId,releaseSha:startupSha});
-    // Startup additionally queries the owner registry; the synchronous
-    // wire check only rechecks the release. The runtime's locked read and
-    // original receipt deadline remain mandatory through the final send.
-    const precisionSelected=!held&&directAllowed&&directPrecisionReleaseQualified(precisionScope)&&
-      (await options.directPrecisionSizing?.(precisionScope))===true;
+    const features=await directWorkerFeatures(precisionScope,selectedBot===CHAMPION_BOT,
+      !held&&!!directSource&&directAllowed&&nativeRecrossSelected(startupSha),
+      !held&&directAllowed?options.directPrecisionSizing:undefined);
     const assertPrecisionRelease=()=>{
-      if(!precisionSelected||deployedGitSha()!==startupSha||!directPrecisionReleaseQualified(precisionScope))
-        throw Error("direct_rounding_release_changed");
+      if(deployedGitSha()!==startupSha||features.combined!==combinedOwnerRelease()||!directPrecisionReleaseCurrent(startupSha))throw Error("direct_rounding_release_changed");
     };
-    const directRounding=precisionSelected?createDirectRoundingRuntime(input.accountId,fingerprint,
+    const directRounding=features.precision?createDirectRoundingRuntime(input.accountId,fingerprint,
       createDirectRoundingOwnedAdapters({query:(sql,values)=>{
         const tx=finalLedger?.currentTransaction();
         return tx?tx.query(sql,values):db.query(sql,values);
@@ -1397,8 +1394,9 @@ export function createProductionPersonalSession(
       technicalRelease.completeReconciliation(eligible);
       if(!eligible)throw new Error("production_entry_release_not_current");
     };
-    if(!held&&directSource&&directAllowed&&selectedBot===CHAMPION_BOT&&nativeRecrossSelected(startupSha)){
+    if(features.recross&&directSource&&nativeRecrossSelected(startupSha)){
       session.executor.bindNativeTerminalZero(startupSha,policyHash,()=>
+        features.combined===combinedOwnerRelease()&&(!features.combined||directPrecisionReleaseCurrent(startupSha))&&
         deployedGitSha()===startupSha&&technicalRelease.mayEnter(state.entriesAuthorized,state.accountKill)&&
         state.armRequested===true&&!state.globalKill&&state.presentedToken===state.fencingToken&&!ownerDisarmRequestedLocally&&
         !workerLeaseReportedDisarmed&&!protectiveExitFailureLatched&&!protectiveExitPending&&
