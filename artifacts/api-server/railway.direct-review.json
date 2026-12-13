@@ -1,0 +1,12 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": {
+    "builder": "RAILPACK",
+    "buildCommand": "node artifacts/api-server/scripts/build-direct-review.mjs"
+  },
+  "deploy": {
+    "startCommand": "node artifacts/api-server/dist/direct-review.cjs --preflight",
+    "restartPolicyType": "NEVER",
+    "numReplicas": 1
+  }
+}

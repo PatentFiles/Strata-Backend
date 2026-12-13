@@ -14,24 +14,28 @@ function disposable() {
   assert.match(process.env.DATABASE_URL??"",/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/);
 }
 
-// The approval tables stay empty. The issuer has no custody or writer access.
+// Establish denial and inspect role separation before the owner signs in.
 export async function checkCombinedDatabase(setup:Pool,worker:Pool,owner:string,account:string) {
   disposable();
-  assert.equal(account,"full-schema-synthetic");
+  assert.equal(retainedDiagnostic.deploymentId,"10000000-0000-4000-8000-000000000001");
   await setup.query(sql("direct-rounding-review-audit"));
   await setup.query(`CREATE ROLE strata_direct_review_service LOGIN NOINHERIT;
     CREATE ROLE strata_direct_review_writer NOLOGIN NOINHERIT;
     GRANT SELECT ON private.strata_direct_rounding_authority TO strata_api_runtime;
     CREATE POLICY fixture_registry_read ON private.strata_direct_rounding_authority
       FOR SELECT TO strata_api_runtime USING(true)`);
-  await setup.query(sql("direct-rounding-custody"));
+  await setup.query(sql("direct-rounding-custody").replace(/\{"deploymentId":"[^']+?\}/,JSON.stringify(retainedDiagnostic)));
+  const install=sql("direct-review-install");
+  await setup.query("GRANT USAGE ON SCHEMA private TO strata_direct_review_writer; DO $worker$ DECLARE relation text; BEGIN "+
+    install.slice(install.indexOf("IF NOT has_schema_privilege('strata_direct_review_writer'"),install.indexOf("COMMENT ON FUNCTION"))+" END $worker$;");
   await setup.query(`GRANT USAGE ON SCHEMA private TO strata_direct_review_service;
     GRANT EXECUTE ON FUNCTION ${gate} TO strata_direct_review_service`);
   const inspect=async(pool:Pool)=>{
     const client=await pool.connect();
     try{
       await client.query("BEGIN READ ONLY");
-      return (await client.query(sql("direct-native-worker-preflight"))).rows[0];
+      return (await client.query(sql("direct-native-worker-preflight")
+        .replace("6afb18765c65cef4513072f5cbb929e607850b56d8f889c1e831c21429f75e33",retainedDiagnostic.receiptDigest))).rows[0];
     }finally{await client.query("ROLLBACK");client.release();}
   };
   assert.equal((await inspect(setup)).restricted_login,false);
@@ -68,32 +72,4 @@ export async function checkCombinedDatabase(setup:Pool,worker:Pool,owner:string,
       (SELECT count(*) FROM private.strata_direct_review_custody_v1) AS n`);
     assert.equal(result.rows[0].n,"0");
   };
-}
-
-// Only the read result is simulated for the positive pricing case. No reviewer,
-// decision, issuer session, approved row or mutation. Always execute the real
-// SELECT first and fence the stand-in to this throwaway database and identity.
-export function observeCombinedScope(worker:Pool,owner:string,account:string,execution:string,verification:string) {
-  disposable();
-  assert.equal(account,"full-schema-synthetic");
-  let enabled=false,reads=0;
-  const now=Date.now();
-  worker.on("connect",client=>{
-    const run=client.query.bind(client);
-    client.query=((...args:unknown[])=>{
-      if(enabled&&args[0]===DIRECT_ROUNDING_AUTHORITY_SQL){
-        assert.deepEqual(args[1],[account,owner]);
-        reads++;
-        args[0]=`WITH actual AS MATERIALIZED (${DIRECT_ROUNDING_AUTHORITY_SQL})
-          SELECT $1::text AS account_id,true AS independent_review,'1'::text AS scope_generation,$3::text AS documentation_policy_digest,
-            $4::text AS execution_fingerprint,$5::text AS verification_fingerprint,
-            $6::text AS issued_ms,$7::text AS expires_ms
-          WHERE current_database() ~ '^v13_disposable_[0-9]+$' AND session_user='strata_native_registration_fixture'
-            AND NOT EXISTS(SELECT 1 FROM actual)`;
-        args[1]=[account,owner,policyDigest,execution,verification,String(now-1000),String(now+60000)];
-      }
-      return Reflect.apply(run,client,args);
-    }) as typeof client.query;
-  });
-  return {begin(){enabled=true;},reads:()=>reads};
 }

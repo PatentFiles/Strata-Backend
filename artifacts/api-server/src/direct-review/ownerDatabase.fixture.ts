@@ -63,7 +63,7 @@ async function setup(testPin=false) {
     GRANT USAGE ON SCHEMA private TO strata_api_runtime,${login},${writer};
     GRANT EXECUTE ON FUNCTION ${gateName} TO ${login};
     GRANT SELECT ON private.strata_direct_rounding_authority TO strata_api_runtime;
-    GRANT SELECT,UPDATE(id) ON private.strata_runtime_auth_user_v1 TO ${writer};
+    GRANT SELECT(id,email_confirmed_at,banned_until),UPDATE(id) ON private.strata_runtime_auth_user_v1 TO ${writer};
     GRANT SELECT(owner_user_id,financial_account_id,provider_connection_id,key_fingerprint,role,revoked_at,verified_at,verification_reason),
       UPDATE(id) ON private.kalshi_connection_credentials TO ${writer};
     GRANT SELECT,UPDATE(id) ON public.v13_production_account,private.strata_direct_review_custody_v1 TO ${writer};

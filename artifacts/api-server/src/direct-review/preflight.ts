@@ -5,7 +5,7 @@ import {login,writer} from "./config";
 // Effective privileges include PUBLIC and inherited privileges. Lock columns
 // mirror the existing restricted-runtime pattern. These checks confer none.
 const permissions = [
-  ["private.strata_runtime_auth_user_v1", "id,email,email_confirmed_at,banned_until","id",""],
+  ["private.strata_runtime_auth_user_v1", "id,email_confirmed_at,banned_until","id",""],
   ["public.v13_production_account","id,owner_user_id,kalshi_connection_id,key_fingerprint,commissioned,subaccount,exchange_index","id",""],
   ["private.kalshi_connection_credentials","financial_account_id,provider_connection_id,owner_user_id,role,key_fingerprint,verified_at,verification_reason,revoked_at","id",""],
   ["private.strata_direct_review_custody_v1","*","id",""],
@@ -15,8 +15,12 @@ const permissions = [
 
 const CHECK = `
 WITH expected AS (
- SELECT relation::regclass AS id, relation, rd, upd, ins
+ -- Catalog lookup does not require exposing the public account schema
+ -- to the EXECUTE-only service when PUBLIC schema usage is revoked.
+ SELECT c.oid AS id,x.relation,x.rd,x.upd,x.ins
  FROM jsonb_to_recordset($3::jsonb) AS x(relation text,rd text,upd text,ins text)
+ JOIN pg_catalog.pg_namespace n ON n.nspname=split_part(x.relation,'.',1)
+ JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=split_part(x.relation,'.',2)
 ), principals AS (
  SELECT oid,rolname,rolcanlogin FROM pg_catalog.pg_roles
  WHERE rolname IN ($1,$2) AND NOT (rolinherit OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
@@ -33,13 +37,30 @@ WITH expected AS (
 ), runtime AS (
  SELECT oid FROM pg_catalog.pg_roles
  WHERE pg_has_role(oid,'strata_api_runtime','MEMBER') AND NOT rolsuper
+   -- The database owner also has the automatic management-only link
+   -- to the API role. Keep checking every login with SET or USAGE.
+   AND NOT (rolname='postgres' AND rolcreaterole
+     AND NOT pg_has_role(oid,'strata_api_runtime','SET')
+     AND NOT pg_has_role(oid,'strata_api_runtime','USAGE')
+     AND EXISTS(SELECT 1 FROM pg_auth_members m WHERE m.member=pg_roles.oid
+       AND m.roleid='strata_api_runtime'::regrole AND m.grantor=10 AND m.admin_option
+       AND NOT m.inherit_option AND NOT m.set_option))
 )
 SELECT session_user=$1 AND current_user=session_user
  AND current_setting('transaction_isolation')='read committed'
  AND current_setting('session_replication_role')='origin' AND current_setting('row_security')='on'
  AND (SELECT count(*) FROM principals WHERE rolcanlogin=(rolname=$1))=2
- AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_auth_members
-    WHERE member IN (SELECT oid FROM principals) OR roleid IN (SELECT oid FROM principals))
+ -- PG17 creates an ADMIN-only edge for a non-superuser CREATEROLE
+ -- creator. The bootstrap grantor alone may remove it. It must convey
+ -- neither SET nor INHERIT. Any other membership in either direction fails.
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_auth_members m
+    JOIN pg_catalog.pg_roles creator ON creator.oid=m.member
+    JOIN pg_catalog.pg_roles bootstrap ON bootstrap.oid=m.grantor
+    WHERE m.member IN (SELECT oid FROM principals)
+       OR (m.roleid IN (SELECT oid FROM principals) AND NOT (
+         creator.rolname='postgres' AND creator.rolcreaterole AND NOT creator.rolsuper
+         AND bootstrap.oid=10 AND bootstrap.rolname='supabase_admin' AND bootstrap.rolsuper
+         AND m.admin_option AND NOT m.set_option AND NOT m.inherit_option)))
  AND EXISTS(SELECT 1 FROM runtime WHERE oid='strata_api_runtime'::regrole)
  AND NOT EXISTS(SELECT 1 FROM principals p WHERE has_database_privilege(p.oid,current_database(),'CREATE'))
  AND NOT EXISTS(SELECT 1 FROM gate g,

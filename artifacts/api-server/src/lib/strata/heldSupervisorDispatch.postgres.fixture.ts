@@ -7,7 +7,9 @@ import {FinalPublicMetadataPhases} from './finalPublicMetadataPhases';
 import {AccountScopedExchange} from './accountProductionSession';
 import {processCommittedPublicMetadata} from './committedPublicMetadata';
 import {HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,HISTORICAL_FEE_VERSION,HISTORICAL_SOURCE_KIND,HISTORICAL_MODEL_CONFIRM} from './historicalOwnerFeeBaseline';
-import {checkCombinedDatabase,observeCombinedScope} from './directNativeCombined.fixture';
+import {checkCombinedDatabase} from './directNativeCombined.fixture';
+import {nativeOwner} from '../../direct-review/pair.fixture';
+import {issueDisposableOwnerDecision} from '../../direct-review/ownedNative.fixture';
 import {policyDigest as directPolicyDigest} from './directRoundingReviewEvidence';
 import {ProductionLedger} from '../v13-production/ledger';
 import {ProductionExecutor} from '../v13-production/executor';
@@ -70,8 +72,8 @@ const db=pool,owner='11111111-1111-4111-8111-111111111111',target='22222222-2222
 const financial='33333333-3333-4333-8333-333333333333',provider='44444444-4444-4444-8444-444444444444';
 const secret='55555555-5555-4555-8555-555555555555',credential='66666666-6666-4666-8666-666666666666';
 const reviewer='77777777-7777-4777-8777-777777777777',grant='88888888-8888-4888-8888-888888888888';
-const account='full-schema-synthetic',policy='full-schema-policy',hash='a'.repeat(64),sha=process.env.STRATA_COMBINED_FIXTURE_SHA??'a'.repeat(40);
-const material={keyId:'offline-supervisor-only',privateKey:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}).toString()};
+const account=nativeOwner?.accountId??'full-schema-synthetic',policy='full-schema-policy',hash='a'.repeat(64),sha=process.env.STRATA_COMBINED_FIXTURE_SHA??'a'.repeat(40);
+const material=nativeOwner?.execution??{keyId:'offline-supervisor-only',privateKey:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}).toString()};
 const fingerprint=dedicatedSignerFingerprint(material.keyId,material.privateKey)!;
 const sourceUrl='strata-api-reviewed://kxbtc15m/'+grant;
 const request:Request={market:'KXBTC15M-SYNTHETIC',side:'NO',action:'BUY',contracts:3,limitMicros:430000,timeInForce:'IOC',reduceOnly:false,clientOrderId:`v13p-${target}`};
@@ -1067,7 +1069,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const zeroRecross=inspectTerminalZero||nativeZero;
  const priceBufferReplay=Boolean(bufferReplay), sizing=combinedZero||bufferReplay==='sizing'||bufferReplay==='sizing52';
  const sizing52=bufferReplay==='sizing52',sizingCents=sizing52?52:51,sizingQuantity=sizing52?2700:2800;
- const verificationMaterial=sizing?{keyId:'offline-verification-only',privateKey:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}).toString()}:null;
+ const verificationMaterial=sizing?nativeOwner?.verification??{keyId:'offline-verification-only',privateKey:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}).toString()}:null;
  let signedZeroHistoryReads=0, recrossOffer=false; const signedPostIocReadKinds=new Set<string>();
  let bufferMockTransportAt=0;
  const at=Date.now();let btc=priceBufferReplay?99990:(quoteSwing||noIncident)?100010:profiled&&!second?100010:99990,cash=0,qty=0,reads=0;
@@ -1091,7 +1093,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  let nativeFences=0,transportMutations=0,firstClient="",nativeClient="";
  let nativeRuntime:Pool|undefined;
  const nativeFailures:string[]=[];
- let combinedScope:ReturnType<typeof observeCombinedScope>|undefined,checkEmpty:(()=>Promise<void>)|undefined;
+ let verifyOwner:(()=>Promise<void>)|undefined;
  let verifiedKeys=0,verifiedBalances=0,directReleaseRejected=0;
  if(nativeZero){
    // Never invoke the order implementation, signer or a mutating transport.
@@ -1561,11 +1563,11 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal(process.env.STRATA_RESTRICTED_RUNTIME_AUTH,'true');
    nativeRuntime=new NativePool({connectionString:dsn.toString(),max:6});
    if(combinedZero){
-     const vf=dedicatedSignerFingerprint(verificationMaterial!.keyId,verificationMaterial!.privateKey)!;
-     combinedScope=observeCombinedScope(nativeRuntime,owner,account,fingerprint,vf);
-     checkEmpty=await checkCombinedDatabase(setup,nativeRuntime,owner,account);
+     assert.ok(nativeOwner&&nativeOwner.accountId===account);
+     const checkEmpty=await checkCombinedDatabase(setup,nativeRuntime,owner,account);
      await checkEmpty();
-     combinedScope.begin();
+     verifyOwner=await issueDisposableOwnerDecision(setup,nativeRuntime,owner,account,sha);
+     await verifyOwner();
    }
    const row=(await nativeRuntime.query(`SELECT session_user AS login,rolsuper,rolbypassrls,
      has_table_privilege(session_user,'public.strata_direct_entry_source','DELETE') AS may_delete,
@@ -1615,7 +1617,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(next.entry_generation,1);assert.equal(next.request.limitMicros,combinedZero?510000:460000);
     if(combinedZero){
       assert.ok(verifiedKeys>0&&verifiedBalances>0);assert.equal(directReleaseRejected,1);
-      assert.ok(combinedScope!.reads()>=5);await checkEmpty!();
+      await verifyOwner!();
       for(const intent of [first,next]){
         const proof=intent.decision.book.fee.cashRisk.roundingEvidence;
         assert.equal(proof.accountId,account);assert.equal(proof.documentationPolicyDigest,directPolicyDigest);
@@ -1645,7 +1647,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(transportMutations,0);assert.equal(submitted.length,0);assert.deepEqual(httpErrors,[]);assert.deepEqual(nativeFailures,[]);
     assert.equal((await setup.query("SELECT to_regnamespace('strata_terminal_zero_candidate') IS NULL no_review")).rows[0].no_review,true);
     console.log(combinedZero?"STRATA_DIRECT_NATIVE_PASS":"STRATA_NATIVE_ZERO_PASS",JSON.stringify({durable,restricted:!!nativeRuntime,nativeFences,transportMutations,orphanRejected,changedReleaseRejected,
-      ...(combinedZero?{sha,directReleaseRejected,verifiedKeys,verifiedBalances,scopeReads:combinedScope!.reads(),registryRows:0}:{}),
+      ...(combinedZero?{sha,directReleaseRejected,verifiedKeys,verifiedBalances,disposableProvenance:"OWNER_APPROVED",auditRows:1}:{}),
       signedZeroHistoryReads,recrossReserveMicros:next.reserved_micros,attempts:1,duplicateRefused:true,orders:0}));
     return;
   }

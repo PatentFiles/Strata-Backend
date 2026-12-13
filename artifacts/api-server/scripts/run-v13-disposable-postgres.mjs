@@ -9,7 +9,9 @@ import { fileURLToPath } from "node:url";
 // A new cluster/database and credential-stripped child exist only for this run.
 const api = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const rounding = process.argv[2] === "--rounding-authority";
-const directReview = ["src/routes/directRoundingReview.postgres.test.ts",
+const provisioning=process.argv[2]==="src/direct-review/provision.postgres.test.ts";
+const ownerBrowser=process.argv[2]==="src/direct-review/ownerClient.test.ts";
+const directReview = ownerBrowser||provisioning||["src/routes/directRoundingReview.postgres.test.ts",
   "src/direct-review/trust.postgres.test.ts","src/direct-review/owner.postgres.test.ts"].includes(process.argv[2]);
 const auditCursor = process.argv[2] === "--audit-cursor";
 const renewal = process.argv[2] === "--renewal";
@@ -20,7 +22,7 @@ const telemetryArchive = process.argv[2] === "--telemetry-archive";
 const telemetryFkIsolation = process.argv[2] === "--telemetry-fk-isolation";
 const restore = process.argv[2] === "--restore";
 const fullSuite = process.argv[2] === "--full-suite";
-const user = fullSuite ? "postgres" : "v13_test";
+const user = fullSuite ? "postgres" : provisioning ? "supabase_admin" : "v13_test";
 const candidates = [...(process.env.PATH ?? "").split(delimiter).filter(Boolean),
   "/usr/lib/postgresql/16/bin", "/usr/lib/postgresql/17/bin", "/usr/lib/postgresql/15/bin"];
 const executable = (directory, name) => {
@@ -160,7 +162,17 @@ try {
     run(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["run", "test:v13-safety-all"], { timeout: 1_200_000 });
   } else {
     const testFile = telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
-    if(testFile==="src/direct-review/owner.postgres.test.ts"){
+    if(ownerBrowser||provisioning||env.STRATA_COMBINED_FIXTURE_SHA||testFile==="src/direct-review/owner.postgres.test.ts"){
+      if(ownerBrowser){
+        env.STRATA_OWNER_CLIENT_TEST="true";
+        env.STRATA_TEST_CHROME=process.env.STRATA_TEST_CHROME;
+        if(process.env.STRATA_TEST_PLAYWRIGHT_MODULES)env.NODE_PATH+=delimiter+process.env.STRATA_TEST_PLAYWRIGHT_MODULES;
+      }
+      if(provisioning){
+        env.STRATA_DISPOSABLE_PREFLIGHT=join(root,"preflight.cjs");
+        env.STRATA_DISPOSABLE_REVISION=process.argv[3];
+        if(!/^[a-f0-9]{40}$/.test(env.STRATA_DISPOSABLE_REVISION??""))throw Error("revision required");
+      }
       env.STRATA_OFFLINE_ORDERS_DISABLED="true";
       env.STRATA_RESTRICTED_RUNTIME_AUTH="true";
       run(process.execPath,["scripts/bundle-disposable-owner.mjs",join(root,"acceptance.cjs")]);

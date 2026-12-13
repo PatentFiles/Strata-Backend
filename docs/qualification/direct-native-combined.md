@@ -14,7 +14,7 @@ do
 done
 ```
 
-The worker first proves the real registry read returns no authority. The positive case simulates only its scope projection in a disposable restricted connection. Custody, audit and authority stay empty. Temporary in-memory signers authenticate mock GETs. The fixture replaces order and cancel methods, denies mutations at transport and denies external connections. No reviewer or venue acceptance is established.
+The worker first proves the real registry read returns no authority. In this version, a test-only compiled event matches an ephemeral signer pair. A synthetic AAL2 owner uses the private issuer. The actual gate records a disposable OWNER_APPROVED decision, and both the registry and audit are checked before and after native recross. No registry query is intercepted. The fixture replaces order and cancel methods, denies mutations at the exchange transport and blocks external connections. Nothing establishes production approval or venue acceptance.
 
 The expected result is one independently reconciled terminal zero fill, a distinct fresh BRTI crossing and one native recross at 51¢ for 28 contracts, reserving $14.84 within $15 all-in and $45 capital under hold-to-settlement. The second response stays UNKNOWN in the throwaway database. Direct release withdrawal and a different transaction token after FINAL must each fail before transport. An orphan source, native release change or duplicate must fail closed. The older review-only rows stay ineligible.
 

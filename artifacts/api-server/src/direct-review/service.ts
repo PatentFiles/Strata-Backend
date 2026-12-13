@@ -7,6 +7,7 @@ import {
 } from "../lib/strata/directRoundingReviewEvidence";
 import {type IssuerScope} from "./config";
 import {OWNER_APPROVE_DIRECT,OWNER_REVOKE_DIRECT,ownerDecision} from "./decision";
+import {mountOwnerApp} from "./ownerApp";
 import {checkIssuerRoles} from "./preflight";
 
 const noAuthority = {releaseAuthorized:false,tradingAuthorized:false} as const;
@@ -103,10 +104,11 @@ async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|nu
 
 export const preflight=(db:Pool,scope:IssuerScope)=>review(db,scope,"preflight",null,null);
 
-export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey) {
+export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey,publishableKey?:string) {
   const app=express();
   app.disable("x-powered-by");
   app.use((_req,res,next)=>{res.setHeader("Cache-Control","private, no-store");next();});
+  if(publishableKey)mountOwnerApp(app,scope.binding.authIssuer,publishableKey);
   app.use(express.json({limit:"4kb",strict:true,inflate:false}));
   const origin=scope.binding.authIssuer.replace(/\/auth\/v1$/,"");
   for (const action of ["preview","confirm","revoke"] as const) {

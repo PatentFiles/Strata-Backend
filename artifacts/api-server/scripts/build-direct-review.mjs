@@ -1,23 +1,30 @@
 // Explicit standalone target. The app/worker build does not import this entry.
 import {build} from "esbuild";
+import {createHash} from "node:crypto";
 import {mkdir,writeFile} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 import {resolve} from "node:path";
 import {captureBuildMetadata} from "../../../scripts/build-metadata.mjs";
 
+const privateBuild=process.argv[2]==="--private-owner";
+if(process.argv.length!==(privateBuild?3:2))throw Error("unknown_direct_build_target");
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const paths = ["artifacts/api-server/src/direct-review","artifacts/api-server/src/lib/buildProvenance.ts",
   "artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts","artifacts/api-server/src/lib/strata/supabaseAuth.ts",
   "artifacts/api-server/scripts/build-direct-review.mjs","scripts/build-metadata.mjs",
-  "artifacts/api-server/package.json","pnpm-lock.yaml","docs/qualification/direct-rounding-custody.sql"];
+  "artifacts/api-server/package.json","pnpm-lock.yaml","docs/qualification/direct-rounding-custody.sql",
+  "artifacts/api-server/railway.direct-review.json"];
 const metadata = captureBuildMetadata(root,paths);
 const result = await build({absWorkingDir:root,entryPoints:["artifacts/api-server/src/direct-review/main.ts"],
   bundle:true,platform:"node",format:"cjs",target:"node22",metafile:true,write:false,external:["pg-native"],
-  define:{__STRATA_BUILD__:JSON.stringify(metadata)},outfile:resolve(root,"artifacts/api-server/dist/direct-review.cjs")});
+  define:{__STRATA_BUILD__:JSON.stringify(metadata),__STRATA_PRIVATE_OWNER_BUILD__:JSON.stringify(privateBuild)},
+  outfile:resolve(root,privateBuild?"artifacts/api-server/dist/direct-owner-private.cjs":"artifacts/api-server/dist/direct-review.cjs")});
 const inputs = Object.keys(result.metafile.inputs).filter(p=>p!=="<define:__STRATA_BUILD__>" && !p.includes("node_modules/"));
-if (inputs.some(p=>!paths.includes(p) && !/^artifacts\/api-server\/src\/direct-review\/(config|decision|main|preflight|service)\.ts$/.test(p)))
+if (inputs.some(p=>!paths.includes(p) && !/^artifacts\/api-server\/src\/direct-review\/(config|decision|main|preflight|service|stagedService|ownerApp|ownerClient)\.ts$/.test(p)))
   throw Error("unexpected_direct_review_dependency");
 await mkdir(resolve(root,"artifacts/api-server/dist"),{recursive:true});
 await writeFile(result.outputFiles[0].path,result.outputFiles[0].contents);
 console.log(JSON.stringify({component:"direct-review",revision:metadata.revision,
+  target:privateBuild?"private-owner":"preflight-only",tree:metadata.tree,
+  bundleDigest:createHash("sha256").update(result.outputFiles[0].contents).digest("hex"),
   sourceDigest:metadata.sourceSha256,dirty:metadata.dirty,executionAuthority:"NONE"}));
