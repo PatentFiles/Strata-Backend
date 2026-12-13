@@ -1456,7 +1456,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    // role exists. Apply their original role-aware branches in deployment order.
    for(const name of ['009_owner_bot_selection','010_owner_bot_api_rls'])
      await setup.query(readFileSync('../../lib/db/owner-self-release/'+name+'.sql','utf8'));
-   await setup.query(readFileSync('../../docs/qualification/terminal-zero-native-registration.sql','utf8'));
+   await setup.query(readFileSync('../../docs/qualification/terminal-zero-native-registration.sql','utf8').replaceAll("\r\n","\n"));
    Object.assign(process.env,{STRATA_NATIVE_ZERO_RECROSS_ENABLED:'true',STRATA_NATIVE_ZERO_RECROSS_SHA:sha});
   }
   if(prepareV2Review||nativeZero){
@@ -1508,7 +1508,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    await setup.query("UPDATE public.v13_production_account SET kill_switch=false,execution_enabled=true WHERE id=$1",[account]);
   }
   if(sizing&&verificationMaterial){
-   await setup.query(readFileSync('../../docs/qualification/direct-rounding-authority.sql','utf8'));
+   await setup.query(readFileSync('../../docs/qualification/direct-rounding-authority.sql','utf8').replaceAll("\r\n","\n"));
    const slot=randomUUID(),vf=dedicatedSignerFingerprint(verificationMaterial.keyId,verificationMaterial.privateKey)!;
    await setup.query('INSERT INTO vault.secrets(id) VALUES($1)',[slot]);
    await setup.query('INSERT INTO vault.decrypted_secrets(id,decrypted_secret) VALUES($1,$2)',[slot,JSON.stringify({api_key_id:verificationMaterial.keyId,private_key:verificationMaterial.privateKey})]);
