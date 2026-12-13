@@ -1,3 +1,4 @@
+import {WarrenSettlementTracker,type WarrenMarket,type WarrenTick} from './warrenSettlementV2';
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,evaluateV13Strategy,type V13Input,type V13Decision} from '@workspace/v13-strategy';
 
 /** Independently versioned research candidate. No signer, ledger, worker,
@@ -39,6 +40,12 @@ const answer=(outcome:WarrenDecision['outcome'],reason:string,extra:Partial<Warr
  Object.freeze({outcome,reason,...extra,executionAuthority:'NONE',strategyId:WARREN_BUFFETT_SPEC.id});
 
 export class WarrenBuffettResearch {
+ // V2 analysis is explicitly Warren-only; it never changes V1 crossing or
+ // order decisions, and cannot grant execution authority.
+ private readonly settlementV2=new WarrenSettlementTracker();
+ observeSettlementV2(market:WarrenMarket,tick:WarrenTick,nowMs:number){
+  return this.settlementV2.observe(market,tick,nowMs);
+ }
  private previous:WarrenObservation|null=null;
  private cross:Cross|null=null;
  private points:Array<{price:number;at:number}>=[];
@@ -46,7 +53,7 @@ export class WarrenBuffettResearch {
  private lastClock=0;
  private serial=0;
  private emittedMarket:string|null=null;
- invalidate():void {this.resetHistory();}
+ invalidate():void {this.resetHistory();this.settlementV2.reset();}
  /** Research ablation only: forget the pending crossing without changing the
   * receipt-time velocity window or the prior BTC sample. Live callers never
   * invoke this; the established retain-on-momentum-loss default is unchanged. */

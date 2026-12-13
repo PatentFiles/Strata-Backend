@@ -339,3 +339,21 @@ test('transport acknowledgment exposes timing but never guesses a fill, order or
  const withElapsedAck=(withElapsed.details as Record<string,unknown>).postAcknowledgment as Record<string,unknown>;
  assert.equal((withElapsedAck.wireEvidenceTiming as Record<string,unknown>).finalAdmissionToAckElapsedMs,84);
 });
+
+test('Warren V2 observation fields are scoped, numeric, non-authoritative and exportable',async()=>{
+ const facts={warrenV2ValuationAvailable:true,warrenV2YesProbability:.65,warrenV2RemainingClosingSamples:15,
+  warrenV2GrossYesEdge:.13,warrenV2Refusal:'arbitrary-secret-like-string',warrenV2OrderAuthority:true};
+ const event=normalizeLiveDecision({...base,botId:WARREN_BOT,stage:'OBSERVATION',
+  reasonCode:'warren_v2_valuation_fixture',observedAtMs:now-1650,facts})!;
+ assert.equal(event.facts.warrenV2ValuationAvailable,true);
+ assert.equal(event.facts.warrenV2YesProbability,.65);
+ assert.equal(event.facts.warrenV2RemainingClosingSamples,15);
+ assert.equal(event.facts.warrenV2Refusal,undefined);
+ assert.equal(event.facts.warrenV2OrderAuthority,undefined);
+ const other=normalizeLiveDecision({...base,stage:'OBSERVATION',botId:'v13-champion-2-c52-confirm53',facts})!;
+ assert.equal(other.facts.warrenV2YesProbability,undefined);
+ assert.equal(await writeLiveDecisionBatch(pool,[event]),1);
+ const exported=await readLiveHistoryExportBatch(owner,{recordType:'LIVE_DECISION',limit:'1000'});
+ const found=exported.rows.find(x=>x.row_id==='decision:'+event.id);
+ assert.ok(found);assert.equal((found.details as any).facts.warrenV2YesProbability,.65);
+});

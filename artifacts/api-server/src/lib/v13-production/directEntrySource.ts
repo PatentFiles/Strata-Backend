@@ -402,6 +402,25 @@ export class DirectEntrySource{
    this.#prior={ticker:market.ticker,target,open,close,point};
    const warren=this.#warren?.observe({market:market.ticker,target,btc:btc.price,openMs:open,closeMs:close,
     nowMs:now,providerAtMs:provider,receivedAtMs:received,marketObservedAtMs:fetched});
+   // Attach independent, non-order-authoritative V2 valuation only to Warren
+   // observations from the existing authenticated benchmark. No extra network,
+   // database round trips, order admission changes or Champion signal changes.
+   if(this.#warren&&this.#usesBrti&&btc.brti){
+    const model=this.#warren.observeSettlementV2(
+     {ticker:market.ticker,target,openMs:open,closeMs:close},
+     {atMs:btc.brti.sourceTimestampMs,price:btc.price},now);
+    facts.warrenV2ValuationAvailable=model.ok;
+    if(model.ok){
+     const v=model.value;
+     Object.assign(facts,{warrenV2YesProbability:v.yesProbability,
+      warrenV2ObservedClosingSamples:v.observedClosingSamples,
+      warrenV2RemainingClosingSamples:v.remainingClosingSamples,
+      warrenV2RequiredAverage:v.requiredRemainingAverage,
+      warrenV2ForecastAverage:v.forecastClosingAverage,
+      warrenV2Sigma:v.sigmaPerSqrtSecond,warrenV2SettlementStdDev:v.settlementStdDev,
+      warrenV2ZScore:v.zScore,warrenV2NormalizedDistance:v.normalizedDistance});
+    }else facts.warrenV2Refusal=model.reason;
+   }
    facts.continuous=continuous;
    if(!continuous||!prior){
     audit.outcome="PASS";audit.reasonCode="continuous_crossing_history_required";
@@ -444,6 +463,12 @@ export class DirectEntrySource{
    const oldest=Math.min(cycle,provider,received,fetched,quote.started);
    requireProof(observed-oldest<=AGE&&oldest>=open&&observed<close,"direct_entry_original_source_expired");
    const up=(10000-quote.noBid)/10000,down=(10000-quote.yesBid)/10000;
+   // The quote stage lacks exact owner fee/rounding authority. Record only
+   // GROSS probability-versus-offer differences; never label them net EV.
+   if(this.#warren&&typeof facts.warrenV2YesProbability==='number'){
+    facts.warrenV2GrossYesEdge=facts.warrenV2YesProbability-up;
+    facts.warrenV2GrossNoEdge=1-facts.warrenV2YesProbability-down;
+   }
    const baseDecision=evaluateV13Strategy({...input,upOffer:up,downOffer:down});
    const warrenPriced=this.#warren&&warren?.candidate?this.#warren.price(warren.candidate,
     {market:market.ticker,requestStartedAtMs:quote.started,receivedAtMs:quote.completed,upOffer:up,downOffer:down},observed):null;
