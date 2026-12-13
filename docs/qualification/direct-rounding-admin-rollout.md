@@ -4,7 +4,7 @@ Owner authorization for engineering and rollout is already confirmed. This note 
 
 ## What is already done
 
-- [PR #492](../../../../pull/492) contains the authenticated Railway diagnostic, run with the commissioned execution credential and subaccount in place. Reuse its retained evidence if the credential pair, account scope and rounding documentation still match. Never export keys.
+- [PR #492](https://github.com/PatentFiles/Strata-Backend/pull/492) contains the authenticated Railway diagnostic, run with the commissioned execution credential and subaccount in place. Reuse its retained evidence if the credential pair, account scope and rounding documentation still match. Never export keys.
 - Sizing-only candidate `fae6ae53447375a0871e65960949f8441d4fc5ca`, based on #497, passed both restricted-role fee modes with order submission disabled. Those results do not qualify a different worker SHA.
 - The private registry exists. The worker can read it but cannot insert or approve. Neither the existing fee approval screens nor a GitHub PR review writes this registry. Do not reuse the disposable SQL fixture for production.
 
