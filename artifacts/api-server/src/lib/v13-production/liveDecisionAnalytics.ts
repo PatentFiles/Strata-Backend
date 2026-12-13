@@ -49,6 +49,14 @@ const failureFactEnums:Readonly<Record<string,readonly string[]>>=Object.freeze(
  failureFeedThrottlePhase:["provider_429","local_cooldown"],
 });
 const observedKeys=new Set(["btcPrice","target","distance","previousBuffer","velocity","separation","upOffer","downOffer","entryOffer","candidateOffer","marketOpenMs","marketCloseMs","btcProviderAgeMs","btcReceiveAgeMs","marketAgeMs","freshCross","qualifyingTrigger","continuous","needsEntryPrice","sourceObservationAtMs","targetReadiness"]);
+const warrenV2Numbers=new Set(["warrenV2YesProbability","warrenV2ObservedClosingSamples",
+ "warrenV2RemainingClosingSamples","warrenV2RequiredAverage","warrenV2ForecastAverage",
+ "warrenV2Sigma","warrenV2SettlementStdDev","warrenV2ZScore","warrenV2NormalizedDistance",
+ "warrenV2GrossYesEdge","warrenV2GrossNoEdge"]);
+const warrenV2Refusals=new Set(["invalid_market_or_clock","invalid_or_unordered_benchmark_tick",
+ "stale_benchmark_tick","closing_window_incomplete","no_unobserved_settlement_samples",
+ "insufficient_volatility_samples","invalid_valuation","stale_or_invalid_worker_benchmark_tick",
+ "benchmark_clock_regression","conflicting_benchmark_second"]);
 /** Fixed code-owned error categories only. Never persist arbitrary exception text. */
 export function liveAnalyticsFailure(error:unknown):string{
  const m=error instanceof Error?error.message:"";
@@ -94,6 +102,15 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
     if(typeof v==="number"&&Number.isSafeInteger(v)&&v>=0)facts[k]=v;
     continue;
    }
+  }
+  // V2 data is non-authoritative and belongs only to the selected Warren
+  // worker, never C52/C53. Refusals use an explicit allowlist, not errors.
+  if(k.startsWith("warrenV2")){
+   if(input.botId!==WARREN_BOT||input.stage!=="OBSERVATION")continue;
+   if(k==="warrenV2ValuationAvailable"&&typeof v==="boolean")facts[k]=v;
+   else if(k==="warrenV2Refusal"&&typeof v==="string"&&warrenV2Refusals.has(v))facts[k]=v;
+   else if(warrenV2Numbers.has(k)&&typeof v==="number"&&Number.isFinite(v))facts[k]=v;
+   continue;
   }
   if(!observedKeys.has(k))continue;
   if(k==='targetReadiness'){
