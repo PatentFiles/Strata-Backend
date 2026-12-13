@@ -1,3 +1,4 @@
+import {NativeTerminalZero,nativeKey} from "./nativeTerminalZero";
 import type {ProtectiveSealFreshness} from "../strata/ownedProtectiveFinancialIntent";
 import {boundedProtectiveFeeReadDatabase,boundedProtectiveHeldObservationDatabase,ProtectivePreparationInterrupted,type ProtectivePreparationDeadline} from "../strata/protectivePreparationDeadline";
 import {observePrepareRead,PrepareReadCapture} from './prepareReadTiming';
@@ -125,6 +126,13 @@ export class ProductionExecutor {
   /** Set by actual production factories until independent source qualification. */
   private independentEntryHold = false;
   #directSource:DirectEntrySource|null=null;
+  #nativeZero:NativeTerminalZero|null=null;
+  bindNativeTerminalZero(sha:string,policyHash:string,admitted:()=>boolean){
+    requireProof(!this.#nativeZero&&this.#directSource?.environment==="LIVE_OBSERVATION"&&
+      this.exchange.mode==="LIVE"&&this.accountOwnerUserId&&this.authorizeFinalEntry&&!this.heldReconcile&&
+      /^[a-f0-9]{64}$/.test(policyHash),"native_recross_binding_invalid");
+    this.#nativeZero=new NativeTerminalZero(sha,policyHash,admitted);
+  }
   /** Test-only binding. Real factories remain contained; a source label or
    * environment flag alone cannot turn on independent live orders. */
   bindIndependentSimulationSource(source:DirectEntrySource):void {
@@ -280,7 +288,7 @@ export class ProductionExecutor {
       requireProof(current&&a.reserved_micros==="0"&&!a.blocked_reason,"v2_prepare_current_flat_receipt_missing");
       await this.gate(tx,a,false,null,false,true,undefined,true);
       const p=await this.ledger.policy(tx,a);
-      requireProof(p.policyHash===v.body.policyHash&&p.entryPolicyVersion===source.entry_policy_version,
+      requireProof(typeof p.policyHash==="string"&&p.policyHash===v.body.policyHash&&p.entryPolicyVersion===source.entry_policy_version,
         "v2_prepare_policy_changed");
       const now=this.now();
       this.assertLiveSourceQuote(source);
@@ -358,7 +366,9 @@ export class ProductionExecutor {
     const source=this.#directSource;
     requireProof(source,"direct_entry_source_binding_invalid");
     this.assertDirectBinding(source);
-    return source.capture(this.ledger.pool,undefined,afterCommit);
+    const origin=this.#nativeZero;
+    return source.capture(this.ledger.pool,undefined,afterCommit,undefined,
+      origin?(s,previous)=>origin.identify(s,previous):undefined);
   }
   async captureIndependentExit(parentId:string):Promise<string|null>{
     const source=this.#directSource;
@@ -612,12 +622,13 @@ export class ProductionExecutor {
         try{schedulingResult=await this.afterReconcile(snapshot,subtimings,scheduling);after("completed",{substageTimings:subtimings.snapshot(true)});}
         catch(error){after("rejected",{error,substageTimings:subtimings.snapshot(false)});throw error;}
       }
+      if(this.#nativeZero&&!this.heldReconcile)this.#nativeZero.observe(reconciliationReceipt,snapshot,this.now());
       done("completed");
       if (reconciliationReceipt.holdOwnedPositionToSettlement) {
         return { ...schedulingResult, holdOwnedPositionToSettlement: true };
       }
       return schedulingResult;
-    }catch(error){this.#economicReconciledSnapshot=null;done("rejected",{error});throw error;}
+    }catch(error){this.#nativeZero?.reset();this.#economicReconciledSnapshot=null;done("rejected",{error});throw error;}
   }
 
   async prepareEntry(evaluationId: string, invocationActive?:()=>boolean): Promise<string> {
@@ -634,7 +645,8 @@ export class ProductionExecutor {
     const subtimings=diagnostics.subtimings;subtimings.mark("source_read_and_validation");
     const direct=this.#directSource;
     if(direct)this.assertDirectBinding(direct);
-    const source = direct?await direct.readExact(this.ledger.pool,evaluationId,this.now()):
+    const pending=direct&&this.#nativeZero?direct.pendingNative(evaluationId,this.now()):null;
+    const source = direct?(pending??await direct.readExact(this.ledger.pool,evaluationId,this.now())):
       (await this.ledger.pool.query("SELECT * FROM forward_test_evaluations WHERE id=$1", [evaluationId])).rows[0];
     requireProof(source && source.evaluation_source === (direct?(direct.environment==="SIMULATION"?"direct_simulation_v1":"direct_live_v1"):"paper") &&
       source.strategy_parameter_set_id === V13_CHAMPION_PARAMETER_SET.id &&
@@ -643,6 +655,9 @@ export class ProductionExecutor {
       source.crossing_key && source.feed_freshness === "current" &&
       ["SCOUT", "CONFIRM"].includes(source.signal) && ["UP", "DOWN"].includes(source.direction),
     "production_source_not_qualifying_champion");
+    // A committed recross is spent, even after expiry. It cannot re-enter via
+    // the ordinary duplicate shortcut or a cold worker with a different seal.
+    if(direct&&source.native_zero)requireProof(pending&&invocationActive?.(),"native_recross_requires_new_worker_observation");
     assertChampionSourceReference(source);
     // Reuse the existing canonical-evidence clock sample; never refresh a source
     // timestamp. This only avoids provider work for an already-expired LIVE feed.
@@ -721,6 +736,7 @@ export class ProductionExecutor {
       subtimings.mark("duplicate_and_authority");
       const prior = await observePrepareRead(diagnostics.prepareReads,'duplicate_lookup',()=>tx.query<Intent>(direct?"SELECT * FROM v13_production_intent WHERE account_id=$1 AND (direct_source_id=$2 OR crossing_key=$3)":"SELECT * FROM v13_production_intent WHERE account_id=$1 AND (evaluation_id=$2 OR crossing_key=$3)", [a.id, evaluationId, source.crossing_key]));
       if (prior.rows.length) {
+        requireProof(!pending,"native_recross_slot_spent");
         // On a duplicate, preserve a pending first-read failure/refresh and
         // release this transaction before waiting for the result. Never reserve twice.
         if(readPending){if(!finished)return null;collectReadyBook();}
@@ -747,7 +763,7 @@ export class ProductionExecutor {
       );
       if (sourcePolicy === V13_ENTRY_POLICY_VERSION) {
         requireProof(source.crossing_consumed &&
-          source.crossing_key === `${source.market_ticker}:first`,
+          source.crossing_key === (pending?nativeKey(source.market_ticker):`${source.market_ticker}:first`),
           "production_entry_policy_claim_not_proven");
         if(!direct)await this.assertEntryPolicyWindow(tx, source);
       }
@@ -758,7 +774,7 @@ export class ProductionExecutor {
       admission(sourceCurrent?"eligible":"rejected",{sourceAgeMs:sourceAge,
         ...(sourceCurrent?{}:{error:"production_evaluation_stale"})});
       requireProof(sourceCurrent, "production_evaluation_stale");
-      const pinnedSource = direct?await direct.readExact(tx,evaluationId,this.now()):(await tx.query("SELECT * FROM forward_test_evaluations WHERE id=$1 FOR SHARE", [evaluationId])).rows[0];
+      const pinnedSource = direct?(pending?direct.pendingNative(evaluationId,this.now()):await direct.readExact(tx,evaluationId,this.now())):(await tx.query("SELECT * FROM forward_test_evaluations WHERE id=$1 FOR SHARE", [evaluationId])).rows[0];
       // Preserve prior-intent replay and all authority/policy/window checks above.
       // An expired observation cannot become eligible after a wall-clock rollback.
       // Provider-error precedence is intentionally omitted on this stale-only path.
@@ -817,7 +833,7 @@ export class ProductionExecutor {
       };
       const pf=preflightV13LiveMoneyEntry(preflightInput);
       diagnostics.sizing=captureEntrySizingDiagnostics(preflightInput,pf);
-      if(!pf.ok&&pf.reason==='live_money_best_ask_above_signal_ceiling'&&direct&&direct.priceRetryPermitted()){
+      if(!pf.ok&&pf.reason==='live_money_best_ask_above_signal_ceiling'&&direct&&!pending&&direct.priceRetryPermitted()){
         // This branch is BEFORE UUID creation, position/intent INSERT or reserve
         // mutation. Commit only an immutable no-order receipt; never send or
         // retry transport here. A later capture needs a genuinely fresh cross.
@@ -827,6 +843,16 @@ export class ProductionExecutor {
       requireProof(pf.ok, pf.ok ? "" : pf.reason);
       if(pf.cashRisk)requireProof(book.fee.cashRisk&&book.fee.cashRisk.marketTicker===source.market_ticker&&book.fee.cashRisk.side===side&&
         book.fee.cashRisk.policyHash===p.policyHash,"production_cash_risk_identity_invalid");
+      if(pending){
+        requireProof(this.#nativeZero&&direct&&this.authorizeFinalEntry&&invocationActive?.()&&
+          holdPolicyHash===p.policyHash&&p.capitalLimitCents===4500&&p.maxEntryAllInCents===1500&&
+          p.maxEntryStakeCents===1500&&stake.cents===1500&&pf.plannedAllInCents<=1500&&
+          pf.cashRisk?.holdPolicyHash===p.policyHash&&pf.cashRisk?.reservedExitFeeCents===0,
+          "native_recross_risk_or_activation_changed");
+        await this.#nativeZero.assertLocked(tx,a,pending,p.policyHash!,this.now());
+        await direct.registerNative(tx,pending,this.now());
+        requireProof(invocationActive?.(),"native_recross_worker_stopped");
+      }
       const id = speculative?.intentId??randomUUID(), clientOrderId = `v13p-${id}`;
       const request: Request = { market: source.market_ticker, side, action: "BUY", contracts: pf.plan.contracts,
         limitMicros: Math.round(pf.plan.limitPrice * 1_000_000), timeInForce: "IOC", reduceOnly: false, clientOrderId };
@@ -1051,6 +1077,14 @@ export class ProductionExecutor {
           canonical(locked.source)===canonical(prepared.source),"production_prepared_public_source_changed");
       }else if(i.kind==="ENTRY"&&this.finalPublicMetadata){const context=this.phaseContext(i,invocation);if(context)this.finalPublicMetadata.start("FINAL_MARKET",context);}
       await this.gate(tx, a, i.kind === "EXIT");
+      const staged=i.kind==="ENTRY" ? i.decision.source as DirectEvaluation : undefined;
+      if(staged?.native_zero){
+        requireProof(this.#nativeZero&&this.#directSource&&i.direct_source_id&&this.authorizeFinalEntry&&
+          canonical(await this.#directSource.readExact(tx,i.direct_source_id,this.now()))===canonical(staged),
+          "native_recross_dispatch_custody");
+        await this.#nativeZero.assertLocked(tx,a,staged,i.policy_hash,this.now(),
+          {id:i.id,reserved:i.reserved_micros,state:"PREPARED"});
+      }
       await tx.query("UPDATE v13_production_intent SET state='DISPATCHED',dispatch_at=$2 WHERE id=$1", [id, new Date(this.now())]);
       await this.ledger.persist(tx, a);
       return true;
@@ -1315,6 +1349,13 @@ export class ProductionExecutor {
             // Run after every asynchronous quote/account proof, on the SAME
             // transaction held through signing and sending. No cached grant.
             if (this.authorizeFinalEntry) await this.authorizeFinalEntry(tx);
+            // Signed snapshot acquisition closes the technical entry latch.
+            // Revalidate after the existing fresh release decision restores it.
+            if(direct&&source.native_zero){
+              requireProof(this.#nativeZero,"native_recross_final_authority_missing");
+              await this.#nativeZero.assertLocked(tx,a,source,i.policy_hash,this.now(),
+                {id:i.id,reserved:i.reserved_micros,state:"DISPATCHED",snapshot});
+            }
             // Fee transports perform additional asynchronous verification.
             // Recheck the already pinned evidence synchronously at the actual
             // HTTP send, without repeating network proof or extending its age.
@@ -1325,6 +1366,11 @@ export class ProductionExecutor {
               const wireAdmission=this.startTiming("wire_source_admission",{intentId:id,evaluationId:i.direct_source_id??i.evaluation_id});
               try {
               assertChampionSourceReference(source);
+              if(direct&&source.native_zero){
+                requireProof(this.#nativeZero&&now>=snapshot.observedAtMs&&now-snapshot.observedAtMs<=5000,
+                  "native_recross_final_history_expired");
+                this.#nativeZero.assertClock(source,now);
+              }
               if(direct)assertWarrenWindowAtSend(source as DirectEvaluation,now);
               if(direct)requireProof(Number.isSafeInteger(source.original_oldest_ms)&&now>=source.original_oldest_ms&&now-source.original_oldest_ms<=5000&&now<source.market_close_ms,"direct_entry_original_source_expired");
               this.assertLiveSourceQuote(source);

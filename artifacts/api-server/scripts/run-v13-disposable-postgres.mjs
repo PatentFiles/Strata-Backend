@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 // A new cluster/database and credential-stripped child exist only for this run.
 const api = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const rounding = process.argv[2] === "--rounding-authority";
+const directReview = ["src/routes/directRoundingReview.postgres.test.ts",
+  "src/direct-review/trust.postgres.test.ts"].includes(process.argv[2]);
 const auditCursor = process.argv[2] === "--audit-cursor";
 const renewal = process.argv[2] === "--renewal";
 const recovery = ["--recovery","--settled-cash-recovery"].includes(process.argv[2]);
@@ -77,6 +79,14 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
+if(process.argv[2]==='src/lib/strata/nativeTerminalZero.postgres.test.ts'){
+  const mode=process.argv[3];
+  if(!['reviewed','durable'].includes(mode))throw Error('expected native fee mode');
+  env.STRATA_OFFLINE_NATIVE_ZERO=mode;
+  env.STRATA_OFFLINE_ORDERS_DISABLED='true';
+  // The reviewed-fee SQL binds the immutable Auth view at module load.
+  env.STRATA_RESTRICTED_RUNTIME_AUTH='true';
+}
 if(process.argv[2]==='src/lib/strata/qualifiedPriceBuffer.postgres.test.ts'){
  const requested=process.argv[3]??'';
  // Reuse the same native reservation path. Only the supervisor fixture adds
@@ -134,7 +144,7 @@ try {
   run(executable(bin, "createdb"), ["-h", "127.0.0.1", "-p", String(port), "-U", user, db]);
   // Only the newly created cluster receives DDL. This is test setup, not a
   // migration runner, publish hook, or application startup behavior.
-  if (!rounding && !recovery && !restore && !renewal && !auditCursor && !stoppedCashDiagnostic && !liveHistory && !telemetryArchive && !telemetryFkIsolation) run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
+  if (!rounding && !directReview && !recovery && !restore && !renewal && !auditCursor && !stoppedCashDiagnostic && !liveHistory && !telemetryArchive && !telemetryFkIsolation) run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
     ["--filter", "@workspace/db", "exec", "drizzle-kit", "push", "--force"]);
   if (rounding) {
     run(process.execPath, ["scripts/direct-rounding-postgres.cjs"]);

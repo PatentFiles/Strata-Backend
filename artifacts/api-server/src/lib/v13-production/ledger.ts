@@ -27,12 +27,13 @@ export const RECONCILE_ACCOUNT_HISTORY_SQL = `SELECT a.*,
 export type Account = {
   id: string; policy_id: string; subaccount: string; exchange_index: string; owner_user_id?: string | null;
   owner_held_policy?: unknown;
+  kalshi_connection_id?: string | null;
   key_fingerprint: string; commissioning_digest: string | null;
   kill_switch: boolean; execution_enabled: boolean; commissioned: boolean;
   minimum_exit_micros: number | null;
   fee_artifact_digest: string | null; cash_precision_verified: boolean;
   cash_micros: string; reserved_micros: string; initial_cash_micros: string; net_funding_micros?:string;
-  blocked_reason: string | null; reconciled_at: Date | null; revision: string;
+  blocked_reason: string | null; reconciled_at: Date | null; evidence_digest?: string | null; revision: string;
 };
 export type Intent = {
   id: string; account_id: string; evaluation_id: string | null; direct_source_id?: string|null; parent_id: string | null;

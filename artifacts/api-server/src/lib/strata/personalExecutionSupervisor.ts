@@ -188,6 +188,7 @@ const SIGNER_SQL = `
 `;
 
 import {containedProductionFetch,createIndependentProductionFetch,independentLiveRolloutAllowed,qualifyPublicIndependentLiveScope} from "../v13-production/liveEntryContainment";
+import {nativeRecrossSelected} from "../v13-production/nativeTerminalZero";
 import {DirectEntrySource} from "../v13-production/directEntrySource";
 import {CHAMPION_BOT,readRuntimeBotChoice} from "../strategies/ownerBotCatalog";
 import {publicSelfServiceRequested} from "./ownerSelfServiceEligibility";
@@ -1377,6 +1378,13 @@ export function createProductionPersonalSession(
       technicalRelease.completeReconciliation(eligible);
       if(!eligible)throw new Error("production_entry_release_not_current");
     };
+    if(!held&&directSource&&directAllowed&&selectedBot===CHAMPION_BOT&&nativeRecrossSelected(startupSha)){
+      session.executor.bindNativeTerminalZero(startupSha,policyHash,()=>
+        deployedGitSha()===startupSha&&technicalRelease.mayEnter(state.entriesAuthorized,state.accountKill)&&
+        state.armRequested===true&&!state.globalKill&&state.presentedToken===state.fencingToken&&!ownerDisarmRequestedLocally&&
+        !workerLeaseReportedDisarmed&&!protectiveExitFailureLatched&&!protectiveExitPending&&
+        independentLiveRolloutAllowed(directRolloutScope,process.env,publicAdmission));
+    }
     const unresolved = await readUnresolvedIntentMode(
       (sql, params) => db.query(sql, params), input.accountId,
     );

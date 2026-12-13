@@ -6,7 +6,7 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import {FinalPublicMetadataPhases} from './finalPublicMetadataPhases';
 import {AccountScopedExchange} from './accountProductionSession';
 import {processCommittedPublicMetadata} from './committedPublicMetadata';
-import {HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,HISTORICAL_FEE_VERSION,HISTORICAL_SOURCE_KIND} from './historicalOwnerFeeBaseline';
+import {HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,HISTORICAL_FEE_VERSION,HISTORICAL_SOURCE_KIND,HISTORICAL_MODEL_CONFIRM} from './historicalOwnerFeeBaseline';
 import {ProductionLedger} from '../v13-production/ledger';
 import {ProductionExecutor} from '../v13-production/executor';
 import {openDecisionBrtiConnection} from '../brtiDecisionPublisher';
@@ -142,13 +142,33 @@ async function reset(artifact:string,db:Pool=pool){
   VALUES('supervisor-source',clock_timestamp(),$1,101,100,1,1,100,'current','UP','UP',false,false,'PASS','UP',false,
    'synthetic external paper feed',false,$2,$3,1,.60,.41,0,0,0)`,[request.market,V13_CHAMPION_PARAMETER_SET.id,V13_CHAMPION_PARAMETER_HASH]);
 }
-async function seedHistoricalDurableFee(db:Pool){
+async function seedHistoricalDurableFee(db:Pool,nativeSchema=false){
  const modelId='99999999-9999-4999-8999-999999999999';
  process.env.STRATA_DURABLE_OWNER_FEE_ENABLED='true';process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED='true';
  await db.query("UPDATE public.v13_production_account SET fee_artifact_digest=$1 WHERE id=$2",[HISTORICAL_BASELINE_SHA256,account]);
  await db.query("UPDATE public.v13_live_money_policy SET fee_policy_version=$1,fee_source_url=$2,fee_formula_version=$3 WHERE id=$4",[HISTORICAL_FEE_VERSION,'strata-durable-owner-fee://'+modelId,'standard-quadratic-0.07-v1',policy]);
  policyHash=computeV13LiveMoneyPolicyHash(decodePolicy((await db.query("SELECT * FROM public.v13_live_money_policy WHERE id=$1",[policy])).rows[0]));
  await db.query("UPDATE public.v13_live_money_policy SET policy_hash=$2 WHERE id=$1",[policy,policyHash]);
+ if(nativeSchema){
+  // The restricted-role integration already installed the full fixture
+  // schema. Use the same synthetic owner data as ownerDurableStakePolicy.postgres.test.
+  // The fixture is confined to the runner's private cluster and expires with it.
+  const target=new URL(url!);
+  const local=(await db.query("SELECT current_user AS login,current_database() AS name,host(inet_server_addr()) AS host,inet_server_port() AS port")).rows[0];
+  assert.deepEqual(local,{login:"v13_test",name:target.pathname.slice(1),host:"127.0.0.1",port:Number(target.port)});
+  await db.query(`INSERT INTO private.strata_durable_historical_baseline
+    (baseline_id,source_kind,content_sha256,original_bytes,effective_date,formula_version)
+    VALUES ($1,$2,$3,$4,'2026-07-07','standard-quadratic-0.07-v1')`,
+    [HISTORICAL_BASELINE_ID,HISTORICAL_SOURCE_KIND,HISTORICAL_BASELINE_SHA256,
+      readFileSync('../../attached_assets/0_kalshi-fee-schedule_1790474920034.pdf')]);
+  await db.query(`INSERT INTO private.strata_durable_owner_fee_model
+    (model_id,owner_user_id,execution_account_id,release_commit_sha,approved_policy_hash,official_source_digest,
+     source_kind,historical_baseline_id,policy_version,formula_version,effective_date,confirmation,genuine_source_verified)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'standard-quadratic-0.07-v1','2026-07-07',$10,false)`,
+    [modelId,owner,account,sha,policyHash,HISTORICAL_BASELINE_SHA256,HISTORICAL_SOURCE_KIND,HISTORICAL_BASELINE_ID,HISTORICAL_FEE_VERSION,HISTORICAL_MODEL_CONFIRM]);
+  await db.query("INSERT INTO private.strata_durable_owner_fee_state(model_id) VALUES($1)",[modelId]);
+  return;
+ }
  await db.query(`CREATE SCHEMA IF NOT EXISTS private;
  CREATE TABLE private.strata_durable_owner_fee_model(model_id uuid,owner_user_id uuid,execution_account_id text,release_commit_sha text,approved_policy_hash text,official_source_digest text,policy_version text,formula_version text,effective_date date,source_kind text,genuine_source_verified boolean,source_capture_id bigint,historical_baseline_id text);
  CREATE TABLE private.strata_durable_owner_fee_state(model_id uuid,known_publication_change boolean,monitor_state text,entry_revoked boolean);
@@ -713,7 +733,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'|'terminal_zero_v2_crash'|'terminal_zero_v2_native_intent'|'terminal_zero_v2_newer_flat'|'terminal_zero_v2_native_reserve'){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'|'terminal_zero_v2_crash'|'terminal_zero_v2_native_intent'|'terminal_zero_v2_newer_flat'|'terminal_zero_v2_native_reserve'|'native_terminal_zero'){
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
   const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
@@ -792,6 +812,13 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const prepareEconomicClock=new AsyncLocalStorage<{observedAtMs?:number}>();
  const preparedEconomic=new Map<string,number>();
  const signedWorkerSnapshots=new Map<string,Snapshot>();
+ const nativeZero=bufferReplay==='native_terminal_zero';
+ if(nativeZero){
+   assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED,'true');
+   assert.equal(process.env.STRATA_OFFLINE_NATIVE_ZERO,durable?'durable':'reviewed');
+   assert.equal(process.env.DATABASE_URL,url);
+   assert.match(url??'',/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/);
+ }
  const crashV2Review=bufferReplay==='terminal_zero_v2_crash'||bufferReplay==='terminal_zero_v2_native_intent'||bufferReplay==='terminal_zero_v2_newer_flat'||bufferReplay==='terminal_zero_v2_native_reserve';
  const prepareV2Review=bufferReplay==='terminal_zero_v2_prepare'||crashV2Review;
  const inspectTerminalZero=bufferReplay==='terminal_zero_recross'||prepareV2Review;
@@ -799,7 +826,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const baselineIndependentCapture=ProductionExecutor.prototype.captureIndependentEntry;
  let actualV2Executor:ProductionExecutor|undefined;
  let brtiSocket:ReturnType<typeof openDecisionBrtiConnection>|undefined,brtiTimer:ReturnType<typeof setInterval>|undefined;
- if(prepareV2Review)ProductionExecutor.prototype.captureIndependentEntry=function(...args){
+ if(prepareV2Review||nativeZero)ProductionExecutor.prototype.captureIndependentEntry=function(...args){
    actualV2Executor=this;reads++;return baselineIndependentCapture.apply(this,args);
  };
  let actualV2Witness:V2RecrossProducerWitness|undefined;
@@ -1034,7 +1061,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   };
   return c;
  }) as typeof db.connect;
- const zeroRecross=inspectTerminalZero;
+ const zeroRecross=inspectTerminalZero||nativeZero;
  const priceBufferReplay=Boolean(bufferReplay), sizing=bufferReplay==='sizing'||bufferReplay==='sizing52';
  const sizing52=bufferReplay==='sizing52',sizingCents=sizing52?52:51,sizingQuantity=sizing52?2700:2800;
  const verificationMaterial=sizing?{keyId:'offline-verification-only',privateKey:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}).toString()}:null;
@@ -1054,10 +1081,68 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const held=economicSettlementFixture(at);
  // Keep the new live market distinct from the historical already-settled market.
  const successor='KXBTC15M-REHEARSAL-SUCCESSOR';market.ticker=successor;market.event_ticker=successor+'-EVENT';
+ const savedSubmit=AccountScopedExchange.prototype.submit,savedCancel=AccountScopedExchange.prototype.cancel;
+ const register=DirectEntrySource.prototype.registerNative;
+ let orphanRejected=0,changedReleaseRejected=0;
+ let nativeFences=0,transportMutations=0,firstClient="",nativeClient="";
+ let nativeRuntime:Pool|undefined;
+ const nativeFailures:string[]=[];
+ if(nativeZero){
+   // Never invoke the order implementation, signer or a mutating transport.
+   // The real executor supplies FINAL. The first response is available only
+   // from the independent authenticated mock history on a later worker poll.
+   DirectEntrySource.prototype.registerNative=async function(tx,source,now){
+     await register.call(this,tx,source,now);
+     const role=(await tx.query("SELECT session_user AS login,current_user AS acting")).rows[0];
+     assert.deepEqual(role,{login:"strata_native_registration_fixture",acting:"strata_native_registration_fixture"});
+     // Force the real deferred constraint while this is still only a source.
+     // Restore the savepoint so normal PREPARE has to satisfy it at COMMIT.
+     await tx.query("SAVEPOINT source_without_intent");
+     try{
+       await assert.rejects(tx.query("SET CONSTRAINTS public.strata_native_zero_registered IMMEDIATE"),
+         /native_recross_atomic_registration_missing/);
+       orphanRejected++;
+     }finally{await tx.query("ROLLBACK TO SAVEPOINT source_without_intent");}
+   };
+   ProductionExecutor.prototype.dispatch=async function(id){
+     if(firstClient&&changedReleaseRejected===0){
+       const check=async()=>(await setup.query(`SELECT state,dispatch_at,reserved_micros,capability_digest
+         FROM public.v13_production_intent WHERE id=$1 AND account_id=$2`,[id,account])).rows[0];
+       const before=await check();
+       assert.equal(before.state,"PREPARED");assert.equal(before.dispatch_at,null);
+       process.env.STRATA_NATIVE_ZERO_RECROSS_SHA="b".repeat(40);
+       try{await assert.rejects(originalDispatch.call(this,id),/native_recross_dispatch_custody/);}
+       finally{process.env.STRATA_NATIVE_ZERO_RECROSS_SHA=sha;}
+       assert.deepEqual(await check(),before);
+       assert.equal(nativeFences,1);assert.equal(transportMutations,0);
+       changedReleaseRejected++;
+     }
+     return originalDispatch.call(this,id);
+   };
+   AccountScopedExchange.prototype.cancel=async()=>{transportMutations++;throw Error("orders_disabled");};
+   AccountScopedExchange.prototype.submit=async function(request,final){
+     assert.ok(ProductionExecutor.isFinalFence(final));
+     try{await final();actualV2Executor!.ledger.assertFinalWireClock();}
+     catch(err){nativeFailures.push((err as Error).message);throw err;}
+     assert.equal(request.action,"BUY");assert.equal(request.market,successor);
+     nativeFences++;
+     if(!firstClient){
+       firstClient=request.clientOrderId;
+       orders.push({order_id:randomUUID(),client_order_id:firstClient,ticker:successor,book_side:'bid',
+         subaccount_number:1,exchange_index:2,created_time:new Date().toISOString(),status:'canceled',
+         yes_price_dollars:(request.limitMicros/1000000).toFixed(4),
+         initial_count_fp:request.contracts!.toFixed(2),fill_count_fp:'0.00',remaining_count_fp:'0.00',reduce_only:false});
+     } else nativeClient=request.clientOrderId;
+     throw Error('native_fixture_orders_disabled');
+   };
+ }
  const respond=(body:unknown,status=200)=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json'}});
  globalThis.fetch=async(input,init)=>{
   const u=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
   const path=u.pathname,method=init?.method??'GET';
+  if(nativeZero&&(method!=='GET'||(input instanceof Request&&input.method!=='GET'))){
+   transportMutations++;throw Error('native_fixture_mutation_at_transport');
+  }
   if(u.origin==='https://api.exchange.coinbase.com'&&method==='GET'){
    if(stalledFee==="held_deadline"&&scopedHeldCapture.getStore()&&!stalledAt){
     stalledAt=performance.now();const signal=init?.signal;
@@ -1341,7 +1426,15 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    STRATA_INDEPENDENT_LIVE_SOURCE_V1:'true',
    STRATA_INDEPENDENT_LIVE_SOURCE_V1_SCOPES:JSON.stringify([{ownerId:owner,accountId:account,releaseSha:sha}])});
   if(zeroRecross)process.env.STRATA_LIVE_DECISION_ANALYTICS_ENABLED='true';
-  if(prepareV2Review){
+  if(nativeZero){
+   // The common recovery setup loads these idempotent files before the API
+   // role exists. Apply their original role-aware branches in deployment order.
+   for(const name of ['009_owner_bot_selection','010_owner_bot_api_rls'])
+     await setup.query(readFileSync('../../lib/db/owner-self-release/'+name+'.sql','utf8'));
+   await setup.query(readFileSync('../../docs/qualification/terminal-zero-native-registration.sql','utf8'));
+   Object.assign(process.env,{STRATA_NATIVE_ZERO_RECROSS_ENABLED:'true',STRATA_NATIVE_ZERO_RECROSS_SHA:sha});
+  }
+  if(prepareV2Review||nativeZero){
    Object.assign(process.env,{STRATA_LIVE_BRTI_ENABLED:'true',STRATA_LIVE_BRTI_SHA:sha,STRATA_CF_BRTI_SHADOW_ENABLED:'true',STRATA_CF_BRTI_5HZ_SHADOW_ENABLED:'true'});
    brtiSocket=openDecisionBrtiConnection();
    brtiSocket.observe({type:'subscribed',id:3,msg:{sid:9,channel:'cfbenchmarks_value_5hz'}},Date.now());
@@ -1374,16 +1467,16 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   await setup.query("UPDATE public.strata_configured_stake SET configured_stake_cents=500,risk_capital_cents=2500 WHERE execution_account_id=$1",[account]);
   await setup.query("UPDATE public.v13_live_money_policy SET entry_policy_version=$2 WHERE id=$1",[policy,V13_ENTRY_POLICY_VERSION]);
   if(quoteSwing||incident)await setup.query("UPDATE public.v13_live_money_policy SET max_entry_all_in_cents=$2,max_daily_loss_cents=$2,max_total_loss_cents=$2 WHERE id=$1",[policy,noIncident?500:625]);
-  if(prepareV2Review||sizing){
+  if(prepareV2Review||sizing||nativeZero){
    await setup.query("UPDATE public.strata_configured_stake SET configured_stake_cents=1500,risk_capital_cents=4500,risk_preset_id='strata-fixed-15-no-loss-cap-v1',risk_preset_revision=1 WHERE execution_account_id=$1",[account]);
    await setup.query("UPDATE public.v13_live_money_policy SET capital_limit_cents=4500,max_entry_stake_cents=1500,max_entry_all_in_cents=1500,max_daily_loss_cents=4500,max_total_loss_cents=4500 WHERE id=$1",[policy]);
   }
-  if(durable)await seedHistoricalDurableFee(setup);
+  if(durable)await seedHistoricalDurableFee(setup,nativeZero);
   else {
    policyHash=computeV13LiveMoneyPolicyHash(decodePolicy((await setup.query("SELECT * FROM public.v13_live_money_policy WHERE id=$1",[policy])).rows[0]));
    await setup.query("UPDATE public.v13_live_money_policy SET policy_hash=$2 WHERE id=$1",[policy,policyHash]);
   }
-  if(prepareV2Review||sizing){
+  if(prepareV2Review||sizing||nativeZero){
    await setup.query(readFileSync('../../lib/db/drizzle/0052_owner_hold_to_settlement.sql','utf8'));
    await setup.query("UPDATE public.v13_production_account SET kill_switch=true,execution_enabled=false WHERE id=$1",[account]);
    await setup.query('UPDATE public.v13_production_account SET owner_held_policy=$2 WHERE id=$1',[account,{name:'HOLD_TO_SETTLEMENT_V1',ownerId:owner,accountId:account,policyId:policy,policyHash}]);
@@ -1436,7 +1529,21 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    await setup.query(readFileSync('../../supabase/migrations/20261127154500_economic_discharge_join_order.sql','utf8'));
   }
   cash=Number(held.snapshot.cashMicros);
-  control=createProductionPersonalSession(db,replay?{overlapFinalAccountSnapshot:replay==='candidate'||replay==='overlap',finalPublicMetadataPrefetch:replay==='candidate'||replay==='final_only',earlyDirectPublicMetadataPrefetch:sameRestOverlap,overlapInitialMarketRead:sameRestOverlap,
+  if(nativeZero){
+   const dsn=new URL(url!);
+   dsn.username='strata_native_registration_fixture';
+   await setup.query(`CREATE ROLE strata_native_registration_fixture LOGIN INHERIT NOSUPERUSER NOBYPASSRLS
+     NOCREATEDB NOCREATEROLE NOREPLICATION;
+     GRANT strata_api_runtime TO strata_native_registration_fixture`);
+   assert.equal(process.env.STRATA_RESTRICTED_RUNTIME_AUTH,'true');
+   nativeRuntime=new NativePool({connectionString:dsn.toString(),max:6});
+   const row=(await nativeRuntime.query(`SELECT session_user AS login,rolsuper,rolbypassrls,
+     has_table_privilege(session_user,'public.strata_direct_entry_source','DELETE') AS may_delete,
+     pg_has_role(session_user,'strata_api_runtime','USAGE') AS runtime
+     FROM pg_roles WHERE rolname=session_user`)).rows[0];
+   assert.deepEqual(row,{login:dsn.username,rolsuper:false,rolbypassrls:false,may_delete:false,runtime:true});
+  }
+  control=createProductionPersonalSession(nativeRuntime??db,replay?{overlapFinalAccountSnapshot:replay==='candidate'||replay==='overlap',finalPublicMetadataPrefetch:replay==='candidate'||replay==='final_only',earlyDirectPublicMetadataPrefetch:sameRestOverlap,overlapInitialMarketRead:sameRestOverlap,
     ...(sizing?{directPrecisionSizing:(await import('./directPrecisionRollout')).selectDirectPrecisionSizing}:{}),
     ...(exitOverlap?{kalshiGet:fixtureGet}:{})}:{});controls.push(control);
   const started=await control.start({userId:owner,accountId:account,action:'START'});
@@ -1447,6 +1554,57 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    decisions:(await setup.query("SELECT stage,outcome,reason_code FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at DESC LIMIT 8",[account])).rows,
    intents:(await setup.query('SELECT state,kind FROM public.v13_production_intent WHERE account_id=$1',[account])).rows});
   await until(async()=>reads>=1,describe);await pause(250);entryBookReads=0;btc=priceBufferReplay?100011:(quoteSwing||noIncident)?99990:profiled&&!second?99980:100020;
+  if(nativeZero){
+    const entries=async()=>(await setup.query(`SELECT i.*,s.evidence_bytes,s.evidence_sha256,s.entry_generation,
+        p.quantity_hundredths,p.basis_micros,a.reserved_micros AS account_reserve,a.owner_held_policy
+      FROM public.v13_production_intent i JOIN public.strata_direct_entry_source s
+        ON s.id=i.direct_source_id AND s.account_id=i.account_id AND s.crossing_key=i.crossing_key
+      JOIN public.v13_production_position p ON p.id=i.id AND p.account_id=i.account_id
+      JOIN public.v13_production_account a ON a.id=i.account_id
+      WHERE i.account_id=$1 AND i.kind='ENTRY' AND i.market=$2 ORDER BY i.created_at`,[account,successor])).rows;
+    const status=async()=>({...await describe(),nativeFences,transportMutations,nativeFailures,signedZeroHistoryReads});
+    await until(async()=>nativeFailures.length>0||nativeFences===1&&signedPostIocReadKinds.size===4&&(await entries())[0]?.state==='TERMINAL',status);
+    assert.deepEqual(nativeFailures,[]);
+    const [first]=await entries();
+    assert.equal(first.client_order_id,firstClient);assert.equal(first.filled_hundredths,'0');
+    assert.equal(first.crossing_key,successor+':first');assert.equal(first.exchange_order_id,orders[0]!.order_id);
+    assert.equal(first.reserved_micros,'0');assert.equal(first.account_reserve,'0');
+    assert.deepEqual([...signedPostIocReadKinds].sort(),['balance','fills','orders','positions']);
+    const prior=reads;recrossOffer=true;btc=99990;
+    await until(async()=>reads>=prior+2,status);
+    assert.equal((await entries()).length,1,'no attempt on a level or previous crossing');
+    btc=100010;
+    await until(async()=>nativeFailures.length>0||nativeFences===2&&(await entries())[1]?.state==='UNKNOWN',status);
+    assert.deepEqual(nativeFailures,[]);
+    const rows=await entries();assert.equal(rows.length,2);
+    const [old,next]=rows,origin=next.decision.source.native_zero;
+    assert.equal(old.id,first.id);assert.equal(old.state,'TERMINAL');assert.equal(old.filled_hundredths,'0');
+    assert.equal(next.crossing_key,successor+':brti-zero:1');assert.notEqual(next.direct_source_id,first.direct_source_id);
+    assert.equal(next.evaluation_id,null);assert.equal(next.client_order_id,'v13p-'+next.id);
+    assert.equal(nativeClient,next.client_order_id);assert.notEqual(nativeClient,firstClient);
+    assert.equal(next.entry_generation,1);assert.equal(next.request.limitMicros,460000);
+    assert.equal(next.decision.policy.capitalLimitCents,4500);assert.equal(next.owner_held_policy.name,'HOLD_TO_SETTLEMENT_V1');
+    assert.equal(next.decision.policy.maxEntryAllInCents,1500);assert.equal(next.exit_fee_micros,'0');
+    assert.equal(origin.kind,'NATIVE_BRTI_ZERO_V1');assert.equal(origin.originalId,first.id);
+    assert.equal(origin.orderId,first.exchange_order_id);assert.notEqual(origin.beforeId,origin.currentId);
+    assert.equal(next.decision.source.brti.generation,origin.previous.generation);
+    assert.ok(next.decision.source.brti.seq>origin.previous.seq);
+    assert.deepEqual(JSON.parse(next.evidence_bytes).source,next.decision.source);
+    assert.equal(next.account_reserve,next.reserved_micros);assert.equal(next.quantity_hundredths,'0');
+    assert.equal(next.reserved_micros,String(next.decision.preflight.plannedAllInCents*10000));
+    assert.ok(BigInt(next.reserved_micros)>0n&&BigInt(next.reserved_micros)<=15000000n);
+    assert.equal(next.capability_digest,digest({id:next.id,request:next.request,decision:next.decision,
+      policyHash:next.policy_hash,fee:next.fee_fingerprint}));
+    await assert.rejects(actualV2Executor!.prepareEntry(next.direct_source_id),/native_recross_requires_new_worker_observation|production_source_not_qualifying_champion/);
+    await actualV2Executor!.dispatch(next.id);
+    assert.equal((await entries()).length,2);assert.equal(nativeFences,2);
+    assert.equal(orphanRejected,1);assert.equal(changedReleaseRejected,1);
+    assert.equal(transportMutations,0);assert.equal(submitted.length,0);assert.deepEqual(httpErrors,[]);assert.deepEqual(nativeFailures,[]);
+    assert.equal((await setup.query("SELECT to_regnamespace('strata_terminal_zero_candidate') IS NULL no_review")).rows[0].no_review,true);
+    console.log("STRATA_NATIVE_ZERO_PASS",JSON.stringify({durable,restricted:!!nativeRuntime,nativeFences,transportMutations,orphanRejected,changedReleaseRejected,
+      signedZeroHistoryReads,recrossReserveMicros:next.reserved_micros,attempts:1,duplicateRefused:true,orders:0}));
+    return;
+  }
   if(profiled){
    await until(async()=>Boolean(transportReached)||Boolean(recordedFailure)||(await setup.query("SELECT 1 FROM v13_production_intent WHERE account_id=$1 AND market=$2 AND state='BLOCKED'",[account,successor])).rowCount===1,describe);
    const row=(await setup.query("SELECT oldest_source_at FROM strata_direct_entry_source WHERE account_id=$1 AND market_ticker=$2",[account,successor])).rows[0];
@@ -1585,6 +1743,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     const locked=await inspectTerminalZeroUnderWorkerLock(ledger,{...opts,enabled:true});
     assert.deepEqual(locked,{outcome:'SHADOW_WOULD_EVALUATE',executionAuthority:'NONE'});
     const staleFence=await inspectTerminalZeroUnderWorkerLock(ledger,{...opts,enabled:true,scope:{...opts.scope,fencingToken:'-1'}});
+    assert.equal(staleFence.outcome,'REFUSED');
     assert.equal(staleFence.reason,'worker_lease_changed');
     const wrongPolicy=await inspectTerminalZeroUnderWorkerLock(ledger,{...opts,enabled:true,scope:{...opts.scope,policyHash:'other'}});
     assert.equal(wrongPolicy.outcome,'REFUSED');
@@ -2003,6 +2162,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    DirectEntrySource.prototype.capture=baselineCapture;
    DirectEntrySource.prototype.captureHeld=originalHeldCapture;
    AccountScopedExchange.prototype.snapshot=originalSnapshot;
+   if(nativeZero){DirectEntrySource.prototype.registerNative=register;AccountScopedExchange.prototype.submit=savedSubmit;AccountScopedExchange.prototype.cancel=savedCancel;}
    FinalPublicMetadataPhases.prototype.start=oldPhaseStart;ProductionLedger.prototype.assertFinalWireClock=originalWireClock;
    ProductionLedger.prototype.transaction=originalTransaction;
    ProductionExecutor.prototype.dispatch=originalDispatch;
@@ -2011,6 +2171,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    ProductionExecutor.prototype.gate=originalGate;
    ProductionLedger.prototype.finalAccountProof=originalProof;
    if(replay==='candidate')Object.defineProperty(processCommittedPublicMetadata,'fetchImpl',fetchDescriptor);
+   await nativeRuntime?.end();
    try{await pool.end();}finally{await setup.end();}
   }
  }
