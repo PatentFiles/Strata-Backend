@@ -140,3 +140,36 @@ test('ARM constraint diagnostics are specific, bounded and never leak database d
  assert.equal(safeArmReason(Object.assign(e,{constraint:'another_check'})),'owner_arm_outcome_unconfirmed');
  assert.equal(safeArmReason({get code(){throw Error('secret')}}),'owner_arm_outcome_unconfirmed');
 });
+
+
+test('ARM refreshes evidence after a confirmed pre-commit expiry and bounds every retry',async()=>{
+ const expiry='economic_discharge_final_snapshot_expired';
+ const success={ok:true,reason:'ok'},stale={ok:false,reason:expiry};
+ const trace:string[]=[];let reads=0,qualifications=0;
+ await runOwnerArmStages({
+  progress:async s=>{trace.push(s)},hold:async()=>{},
+  reconcile:async()=>++reads===1?stale:success,
+  fee:async()=>{trace.push('fee')},
+  qualify:async()=>++qualifications===1?stale:success,
+  final:async()=>{trace.push('ready')},
+ });
+ assert.equal(reads,2);assert.equal(qualifications,2);
+ assert.deepEqual(trace,['stopping_boundary','reconciling','reconciling','fee_authorization','fee',
+  'qualifying','qualifying','final_checks','ready']);
+ for(const reason of [expiry,'commissioning_cash_commit_unknown_refresh_records','owner_self_activation_commit_outcome_unknown','signed_cash_mismatch','owner_arm_interrupted']){
+  let attempts=0,advanced=false;
+  await assert.rejects(runOwnerArmStages({
+   progress:async()=>{},hold:async()=>{},
+   reconcile:async()=>{attempts++;return {ok:false,reason}},
+   fee:async()=>{advanced=true},qualify:async()=>success,final:async()=>{advanced=true},
+  }),new RegExp(reason));
+  assert.equal(attempts,reason===expiry?3:1);assert.equal(advanced,false);
+ }
+ let fencedReads=0,ready=false;
+ await assert.rejects(runOwnerArmStages({
+  progress:async stage=>{if(stage==='reconciling'&&fencedReads>0)throw Error('owner_arm_interrupted')},
+  hold:async()=>{},reconcile:async()=>{fencedReads++;return stale},
+  fee:async()=>{},qualify:async()=>success,final:async()=>{ready=true},
+ }),/owner_arm_interrupted/);
+ assert.equal(fencedReads,1);assert.equal(ready,false);
+});

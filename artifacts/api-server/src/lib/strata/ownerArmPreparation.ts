@@ -65,11 +65,29 @@ export interface OwnerArmStages {
   qualify():Promise<{ok:boolean;reason:string}>;
   final():Promise<void>;
 }
+/** Retry only the confirmed pre-COMMIT economic-discharge freshness refusal.
+ * Both stages obtain new signed evidence on every call. Recheck the durable
+ * attempt fence before each retry; never reuse stale evidence, retry an
+ * ambiguous commit, change money terms, or automatically START the worker. */
+async function runFreshArmStage(
+  steps:OwnerArmStages,stage:'reconciling'|'qualifying',
+  work:()=>Promise<{ok:boolean;reason:string}>,
+):Promise<void> {
+  const maxAttempts=3;
+  for(let attempt=1;attempt<=maxAttempts;attempt++){
+    await steps.progress(stage);
+    const result=await work();
+    if(result.ok)return;
+    if(result.reason!=='economic_discharge_final_snapshot_expired'||attempt===maxAttempts)
+      requireArm(false,result.reason);
+  }
+}
+
 export async function runOwnerArmStages(steps:OwnerArmStages):Promise<void> {
   await steps.progress('stopping_boundary'); await steps.hold();
-  await steps.progress('reconciling'); const cash=await steps.reconcile(); requireArm(cash.ok,cash.reason);
+  await runFreshArmStage(steps,'reconciling',()=>steps.reconcile());
   await steps.progress('fee_authorization'); await steps.fee();
-  await steps.progress('qualifying'); const qualified=await steps.qualify(); requireArm(qualified.ok,qualified.reason);
+  await runFreshArmStage(steps,'qualifying',()=>steps.qualify());
   await steps.progress('final_checks'); await steps.final();
 }
 
