@@ -9,6 +9,10 @@ import { fileURLToPath } from "node:url";
 // A new cluster/database and credential-stripped child exist only for this run.
 const api = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const rounding = process.argv[2] === "--rounding-authority";
+const provisioning=process.argv[2]==="src/direct-review/provision.postgres.test.ts";
+const ownerBrowser=process.argv[2]==="src/direct-review/ownerClient.test.ts";
+const directReview = ownerBrowser||provisioning||["src/routes/directRoundingReview.postgres.test.ts",
+  "src/direct-review/trust.postgres.test.ts","src/direct-review/owner.postgres.test.ts"].includes(process.argv[2]);
 const auditCursor = process.argv[2] === "--audit-cursor";
 const renewal = process.argv[2] === "--renewal";
 const recovery = ["--recovery","--settled-cash-recovery"].includes(process.argv[2]);
@@ -18,7 +22,7 @@ const telemetryArchive = process.argv[2] === "--telemetry-archive";
 const telemetryFkIsolation = process.argv[2] === "--telemetry-fk-isolation";
 const restore = process.argv[2] === "--restore";
 const fullSuite = process.argv[2] === "--full-suite";
-const user = fullSuite ? "postgres" : "v13_test";
+const user = fullSuite ? "postgres" : provisioning ? "supabase_admin" : "v13_test";
 const candidates = [...(process.env.PATH ?? "").split(delimiter).filter(Boolean),
   "/usr/lib/postgresql/16/bin", "/usr/lib/postgresql/17/bin", "/usr/lib/postgresql/15/bin"];
 const executable = (directory, name) => {
@@ -77,10 +81,30 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
+if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
+    'src/lib/strata/directNativeCombined.postgres.test.ts'].includes(process.argv[2])){
+  const mode=process.argv[3];
+  if(!['reviewed','durable'].includes(mode))throw Error('expected native fee mode');
+  if(process.argv[2]==='src/lib/strata/directNativeCombined.postgres.test.ts'){
+    const sha=process.argv[4];
+    if(!sha||!/^[a-f0-9]{40}$/.test(sha))throw Error('expected exact combined review revision');
+    env.STRATA_COMBINED_FIXTURE_SHA=sha;
+  }
+  env.STRATA_OFFLINE_NATIVE_ZERO=mode;
+  env.STRATA_OFFLINE_ORDERS_DISABLED='true';
+  // The reviewed-fee SQL binds the immutable Auth view at module load.
+  env.STRATA_RESTRICTED_RUNTIME_AUTH='true';
+}
 if(process.argv[2]==='src/lib/strata/qualifiedPriceBuffer.postgres.test.ts'){
- const scenario=process.argv[3]??'';
- if(!/^(reviewed|durable)\/(unknown|stale|sizing|sizing52)$/.test(scenario))throw Error('invalid offline price buffer scenario');
+ const requested=process.argv[3]??'';
+ // Reuse the same native reservation path. Only the supervisor fixture adds
+ // a process boundary after COMMIT. Never pass through an ambient flag.
+ const death=/^(reviewed|durable)\/terminal_zero_v2_native_reserve_death$/.test(requested);
+ const scenario=death ? requested.slice(0,-'_death'.length) : requested;
+ if(death)env.STRATA_OFFLINE_KILL_AFTER_RESERVE='true';
+ if(!/^(reviewed|durable)\/(unknown|stale|sizing|sizing52|terminal_zero_recross|terminal_zero_v2_prepare|terminal_zero_v2_crash|terminal_zero_v2_native_intent|terminal_zero_v2_newer_flat|terminal_zero_v2_native_reserve)$/.test(scenario))throw Error('invalid offline price buffer scenario');
  env.STRATA_OFFLINE_BUFFER_CASE=scenario;
+ if(['terminal_zero_v2_crash','terminal_zero_v2_native_intent','terminal_zero_v2_newer_flat','terminal_zero_v2_native_reserve'].includes(scenario.split('/')[1]))env.STRATA_OFFLINE_SIGNED_RESTART_FIXTURE=join(root,'cold-input.json');
 }
 if(process.argv[2]==='src/lib/strata/qualifiedQuoteSwing.postgres.test.ts'){
  if(!['mixed','partial','worse','mixed-reviewed'].includes(process.argv[3]??''))throw Error('invalid offline quote swing scenario');
@@ -128,7 +152,7 @@ try {
   run(executable(bin, "createdb"), ["-h", "127.0.0.1", "-p", String(port), "-U", user, db]);
   // Only the newly created cluster receives DDL. This is test setup, not a
   // migration runner, publish hook, or application startup behavior.
-  if (!rounding && !recovery && !restore && !renewal && !auditCursor && !stoppedCashDiagnostic && !liveHistory && !telemetryArchive && !telemetryFkIsolation) run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
+  if (!rounding && !directReview && !recovery && !restore && !renewal && !auditCursor && !stoppedCashDiagnostic && !liveHistory && !telemetryArchive && !telemetryFkIsolation) run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
     ["--filter", "@workspace/db", "exec", "drizzle-kit", "push", "--force"]);
   if (rounding) {
     run(process.execPath, ["scripts/direct-rounding-postgres.cjs"]);
@@ -138,11 +162,50 @@ try {
     run(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["run", "test:v13-safety-all"], { timeout: 1_200_000 });
   } else {
     const testFile = telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
-    run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
+    if(ownerBrowser||provisioning||env.STRATA_COMBINED_FIXTURE_SHA||testFile==="src/direct-review/owner.postgres.test.ts"){
+      if(ownerBrowser){
+        env.STRATA_OWNER_CLIENT_TEST="true";
+        env.STRATA_TEST_CHROME=process.env.STRATA_TEST_CHROME;
+        if(process.env.STRATA_TEST_PLAYWRIGHT_MODULES)env.NODE_PATH+=delimiter+process.env.STRATA_TEST_PLAYWRIGHT_MODULES;
+      }
+      if(provisioning){
+        env.STRATA_DISPOSABLE_PREFLIGHT=join(root,"preflight.cjs");
+        env.STRATA_DISPOSABLE_REVISION=process.argv[3];
+        if(!/^[a-f0-9]{40}$/.test(env.STRATA_DISPOSABLE_REVISION??""))throw Error("revision required");
+      }
+      env.STRATA_OFFLINE_ORDERS_DISABLED="true";
+      env.STRATA_RESTRICTED_RUNTIME_AUTH="true";
+      run(process.execPath,["scripts/bundle-disposable-owner.mjs",join(root,"acceptance.cjs")]);
+    } else run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
       ["exec", "esbuild", testFile, "--bundle", "--platform=node", "--format=cjs",
     `--outfile=${root}/acceptance.cjs`, "--external:pg-native", "--external:pdfjs-dist",
     "--external:pdfjs-dist/*", "--external:pino", "--external:pino-pretty"]);
-    run(process.execPath, ["--test", `${root}/acceptance.cjs`]);
+    if(['terminal_zero_v2_crash','terminal_zero_v2_native_intent','terminal_zero_v2_newer_flat','terminal_zero_v2_native_reserve'].includes((env.STRATA_OFFLINE_BUFFER_CASE??'').split('/')[1])){
+      const killed=spawnSync(process.execPath,[`${root}/acceptance.cjs`],{cwd:api,env,encoding:'utf8',maxBuffer:16_000_000,timeout:30_000});
+      process.stdout.write(killed.stdout??'');process.stderr.write(killed.stderr??'');
+      const m=(killed.stdout??'').match(/^STRATA_V2_PRE_CLAIM_CHECKPOINT (.+)$/m);
+      if(killed.error||killed.signal!=='SIGKILL'||!m)throw Error('V2 fixture did not commit and reach actual worker-process SIGKILL');
+      JSON.parse(m[1]);
+      const cold={...env,STRATA_RESTART_V2_CHECKPOINT:m[1]};
+      if(env.STRATA_OFFLINE_KILL_AFTER_RESERVE==='true'){
+        const prepared=spawnSync(process.execPath,[`${root}/acceptance.cjs`],
+          {cwd:api,env:cold,encoding:'utf8',maxBuffer:16_000_000,timeout:30_000});
+        const records=(prepared.stdout??'').match(/^STRATA_V2_PREPARED_CHECKPOINT (.+)$/gm)??[];
+        if(prepared.error||prepared.signal!=='SIGKILL'||records.length!==1){
+          process.stderr.write(prepared.stderr??'');
+          throw Error('V2 reservation process did not die after committed PREPARED');
+        }
+        const checkpoint=records[0].slice('STRATA_V2_PREPARED_CHECKPOINT '.length);
+        const row=JSON.parse(checkpoint);
+        if(row.pid!==prepared.pid||row.pid===killed.pid)throw Error('missing independent PREPARED worker');
+        // No in-process witness, lease, signer or executor state crosses this
+        // boundary. Only row identities and before/after checksums cross it.
+        const recovery={...env,STRATA_RESTART_V2_PREPARED:checkpoint};
+        delete recovery.STRATA_OFFLINE_KILL_AFTER_RESERVE;
+        run(process.execPath, ["--test", `${root}/acceptance.cjs`],{env:recovery});
+      }else run(process.execPath, ["--test", `${root}/acceptance.cjs`],{env:cold});
+    }else{    run(process.execPath, ["--test", `${root}/acceptance.cjs`]);
+    }
   }
 } finally {
   if (started) {

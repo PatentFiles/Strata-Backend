@@ -3,6 +3,13 @@ export type DirectPrecisionScope=Readonly<{ownerId:string;accountId:string;relea
 type ReadAuthority=(owner:string,account:string)=>Promise<Readonly<DirectAccountRoundingIdentity>|null>;
 const sha=/^[0-9a-f]{40}$/;
 const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+/** Synchronous release fence for a previously selected session. Recheck
+ * this at the locked read and at the wire boundary without any I/O. */
+export function directPrecisionReleaseCurrent(releaseSha:string,env:NodeJS.ProcessEnv=process.env):boolean {
+ return env.NODE_ENV==='production'&&env.STRATA_DIRECT_PRECISION_ENABLED==='true'&&
+  sha.test(releaseSha)&&env.STRATA_DIRECT_PRECISION_RELEASE_SHA===releaseSha&&
+  env.RAILWAY_GIT_COMMIT_SHA===releaseSha;
+}
 /** Platform-wide, default-off feature qualification. The account's exact
  * existing reviewed registry is consulted through an owner-bound reader.
  * No owner IDs, account IDs, or financial terms are configured in Railway.
@@ -11,9 +18,7 @@ const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
  */
 export async function selectDirectPrecisionSizing(scope:DirectPrecisionScope,readAuthority:ReadAuthority,
  env:NodeJS.ProcessEnv=process.env,now:()=>number=Date.now):Promise<boolean>{
- if(env.NODE_ENV!=='production'||env.STRATA_DIRECT_PRECISION_ENABLED!=='true'||
-  !sha.test(scope.releaseSha)||env.STRATA_DIRECT_PRECISION_RELEASE_SHA!==scope.releaseSha||
-  env.RAILWAY_GIT_COMMIT_SHA!==scope.releaseSha||!uuid.test(scope.ownerId)||
+ if(!directPrecisionReleaseCurrent(scope.releaseSha,env)||!uuid.test(scope.ownerId)||
   !scope.accountId||scope.accountId.length>200||scope.accountId.trim()!==scope.accountId)return false;
  try{
   const authority=await readAuthority(scope.ownerId,scope.accountId),at=now();
