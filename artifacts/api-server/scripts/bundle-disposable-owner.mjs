@@ -42,9 +42,13 @@ if(preflight){
   if(pgUrl.username!=="supabase_admin"||!pgUrl.port||!/^\d+$/.test(pgUrl.port))throw Error("test_database_only");
   // Compile the real executable entry. Confine only the client transport to
   // this loopback cluster after checking the application's original TLS policy.
+  let transportBindings=0;
   const transport={name:"loopback-postgres",setup(plugin){
-    plugin.onResolve({filter:/^pg$/},args=>args.importer.endsWith("/direct-review/main.ts")?
-      {path:"fixture-pool",namespace:"isolated"}:undefined);
+    plugin.onResolve({filter:/^pg$/},args=>{
+      if(!args.importer.replaceAll("\\","/").endsWith("/direct-review/main.ts"))return undefined;
+      transportBindings++;
+      return {path:"fixture-pool",namespace:"isolated"};
+    });
     plugin.onLoad({filter:/.*/,namespace:"isolated"},()=>({resolveDir:process.cwd(),contents:`
       import {Pool as Pg} from "pg";
       export class Pool extends Pg{
@@ -59,4 +63,5 @@ if(preflight){
   await build({...common,entryPoints:["src/direct-review/main.ts"],outfile:preflight,plugins:[fixture,transport],
     define:{__STRATA_BUILD__:JSON.stringify({dirty:false,revision:env.STRATA_DISPOSABLE_REVISION,sourceSha256:hash("fixture source")})}});
   if(count!==1)throw Error("preflight_fixture_missing");
+  if(transportBindings!==1)throw Error("preflight_loopback_transport_missing_or_ambiguous");
 }

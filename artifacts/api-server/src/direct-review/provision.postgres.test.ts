@@ -26,7 +26,8 @@ const run=(mode:string,changes:Record<string,string>={})=>{
   return {status:out.status,output:out.stdout.trim()||out.stderr.trim()};
 };
 const account="strata-account-"+sha256("strata:v13:12345678-1111-4111-8123-123456789abc:1:2").slice(0,24);
-const sql=(file:string)=>readFileSync("../../docs/qualification/"+file+".sql","utf8");
+// SQL provenance and exact fixture section boundaries use canonical Git LF bytes.
+const sql=(file:string)=>readFileSync("../../docs/qualification/"+file+".sql","utf8").replaceAll("\r\n","\n");
 const install=plan("schema");
 const deadline=new Date(Date.now()+3600000).toISOString();
 const binding=plan("binding",revision,source,slot,deadline);
@@ -53,7 +54,7 @@ test("managed PG17 install, binding and one-shot preflight",async t=>{
     ALTER TABLE public.v13_production_account ENABLE ROW LEVEL SECURITY;
     ALTER TABLE private.kalshi_connection_credentials ENABLE ROW LEVEL SECURITY;
     GRANT USAGE ON SCHEMA private TO strata_api_runtime`);
-  const migration=readFileSync("../../supabase/migrations/20261125183143_audit_runtime_least_privilege.sql","utf8");
+  const migration=readFileSync("../../supabase/migrations/20261125183143_audit_runtime_least_privilege.sql","utf8").replaceAll("\r\n","\n");
   await db.query(migration.slice(migration.indexOf("CREATE VIEW private.strata_runtime_auth_user_v1"),
     migration.indexOf("-- Preserve the inspected invoker-rights guard")));
   await db.query(sql("direct-rounding-authority"));

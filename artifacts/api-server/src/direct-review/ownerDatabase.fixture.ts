@@ -45,11 +45,11 @@ async function setup(testPin=false) {
       role text,revoked_at timestamptz,verified_at timestamptz,verification_reason text,vault_secret_id uuid);
     CREATE TABLE vault.decrypted_secrets(id uuid, decrypted_secret text);
     CREATE TABLE public.v13_production_intent(id text);`);
-  const migration=readFileSync("../../supabase/migrations/20261125183143_audit_runtime_least_privilege.sql","utf8");
+  const migration=readFileSync("../../supabase/migrations/20261125183143_audit_runtime_least_privilege.sql","utf8").replaceAll("\r\n","\n");
   await admin.query(migration.slice(migration.indexOf("CREATE VIEW private.strata_runtime_auth_user_v1"),
     migration.indexOf("-- Preserve the inspected invoker-rights guard")));
   for (const file of ["direct-rounding-authority","direct-rounding-review-audit","direct-rounding-custody"]){
-    let sql=readFileSync("../../docs/qualification/"+file+".sql","utf8");
+    let sql=readFileSync("../../docs/qualification/"+file+".sql","utf8").replaceAll("\r\n","\n");
     if(testPin&&file==="direct-rounding-custody"){
       assert.equal(retainedDiagnostic.deploymentId,"10000000-0000-4000-8000-000000000001");
       sql=sql.replace(/\{"deploymentId":"[^']+\}/,JSON.stringify(retainedDiagnostic));
