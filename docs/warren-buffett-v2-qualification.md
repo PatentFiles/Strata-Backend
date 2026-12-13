@@ -62,3 +62,16 @@ account-specific fee and rounding evidence is not available at that stage.
 4. Require exact-build qualification and explicit owner strategy/risk approval.
    Rollback by deploying the previous qualified build while stopped. Never
    delete trading history, replay uncertain orders or bypass account controls.
+
+## Direct rounding integration (separate from Warren strategy)
+
+Default-off STRATA_DIRECT_PRECISION_ENABLED and exact
+STRATA_DIRECT_PRECISION_RELEASE_SHA are platform qualification controls.
+At owner START the worker reads its actual current reviewed registry, scoped
+by the authenticated owner and account. No account-specific environment
+variables or synthetic approvals are supported. A missing approved scope
+retains existing conservative sizing at selection; once selected, missing,
+revoked, changed or expired evidence blocks new entries. The original
+transaction receipt's deadline cannot be extended by a refresh. The dedicated
+Direct Review provisioning and genuine owner approval are separate prerequisites;
+this change does not enable them or grant order authority.
