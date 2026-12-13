@@ -1,0 +1,8 @@
+# Combined orders-disabled review only
+Sizing base: fae6ae53447375a0871e65960949f8441d4fc5ca (on #497). Existing Warren, sizing and immutable entry guards are unchanged. The V2 source and PREPARE records are disjoint from transport, order intents and reserves. Install the SQL only in disposable PostgreSQL fixtures.
+Before any later financial-intent design: a crash after recording V2 source but before the financial attempt must not consume that attempt. Preserve original provider and receive timestamps; accept only still-fresh evidence under independently reverified current account and lease, or retain the source solely as non-orderable history. Never retimestamp or retry UNKNOWN or partial fill. This paired review does not prove process-death recovery.
+
+## Crash boundary candidate
+Once a verified review source is committed, loss of its process-local branded witness makes it permanently non-orderable. Do not replay its clock or quote. The default-off replacement source path requires the current locked lease, a different holder at a higher fence, a genuinely newer crossing under the same account/policy/review/build and original terminal-zero intent, and no existing prepared/attempt claim. The old immutable source remains visible in the chain. This does not install a dispatch path.
+
+The `reviewed/terminal_zero_v2_crash` case kills the Node process after committing the source and before any PREPARE claim; the next process uses only the durable database and confirms the serialized record does not recreate a witness. This case is not a positive post-restart replacement-source admission test and does not establish runtime venue evidence.

@@ -1,3 +1,4 @@
+import {currentCross,nativeKey,nativeRecrossSelected,type NativeOrigin} from "./nativeTerminalZero";
 import {directBookDepthAudit} from "./directBookDepthAudit";
 import type {CommittedForwardSourceHint} from '../forwardTestSignalWake';
 import {directTargetReadiness} from "./directTargetReadiness";
@@ -31,6 +32,15 @@ const simulationEnvironment=()=>process.env.NODE_ENV==="test"&&!process.env.RAIL
  /^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??"");
 export type DirectWorkerPin=Readonly<{holderId:string;fencingToken:string;credentialFingerprint:string;releaseSha:string}>;
 export type DirectScope=Readonly<{accountId:string;ownerId:string|null;worker?:DirectWorkerPin}>;
+// Opt-in review hook. There is no production caller or transport path.
+export type V2RecrossProducerWitness=Readonly<{kind:"V2_RECROSS_READ_ONLY"}>;
+const recrossProducerWitnesses=new WeakMap<V2RecrossProducerWitness,{sourceJson:string;prevProviderMs:number;prevReceivedMs:number}>();
+export function readRecrossProducerWitness(witness:V2RecrossProducerWitness){
+ const evidence=recrossProducerWitnesses.get(witness);
+ return evidence?{source:JSON.parse(evidence.sourceJson) as DirectEvaluation,
+   prevProviderMs:evidence.prevProviderMs,prevReceivedMs:evidence.prevReceivedMs}:null;
+}
+
 type TransferredPosition=Readonly<{
  positionId:string;credentialId:string;financialAccountId:string;providerConnectionId:string;
  vaultSecretId:string;feeDigest:string;policyHash:string;
@@ -52,9 +62,11 @@ export type DirectEvaluation={
  direct_quote_evidence:Quote;
  /** A fresh observation after one committed pre-order price refusal, never a wire replay. */
  price_retry_of?:string;
+ /** Issued only by the current BRTI producer, sealed and read back on PREPARE. */
+ native_zero?:NativeOrigin;
 };
 type Point={price:number;provider:number;received:number};
-type Prior={ticker:string;target:number;open:number;close:number;point:Point};
+type Prior={brti?:DecisionBrtiEvent;ticker:string;target:number;open:number;close:number;point:Point};
 // Match champion research's 30-second receipt-time velocity, using only
 // this producer's own validated, consecutive observations.
 function observedVelocity(points:Point[]):number|null{
@@ -178,6 +190,7 @@ export class DirectEntrySource{
  readonly #secret=randomBytes(32);
  readonly #scope:DirectScope;
  readonly #environment:Environment;
+ #pendingNative:{id:string;bytes:string}|null=null;
  #prior:Prior|null=null;#points:Point[]=[];#running=false;#lastClock=-1;
  #retryRehearsal=false;
  #selectedBot:string=V13_CHAMPION_PARAMETER_SET.id;#warren:WarrenBuffettResearch|null=null;
@@ -348,9 +361,10 @@ export class DirectEntrySource{
  }
  #now(){const n=this.clock();requireProof(time(n)&&n>=this.#lastClock,"direct_entry_clock_regressed");this.#lastClock=n;return n;}
  #seal(bytes:string){return createHmac("sha256",this.#secret).update(bytes,"utf8").digest("hex");}
- async capture(db:Query,signal?:AbortSignal,afterCommit?:(hint:DirectCommittedMetadataSource)=>void):Promise<string|null>{
+ async capture(db:Query,signal?:AbortSignal,afterCommit?:(hint:DirectCommittedMetadataSource)=>void,afterBlockedV2?:(witness:V2RecrossProducerWitness)=>void,
+  nativeOrigin?:(s:DirectEvaluation,previous:DecisionBrtiEvent)=>NativeOrigin|null):Promise<string|null>{
   requireProof(!this.#transferredPosition,"held_only_worker_cannot_open_entries");
-  if(this.#running)return null;this.#running=true;
+  if(this.#running)return null;this.#running=true;this.#pendingNative=null;
   const audit:Pick<LiveDecisionInput,"outcome"|"reasonCode"|"reasonDetail"|"market"|"direction"|"signal"|"sourceId"|"facts">={
    outcome:"ERROR",reasonCode:"live_evaluation_incomplete",facts:{}
   };
@@ -399,7 +413,7 @@ export class DirectEntrySource{
     received>prior.point.received&&provider-prior.point.provider<=AGE&&received-prior.point.received<=AGE;
    if(!continuous)this.#points=[];
    this.#points=[...this.#points.filter(p=>received-p.received<=30000),point].slice(-180);
-   this.#prior={ticker:market.ticker,target,open,close,point};
+   this.#prior={ticker:market.ticker,target,open,close,point,...(this.#usesBrti?{brti:btc.brti}:{})};
    const warren=this.#warren?.observe({market:market.ticker,target,btc:btc.price,openMs:open,closeMs:close,
     nowMs:now,providerAtMs:provider,receivedAtMs:received,marketObservedAtMs:fetched});
    facts.continuous=continuous;
@@ -493,6 +507,28 @@ export class DirectEntrySource{
     "ON CONFLICT DO NOTHING RETURNING id",
     [id,account,ticker,crossing,new Date(observed),new Date(oldest),new Date(close),bytes,sourceHash,this.#scope.ownerId]);
    if(r.rows.length!==1||r.rows[0].id!==id){
+    // A duplicate V1 claim is never reused. Only the live, continuously
+    // observed champion crossing can stage a different, worker-sealed key.
+    // It has no durable effect until native PREPARE commits successfully.
+    if(nativeOrigin&&this.#usesBrti&&this.#environment==="LIVE_OBSERVATION"&&
+       !this.#warren&&!priceRetryOf&&prior.brti&&isCurrentDecisionBrti(prior.brti)&&currentCross(source,prior.brti)){
+     const origin=nativeOrigin(source,prior.brti);
+     if(origin){
+      const successor:DirectEvaluation={...source,crossing_key:nativeKey(ticker),native_zero:origin};
+      const next:Unsigned={version:1,account,owner:this.#scope.ownerId,ticker,evaluation:id,oldest,observed,
+       closesAt:close,environment:this.#environment,source:successor,quote};
+      this.#pendingNative={id,bytes:JSON.stringify({...next,producerSeal:this.#seal(JSON.stringify(next))})};
+      audit.outcome="PASS";audit.reasonCode="native_terminal_zero_pending";
+      return id;
+     }
+    }
+    if(afterBlockedV2&&!source.price_retry_of&&source.fresh_cross&&continuous&&this.#scope.worker&&this.#scope.ownerId&&
+      !process.env.RAILWAY_ENVIRONMENT_ID&&!process.env.RAILWAY_SERVICE_ID&&!process.env.RAILWAY_PROJECT_ID&&
+      /^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??"")){
+     const w=Object.freeze({kind:"V2_RECROSS_READ_ONLY"} as const);
+     recrossProducerWitnesses.set(w,{sourceJson:JSON.stringify(source),prevProviderMs:prior.point.provider,prevReceivedMs:prior.point.received});
+     try{afterBlockedV2(w);}catch{/* optional read-only observer cannot affect existing admission */}
+    }
     audit.outcome="BLOCKED";audit.reasonCode="crossing_already_consumed";
     audit.reasonDetail="Existing immutable entry-source claim prevented a duplicate crossing.";
     return null;
@@ -532,6 +568,31 @@ export class DirectEntrySource{
      botId:this.#selectedBot,releaseSha:this.#scope.worker.releaseSha,observedAtMs:auditAt,stage:"OBSERVATION"});
   }
  }
+ // This handoff is private to the producing process. A deserialized row
+ // cannot populate it. FINAL always uses readExact and the durable FK.
+ pendingNative(id:string,now:number):DirectEvaluation|null{
+  const pending=this.#pendingNative;
+  if(!pending||pending.id!==id)return null;
+  const s=(JSON.parse(pending.bytes) as Receipt).source;
+  requireProof(s.native_zero&&s.worker_pin&&nativeRecrossSelected(s.worker_pin.releaseSha)&&
+    currentCross(s,s.native_zero.previous),"native_recross_staged_source_expired");
+  assertDirectEntryQuoteEvidence(s,now);
+  DirectEntrySource.#validatedDigests.set(s,sha(pending.bytes));
+  return Object.freeze(s);
+ }
+ async registerNative(tx:PoolClient,source:DirectEvaluation,now:number) {
+  const pending=this.#pendingNative;
+  requireProof(pending&&canonical(this.pendingNative(source.id,now))===canonical(source),"native_recross_unowned_source");
+  this.#pendingNative=null;
+  await this.#assertDatabase(tx);
+  const result=await tx.query(`INSERT INTO public.strata_direct_entry_source
+    (id,account_id,market_ticker,crossing_key,observed_at,oldest_source_at,closes_at,evidence_bytes,evidence_sha256)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING RETURNING id`,
+    [source.id,source.account_id,source.market_ticker,source.crossing_key,new Date(source.evaluated_at),
+     new Date(source.original_oldest_ms),new Date(source.market_close_ms),pending.bytes,sha(pending.bytes)]);
+  requireProof(result.rowCount===1&&canonical(await this.readExact(tx,source.id,this.#now()))===canonical(source),
+    "native_recross_durable_source_mismatch");
+ }
  async readExact(db:Query,id:string,now:number):Promise<DirectEvaluation|null>{
   if(!UUID.test(id)||!time(now))return null;
   await this.#assertDatabase(db);
@@ -559,7 +620,11 @@ export class DirectEntrySource{
     canonical(s.worker_pin)!==canonical(this.#scope.worker??null)||canonical(s.direct_quote_evidence)!==canonical(receipt.quote)||
     s.evaluation_source!==(this.#environment==="SIMULATION"?"direct_simulation_v1":"direct_live_v1")||
     receipt.ticker!==row.market_ticker||receipt.ticker!==s.market_ticker||s.crossing_key!==row.crossing_key||
-    s.crossing_key!==s.market_ticker+":first"||!time(receipt.oldest)||!time(receipt.observed)||!time(receipt.closesAt)||
+    (s.native_zero!==undefined?
+      (!s.native_zero||s.native_zero.kind!=="NATIVE_BRTI_ZERO_V1"||!this.#usesBrti||this.#environment!=="LIVE_OBSERVATION"||
+       !s.worker_pin||!nativeRecrossSelected(s.worker_pin.releaseSha)||s.crossing_key!==nativeKey(s.market_ticker)||
+       receipt.priceRetryProtocol!==undefined||!currentCross(s,s.native_zero.previous)):
+      s.crossing_key!==s.market_ticker+":first")||!time(receipt.oldest)||!time(receipt.observed)||!time(receipt.closesAt)||
     receipt.oldest>receipt.observed||receipt.observed>now||now-receipt.oldest>AGE||now>=receipt.closesAt||
     new Date(row.oldest_source_at).getTime()!==receipt.oldest||new Date(row.observed_at).getTime()!==receipt.observed||
     new Date(row.closes_at).getTime()!==receipt.closesAt||Date.parse(s.evaluated_at)!==receipt.observed||

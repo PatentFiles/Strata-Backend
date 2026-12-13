@@ -1,3 +1,4 @@
+import {previewDirectReview} from "../lib/strata/directRoundingReview";
 import {pool} from '@workspace/db';
 import {readOwnerBotCatalog,selectOwnedBot,prepareOwnerBotChange} from '../lib/strategies/ownerBotCatalog';
 import {economicDischargeRouter} from './economicExitDischargeRoute';
@@ -350,11 +351,22 @@ function qualificationRequest(body: unknown): Record<string, unknown> {
 
 export function createUserExecutionRouter(requireUser: RequestHandler, port: UserScopePort): IRouter {
   const router: IRouter = Router();
-  router.use("/fees/runtime-db-session-attestation", (_req, res, next) => {
+  router.use(["/fees/runtime-db-session-attestation", "/rounding/direct/review"], (_req, res, next) => {
     res.setHeader("Cache-Control", "private, no-store");
     next();
   });
   router.use(requireUser);
+  // The retained Direct scope is visible only to its confirmed AAL2 owner.
+  // The app and worker never receive an issuer connection or confirmation route.
+  router.post("/rounding/direct/review", async (req, res) => {
+    const actor = subject(res);
+    if (!actor) return void res.status(401).json({error: "Unauthorized"});
+    if (Object.keys(req.query).length) return void res.status(400).json({error: "account_id_only"});
+    const result = await previewDirectReview(pool, actor.toLowerCase(), req.body);
+    const status = result.ok ? 200 : ["confirmed_administrator_required","confirmed_owner_required"].includes(result.reason) ? 403
+      : result.reason === "account_id_only" ? 400 : 409;
+    res.status(status).json(sanitizePublic(result));
+  });
   // Owner-scoped maintenance only: a confirmed STOP/DISARM must precede this.
   // Never submit an order, alter the risk policy, release holds or START.
   // An expired cash timestamp is maintenance, not evidence of a running bot.
