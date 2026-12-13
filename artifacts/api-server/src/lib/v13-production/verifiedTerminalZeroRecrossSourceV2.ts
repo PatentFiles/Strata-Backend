@@ -74,9 +74,15 @@ export async function recordVerifiedRecrossSourceV2(ledger:ProductionLedger,p:Ar
      !Number.isSafeInteger(priorSource.body?.observedAtMs)||
      freshProofAt<=Math.max(priorSource.body.originalOldestAtMs,priorSource.body.observedAtMs))
     return blocked('v2_replacement_requires_fresh_proof_and_new_fence');
+   // Signed expiry releases cash, never the one later ENTRY. A native attempt
+   // has no shadow claim. Count it under the same locked account, including a
+   // terminal BLOCKED row, without depending on optional rehearsal columns.
    const attempt=await tx.query(`SELECT 1 FROM strata_terminal_zero_candidate.prepare_claim
      WHERE account_id=$1 AND market=$2
-     UNION ALL SELECT 1 FROM strata_terminal_zero_candidate.claim WHERE account_id=$1 AND market=$2 LIMIT 1`,[p.accountId,p.market]);
+     UNION ALL SELECT 1 FROM strata_terminal_zero_candidate.claim WHERE account_id=$1 AND market=$2
+     UNION ALL SELECT 1 FROM public.v13_production_intent
+       WHERE account_id=$1 AND market=$2 AND kind='ENTRY' AND id<>$3
+     LIMIT 1`,[p.accountId,p.market,p.originalIntentId]);
    if(attempt.rowCount)return blocked('v2_replacement_attempt_already_claimed');
   }else if(p.supersedesSourceId)return blocked('v2_replacement_prior_source_missing');
   const id=randomUUID();
@@ -93,4 +99,3 @@ export async function recordVerifiedRecrossSourceV2(ledger:ProductionLedger,p:Ar
   return result.rowCount===1?{status:'VERIFIED_SOURCE_ONLY' as const,id,executionAuthority:'NONE' as const}:blocked('v2_crossing_already_recorded');
  },{lockTimeoutMs:1200});
 }
-

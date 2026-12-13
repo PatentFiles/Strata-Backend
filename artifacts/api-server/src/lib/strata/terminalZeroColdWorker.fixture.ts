@@ -17,7 +17,9 @@ import {ProductionExecutor} from '../v13-production/executor';
 import {verifyReviewedApiFeeSourceStage} from './apiFeeSourceStage';
 import {verifyDurableFeeStage} from './durableFeeConsumers';
 
-export async function runColdWorkerRecross(db:Pool,old:any){
+import {recoverCommittedReservation,type PreparedCheckpoint} from './terminalZeroPreparedRestart.fixture';
+
+export async function runColdWorkerRecross(db:Pool,old:any,checkpoint?:PreparedCheckpoint){
  assert.ok(process.env.V13_DISPOSABLE_DATABASE_URL?.includes('@127.0.0.1:'));
  const {material,market,replies}=JSON.parse(readFileSync(process.env.STRATA_OFFLINE_SIGNED_RESTART_FIXTURE!,'utf8'));
  const accountId=old.account_id,ownerId=old.owner_user_id,releaseSha=old.body.releaseSha,policyHash=old.body.policyHash;
@@ -32,12 +34,16 @@ export async function runColdWorkerRecross(db:Pool,old:any){
  let signedReads=0, wireAttempts=0, signedBookReads=0, feeReads=0;
  let prepareBookMode:'normal'|'worse'|'wrong-fee'='normal';
  const originalFetch=globalThis.fetch;
- const freshRead=async()=>{
+ const freshSnapshot=async()=>{
   const read=await readOwnedKalshiFeeds(material,Date.now(),(creds,path,query='',fetcher,host,owner,signal)=>
    getScopedKalshiJson(creds,path,query,globalThis.fetch,'https://external-api.kalshi.com',owner,signal));
-  assert.ok(read.ok,JSON.stringify(read));
+  assert.ok(read.ok,'cold signed mock read failed');
   const snapshot=personalAccountSnapshot({subaccount:1,exchangeIndex:2,keyFingerprint:fingerprint},read,requests);
   assert.ok('identity' in snapshot&&snapshot.authenticated&&snapshot.complete,JSON.stringify(snapshot));
+  return snapshot;
+ };
+ const freshRead=async()=>{
+  const snapshot=await freshSnapshot();
   const current=await ledger.readAccount();
   const receipt=await ledger.reconcile(snapshot,current.revision,Date.now());
   const committed=(await db.query(`SELECT id FROM public.v13_production_observation
@@ -79,14 +85,18 @@ export async function runColdWorkerRecross(db:Pool,old:any){
  let socket:ReturnType<typeof openDecisionBrtiConnection>|undefined;
  let timer:ReturnType<typeof setInterval>|undefined;
  try{
-  // The prior process truly died and cold PostgreSQL proved flat/zero attempts.
+  process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED='true';
+  if(checkpoint){
+   await recoverCommittedReservation(db,ledger,old,checkpoint,freshSnapshot);
+   assert.equal(wireAttempts,0);
+  }
+  // A new lease and new BRTI crossing can only be tested after signed flatness.
   // Obtain new signed reads before touching lease; this is only the fixture's
   // lease row, not a call to user ARM/START or production recovery.
   await new Promise(r=>setTimeout(r,Math.max(0,old.body.originalOldestAtMs+5100-Date.now())));
-  process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED='true';
   const prior=await freshRead();assert.equal(prior.snapshot.positions.length,0);
   const [prev]=(await db.query('SELECT * FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1',[accountId])).rows;
-  const holderId='cold-disposable-restart',now=new Date().toISOString();
+  const holderId=checkpoint?'post-expiry-disposable-restart':'cold-disposable-restart',now=new Date().toISOString();
   assert.equal((await db.query(RELEASE_LEASE_SQL,[accountId,ownerId,now])).rowCount,1);
   assert.equal((await db.query(ARM_LEASE_SQL,[accountId,ownerId,fingerprint,prev.vault_secret_id,now,prev.provider_connection_id,prev.financial_account_id])).rowCount,1);
   const [scope]=(await db.query(ACQUIRE_LEASE_SQL,[accountId,holderId,now,fingerprint,prev.vault_secret_id,prev.provider_connection_id,prev.financial_account_id,ownerId,now])).rows;
@@ -114,6 +124,23 @@ export async function runColdWorkerRecross(db:Pool,old:any){
    priorReceiptId:prior.id,currentReceiptId:current.id,priorSnapshot:prior.snapshot,currentSnapshot:current.snapshot,now:Date.now};
   assert.equal((await recordVerifiedRecrossSourceV2(ledger,{...args,now:()=>Date.now()+5100})).status,'REFUSED');
   assert.equal((await recordVerifiedRecrossSourceV2(ledger,{...args,fencingToken:String(old.fencing_token)})).status,'REFUSED');
+  if(checkpoint){
+   // A stronger test than just replaying a stale witness. Even a completely
+   // new crossing and valid new fence cannot reopen a consumed market.
+   const refused=await recordVerifiedRecrossSourceV2(ledger,args);
+   assert.equal(refused.status,'REFUSED','new source admitted for spent market');
+   assert.equal(refused.reason,'v2_replacement_attempt_already_claimed');
+   const final=(await db.query(`SELECT
+    (SELECT count(*)::int FROM strata_terminal_zero_candidate.verified_v2_source WHERE account_id=$1 AND market=$2) sources,
+    (SELECT count(*)::int FROM public.v13_production_intent WHERE account_id=$1 AND market=$2 AND recross_v2_source_id IS NOT NULL) attempts,
+    (SELECT count(*)::int FROM public.v13_production_intent WHERE id=$3 AND terminal AND state='BLOCKED' AND reserved_micros=0) blocked`,
+    [accountId,old.market,checkpoint.id])).rows[0];
+   assert.deepEqual(final,{sources:2,attempts:1,blocked:1});
+   assert.equal(wireAttempts,0);
+   console.log('STRATA_V2_SPENT_SLOT_PASS',JSON.stringify({feeMode:checkpoint.feeMode,distinctNewCrossingRefused:true,
+    newFence:true,...final,signedReads,wireAttempts,realOrders:0,executionAuthority:'NONE'}));
+   return;
+  }
   // The two deliberately contradictory committed local states are disposable
   // native rows and must not be interpreted as signed terminal-zero evidence.
   for(const [state,terminal,filled] of [['UNKNOWN',false,0],['TERMINAL',true,1]] as const){
@@ -139,7 +166,9 @@ export async function runColdWorkerRecross(db:Pool,old:any){
   assert.ok(accepted.status==='VERIFIED_SOURCE_ONLY');
   const scoped=await ledger.readAccount();
   const policy=await lockOwnedAccountPolicy(db,scoped,ownerId);
-  const feeMode=policy.feeSourceUrl.startsWith('strata-durable-')?'durable':'reviewed';
+  const {feeSourceUrl,feePolicyVersion,feeFormulaVersion}=policy;
+  assert.ok(feeSourceUrl&&feePolicyVersion&&feeFormulaVersion,'fee source and versions must remain bound');
+  const feeMode=feeSourceUrl.startsWith('strata-durable-')?'durable':'reviewed';
   if(feeMode==='durable')Object.assign(process.env,{STRATA_DURABLE_OWNER_FEE_ENABLED:'true',STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED:'true'});
   const publicGet=(path:string)=>globalThis.fetch('https://external-api.kalshi.com'+path).then(r=>r.json());
   let executorSnapshot=current.snapshot;
@@ -157,12 +186,12 @@ export async function runColdWorkerRecross(db:Pool,old:any){
     const poll=runPollDuringMarket;runPollDuringMarket=undefined;if(poll)await poll();
     let verifiedAtMs:number;
     if(feeMode==='reviewed'){
-     const fresh=await verifyReviewedApiFeeSourceStage(ownerId,'ORDER_ENTRY',policy.feeSourceUrl,ticker,{db});
+     const fresh=await verifyReviewedApiFeeSourceStage(ownerId,'ORDER_ENTRY',feeSourceUrl,ticker,{db});
      assert.ok(fresh.ok,JSON.stringify(fresh));
-     assert.equal(fresh.identity.marketTicker,ticker);assert.equal(fresh.identity.sourceUrl,policy.feeSourceUrl);
+     assert.equal(fresh.identity.marketTicker,ticker);assert.equal(fresh.identity.sourceUrl,feeSourceUrl);
      verifiedAtMs=fresh.identity.verifiedAtMs;
     }else{
-     const fresh=await verifyDurableFeeStage(ownerId,accountId,policy.feeSourceUrl,'ENTRY',ticker,undefined,db);
+     const fresh=await verifyDurableFeeStage(ownerId,accountId,feeSourceUrl,'ENTRY',ticker,undefined,db);
      assert.ok(fresh.ok,JSON.stringify(fresh));
      assert.equal(fresh.marketTicker,ticker);assert.equal(fresh.sourceDigest,scoped.fee_artifact_digest);
      verifiedAtMs=fresh.verifiedAtMs;
@@ -175,8 +204,8 @@ export async function runColdWorkerRecross(db:Pool,old:any){
      publicGet('/trade-api/v2/series/fee_changes'),publicGet('/trade-api/v2/events/fee_changes')
     ]);
     return ownedMarketEvidence({market:ticker,side,purpose,bookPayload,seriesPayload,marketPayload,eventPayload,seriesChangesPayload,eventChangesPayload,
-     observedAtMs,nowMs:Date.now(),configuredStakeCents:1500,policyVersion:policy.feePolicyVersion,sourceUrl:policy.feeSourceUrl,
-     formulaVersion:policy.feeFormulaVersion,artifactDigest:prepareBookMode==='wrong-fee'?'f'.repeat(64):scoped.fee_artifact_digest!,
+     observedAtMs,nowMs:Date.now(),configuredStakeCents:1500,policyVersion:feePolicyVersion,sourceUrl:feeSourceUrl,
+     formulaVersion:feeFormulaVersion,artifactDigest:prepareBookMode==='wrong-fee'?'f'.repeat(64):scoped.fee_artifact_digest!,
      policyHash,verifiedAtMs});
    },
   };
@@ -229,6 +258,20 @@ export async function runColdWorkerRecross(db:Pool,old:any){
    const reservedAccount=await ledger.readAccount();
    assert.equal(BigInt(reservedAccount.reserved_micros),BigInt(before.reserved_micros)+prepAmount);
    assert.equal(reservedAccount.cash_micros,before.cash_micros);
+   if(process.env.STRATA_OFFLINE_KILL_AFTER_RESERVE==='true'){
+    // prepareTerminalZeroV2Review returned only after COMMIT. A separate pool
+    // read above already saw the intent, position and matching cash reserve.
+    assert.equal(wireAttempts,0);
+    assert.equal(feeMode,process.env.STRATA_OFFLINE_BUFFER_CASE?.split('/')[0]);
+    const checkpoint:PreparedCheckpoint={pid:process.pid,id:created.id,sourceId:accepted.id,
+     feeMode,preparedDigest:digest(prepared),originalDigest:digest((await db.query(
+      'SELECT * FROM public.v13_production_intent WHERE id=$1',[old.original_intent_id])).rows[0]),
+     cash:before.cash_micros,reservedBefore:before.reserved_micros,amount:String(prepAmount)};
+    await new Promise<void>((resolve,reject)=>process.stdout.write(
+     'STRATA_V2_PREPARED_CHECKPOINT '+JSON.stringify(checkpoint)+'\n',err=>err?reject(err):resolve()));
+    process.kill(process.pid,'SIGKILL');
+    throw Error('PREPARED fixture survived SIGKILL');
+   }
    await assert.rejects(executor.prepareTerminalZeroV2Review(input),/v2_prepare_current_flat_receipt_missing/);
    assert.equal((await state()).length,1);
    await executor.dispatch(created.id);
@@ -319,7 +362,7 @@ export async function runColdWorkerRecross(db:Pool,old:any){
    }
    const responses=await Promise.all([executor.prepareTerminalZeroV2Review(nativeInput),executor.prepareTerminalZeroV2Review(nativeInput)]);
    assert.deepEqual(responses.map(r=>r.status).sort(),['ALREADY_CLAIMED','NATIVE_INTENT_REVIEW_ONLY']);
-   const native=responses.find(r=>r.status==='NATIVE_INTENT_REVIEW_ONLY');assert.ok(native&&'id' in native);
+   const native=responses.find(r=>r.status==='NATIVE_INTENT_REVIEW_ONLY');assert.ok(native&&'id' in native&&native.id);
    const {rows:[row]}=await db.query(`SELECT i.*, (SELECT count(*)::int FROM public.v13_production_position p WHERE p.id=i.id) positions,
     (SELECT count(*)::int FROM strata_terminal_zero_candidate.prepare_claim c WHERE c.account_id=i.account_id AND c.market=i.market) shadow_claims,
     (SELECT count(*)::int FROM public.v13_production_observation o WHERE o.account_id=i.account_id AND o.payload->>'id'=i.id

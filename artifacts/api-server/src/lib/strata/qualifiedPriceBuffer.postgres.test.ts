@@ -6,7 +6,30 @@ assert.ok(mode === 'reviewed' || mode === 'durable');
 assert.ok(outcome === 'unknown' || outcome === 'stale' || outcome === 'sizing' || outcome === 'sizing52' || outcome === 'terminal_zero_recross' || outcome === 'terminal_zero_v2_prepare' || outcome === 'terminal_zero_v2_crash' || outcome === 'terminal_zero_v2_native_intent' || outcome === 'terminal_zero_v2_newer_flat' || outcome === 'terminal_zero_v2_native_reserve');
 // The runner strips ambient secrets, starts a disposable loopback database,
 // and denies external sockets. The only simulated POST is caught in memory.
-if(process.env.STRATA_RESTART_V2_CHECKPOINT){
+if(process.env.STRATA_RESTART_V2_PREPARED){
+ test('fresh worker verifies a committed no-wire reservation through signed expiry only',async()=>{
+  assert.equal(outcome,'terminal_zero_v2_native_reserve');
+  assert.equal(process.env.STRATA_RESTART_V2_CHECKPOINT,undefined);
+  const url=process.env.V13_DISPOSABLE_DATABASE_URL;
+  assert.ok(url&&url===process.env.DATABASE_URL&&/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(url));
+  const {Pool}=await import('pg');
+  const db=new Pool({connectionString:url});
+  const checkpoint=JSON.parse(process.env.STRATA_RESTART_V2_PREPARED!);
+  try{
+   const target=new URL(url);
+   const result=await db.query(`SELECT s.*,a.owner_user_id
+     FROM strata_terminal_zero_candidate.verified_v2_source s
+     JOIN public.v13_production_account a ON a.id=s.account_id
+     JOIN public.v13_production_intent i ON i.account_id=s.account_id AND i.market=s.market
+       AND i.recross_v2_source_id=s.id AND i.recross_v2_original_intent_id=s.original_intent_id
+     WHERE i.id=$1 AND i.state='PREPARED' AND s.id=$2 AND current_database()=$3
+       AND current_user='v13_test' AND host(inet_server_addr())='127.0.0.1' AND inet_server_port()=$4`,
+     [checkpoint.id,checkpoint.sourceId,target.pathname.slice(1),Number(target.port)]);
+   assert.equal(result.rowCount,1);
+   await (await import('./terminalZeroColdWorker.fixture')).runColdWorkerRecross(db,result.rows[0],checkpoint);
+  }finally{await db.end();}
+ });
+}else if(process.env.STRATA_RESTART_V2_CHECKPOINT){
  test('cold process keeps crash-before-prepare row inert',async()=>{
   // Neither process is authorized to send orders. The fresh process has no
   // BRTI session and cannot reconstruct the former process's opaque witness.

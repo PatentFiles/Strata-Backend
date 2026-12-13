@@ -78,7 +78,12 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
 if(process.argv[2]==='src/lib/strata/qualifiedPriceBuffer.postgres.test.ts'){
- const scenario=process.argv[3]??'';
+ const requested=process.argv[3]??'';
+ // Reuse the same native reservation path. Only the supervisor fixture adds
+ // a process boundary after COMMIT. Never pass through an ambient flag.
+ const death=/^(reviewed|durable)\/terminal_zero_v2_native_reserve_death$/.test(requested);
+ const scenario=death ? requested.slice(0,-'_death'.length) : requested;
+ if(death)env.STRATA_OFFLINE_KILL_AFTER_RESERVE='true';
  if(!/^(reviewed|durable)\/(unknown|stale|sizing|sizing52|terminal_zero_recross|terminal_zero_v2_prepare|terminal_zero_v2_crash|terminal_zero_v2_native_intent|terminal_zero_v2_newer_flat|terminal_zero_v2_native_reserve)$/.test(scenario))throw Error('invalid offline price buffer scenario');
  env.STRATA_OFFLINE_BUFFER_CASE=scenario;
  if(['terminal_zero_v2_crash','terminal_zero_v2_native_intent','terminal_zero_v2_newer_flat','terminal_zero_v2_native_reserve'].includes(scenario.split('/')[1]))env.STRATA_OFFLINE_SIGNED_RESTART_FIXTURE=join(root,'cold-input.json');
@@ -149,7 +154,24 @@ try {
       const m=(killed.stdout??'').match(/^STRATA_V2_PRE_CLAIM_CHECKPOINT (.+)$/m);
       if(killed.error||killed.signal!=='SIGKILL'||!m)throw Error('V2 fixture did not commit and reach actual worker-process SIGKILL');
       JSON.parse(m[1]);
-      run(process.execPath, ["--test", `${root}/acceptance.cjs`],{env:{...env,STRATA_RESTART_V2_CHECKPOINT:m[1]}});
+      const cold={...env,STRATA_RESTART_V2_CHECKPOINT:m[1]};
+      if(env.STRATA_OFFLINE_KILL_AFTER_RESERVE==='true'){
+        const prepared=spawnSync(process.execPath,[`${root}/acceptance.cjs`],
+          {cwd:api,env:cold,encoding:'utf8',maxBuffer:16_000_000,timeout:30_000});
+        const records=(prepared.stdout??'').match(/^STRATA_V2_PREPARED_CHECKPOINT (.+)$/gm)??[];
+        if(prepared.error||prepared.signal!=='SIGKILL'||records.length!==1){
+          process.stderr.write(prepared.stderr??'');
+          throw Error('V2 reservation process did not die after committed PREPARED');
+        }
+        const checkpoint=records[0].slice('STRATA_V2_PREPARED_CHECKPOINT '.length);
+        const row=JSON.parse(checkpoint);
+        if(row.pid!==prepared.pid||row.pid===killed.pid)throw Error('missing independent PREPARED worker');
+        // No in-process witness, lease, signer or executor state crosses this
+        // boundary. Only row identities and before/after checksums cross it.
+        const recovery={...env,STRATA_RESTART_V2_PREPARED:checkpoint};
+        delete recovery.STRATA_OFFLINE_KILL_AFTER_RESERVE;
+        run(process.execPath, ["--test", `${root}/acceptance.cjs`],{env:recovery});
+      }else run(process.execPath, ["--test", `${root}/acceptance.cjs`],{env:cold});
     }else{    run(process.execPath, ["--test", `${root}/acceptance.cjs`]);
     }
   }
