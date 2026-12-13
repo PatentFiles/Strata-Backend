@@ -1,3 +1,4 @@
+import {NativeTerminalZero,nativeKey} from "./nativeTerminalZero";
 import type {ProtectiveSealFreshness} from "../strata/ownedProtectiveFinancialIntent";
 import {boundedProtectiveFeeReadDatabase,boundedProtectiveHeldObservationDatabase,ProtectivePreparationInterrupted,type ProtectivePreparationDeadline} from "../strata/protectivePreparationDeadline";
 import {observePrepareRead,PrepareReadCapture} from './prepareReadTiming';
@@ -5,7 +6,8 @@ import {captureEconomicProtectiveEvidence} from '../strata/economicExitProtectiv
 import {economicExitFinalityEnabled} from '../strata/economicExitDischargeScope';
 import {readEconomicRuntimeEvidence} from '../strata/economicExitRuntimeEvidence';
 import {OWNED_GATE_READ_SQL} from "./ownedGateRead";
-import {DirectEntrySource,assertDirectEntryQuoteEvidence,assertWarrenWindowAtSend,type DirectEvaluation,type DirectCommittedMetadataSource} from "./directEntrySource";
+import {DirectEntrySource,assertDirectEntryQuoteEvidence,assertWarrenWindowAtSend,type DirectEvaluation,type DirectCommittedMetadataSource,readRecrossProducerWitness,type V2RecrossProducerWitness} from "./directEntrySource";
+import {isCurrentDecisionBrti} from "../brtiDecisionEvents";
 import {encodeProductionOrder} from "./transport";
 import {readPrepareEntryCapacity} from "./prepareEntryCapacity";
 import {FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID, PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET_ID, CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID, cashAllocationPercentFromPresetId, isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
@@ -27,6 +29,7 @@ import {planFractionalIocExit} from "./fractionalExitPlanner";
 import {assertCanonicalEntryQuoteEvidence} from "./entryQuoteEvidence";
 import {assertAuthorizedEntrySourceReference as assertChampionSourceReference} from "./sourceReference";
 import {WARREN_BOT} from "../strategies/warrenBotIdentity";
+import {assessWarrenV2Entry} from "../strategies/warrenV2EntryAssessment";
 import {assertOwnedBotAtOrder} from "../strategies/ownerBotCatalog";
 import {captureEntryPriceDiagnostics, type EntryPriceDiagnostics} from "./entryPriceDiagnostics";
 import {beginExecutionStage,type TimingObserver,type ExecutionStage,type StageContext} from "./stageTiming";
@@ -124,6 +127,13 @@ export class ProductionExecutor {
   /** Set by actual production factories until independent source qualification. */
   private independentEntryHold = false;
   #directSource:DirectEntrySource|null=null;
+  #nativeZero:NativeTerminalZero|null=null;
+  bindNativeTerminalZero(sha:string,policyHash:string,admitted:()=>boolean){
+    requireProof(!this.#nativeZero&&this.#directSource?.environment==="LIVE_OBSERVATION"&&
+      this.exchange.mode==="LIVE"&&this.accountOwnerUserId&&this.authorizeFinalEntry&&!this.heldReconcile&&
+      /^[a-f0-9]{64}$/.test(policyHash),"native_recross_binding_invalid");
+    this.#nativeZero=new NativeTerminalZero(sha,policyHash,admitted);
+  }
   /** Test-only binding. Real factories remain contained; a source label or
    * environment flag alone cannot turn on independent live orders. */
   bindIndependentSimulationSource(source:DirectEntrySource):void {
@@ -196,11 +206,170 @@ export class ProductionExecutor {
       throw error;
     }
   }
+  /** Orders-disabled review integration only. It does not write a v13 intent,
+   * reserve money, issue a wire token, or take a production caller. */
+  async prepareTerminalZeroV2Review(input:{enabled?:boolean;nativeIntentRehearsal?:true;nativePreparedLifecycleRehearsal?:true;v2Id:string;witness:V2RecrossProducerWitness;revalidateFlatFrom?:Snapshot}){
+    if(input.enabled!==true||process.env.RAILWAY_ENVIRONMENT_ID||process.env.RAILWAY_SERVICE_ID||
+       process.env.RAILWAY_PROJECT_ID||!/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??""))
+       return {status:"DISABLED" as const,executionAuthority:"NONE" as const};
+    if((input.nativeIntentRehearsal===true&&process.env.STRATA_NATIVE_V2_INTENT_REHEARSAL!=="true")||
+       (input.nativePreparedLifecycleRehearsal===true&&
+        (input.nativeIntentRehearsal!==true||process.env.STRATA_NATIVE_V2_PREPARED_REHEARSAL!=="true")))
+      return {status:"DISABLED" as const,executionAuthority:"NONE" as const};
+    const observed=readRecrossProducerWitness(input.witness), source=observed?.source;
+    requireProof(source?.brti&&isCurrentDecisionBrti(source.brti)&&this.#directSource?.environment==="LIVE_OBSERVATION"&&
+      !!this.accountOwnerUserId&&source.owner_user_id===this.accountOwnerUserId&&source.account_id===this.ledger.accountId,
+      "v2_prepare_current_brti_required");
+    const side=source.direction==="UP"?"YES":"NO";
+    const book=await this.exchange.market(source.market_ticker,side,undefined,"ENTRY");
+    return this.ledger.transaction(async(tx,a)=>{
+      const [v]=(await tx.query(`SELECT s.* FROM strata_terminal_zero_candidate.verified_v2_source s
+         WHERE s.id=$1 AND s.account_id=$2 AND s.market=$3 AND s.producer_observation_id=$4
+         AND NOT EXISTS (SELECT 1 FROM strata_terminal_zero_candidate.verified_v2_source n WHERE n.previous_source_id=s.id)`,
+        [input.v2Id,a.id,source.market_ticker,source.id])).rows;
+      requireProof(v&&v.body_digest===digest(v.body)&&v.body?.schema==="TERMINAL_ZERO_RECROSS_SOURCE_V2"&&
+        v.body?.executionAuthority==="NONE"&&v.body.quoteDigest===source.direct_quote_evidence.normalizedBookDigest&&
+        v.body.entryOffer===source.entry_offer&&v.body.ownerId===a.owner_user_id&&
+        v.body.releaseSha===source.worker_pin?.releaseSha&&v.body.fencingToken===source.worker_pin?.fencingToken&&
+        String(v.fencing_token)===v.body.fencingToken&&v.body.holderId===source.worker_pin?.holderId&&
+        source.worker_pin?.credentialFingerprint===a.key_fingerprint,
+        "v2_prepare_source_scope_mismatch");
+      const [active]=(await tx.query(`SELECT 1 FROM private.kalshi_account_worker_lease l
+        JOIN strata_terminal_zero_candidate.eligibility e ON e.account_id=l.execution_account_id AND e.owner_id=l.owner_user_id
+        WHERE l.execution_account_id=$1 AND l.owner_user_id=$2 AND l.holder_id=$3 AND l.fencing_token=$4
+          AND l.credential_fingerprint=$5 AND l.state='owned' AND NOT l.account_kill AND l.arm_requested
+          AND l.heartbeat_at<=clock_timestamp() AND l.heartbeat_at>clock_timestamp()-interval '5 seconds'
+          AND e.market=$6 AND e.policy_hash=$7 AND e.release_sha=$8 AND e.review_id=$9
+          AND e.enabled AND e.expires_at>clock_timestamp() FOR SHARE OF l,e`,
+        [a.id,a.owner_user_id,source.worker_pin?.holderId,source.worker_pin?.fencingToken,a.key_fingerprint,
+          source.market_ticker,v.body.policyHash,v.body.releaseSha,v.body.reviewId])).rows;
+      requireProof(active,"v2_prepare_lease_or_review_missing");
+      let currentReceiptId=v.current_receipt_id;
+      if(input.revalidateFlatFrom!==undefined){
+        // Read-only replacement of the *receipt used by this transaction*.
+        // The previously stored source, witness and original market clock do
+        // not move. A caller cannot manufacture either authenticated snapshot.
+        const previous=structuredClone(input.revalidateFlatFrom);
+        const currentSnapshot=this.#economicReconciledSnapshot;
+        const [stored]=(await tx.query(`SELECT payload,digest FROM public.v13_production_observation
+          WHERE id=$1 AND account_id=$2 AND kind='RECONCILIATION'`,[v.current_receipt_id,a.id])).rows;
+        const originalDigest=digest(previous);
+        requireProof(stored&&stored.digest===digest(stored.payload)&&stored.payload?.fullSnapshotDigest===originalDigest&&
+          stored.payload?.observedAtMs===previous.observedAtMs,"v2_flat_revalidation_old_full_proof_mismatch");
+        const now=this.now();
+        requireProof(currentSnapshot&&currentSnapshot.authenticated&&currentSnapshot.complete&&currentSnapshot.cashExact&&
+          !currentSnapshot.unexplainedCashActivity&&currentSnapshot.positions.length===0&&
+          currentSnapshot.orders.every(o=>o.terminal)&&currentSnapshot.observedAtMs>previous.observedAtMs&&
+          currentSnapshot.observedAtMs<=now&&now-currentSnapshot.observedAtMs<=5000&&
+          a.reconciled_at?.getTime()===currentSnapshot.observedAtMs&&
+          canonical(identity(a))===canonical(currentSnapshot.identity),"v2_flat_revalidation_new_full_proof_unavailable");
+        const fullDigest=digest(currentSnapshot);
+        const normalized=(x:Snapshot)=>{const {observedAtMs:_,...economics}=x;return economics;};
+        requireProof(canonical(normalized(previous))===canonical(normalized(currentSnapshot)),
+          "v2_flat_revalidation_economics_changed");
+        const [latest]=(await tx.query(`SELECT id,payload,digest FROM public.v13_production_observation
+          WHERE account_id=$1 AND kind='RECONCILIATION' AND payload->>'fullSnapshotDigest'=$2
+          ORDER BY observed_at DESC,id DESC LIMIT 1`,[a.id,fullDigest])).rows;
+        requireProof(latest&&latest.digest===digest(latest.payload)&&latest.payload?.observedAtMs===currentSnapshot.observedAtMs,
+          "v2_flat_revalidation_new_receipt_missing");
+        currentReceiptId=latest.id;
+      }
+      const [current]=(await tx.query(`SELECT 1 FROM public.v13_production_observation o
+        JOIN public.v13_production_intent i ON i.id=$3 AND i.account_id=o.account_id
+        WHERE o.id=$1 AND o.account_id=$2 AND o.kind='RECONCILIATION'
+          AND o.payload->>'fullSnapshotDigest'=$4
+          AND o.payload->'authenticated'='true'::jsonb AND o.payload->'complete'='true'::jsonb
+          AND o.payload->'counts'->'nonzeroPositions'='0'::jsonb AND o.payload->'counts'->'nonterminalOrders'='0'::jsonb
+          AND i.kind='ENTRY' AND i.state='TERMINAL' AND i.terminal AND i.filled_hundredths=0 AND i.reserved_micros=0
+          AND i.exchange_order_id IS NOT NULL AND i.market=$5
+          AND NOT EXISTS (SELECT 1 FROM public.v13_production_position pn WHERE pn.account_id=i.account_id AND pn.quantity_hundredths<>0)
+          AND NOT EXISTS (SELECT 1 FROM public.v13_production_intent j WHERE j.account_id=i.account_id AND NOT j.terminal
+            AND NOT (j.kind='EXIT' AND private.strata_has_economic_exit_discharge(j.account_id,j.client_order_id)))`,
+        [currentReceiptId,a.id,v.original_intent_id,a.evidence_digest,source.market_ticker])).rows;
+      requireProof(current&&a.reserved_micros==="0"&&!a.blocked_reason,"v2_prepare_current_flat_receipt_missing");
+      await this.gate(tx,a,false,null,false,true,undefined,true);
+      const p=await this.ledger.policy(tx,a);
+      requireProof(typeof p.policyHash==="string"&&p.policyHash===v.body.policyHash&&p.entryPolicyVersion===source.entry_policy_version,
+        "v2_prepare_policy_changed");
+      const now=this.now();
+      this.assertLiveSourceQuote(source);
+      requireProof(source.brti&&isCurrentDecisionBrti(source.brti)&&now-source.original_oldest_ms<=p.maxQuoteAgeMs,
+        "v2_prepare_brti_expired");
+      let holdPolicyHash:string|undefined;
+      if(a.owner_held_policy!=null){await this.ledger.verifyOwnerHeldPolicy(a,tx);holdPolicyHash=p.policyHash;}
+      const cap=await readPrepareEntryCapacity((sql,args)=>tx.query(sql,args),a.id,new Date(new Date(now).toISOString().slice(0,10)));
+      const stake=await this.readConfiguredStake(tx), noLossCap=this.isNoLossCapStake(stake,p);
+      const cash=money(a.cash_micros)-money(a.reserved_micros);
+      const capital=BigInt(p.capitalLimitCents)*10_000n-money(cap.basis)-money(a.reserved_micros)-(noLossCap?0n:money(cap.total_loss));
+      requireProof(stake.cents<=p.maxEntryStakeCents&&selectedAllInCashBudgetFunded({presetId:stake.presetId,
+        selectedBudgetCents:stake.capitalCents,cashMicros:money(a.cash_micros),otherReservedMicros:money(a.reserved_micros)}),
+        "v2_prepare_stake_unfunded");
+      const f=preflightV13LiveMoneyEntry({policy:p,strategyParameterSetId:source.strategy_parameter_set_id,
+        strategyParameterHash:source.strategy_parameter_hash,signal:source.signal,direction:source.direction,
+        referenceOffer:source.entry_offer,bestAskDollars:book.bestAskDollars,askLevels:book.asks,quoteAgeMs:now-book.observedAtMs,
+        nowMs:now,feeEvidence:book.fee,availableCashCents:cents(cash),capitalRemainingCents:cents(capital),openPositions:Number(cap.open),
+        realizedDailyLossCents:Math.ceil(Number(money(cap.daily_loss))/10_000),realizedTotalLossCents:Math.ceil(Number(money(cap.total_loss))/10_000),
+        configuredStakeCents:stake.cents,requireCashRisk:true,noLossCap,holdPolicyHash,retainQualifiedReference:true});
+      requireProof(f.ok,f.ok?"":f.reason);
+      requireProof(f.plannedAllInCents<=stake.cents&&f.plannedAllInCents<=p.maxEntryAllInCents,"v2_prepare_fee_inclusive_cap_exceeded");
+      if(f.cashRisk)requireProof(book.fee.cashRisk?.marketTicker===source.market_ticker&&book.fee.cashRisk.side===side&&
+        book.fee.cashRisk.policyHash===p.policyHash&&book.fee.cashRisk.artifactDigest===a.fee_artifact_digest,"v2_prepare_fee_identity");
+      requireProof(isCurrentDecisionBrti(source.brti)&&this.now()-source.original_oldest_ms<=p.maxQuoteAgeMs,"v2_prepare_observation_expired");
+      if(input.nativeIntentRehearsal===true){
+        // Same locked native create transaction and fee/stake preflight as the
+        // review preparation. This disposable variant is irreversibly BLOCKED,
+        // without a reserve, position, send capability or eligible client ID.
+        const scope=await tx.query("SELECT current_user AS who,current_database() AS db,host(inet_server_addr()) AS host");
+        requireProof(scope.rows[0]?.who==="v13_test"&&/^v13_disposable_[0-9]+$/.test(scope.rows[0]?.db)&&
+          scope.rows[0]?.host==="127.0.0.1","native_v2_rehearsal_requires_loopback");
+        const id=randomUUID(),clientOrderId="no-wire-v2-"+id;
+        const request:Request={market:source.market_ticker,side,action:"BUY",contracts:f.plan.contracts,
+          limitMicros:Math.round(f.plan.limitPrice*1_000_000),timeInForce:"IOC",reduceOnly:false,clientOrderId};
+        const preparedRehearsal=input.nativePreparedLifecycleRehearsal===true;
+        const decision={source,policy:p,preflight:f,executionAuthority:"NONE",configuredStakeCents:stake.cents,
+          ...(preparedRehearsal?{rehearsalLifecycle:"PREPARED_NO_WIRE"}:{}) ,
+          originalIntentId:v.original_intent_id,reconciliationId:currentReceiptId,sourceReconciliationId:v.current_receipt_id,recrossSourceId:input.v2Id};
+        const reserved=preparedRehearsal?BigInt(f.plannedAllInCents)*10_000n:0n;
+        // The recovery digest is an integrity checksum, NOT a wire permit.
+        // Neither the legacy source identity nor any signing capability exists.
+        const integrity=preparedRehearsal?digest({id,request,decision,policyHash:p.policyHash,fee:f.feeEvidenceFingerprint}):"0".repeat(64);
+        const native=await tx.query(`INSERT INTO public.v13_production_intent(id,account_id,crossing_key,kind,market,side,
+           request,decision,policy_hash,fee_fingerprint,capability_digest,client_order_id,reserved_micros,exit_fee_micros,
+           state,terminal,recross_v2_source_id,recross_v2_original_intent_id)
+          VALUES($1,$2,$3,'ENTRY',$4,$5,$6,$7,$8,$9,$10,$11,$12,0,$13,$14,$15,$16)
+          ON CONFLICT DO NOTHING RETURNING id`,
+          [id,a.id,source.market_ticker+":recross-v2:"+v.original_intent_id,source.market_ticker,side,
+           JSON.stringify(request),JSON.stringify(decision),p.policyHash,f.feeEvidenceFingerprint,integrity,clientOrderId,String(reserved),
+           preparedRehearsal?"PREPARED":"BLOCKED",!preparedRehearsal,input.v2Id,v.original_intent_id]);
+        if(native.rowCount===1&&preparedRehearsal){
+          a.reserved_micros=String(money(a.reserved_micros)+reserved);
+          await tx.query("INSERT INTO v13_production_position(id,account_id,market,side) VALUES($1,$2,$3,$4)",[id,a.id,request.market,side]);
+          this.fault("after_reservation");
+          await this.ledger.persist(tx,a);
+        }
+        await this.ledger.assertConservation(tx,a);
+        return native.rowCount===1?{status:preparedRehearsal?"NATIVE_PREPARED_NO_WIRE" as const:"NATIVE_INTENT_REVIEW_ONLY" as const,id,executionAuthority:"NONE" as const}:
+          {status:"ALREADY_CLAIMED" as const,executionAuthority:"NONE" as const};
+      }
+      const inserted=await tx.query(`WITH claim AS (
+        INSERT INTO strata_terminal_zero_candidate.prepare_claim (account_id,market,source_id)
+        VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING source_id)
+        INSERT INTO strata_terminal_zero_candidate.prepared_review
+          (source_id,contracts,limit_micros,planned_all_in_cents,stake_cents,fee_fingerprint,brti_sequence,execution_authority)
+        SELECT source_id,$4,$5,$6,$7,$8,$9,'NONE' FROM claim RETURNING source_id`,
+        [a.id,source.market_ticker,input.v2Id,f.plan.contracts,Math.round(f.plan.limitPrice*1_000_000),
+          f.plannedAllInCents,stake.cents,f.feeEvidenceFingerprint,source.brti.seq]);
+      return {status:inserted.rowCount===1?"PREPARED_REVIEW_ONLY" as const:"ALREADY_CLAIMED" as const,executionAuthority:"NONE" as const};
+    },{lockTimeoutMs:1200});
+  }
+
   async captureIndependentEntry(afterCommit?:(hint:DirectCommittedMetadataSource)=>void):Promise<string|null>{
     const source=this.#directSource;
     requireProof(source,"direct_entry_source_binding_invalid");
     this.assertDirectBinding(source);
-    return source.capture(this.ledger.pool,undefined,afterCommit);
+    const origin=this.#nativeZero;
+    return source.capture(this.ledger.pool,undefined,afterCommit,undefined,
+      origin?(s,previous)=>origin.identify(s,previous):undefined);
   }
   async captureIndependentExit(parentId:string):Promise<string|null>{
     const source=this.#directSource;
@@ -454,12 +623,13 @@ export class ProductionExecutor {
         try{schedulingResult=await this.afterReconcile(snapshot,subtimings,scheduling);after("completed",{substageTimings:subtimings.snapshot(true)});}
         catch(error){after("rejected",{error,substageTimings:subtimings.snapshot(false)});throw error;}
       }
+      if(this.#nativeZero&&!this.heldReconcile)this.#nativeZero.observe(reconciliationReceipt,snapshot,this.now());
       done("completed");
       if (reconciliationReceipt.holdOwnedPositionToSettlement) {
         return { ...schedulingResult, holdOwnedPositionToSettlement: true };
       }
       return schedulingResult;
-    }catch(error){this.#economicReconciledSnapshot=null;done("rejected",{error});throw error;}
+    }catch(error){this.#nativeZero?.reset();this.#economicReconciledSnapshot=null;done("rejected",{error});throw error;}
   }
 
   async prepareEntry(evaluationId: string, invocationActive?:()=>boolean): Promise<string> {
@@ -476,7 +646,8 @@ export class ProductionExecutor {
     const subtimings=diagnostics.subtimings;subtimings.mark("source_read_and_validation");
     const direct=this.#directSource;
     if(direct)this.assertDirectBinding(direct);
-    const source = direct?await direct.readExact(this.ledger.pool,evaluationId,this.now()):
+    const pending=direct&&this.#nativeZero?direct.pendingNative(evaluationId,this.now()):null;
+    const source = direct?(pending??await direct.readExact(this.ledger.pool,evaluationId,this.now())):
       (await this.ledger.pool.query("SELECT * FROM forward_test_evaluations WHERE id=$1", [evaluationId])).rows[0];
     requireProof(source && source.evaluation_source === (direct?(direct.environment==="SIMULATION"?"direct_simulation_v1":"direct_live_v1"):"paper") &&
       source.strategy_parameter_set_id === V13_CHAMPION_PARAMETER_SET.id &&
@@ -485,6 +656,9 @@ export class ProductionExecutor {
       source.crossing_key && source.feed_freshness === "current" &&
       ["SCOUT", "CONFIRM"].includes(source.signal) && ["UP", "DOWN"].includes(source.direction),
     "production_source_not_qualifying_champion");
+    // A committed recross is spent, even after expiry. It cannot re-enter via
+    // the ordinary duplicate shortcut or a cold worker with a different seal.
+    if(direct&&source.native_zero)requireProof(pending&&invocationActive?.(),"native_recross_requires_new_worker_observation");
     assertChampionSourceReference(source);
     // Reuse the existing canonical-evidence clock sample; never refresh a source
     // timestamp. This only avoids provider work for an already-expired LIVE feed.
@@ -563,6 +737,7 @@ export class ProductionExecutor {
       subtimings.mark("duplicate_and_authority");
       const prior = await observePrepareRead(diagnostics.prepareReads,'duplicate_lookup',()=>tx.query<Intent>(direct?"SELECT * FROM v13_production_intent WHERE account_id=$1 AND (direct_source_id=$2 OR crossing_key=$3)":"SELECT * FROM v13_production_intent WHERE account_id=$1 AND (evaluation_id=$2 OR crossing_key=$3)", [a.id, evaluationId, source.crossing_key]));
       if (prior.rows.length) {
+        requireProof(!pending,"native_recross_slot_spent");
         // On a duplicate, preserve a pending first-read failure/refresh and
         // release this transaction before waiting for the result. Never reserve twice.
         if(readPending){if(!finished)return null;collectReadyBook();}
@@ -589,7 +764,7 @@ export class ProductionExecutor {
       );
       if (sourcePolicy === V13_ENTRY_POLICY_VERSION) {
         requireProof(source.crossing_consumed &&
-          source.crossing_key === `${source.market_ticker}:first`,
+          source.crossing_key === (pending?nativeKey(source.market_ticker):`${source.market_ticker}:first`),
           "production_entry_policy_claim_not_proven");
         if(!direct)await this.assertEntryPolicyWindow(tx, source);
       }
@@ -600,7 +775,7 @@ export class ProductionExecutor {
       admission(sourceCurrent?"eligible":"rejected",{sourceAgeMs:sourceAge,
         ...(sourceCurrent?{}:{error:"production_evaluation_stale"})});
       requireProof(sourceCurrent, "production_evaluation_stale");
-      const pinnedSource = direct?await direct.readExact(tx,evaluationId,this.now()):(await tx.query("SELECT * FROM forward_test_evaluations WHERE id=$1 FOR SHARE", [evaluationId])).rows[0];
+      const pinnedSource = direct?(pending?direct.pendingNative(evaluationId,this.now()):await direct.readExact(tx,evaluationId,this.now())):(await tx.query("SELECT * FROM forward_test_evaluations WHERE id=$1 FOR SHARE", [evaluationId])).rows[0];
       // Preserve prior-intent replay and all authority/policy/window checks above.
       // An expired observation cannot become eligible after a wall-clock rollback.
       // Provider-error precedence is intentionally omitted on this stale-only path.
@@ -659,7 +834,7 @@ export class ProductionExecutor {
       };
       const pf=preflightV13LiveMoneyEntry(preflightInput);
       diagnostics.sizing=captureEntrySizingDiagnostics(preflightInput,pf);
-      if(!pf.ok&&pf.reason==='live_money_best_ask_above_signal_ceiling'&&direct&&direct.priceRetryPermitted()){
+      if(!pf.ok&&pf.reason==='live_money_best_ask_above_signal_ceiling'&&direct&&!pending&&direct.priceRetryPermitted()){
         // This branch is BEFORE UUID creation, position/intent INSERT or reserve
         // mutation. Commit only an immutable no-order receipt; never send or
         // retry transport here. A later capture needs a genuinely fresh cross.
@@ -669,12 +844,27 @@ export class ProductionExecutor {
       requireProof(pf.ok, pf.ok ? "" : pf.reason);
       if(pf.cashRisk)requireProof(book.fee.cashRisk&&book.fee.cashRisk.marketTicker===source.market_ticker&&book.fee.cashRisk.side===side&&
         book.fee.cashRisk.policyHash===p.policyHash,"production_cash_risk_identity_invalid");
+      if(pending){
+        requireProof(this.#nativeZero&&direct&&this.authorizeFinalEntry&&invocationActive?.()&&
+          holdPolicyHash===p.policyHash&&p.capitalLimitCents===4500&&p.maxEntryAllInCents===1500&&
+          p.maxEntryStakeCents===1500&&stake.cents===1500&&pf.plannedAllInCents<=1500&&
+          pf.cashRisk?.holdPolicyHash===p.policyHash&&pf.cashRisk?.reservedExitFeeCents===0,
+          "native_recross_risk_or_activation_changed");
+        await this.#nativeZero.assertLocked(tx,a,pending,p.policyHash!,this.now());
+        await direct.registerNative(tx,pending,this.now());
+        requireProof(invocationActive?.(),"native_recross_worker_stopped");
+      }
       const id = speculative?.intentId??randomUUID(), clientOrderId = `v13p-${id}`;
       const request: Request = { market: source.market_ticker, side, action: "BUY", contracts: pf.plan.contracts,
         limitMicros: Math.round(pf.plan.limitPrice * 1_000_000), timeInForce: "IOC", reduceOnly: false, clientOrderId };
       const preparedBook=pf.selectedFeeEvidence?{...book,fee:pf.selectedFeeEvidence}:book;
+      // The V1 request and reserve are unchanged. V2 remains a sealed, non-authoritative assessment.
+      const warrenV2Assessment=direct?.environment==='LIVE_OBSERVATION'&&source.bot_strategy_id===WARREN_BOT
+        &&DirectEntrySource.validatedSourceDigest(source)
+        ?assessWarrenV2Entry(source as DirectEvaluation,preflightInput,pf,preparedBook):undefined;
       const decision = {
         source, book:preparedBook, preflight: pf, policy: p, identity: identity(a),
+        ...(warrenV2Assessment?{warrenV2Assessment}:{}),
         configuredStakeCents: stake.cents, stakeRevision: stake.revision,
         riskPresetId:stake.presetId,noLossCap,
       };
@@ -879,6 +1069,9 @@ export class ProductionExecutor {
     const claimed = await this.ledger.transaction(async (tx, a) => {
       const i = (await tx.query<Intent>("SELECT * FROM v13_production_intent WHERE id=$1 AND account_id=$2 FOR UPDATE", [id, a.id])).rows[0];
       requireProof(i, "production_intent_missing");
+      // Rehearsal V2 intents never acquire a dispatch claim, even PREPARED.
+      // The independent database shape also makes every wire state invalid.
+      if ((i as Intent&{recross_v2_source_id?:string|null}).recross_v2_source_id!=null) return false;
       if (i.state !== "PREPARED") return false;
       requireProof(i.kind !== "EXIT" || a.owner_held_policy == null, "owner_hold_to_settlement");
       requireProof(!(this.#directSource&&this.exchange.mode==="LIVE"&&i.kind==="EXIT"),"direct_live_exit_requires_signed_protective_dispatch");
@@ -890,6 +1083,14 @@ export class ProductionExecutor {
           canonical(locked.source)===canonical(prepared.source),"production_prepared_public_source_changed");
       }else if(i.kind==="ENTRY"&&this.finalPublicMetadata){const context=this.phaseContext(i,invocation);if(context)this.finalPublicMetadata.start("FINAL_MARKET",context);}
       await this.gate(tx, a, i.kind === "EXIT");
+      const staged=i.kind==="ENTRY" ? i.decision.source as DirectEvaluation : undefined;
+      if(staged?.native_zero){
+        requireProof(this.#nativeZero&&this.#directSource&&i.direct_source_id&&this.authorizeFinalEntry&&
+          canonical(await this.#directSource.readExact(tx,i.direct_source_id,this.now()))===canonical(staged),
+          "native_recross_dispatch_custody");
+        await this.#nativeZero.assertLocked(tx,a,staged,i.policy_hash,this.now(),
+          {id:i.id,reserved:i.reserved_micros,state:"PREPARED"});
+      }
       await tx.query("UPDATE v13_production_intent SET state='DISPATCHED',dispatch_at=$2 WHERE id=$1", [id, new Date(this.now())]);
       await this.ledger.persist(tx, a);
       return true;
@@ -1154,6 +1355,13 @@ export class ProductionExecutor {
             // Run after every asynchronous quote/account proof, on the SAME
             // transaction held through signing and sending. No cached grant.
             if (this.authorizeFinalEntry) await this.authorizeFinalEntry(tx);
+            // Signed snapshot acquisition closes the technical entry latch.
+            // Revalidate after the existing fresh release decision restores it.
+            if(direct&&source.native_zero){
+              requireProof(this.#nativeZero,"native_recross_final_authority_missing");
+              await this.#nativeZero.assertLocked(tx,a,source,i.policy_hash,this.now(),
+                {id:i.id,reserved:i.reserved_micros,state:"DISPATCHED",snapshot});
+            }
             // Fee transports perform additional asynchronous verification.
             // Recheck the already pinned evidence synchronously at the actual
             // HTTP send, without repeating network proof or extending its age.
@@ -1164,6 +1372,11 @@ export class ProductionExecutor {
               const wireAdmission=this.startTiming("wire_source_admission",{intentId:id,evaluationId:i.direct_source_id??i.evaluation_id});
               try {
               assertChampionSourceReference(source);
+              if(direct&&source.native_zero){
+                requireProof(this.#nativeZero&&now>=snapshot.observedAtMs&&now-snapshot.observedAtMs<=5000,
+                  "native_recross_final_history_expired");
+                this.#nativeZero.assertClock(source,now);
+              }
               if(direct)assertWarrenWindowAtSend(source as DirectEvaluation,now);
               if(direct)requireProof(Number.isSafeInteger(source.original_oldest_ms)&&now>=source.original_oldest_ms&&now-source.original_oldest_ms<=5000&&now<source.market_close_ms,"direct_entry_original_source_expired");
               this.assertLiveSourceQuote(source);

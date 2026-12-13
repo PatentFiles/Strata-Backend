@@ -5,6 +5,7 @@ import { heartbeatLeaseInTransaction } from "./transactionalWorkerHeartbeat";
 import {parseDurableFeeSource,verifyDurableFeeStage} from './durableFeeConsumers';
 import {DURABLE_FEE_VERSION,isDurableFeeVersion} from './durableOwnerFeePolicy';
 import {createGuardedDurableFeeFetch} from './guardedDurableFeeWire';
+import {combinedOwnerRelease,directPrecisionReleaseCurrent,directWorkerFeatures} from './directPrecisionRollout';
 import {createDirectRoundingRuntime} from './directRoundingRuntime';
 import {createDirectRoundingOwnedAdapters} from './directRoundingOwnedAdapters';
 import {releaseFailedStartLease} from "./failedStartLeaseCleanup";
@@ -188,6 +189,7 @@ const SIGNER_SQL = `
 `;
 
 import {containedProductionFetch,createIndependentProductionFetch,independentLiveRolloutAllowed,qualifyPublicIndependentLiveScope} from "../v13-production/liveEntryContainment";
+import {nativeRecrossSelected} from "../v13-production/nativeTerminalZero";
 import {DirectEntrySource} from "../v13-production/directEntrySource";
 import {CHAMPION_BOT,readRuntimeBotChoice} from "../strategies/ownerBotCatalog";
 import {publicSelfServiceRequested} from "./ownerSelfServiceEligibility";
@@ -503,8 +505,8 @@ export function createProductionPersonalSession(
     /** Process-only experimental scheduling switches, never execution authority. */
     overlapFinalAccountSnapshot?: boolean;
     boundedHistoryReads?: boolean;
-    /** Default-off platform selection; a current owner registry is mandatory. */
-    directPrecisionSizing?: (scope:{ownerId:string;accountId:string;releaseSha:string})=>Promise<boolean>|boolean;
+    /** Scoped rollout selection only. Requires reviewed registry and current signed evidence. */
+    directPrecisionSizing?: (scope: {ownerId:string;accountId:string;releaseSha:string})=>Promise<boolean>|boolean;
     /** Server-side binding only. Grants no command or successor authority. */
     bindCooperativeHeldIncumbent?: boolean;
     /** Offline/staging composition only. The API runtime never supplies it. */
@@ -777,7 +779,14 @@ export function createProductionPersonalSession(
       :directAllowed?DirectEntrySource.marketObservation(directScope,
         {policyHash,configuredStakeCents:configuredStake,policyRevision:number(loaded.row.risk_policy_revision),allocationPreset:text(loaded.row.risk_preset_id)},selectedBot):null;
     const rawOwnedTransport=directAllowed?createIndependentProductionFetch(()=>finalLedger,undefined,directRolloutScope,publicAdmission):personalProductionFetch;
-    const directRounding=!held&&directAllowed&&(await options.directPrecisionSizing?.({ownerId:input.userId,accountId:input.accountId,releaseSha:startupSha}))===true?createDirectRoundingRuntime(input.accountId,fingerprint,
+    const precisionScope=Object.freeze({ownerId:input.userId,accountId:input.accountId,releaseSha:startupSha});
+    const features=await directWorkerFeatures(precisionScope,selectedBot===CHAMPION_BOT,
+      !held&&!!directSource&&directAllowed&&nativeRecrossSelected(startupSha),
+      !held&&directAllowed?options.directPrecisionSizing:undefined);
+    const assertPrecisionRelease=()=>{
+      if(deployedGitSha()!==startupSha||features.combined!==combinedOwnerRelease()||!directPrecisionReleaseCurrent(startupSha))throw Error("direct_rounding_release_changed");
+    };
+    const directRounding=features.precision?createDirectRoundingRuntime(input.accountId,fingerprint,
       createDirectRoundingOwnedAdapters({query:(sql,values)=>{
         const tx=finalLedger?.currentTransaction();
         return tx?tx.query(sql,values):db.query(sql,values);
@@ -789,7 +798,6 @@ export function createProductionPersonalSession(
     const clockCheckedTransport=createEntryWireClockFetch(()=>{
       if(!finalLedger)throw new Error("production_final_wire_clock_missing");
       finalLedger.assertFinalWireClock();
-      directRounding?.assertWire(finalLedger.currentWireScopeToken()??undefined);
     },raw);
     return durableSource ? createGuardedDurableFeeFetch(input.userId,input.accountId,sourceUrl,clockCheckedTransport,policyHash,fingerprint,claimed.fencingToken,holderId,digest,{borrowTransaction:()=>finalLedger?.currentTransaction()??null,wireScope:()=>finalLedger?.currentWireScopeToken()??null,consumePublicMetadata:(id,ticker)=>finalPublicMetadata?.consumeDurableWire(id,ticker)}) : apiSource ? createGuardedReviewedApiFeeFetch(input.userId,input.accountId,sourceUrl,clockCheckedTransport,policyHash,fingerprint,claimed.fencingToken,holderId,{borrowTransaction:()=>finalLedger?.currentTransaction()??null,consumePublicMetadata:(id,ticker)=>finalPublicMetadata?.consumeWire(id,ticker)}) :
       ownerV3Source ? createGuardedOwnerV3FeeFetch(input.userId,input.accountId,sourceUrl,
@@ -1073,7 +1081,10 @@ export function createProductionPersonalSession(
         deadline?.check();
         try{
         const evidence=await readOwnedEntryMarket({
-        ...(directRounding&&purpose!=="EXIT"&&!heldRecoveryScope?{readDirectRounding:()=>directRounding.read(finalLedger?.currentWireScopeToken()??undefined)}:{}),
+        ...(directRounding&&purpose!=="EXIT"&&!heldRecoveryScope?{readDirectRounding:()=>{
+          assertPrecisionRelease();
+          return directRounding.read(finalLedger?.currentWireScopeToken()??undefined);
+        }}:{}),
         market,side,context,purpose:heldRecoveryScope?"EXIT":purpose,now,apiSource:!!apiSource,durableSource:!!durableSource,activeMetadata,metadataScope,finalPublicMetadata:()=>finalPublicMetadata?.consumeFinalMarket(market),finalDurableMetadata:()=>finalPublicMetadata?.consumeDurableFinalMarket(market),
         verifyFee:async(clock,readMetadata,captureMetadata,prepareMetadata,finalMetadata)=>{
               const feeTiming=beginExecutionStage(timingObserver,"fee_verification",timingContext);
@@ -1159,6 +1170,12 @@ export function createProductionPersonalSession(
     if(directSource)session.executor.bindIndependentLiveSource(directSource);
     else { session.executor.containLiveEntries(); if(requireIndependentPaperCutover())state.entriesAuthorized=false; }
     finalLedger=session.executor.ledger;
+    // Keep the exact selector and signed receipt on the entry fence used by
+    // both the raw HTTP boundary and consumption of the one-use permit.
+    if(directRounding)finalLedger.bindDirectPrecisionWire(token=>{
+      assertPrecisionRelease();
+      directRounding.assertWire(token);
+    });
     if(held && transferred && heldOpening){
       session.executor.containLiveEntries();
       session.executor.heldReconcile=(snapshot,revision)=>held.reconcile(session.executor.ledger,snapshot,revision);
@@ -1377,6 +1394,14 @@ export function createProductionPersonalSession(
       technicalRelease.completeReconciliation(eligible);
       if(!eligible)throw new Error("production_entry_release_not_current");
     };
+    if(features.recross&&directSource&&nativeRecrossSelected(startupSha)){
+      session.executor.bindNativeTerminalZero(startupSha,policyHash,()=>
+        features.combined===combinedOwnerRelease()&&(!features.combined||directPrecisionReleaseCurrent(startupSha))&&
+        deployedGitSha()===startupSha&&technicalRelease.mayEnter(state.entriesAuthorized,state.accountKill)&&
+        state.armRequested===true&&!state.globalKill&&state.presentedToken===state.fencingToken&&!ownerDisarmRequestedLocally&&
+        !workerLeaseReportedDisarmed&&!protectiveExitFailureLatched&&!protectiveExitPending&&
+        independentLiveRolloutAllowed(directRolloutScope,process.env,publicAdmission));
+    }
     const unresolved = await readUnresolvedIntentMode(
       (sql, params) => db.query(sql, params), input.accountId,
     );

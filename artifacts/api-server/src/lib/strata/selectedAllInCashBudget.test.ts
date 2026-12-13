@@ -47,9 +47,12 @@ test("failed signed cash/readbacks never create trade authority; preapproved leg
    selectedBudgetCents:10000,cashMicros:"770000",otherReservedMicros:"0"}),true);
 });
 
-test("final wire and initial preflight both call the same exact cash funding proof",()=>{
+test("initial preflight, inert V2 recross preparation and final wire use the exact cash funding proof",()=>{
  const source=readFileSync("src/lib/v13-production/executor.ts","utf8");
- assert.match(source,/production_selected_stake_budget_unfunded/);
- assert.match(source,/production_final_selected_stake_budget_unfunded/);
- assert.equal((source.match(/selectedAllInCashBudgetFunded\(/g)||[]).length,2);
+ // Verify each distinct guard and its inputs, rather than just counting calls.
+ // The additional V2 preparation check does not grant order authority.
+ assert.match(source,/requireProof\(selectedAllInCashBudgetFunded\(\{\s*presetId:stake\.presetId,\s*selectedBudgetCents:stake\.capitalCents,\s*cashMicros:money\(a\.cash_micros\),\s*otherReservedMicros:money\(a\.reserved_micros\),?\s*\}\),"production_selected_stake_budget_unfunded"\)/);
+ assert.match(source,/requireProof\(stake\.cents<=p\.maxEntryStakeCents&&selectedAllInCashBudgetFunded\(\{\s*presetId:stake\.presetId,\s*selectedBudgetCents:stake\.capitalCents,\s*cashMicros:money\(a\.cash_micros\),\s*otherReservedMicros:money\(a\.reserved_micros\)\}\),\s*"v2_prepare_stake_unfunded"\)/);
+ assert.match(source,/requireProof\(selectedAllInCashBudgetFunded\(\{\s*presetId:\(i\.decision\.riskPresetId as string\|null\|undefined\),\s*selectedBudgetCents:p\.capitalLimitCents,\s*cashMicros:money\(a\.cash_micros\),\s*otherReservedMicros:otherReserved,?\s*\}\),"production_final_selected_stake_budget_unfunded"\)/);
+ assert.equal((source.match(/selectedAllInCashBudgetFunded\(/g)||[]).length,3);
 });

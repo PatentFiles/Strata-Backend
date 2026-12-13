@@ -24,17 +24,20 @@ const hook=transformSync(`(async () => {\n${text.slice(start,end)}\n})()`,
 const scope=Object.freeze({accountId:"account-a",ownerId:"owner-a",holderId:"holder-a",
   releaseSha:"a".repeat(40),fence:"7",policyHash:"b".repeat(64)});
 async function session({entriesAuthorized=true,apiSource=true,durableSource=false,directSource=null,
-  enabled=true,patch={},coordinator,options={},heldBootstrap={}}={}){
+  enabled=true,patch={},coordinator,options={},heldBootstrap={},directRounding=null,assertPrecisionRelease=()=>{throw Error("unexpected_precision_release_check");}}={}){
   const state={armRequested:true,entriesAuthorized,accountKill:false,globalKill:false,
     presentedToken:7,fencingToken:7,...patch};
   const starts=[],scopes=[];
   let finalPhasesStarted=0;
   const attempt={source:{evaluationId:"committed-exact-source"},drained:Promise.resolve(),
     pause(){},discard(){}};
-  const executor={containLiveEntries(){}};
+  const precisionWireBindings=[];
+  const executor={containLiveEntries(){},ledger:{
+    bindDirectPrecisionWire(check){precisionWireBindings.push(check);}
+  }};
   const {worker={},...heldDependencies}=heldBootstrap;
   const context={held:null,transferred:null,heldOpening:null,...heldDependencies,
-    state,apiSource,durableSource,directSource,options:{publicMetadataPrefetch:enabled,...options},
+    state,apiSource,durableSource,directSource,directRounding,assertPrecisionRelease,options:{publicMetadataPrefetch:enabled,...options},
     session:{executor,worker},finalLedger:null,activeMetadata:null,finalPublicMetadata:null,Error,
     FinalPublicMetadataPhases:class {constructor(){finalPhasesStarted++;}},
     metadataScope(){scopes.push(scope);return scope;},
@@ -48,8 +51,37 @@ async function session({entriesAuthorized=true,apiSource=true,durableSource=fals
   };
   const result=await runInNewContext(hook,context,{timeout:1000});
   return {run:executor.prefetchCommittedPublicMetadata,runDirect:executor.prefetchDirectPublicMetadata,
-    state,starts,scopes,executor,result,finalPhasesStarted};
+    state,starts,scopes,executor,result,finalPhasesStarted,precisionWireBindings};
 }
+
+test("precision wire binding is absent by default and rechecks the exact release before the receipt",async()=>{
+  assert.deepEqual((await session()).precisionWireBindings,[]);
+  const calls=[],token=Object.freeze({});
+  let current=true,receiptValid=true;
+  const s=await session({
+    directRounding:{assertWire(value){
+      calls.push("receipt");
+      assert.equal(value,token);
+      if(!receiptValid)throw Error("direct_rounding_wire_authority_unverified");
+    }},
+    assertPrecisionRelease(){
+      calls.push("release");
+      if(!current)throw Error("direct_rounding_release_changed");
+    },
+  });
+  assert.equal(s.precisionWireBindings.length,1);
+  const check=s.precisionWireBindings[0];
+  assert.deepEqual(calls,[],"installing a callback must not consume authority");
+  check(token);
+  assert.deepEqual(calls,["release","receipt"]);
+  calls.length=0;
+  current=false;
+  assert.throws(()=>check(token),/direct_rounding_release_changed/);
+  assert.deepEqual(calls,["release"],"stale release must fail before receipt validation");
+  calls.length=0;current=true;receiptValid=false;
+  assert.throws(()=>check(token),/direct_rounding_wire_authority_unverified/);
+  assert.deepEqual(calls,["release","receipt"]);
+});
 
 for(const admitted of [true,false]){
   test("transferred held-only "+(admitted?"startup":"refusal")+" skips all entry metadata options",async()=>{

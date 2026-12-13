@@ -4,6 +4,7 @@ import {readFile} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 import {runInNewContext} from "node:vm";
 import {build} from "esbuild";
+import {createHash} from "node:crypto";
 
 const entry=fileURLToPath(new URL("../src/lib/strata/sharedPersonalTradingControls.ts",import.meta.url));
 const supervisor=fileURLToPath(new URL("../src/lib/strata/personalExecutionSupervisor.ts",import.meta.url));
@@ -42,6 +43,11 @@ function construct(value,{extra={},throwDiagnostic=false}={}){
     set(){throw Error("environment_mutation_forbidden");}});
   const module={exports:{}};
   const context={module,exports:module.exports,process:{env},calls,
+    // The owner registry hashes its policy at import. Keep all other imports forbidden.
+    require(name){
+      assert.equal(name,"node:crypto");
+      return Object.freeze({createHash});
+    },
     console:{warn(...args){diagnostics.push(args);if(throwDiagnostic)throw Error("diagnostic_unavailable");}},
     Date:{now(){throw Error("eligibility_clock_forbidden_in_configuration_test");}},
     performance:{now(){throw Error("clock_forbidden_in_configuration_test");}},
