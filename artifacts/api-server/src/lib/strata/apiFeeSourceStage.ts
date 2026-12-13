@@ -17,6 +17,7 @@ import {
 import { PDF_FREE_RATE_REVIEW_VECTOR_VERSION,
  PDF_FREE_API_RATE_REVIEW_DECISION_SHA256 } from "./apiFeeRateReference";
 import { STANDARD_QUADRATIC_FEE_FORMULA_VERSION } from "../microLiveFeeArtifact";
+import {OWNER_UNTIL_REVOKED} from "./reviewedApiStandingTerms";
 import {renewStandingFeeObservationLease} from "./apiFeeStandingDelegation";
 
 export const API_SOURCE_POLICY_VERSION=API_POLICY_SIGNED_REVIEW_V1;
@@ -79,6 +80,10 @@ export const READ_API_FEE_STAGE_SQL=runtimeAuthSql(`
    AND g.revoked_at IS NULL AND c.revoked_at IS NULL AND r1.revoked_at IS NULL
    AND g.expires_at>now()+interval '12 seconds'
    AND r1.expires_at>now()+interval '12 seconds'
+   -- A revoked V2 delegation still latches this grant. The original bootstrap
+   -- must never reopen a revoked, stale or mismatched standing decision.
+   AND NOT EXISTS(SELECT 1 FROM private.strata_api_fee_standing_delegations h
+    WHERE h.owner_user_id=g.owner_user_id AND h.grant_id=g.grant_id AND h.confirmation='${OWNER_UNTIL_REVOKED}')
    AND g.authorized_stages @> ARRAY[$3::text]
    AND EXISTS(
      SELECT 1 FROM auth.users u JOIN private.role_assignments role

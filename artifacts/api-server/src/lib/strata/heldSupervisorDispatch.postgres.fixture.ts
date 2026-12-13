@@ -1693,6 +1693,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(transportMutations,0);assert.equal(submitted.length,0);assert.deepEqual(httpErrors,[]);assert.deepEqual(nativeFailures,[]);
     assert.equal((await setup.query("SELECT to_regnamespace('strata_terminal_zero_candidate') IS NULL no_review")).rows[0].no_review,true);
     if(horizon)await horizon.finish();
+    if(horizon&&!durable&&process.env.STRATA_TEST_REVIEWED_SCOPE==="true")
+      await (await import("./reviewedStandingScope.fixture")).verifyScopedReviewedStop(nativeRuntime!,owner,reviewer,account,grant,sha);
     console.log(combinedZero?"STRATA_DIRECT_NATIVE_PASS":"STRATA_NATIVE_ZERO_PASS",JSON.stringify({durable,restricted:!!nativeRuntime,nativeFences,transportMutations,orphanRejected,changedReleaseRejected,
       ...(combinedZero?{...controlObservation,sha,directReleaseRejected,disabledReleaseRejected,verifiedKeys,verifiedBalances,disposableProvenance:"OWNER_APPROVED",auditRows:process.env.STRATA_TEST_CONTROLLED_RUN==="true"?6:1}:{}),
       signedZeroHistoryReads,recrossReserveMicros:next.reserved_micros,attempts:1,duplicateRefused:true,orders:0}));

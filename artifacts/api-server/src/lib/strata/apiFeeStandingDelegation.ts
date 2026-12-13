@@ -1,3 +1,5 @@
+import {MODEL_UNTIL_REVOKED,OWNER_UNTIL_REVOKED,reviewedScopePinned,reviewedTermsSql} from "./reviewedApiStandingTerms";
+import {STANDARD_QUADRATIC_FEE_FORMULA_VERSION} from "../microLiveFeeArtifact";
 import {runtimeAuthSql} from './runtimeAuthRelation';
 import {beginFeeAuthorityTiming,withFinalFeePoolCheckout} from "./feeAuthorityTiming";
 import {randomUUID} from "node:crypto";
@@ -11,7 +13,7 @@ import {API_POLICY_SIGNED_REVIEW_V1} from "./apiFeeGrantEligibility";
 /**
  * Issue #154: approved human model is not a per-order quote and is NEVER
  * silently re-signed. Every ENTRY independently observes real Kalshi fee
- * metadata; only a revocable, bounded OWNER delegation's 15m technical
+ * metadata. Only a revocable OWNER delegation's 15m technical
  * observation lease can renew without a person.
  */
 export const STANDING_MODEL_CONFIRM="I_INDEPENDENTLY_ATTEST_VERSIONED_KXBTC15M_STANDING_FEE_MODEL_V1";
@@ -50,7 +52,9 @@ export async function signStandingFeeModel(
 ){
  const b=raw&&typeof raw==="object"&&!Array.isArray(raw)?raw as Row:{};
  const release=(deps.sha??deployedGitSha)();
- if(!UUID.test(reviewerId)||!SHA.test(release)||b.confirmation!==STANDING_MODEL_CONFIRM||
+ const standing=b.confirmation===MODEL_UNTIL_REVOKED;
+ if(!UUID.test(reviewerId)||!SHA.test(release)||
+    (standing?(!reviewedScopePinned(release)||b.expectedSha!==release):b.confirmation!==STANDING_MODEL_CONFIRM)||
     b.rateDecisionDigest!==PDF_FREE_API_RATE_REVIEW_DECISION_SHA256||
     (b.expectedSha!==undefined&&b.expectedSha!==release)||
     !OFFICIAL.test(text(b.evidenceUrl))||!DIGEST.test(text(b.evidenceSha256))||
@@ -73,13 +77,14 @@ export async function signStandingFeeModel(
   const r=await c.query([
    "INSERT INTO private.strata_api_fee_standing_models",
    "(model_id,reviewer_admin_id,rate_decision_digest,fee_model_version,scope,",
-   "release_commit_sha,evidence_url,evidence_sha256,evidence_note,signed_at,valid_until)",
-   "VALUES($1::uuid,$2::uuid,$3,$4,'KXBTC15M:INDEX2',$5,$6,$7,$8,now(),now()+interval '30 days')",
+   "release_commit_sha,evidence_url,evidence_sha256,evidence_note,signed_at,valid_until"+(standing?",standing_confirmation)":")"),
+   "VALUES($1::uuid,$2::uuid,$3,$4,'KXBTC15M:INDEX2',$5,$6,$7,$8,now(),"+
+    (standing?"'infinity'::timestamptz,$9)":"now()+interval '30 days')"),
    "RETURNING model_id::text,valid_until"
   ].join(" "),[id,reviewerId,PDF_FREE_API_RATE_REVIEW_DECISION_SHA256,
-    PDF_FREE_RATE_REVIEW_VECTOR_VERSION,release,b.evidenceUrl,b.evidenceSha256,String(b.note).trim()]);
+    PDF_FREE_RATE_REVIEW_VECTOR_VERSION,release,b.evidenceUrl,b.evidenceSha256,String(b.note).trim(),...(standing?[MODEL_UNTIL_REVOKED]:[])]);
   return r.rows.length===1?{...deny("standing_model_signed_only"),ok:true as const,
-   modelId:id,validUntil:r.rows[0]?.valid_until}:deny("model_review_not_saved");
+   modelId:id,untilRevoked:standing,validUntil:standing?null:r.rows[0]?.valid_until}:deny("model_review_not_saved");
  });
  }catch{return deny("standing_model_database_unavailable");}
 }
@@ -93,9 +98,11 @@ export async function consentStandingFeeDelegation(
 ){
  const b=raw&&typeof raw==="object"&&!Array.isArray(raw)?raw as Row:{};
  const release=(deps.sha??deployedGitSha)();
+ const standing=b.confirmation===OWNER_UNTIL_REVOKED;
  if(!UUID.test(ownerId)||!SHA.test(release)||
     !UUID.test(text(b.modelId))||!UUID.test(text(b.grantId))||
-    b.confirmation!==STANDING_OWNER_CONFIRM)
+    (standing?(!reviewedScopePinned(release)||b.expectedSha!==release||!DIGEST.test(text(b.expectedPolicyHash))||
+       b.rateDecisionDigest!==PDF_FREE_API_RATE_REVIEW_DECISION_SHA256):b.confirmation!==STANDING_OWNER_CONFIRM))
   return deny("explicit_owner_standing_fee_consent_required");
  // The reviewed migration already bound the owner to the original grant ID.
  // Enrollment into a signed standing model is a NEW explicit owner action,
@@ -119,6 +126,9 @@ export async function consentStandingFeeDelegation(
     "AND p.state='APPROVED' AND p.fee_source_url='strata-api-reviewed://kxbtc15m/'||lower(g.grant_id::text)",
     "AND g.grant_id=$2::uuid AND g.revoked_at IS NULL",
     "AND p.fee_policy_version=$3",
+    standing?`AND p.fee_formula_version='${STANDARD_QUADRATIC_FEE_FORMULA_VERSION}'
+      AND p.created_by=a.owner_user_id::text AND p.approved_at IS NOT NULL
+      AND con.confirmed_at<=p.approved_at AND g.issued_at<=p.approved_at`:"",
     runtimeAuthSql("AND EXISTS(SELECT 1 FROM auth.users issuer"),
     " JOIN private.role_assignments issuer_role",
     " ON lower(btrim(issuer_role.email))=lower(btrim(issuer.email))",
@@ -136,12 +146,14 @@ export async function consentStandingFeeDelegation(
     " AND original.reviewer_user_id=g.issuer_admin_id",
     " AND original.rate_decision_digest=g.rate_decision_digest",
     " AND original.fee_model_version=g.fee_model_version",
+    standing?" AND original.confirmation='I_INDEPENDENTLY_APPROVE_STRATA_API_FEE_RATE_MODEL_V1' AND original.scope=g.scope AND original.expires_at>=g.issued_at":"",
     " AND original.revoked_at IS NULL AND original.signed_at<=g.issued_at)",
     "LIMIT 2 FOR UPDATE OF a"
   ].join(" "),[ownerId,b.grantId,API_POLICY_SIGNED_REVIEW_V1,
     PDF_FREE_API_RATE_REVIEW_DECISION_SHA256,PDF_FREE_RATE_REVIEW_VECTOR_VERSION]);
   if(locked.rows.length!==1||!DIGEST.test(text(locked.rows[0]?.policy_hash)))
    return deny("approved_owned_policy_or_original_grant_evidence_required");
+  if(standing&&locked.rows[0]!.policy_hash!==b.expectedPolicyHash)return deny("reviewed_owner_policy_changed");
   const model=await c.query([
     "SELECT m.model_id,m.reviewer_admin_id,m.valid_until",
     "FROM private.strata_api_fee_standing_models m",
@@ -152,6 +164,10 @@ export async function consentStandingFeeDelegation(
     "AND m.release_commit_sha=$3 AND m.rate_decision_digest=$4",
     "AND m.fee_model_version=$5 AND m.scope='KXBTC15M:INDEX2'",
     "AND m.revoked_at IS NULL AND m.valid_until>now()+interval '1 day'",
+    standing?`AND m.valid_until='infinity'::timestamptz AND m.standing_confirmation='${MODEL_UNTIL_REVOKED}'
+      AND m.signed_at<=now() AND (SELECT count(*) FROM private.strata_api_fee_standing_models competing
+       WHERE competing.release_commit_sha=$3 AND competing.rate_decision_digest=$4
+       AND competing.revoked_at IS NULL AND competing.valid_until>now())=1`:"AND isfinite(m.valid_until)",
     "LIMIT 2 FOR SHARE OF m"
   ].join(" "),[b.modelId,ownerId,release,PDF_FREE_API_RATE_REVIEW_DECISION_SHA256,PDF_FREE_RATE_REVIEW_VECTOR_VERSION]);
   if(model.rows.length!==1)return deny("independent_standing_fee_model_missing_or_expired");
@@ -160,14 +176,14 @@ export async function consentStandingFeeDelegation(
    "(delegation_id,owner_user_id,model_id,grant_id,policy_hash,release_commit_sha,",
    "confirmation,granted_at,valid_until,lease_expires_at)",
    "VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6,$7,now(),",
-   "LEAST($8::timestamptz,now()+interval '30 days'),",
+   standing?"$8::timestamptz,":"LEAST($8::timestamptz,now()+interval '30 days'),",
    "LEAST($8::timestamptz,now()+interval '15 minutes'))",
    "ON CONFLICT DO NOTHING RETURNING delegation_id::text,valid_until"
   ].join(" "),[randomUUID(),ownerId,b.modelId,b.grantId,text(locked.rows[0]?.policy_hash),
-     release,STANDING_OWNER_CONFIRM,model.rows[0]?.valid_until]);
+     release,standing?OWNER_UNTIL_REVOKED:STANDING_OWNER_CONFIRM,standing?"infinity":model.rows[0]?.valid_until]);
   return fresh.rows.length===1?{...deny("owner_standing_fee_delegation_recorded_only"),
    ok:true as const,delegationId:fresh.rows[0]?.delegation_id,
-   validUntil:fresh.rows[0]?.valid_until}:deny("standing_fee_delegation_already_exists");
+   untilRevoked:standing,validUntil:standing?null:fresh.rows[0]?.valid_until}:deny("standing_fee_delegation_already_exists");
  });
  }catch{return deny("standing_delegation_database_unavailable");}
 }
@@ -197,6 +213,8 @@ export const CONTINUE_SQL = [
  "AND original.reviewer_user_id=g.issuer_admin_id",
  "AND original.rate_decision_digest=g.rate_decision_digest",
  "AND original.fee_model_version=g.fee_model_version",
+ "AND original.confirmation='I_INDEPENDENTLY_APPROVE_STRATA_API_FEE_RATE_MODEL_V1' AND original.scope=g.scope",
+ "AND (isfinite(d.valid_until) OR original.expires_at>=g.issued_at)",
  "AND original.revoked_at IS NULL AND original.signed_at<=g.issued_at FOR SHARE)",
  "AND g.policy_version=$5 AND g.fee_model_version=$6",
  "AND g.rate_decision_digest=$7 AND g.scope='KXBTC15M:INDEX2'",
@@ -206,7 +224,16 @@ export const CONTINUE_SQL = [
  "AND m.release_commit_sha=$3 AND d.release_commit_sha=$3",
  "AND d.revoked_at IS NULL AND d.valid_until>now()+interval '12 seconds'",
  "AND d.owner_user_id=$1::uuid AND d.grant_id=$2::uuid",
- "AND d.confirmation='I_AUTHORIZE_MY_ACCOUNT_FOR_STANDING_KXBTC15M_FEE_MODEL_V1'",
+ "AND "+reviewedTermsSql("$8"),
+ "AND d.valid_until<=m.valid_until",
+ `AND (isfinite(d.valid_until) OR (
+   con.confirmed_at BETWEEN g.issued_at AND g.expires_at
+   AND p.fee_policy_version=g.policy_version AND p.fee_formula_version='${STANDARD_QUADRATIC_FEE_FORMULA_VERSION}'
+   AND p.created_by=a.owner_user_id::text AND p.approved_at IS NOT NULL
+   AND con.confirmed_at<=p.approved_at AND g.issued_at<=p.approved_at AND m.signed_at<=d.granted_at
+   AND (SELECT count(*) FROM private.strata_api_fee_standing_models competing
+        WHERE competing.release_commit_sha=$3 AND competing.rate_decision_digest=$7
+          AND competing.revoked_at IS NULL AND competing.valid_until>clock_timestamp())=1))`,
  "AND a.owner_user_id=d.owner_user_id AND a.subaccount=1 AND a.exchange_index=2",
  "AND p.id=a.policy_id AND p.execution_account_id=a.id AND p.state='APPROVED'",
  "AND p.policy_hash=d.policy_hash",
@@ -218,7 +245,7 @@ export const CONTINUE_SQL = [
  "FOR UPDATE OF d FOR SHARE OF m,g,con,a,p,reviewed_user,reviewed_role,issuer_user,issuer_role)",
  "UPDATE private.strata_api_fee_standing_delegations d",
  "SET lease_expires_at=LEAST(d.valid_until,now()+interval '15 minutes')",
- "WHERE d.delegation_id IN (SELECT delegation_id FROM authority)",
+ "WHERE d.delegation_id IN (SELECT delegation_id FROM authority) AND (SELECT count(*) FROM authority)=1",
  "RETURNING d.delegation_id::text,d.valid_until,d.lease_expires_at"
 ].join(" ");
 
@@ -233,10 +260,10 @@ export async function renewStandingFeeObservationLease(
   const done=beginFeeAuthorityTiming("fee_standing_renewal_query");let fulfilled=false;
   try{const updated=await withFinalFeePoolCheckout("fee_standing_renewal_query",()=>(deps.db??pool).query(CONTINUE_SQL,
     [ownerId,grantId,release,stage,API_POLICY_SIGNED_REVIEW_V1,
-     PDF_FREE_RATE_REVIEW_VECTOR_VERSION,PDF_FREE_API_RATE_REVIEW_DECISION_SHA256]));
+     PDF_FREE_RATE_REVIEW_VECTOR_VERSION,PDF_FREE_API_RATE_REVIEW_DECISION_SHA256,reviewedScopePinned(release)]));
   fulfilled=true;
   if(updated.rows.length!==1)return {ok:false,reason:"standing_model_consent_or_live_policy_missing"};
-  return {ok:true,validUntil:updated.rows[0]?.valid_until};}finally{done(fulfilled?"fulfilled":"rejected");}
+  return {ok:true,validUntil:updated.rows[0]?.valid_until===Infinity?null:updated.rows[0]?.valid_until};}finally{done(fulfilled?"fulfilled":"rejected");}
  }catch{return {ok:false,reason:"standing_fee_lease_unavailable"};}
 }
 
@@ -305,7 +332,7 @@ export async function inspectStandingFeeReadiness(
   // if the original 15-minute bootstrap lease expired. The mutation later
   // enforces original signer, consent, revocations, exact SHA and fresh issuer.
   const policies=await db.query([
-   "SELECT p.fee_source_url FROM public.v13_production_account a",
+   "SELECT p.fee_source_url,p.policy_hash FROM public.v13_production_account a",
    "JOIN public.v13_live_money_policy p ON p.id=a.policy_id",
    "AND p.execution_account_id=a.id AND p.created_by=a.owner_user_id::text",
    "WHERE a.owner_user_id=$1::uuid AND a.subaccount=1 AND a.exchange_index=2",
@@ -351,9 +378,12 @@ export async function inspectStandingFeeReadiness(
    // an approval. Independent ADMIN reviewers need no funded trading account.
    ok:true as const,sha:release,rateDecisionDigest:PDF_FREE_API_RATE_REVIEW_DECISION_SHA256,
    modelId:model?text(model.model_id):null,
-   modelValidUntil:model?.valid_until??null,
+   policyHash:bootstrapGrantId?text(policies.rows[0]?.policy_hash):null,
+   standingAvailable:reviewedScopePinned(release),modelUntilRevoked:model?.valid_until===Infinity,
+   modelValidUntil:model?.valid_until===Infinity?null:model?.valid_until??null,
    delegationId:d?text(d.delegation_id):null,
-   delegationValidUntil:d?.valid_until??null,
+   delegationUntilRevoked:d?.valid_until===Infinity,
+   delegationValidUntil:d?.valid_until===Infinity?null:d?.valid_until??null,
    leaseExpiresAt:d?.lease_expires_at??null,
    grantId:d?text(d.grant_id):null,bootstrapGrantId,
   };

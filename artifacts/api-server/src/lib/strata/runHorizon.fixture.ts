@@ -33,12 +33,16 @@ export async function runHorizon(db:Pool,account:string,durable:boolean){
     return row;
   };
   const prior=await snapshot();
+  const elapsedHours=process.env.STRATA_TEST_REVIEWED_SCOPE==="true"?31*24:8;
+  if(!durable&&elapsedHours>720){
+    assert.equal(prior.valid_until,Infinity);assert.equal(prior.model_until,Infinity);
+  }
   assert.ok(prior.expires_at>prior.wall);
   const advance=Reflect.get(globalThis,"advanceDisposableRun");
   assert.equal(typeof advance,"function");
   advance();
   const shifted=Date.now();
-  assert.ok(shifted-Number(prior.wall)>=8*3600000);
+  assert.ok(shifted-Number(prior.wall)>=elapsedHours*3600000);
   const same=(row:typeof prior)=>{
     for(const key of ["owner_control_epoch","fencing_token","holder_id","grant_id","request_id","issued_at",
       "scope_generation","review_record_digest","arms","decisions","valid_until","model_until"])
@@ -54,12 +58,12 @@ export async function runHorizon(db:Pool,account:string,durable:boolean){
     },
     async finish(){
       const row=await snapshot();same(row);
-      assert.ok(+row.wall-Number(row.issued_at)>8*3600000);
+      assert.ok(+row.wall-Number(row.issued_at)>elapsedHours*3600000);
       assert.ok(+row.heartbeat_at>=shifted&& +row.wall-Number(row.heartbeat_at)<15000);
       assert.ok(row.technical>prior.technical&&row.expires_at>row.wall);
       if(!durable)assert.ok(row.lease_expires_at>row.wall&&row.lease_expires_at>prior.lease_expires_at);
       else assert.deepEqual(row.lease_expires_at,prior.lease_expires_at);
-      console.log("STRATA_RUN_HORIZON_PASS",JSON.stringify({durable,elapsedHours:8,sameArm:true,
+      console.log("STRATA_RUN_HORIZON_PASS",JSON.stringify({durable,elapsedHours,sameArm:true,
         sameGrant:true,sameWorker:true,technicalGenerations:[prior.technical,row.technical],
         freshHeartbeat:true,freshReconciliation:true,reviewedFeeLeaseRenewed:!durable}));
     }

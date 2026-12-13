@@ -1,3 +1,4 @@
+import {OWNER_UNTIL_REVOKED,reviewedScopePinned,reviewedTermsSql} from "./reviewedApiStandingTerms";
 import {runtimeAuthSql} from './runtimeAuthRelation';
 import { standingAuthoritySql, OWNER_SELF_REVIEW_CONFIRM } from './ownerSelfReviewMode.js';
 import { createHash } from "node:crypto";
@@ -90,12 +91,13 @@ export const REVIEW_SQL=`
  * review to evade a failed current-SHA standing authorization. */
 const HISTORY_SQL=`SELECT (
  EXISTS(SELECT 1 FROM private.strata_api_fee_standing_delegations
- WHERE owner_user_id=$2::uuid AND grant_id=$4::uuid AND release_commit_sha=$3)
+ WHERE owner_user_id=$2::uuid AND grant_id=$4::uuid
+   AND (release_commit_sha=$3 OR confirmation='${OWNER_UNTIL_REVOKED}'))
  OR EXISTS(SELECT 1 FROM private.strata_standing_execution_reviews
  WHERE owner_user_id=$2::uuid AND execution_account_id=$1 AND release_commit_sha=$3)
  ) AS standing_history`;
 export const SUCCESSOR_SQL=runtimeAuthSql(`SELECT d.delegation_id::text,m.model_id::text,e.release_id::text,
- (extract(epoch FROM (LEAST(d.valid_until,m.valid_until)-clock_timestamp()))*1000)::float8 AS valid_for_ms
+ (extract(epoch FROM (LEAST(d.valid_until,m.valid_until,clock_timestamp()+interval '1 hour')-clock_timestamp()))*1000)::float8 AS valid_for_ms
  FROM public.v13_production_account a
  JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id
  JOIN private.strata_api_fee_standing_delegations d ON d.owner_user_id=a.owner_user_id
@@ -112,11 +114,9 @@ export const SUCCESSOR_SQL=runtimeAuthSql(`SELECT d.delegation_id::text,m.model_
  WHERE a.id=$1 AND a.owner_user_id=$2::uuid
    AND p.state='APPROVED' AND p.fee_policy_version=$3 AND p.fee_formula_version=$4
    AND p.fee_source_url='strata-api-reviewed://kxbtc15m/'||$8::text
-   AND d.confirmation='I_AUTHORIZE_MY_ACCOUNT_FOR_STANDING_KXBTC15M_FEE_MODEL_V1'
+   AND ${reviewedTermsSql("$9")}
    AND d.revoked_at IS NULL AND d.granted_at<=clock_timestamp()
    AND d.valid_until>clock_timestamp() AND d.valid_until<=m.valid_until
-   AND d.valid_until>d.granted_at AND d.valid_until<=d.granted_at+interval '30 days'
-   AND m.valid_until>m.signed_at AND m.valid_until<=m.signed_at+interval '30 days'
    AND m.release_commit_sha=$7 AND m.rate_decision_digest=$5 AND m.fee_model_version=$6
    AND m.scope='KXBTC15M:INDEX2' AND m.reviewer_admin_id<>a.owner_user_id
    AND m.revoked_at IS NULL AND m.signed_at<=d.granted_at AND m.valid_until>clock_timestamp()
@@ -161,7 +161,7 @@ export async function verifyReviewedProtectiveExitFeeAuthority(
   if(history.rows.length!==1||typeof history.rows[0]?.standing_history!=="boolean")
    return {ok:false,reason:"protective_fee_standing_history_unknown"};
   if(history.rows[0]!.standing_history===true){
-   const successor=await db.query(SUCCESSOR_SQL,scoped);
+   const successor=await db.query(SUCCESSOR_SQL,[...scoped,reviewedScopePinned(exactSha)]);
    if(successor.rows.length!==1||!Number.isFinite(successor.rows[0]?.valid_for_ms)||Number(successor.rows[0]?.valid_for_ms)<=0)
     return {ok:false,reason:"protective_fee_standing_successor_missing"};
    return {ok:true,reason:"protective_fee_standing_successor_verified",proofKind:"standing_successor",

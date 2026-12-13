@@ -36,6 +36,9 @@ test("the exact fee stage SQL runs on transactional isolated CI PostgreSQL and r
     const initial=await db.query("SELECT count(*)::int AS n FROM "+privateSchema+"."+name);
     assert.equal(initial.rows[0]?.n,0);
   }
+  const standingMigration=readFileSync("../../lib/db/drizzle/0034_strata_standing_api_fee_delegation.sql","utf8")
+    .replace("BEGIN;","").replace("COMMIT;","");
+  await db.query(replaceSchemas(standingMigration));
   // Execute the actual exported SQL, not a formatting-sensitive extraction
   // from its TypeScript declaration. All original native authorization and
   // revocation assertions below still execute against the real statement.
@@ -57,22 +60,19 @@ test("the exact fee stage SQL runs on transactional isolated CI PostgreSQL and r
   const scopedPublic="strata_fee_sql_test_public";
   await db.query("CREATE SCHEMA "+scopedPublic);
   await db.query("CREATE TABLE "+scopedPublic+".v13_production_account (id text PRIMARY KEY,owner_user_id uuid,subaccount int,exchange_index int,policy_id text)");
-  await db.query("CREATE TABLE "+scopedPublic+".v13_live_money_policy (id text PRIMARY KEY,execution_account_id text,state text,policy_hash text,fee_source_url text)");
-  const standingMigration=readFileSync("../../lib/db/drizzle/0034_strata_standing_api_fee_delegation.sql","utf8")
-    .replace("BEGIN;","").replace("COMMIT;","");
-  await db.query(replaceSchemas(standingMigration));
+  await db.query("CREATE TABLE "+scopedPublic+".v13_live_money_policy (id text PRIMARY KEY,execution_account_id text,state text,policy_hash text,fee_source_url text,fee_policy_version text,fee_formula_version text,created_by text,approved_at timestamptz)");
   const modelId="77777777-7777-4777-8777-777777777777";
   const delegationId="88888888-8888-4888-8888-888888888888";
   const sha="b".repeat(40), policyHash="f".repeat(64);
   await db.query("INSERT INTO "+scopedPublic+".v13_production_account VALUES ('cash-account',$1,1,2,'policy')",[owner]);
-  await db.query("INSERT INTO "+scopedPublic+".v13_live_money_policy VALUES ('policy','cash-account','APPROVED',$1,$2)",
+  await db.query("INSERT INTO "+scopedPublic+".v13_live_money_policy VALUES ('policy','cash-account','APPROVED',$1,$2,'strata_api_fee_source_signed_review_v2','standard-quadratic-0.07-v1')",
     [policyHash,"strata-api-reviewed://kxbtc15m/"+gid]);
   await db.query("INSERT INTO "+privateSchema+".strata_api_fee_standing_models (model_id,reviewer_admin_id,rate_decision_digest,fee_model_version,scope,release_commit_sha,evidence_url,evidence_sha256,evidence_note,signed_at,valid_until) VALUES($1,$2,$3,$4,'KXBTC15M:INDEX2',$5,'https://kalshi.com/docs/kalshi-fee-schedule.pdf',$6,$7,now(),now()+interval '1 day')",
     [modelId,admin,digest,model,sha,"c".repeat(64),"Independently confirmed immutable provider publication, date, coefficient, rounding, event and series overrides, and supported rate vectors."]);
   await db.query("INSERT INTO "+privateSchema+".strata_api_fee_standing_delegations (delegation_id,owner_user_id,model_id,grant_id,policy_hash,release_commit_sha,confirmation,granted_at,valid_until,lease_expires_at) VALUES($1,$2,$3,$4,$5,$6,'I_AUTHORIZE_MY_ACCOUNT_FOR_STANDING_KXBTC15M_FEE_MODEL_V1',now(),now()+interval '1 day',now()+interval '10 minutes')",
     [delegationId,owner,modelId,gid,policyHash,sha]);
   const continuation=replaceSchemas(CONTINUE_SQL).split("public.").join(scopedPublic+".");
-  const renewArgs=[owner,gid,sha,"ORDER_ENTRY","strata_api_fee_source_signed_review_v2",model,digest];
+  const renewArgs=[owner,gid,sha,"ORDER_ENTRY","strata_api_fee_source_signed_review_v2",model,digest,false];
   assert.equal((await db.query(continuation,renewArgs)).rows.length,1,
     "fresh official fee observation must be able to renew the bounded standing technical lease");
   // The old 15m bootstrap grant may expire: no person is silently re-signed,

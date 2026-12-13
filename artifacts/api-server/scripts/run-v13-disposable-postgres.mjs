@@ -91,8 +91,10 @@ if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
     env.STRATA_COMBINED_FIXTURE_SHA=sha;
     if(process.argv[5]==="controlled-run")env.STRATA_TEST_CONTROLLED_RUN="true";
     if(process.argv[6]!==undefined){
-      if(process.argv[5]!=="controlled-run"||process.argv[6]!=="eight-hours")throw Error("unknown run profile");
-      env.STRATA_DISPOSABLE_SQL_CLOCK=join(root,"advance-eight-hours");
+      if(process.argv[5]!=="controlled-run"||!["eight-hours","31-days"].includes(process.argv[6]))throw Error("unknown run profile");
+      const long=process.argv[6]==="31-days";
+      if(long)env.STRATA_TEST_REVIEWED_SCOPE="true";
+      env.STRATA_DISPOSABLE_SQL_CLOCK=join(root,long?"advance-31-days":"advance-eight-hours");
       // Install the JS clock before imports capture Date.now. No SQL rewriting,
       // monkey-patched clients, host clock changes or changes to timer deadlines.
       const clock=join(root,"disposable-clock.cjs");
@@ -100,7 +102,7 @@ if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
         if(process.env.STRATA_DISPOSABLE_CLAIM_LOSS==="true")return;
         const original=Date, fs=require("node:fs");
         const marker=process.env.STRATA_DISPOSABLE_SQL_CLOCK;
-        if(marker!==require("node:path").join(__dirname,"advance-eight-hours"))throw Error("invalid disposable marker");
+        if(marker!==require("node:path").join(__dirname,process.env.STRATA_TEST_REVIEWED_SCOPE==="true"?"advance-31-days":"advance-eight-hours"))throw Error("invalid disposable marker");
         let shift=0;
         const now=()=>original.now()+shift;
         globalThis.Date=new Proxy(original,{
@@ -110,8 +112,9 @@ if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
         });
         globalThis.advanceDisposableRun=()=>{
           if(shift!==0||process.env.STRATA_OFFLINE_ORDERS_DISABLED!=="true")throw Error("invalid clock advance");
-          fs.writeFileSync(marker,"8h",{flag:"wx",mode:0o600});
-          shift=8*3600000;
+          const long=process.env.STRATA_TEST_REVIEWED_SCOPE==="true";
+          fs.writeFileSync(marker,long?"31d":"8h",{flag:"wx",mode:0o600});
+          shift=(long?31*24:8)*3600000;
         };
       `);
       env.NODE_OPTIONS+=" --require="+clock;

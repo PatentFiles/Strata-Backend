@@ -153,13 +153,19 @@ export async function combinedHumanSnapshot(setup:Pool){
 
 export async function seedCombinedStanding(setup:Pool,s:{owner:string;reviewer:string;grant:string;account:string;policyHash:string;sha:string}){
  await assertCombinedTarget(setup);
- const model=randomUUID(),delegation=randomUUID(),review=randomUUID(),continuous=randomUUID();
+ let model:string=randomUUID(),delegation:string=randomUUID();
+ const review=randomUUID(),continuous=randomUUID();
  const note='SYNTHETIC DISPOSABLE TEST ONLY. This is not a real independent human review, owner authorization, provider proof, or production qualification. '.repeat(2);
  await setup.query("INSERT INTO public.profiles(id,role) VALUES($1,'STANDARD'),($2,'ADMIN')",[s.owner,s.reviewer]);
  await setup.query('INSERT INTO public.mfa_user_preferences(user_id,required_for_sign_in) VALUES($1,false),($2,false)',[s.owner,s.reviewer]);
  // Force STEP_11 to perform standing renewal and force protective history to
  // use the current-SHA successor. Only setup shortens these synthetic rows,
 // before the immutable-human snapshot; runtime may never edit their horizon.
+ if(process.env.STRATA_TEST_REVIEWED_SCOPE==="true"&&process.env.STRATA_OFFLINE_NATIVE_ZERO==="reviewed"){
+  // Keep the real bootstrap window intact. Enrolment must latch the V2
+  // decision immediately, including while that grant is still current.
+  ({model,delegation}=await (await import("./reviewedStandingScope.fixture")).seedScopedReviewedTerms(setup,s));
+ }else{
  await setup.query("UPDATE private.strata_api_fee_source_grants SET expires_at=issued_at+interval '1 second' WHERE grant_id=$1",[s.grant]);
  await setup.query("UPDATE private.strata_api_fee_rate_reviews SET expires_at=signed_at+interval '1 second' WHERE owner_user_id=$1",[s.owner]);
  await setup.query(`INSERT INTO private.strata_api_fee_standing_models(model_id,reviewer_admin_id,rate_decision_digest,
@@ -170,6 +176,7 @@ export async function seedCombinedStanding(setup:Pool,s:{owner:string;reviewer:s
   release_commit_sha,confirmation,valid_until,lease_expires_at)
   VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '23 hours',clock_timestamp()-interval '1 second')`,
  [delegation,s.owner,model,s.grant,s.policyHash,s.sha,STANDING_OWNER_CONFIRM]);
+ }
  await setup.query(`INSERT INTO private.strata_standing_execution_reviews(release_id,owner_user_id,execution_account_id,
   release_commit_sha,policy_hash,independent_reviewer_id,qualification_id,evidence_digest,review_url,review_note,confirmation)
   SELECT $1,$2,$3,$4,$5,$6,q.qualification_id,q.evidence_digest,
