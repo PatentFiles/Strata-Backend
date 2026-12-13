@@ -1,6 +1,6 @@
 # Direct first-entry BRTI budget
 
-Review against deployed `795f301f2c2db5d6b0a66b6d655f664a055ffb29`. No migration or new SQL permissions. The read optimization is off until the backend has `STRATA_DIRECT_FIRST_READ_BATCH_SHA` equal to its actual full Git SHA. The active Direct owner-run, native recross, authenticated BRTI, owner and worker pins are still required. No account selector or deployment-specific account identity was added.
+Review against deployed `795f301f2c2db5d6b0a66b6d655f664a055ffb29`. No migration or new SQL permissions. Both the read optimization and an extra post-fee BRTI check require `STRATA_DIRECT_FIRST_READ_BATCH_SHA` to equal the actual full backend Git SHA. The active Direct owner-run, native recross, authenticated BRTI, owner and worker pins are still required. No account selector or deployment-specific account identity was added.
 
 ## Incident and safety boundaries
 
@@ -38,4 +38,26 @@ The incident model starts PREPARE near 259 ms, charges 52 ms for the initial sou
 1. Keep the running release untouched. After an authenticated owner stop, verify every affected account is disarmed and drained, flat with zero reserve and no unresolved intents. Recheck concurrent work, platform pending changes, required CI, exact-head tenant and restart checks. Any changed tree or merge needs its own qualification.
 2. Follow the [controlled-run release procedure](direct-owner-controlled-run.md). Verify installed V2 inventory without reinstalling. Require matching private issuer custody and preflight, runtime identity, technical release, fee policy, Direct, owner-run, independent entry, native and BRTI pins. Qualify the exact SHA with order transport disabled before setting the new read pin. Keep Warren unselected and preserve all existing owner and fee scopes.
 3. On a separately authorized stopped rollout verify Railway and runtime SHAs independently, the feature pin, stopped selectors, signed exchange evidence using **Verify signed exchange evidence (read only)** and zero exposure. Only the owner may prepare ARM, preview and approve the new run after READY and choose START. Do not transfer a prior decision or replay this crossing.
-4. If a check fails, keep entries closed, reconcile any exposure and drain before a controlled rollback. With the worker stopped withdraw the new pin to restore sequential scheduling or roll back to a separately qualified binary and matching bindings. Preserve all ledger history and revocations. Never retry UNKNOWN or assume that a timely local check implies a venue fill.
+4. On any refusal, keep entries closed. Use the stopped rollback procedure below.
+
+## Pin withdrawal changes final admission
+
+This correction applies to [review candidate `427d5d96`](https://github.com/PatentFiles/Strata-Backend/commit/427d5d96f5d92008824ed097a42cdfb145221145). The documentation commit has a separate SHA. Use the exact candidate for its qualification runs.
+
+The same selector controls two behaviors on an eligible first Direct entry. [`batchFirstEntryProofs`](https://github.com/PatentFiles/Strata-Backend/blob/427d5d96f5d92008824ed097a42cdfb145221145/artifacts/api-server/src/lib/v13-production/executor.ts#L1080-L1093) requires the read pin to match the running SHA. [`batchEntry`](https://github.com/PatentFiles/Strata-Backend/blob/427d5d96f5d92008824ed097a42cdfb145221145/artifacts/api-server/src/lib/v13-production/executor.ts#L1151-L1152) is determined inside the final locked transaction.
+
+| Pin for an otherwise eligible entry | Claim and FINAL receipt reads | Original BRTI event after asynchronous fee checks |
+| --- | --- | --- |
+| Matches the exact release | Bounded canonical checks in each statement | [The synchronous wire clock checks identity, continuity and the three-second limit again](https://github.com/PatentFiles/Strata-Backend/blob/427d5d96f5d92008824ed097a42cdfb145221145/artifacts/api-server/src/lib/v13-production/executor.ts#L1412-L1419) |
+| Missing or mismatched | Prior sequential scheduling | The added post-fee BRTI check is absent |
+
+Both paths keep [the earlier BRTI check in `readExact`](https://github.com/PatentFiles/Strata-Backend/blob/427d5d96f5d92008824ed097a42cdfb145221145/artifacts/api-server/src/lib/v13-production/directEntrySource.ts#L648-L657) and the pre-existing wire checks, including the five-second original-source and quote limits. A pin-off incident refusal at `readExact` demonstrates only that earlier check. A delay or continuity break **after** it is exactly the case the added check covers.
+
+**Never withdraw, replace or toggle the pin during a run.** A scheduling rollback that retains this additional guard requires a separate implementation and tests for both fee modes. Candidate `427d5d96` has no such setting.
+
+### Stopped rollback
+
+1. Require an authenticated owner stop. Keep execution disarmed, drain affected workers and reconcile all exposure. Require fresh signed flat evidence, zero reserves and no unresolved intents. Preserve audit history, revocations and the no-retry rule for UNKNOWN.
+2. Before any pin or build change, review the target's effective final checks. If the extra post-fee BRTI guard is required, stay stopped until a separately qualified design retains it with sequential reads. Never treat pin withdrawal as a performance-only change.
+3. Requalify the exact stopped target, pin combination and service bindings under the normal release controls. In isolated PG17 with all order transport disabled, exercise both fee modes. On the review candidate, run the pinned `brti-incident`, `brti-fixed` (response held to at least 2,973 ms) and `brti-late` (post-fee clock expiry) profiles plus `brti-off` (pin mismatch). Preserve the distinction between a generic no-send receipt and its timing diagnostic. Any replacement design must additionally demonstrate the intended wire behavior with sequential reads.
+4. Verify actual deployment and runtime identities independently and repeat signed stopped checks before permitting owner action. Never reuse a prior run's authorization. ARM, review and START remain separate owner decisions.
