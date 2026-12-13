@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs';
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
 import {digest} from '../v13-production/types';
@@ -10,8 +11,9 @@ import {migrationFlatHistoryCheck} from './ownerApiFeePolicyMigration';
 import {readNeverPostedReleaseHistory} from './neverPostedReleaseHistory';
 const url=process.env.V13_DISPOSABLE_DATABASE_URL;
 assert.ok(url&&/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(url),'new isolated database required');
+assert.equal(process.env.DATABASE_URL,url);
 after(()=>pool.end());
-test('native zero-fill EXIT archive: exact historical commitment, parent, tenant isolation and unchanged financial records',async()=>{
+test('native zero-fill EXIT archive: exact historical commitment, parent, tenant isolation and unchanged financial records',async t=>{
  const owner=randomUUID(),foreign=randomUUID(),account='native-archive-exit';
  const f=zeroFillExitFixture(owner,account);
  await pool.query('ALTER TABLE public.v13_production_account ADD COLUMN IF NOT EXISTS owner_user_id uuid');
@@ -70,6 +72,53 @@ test('native zero-fill EXIT archive: exact historical commitment, parent, tenant
  const restricted=await pool.connect();try{
   await restricted.query('SET ROLE archive_readonly_runtime');
   assert.equal((await restricted.query("SELECT has_table_privilege(current_user,'public.v13_production_observation','UPDATE') AS allowed")).rows[0].allowed,false);
+  await t.test('large two-owner history uses the partial archive index without changing proof or privileges',async()=>{
+   const other='archive-other-account';
+   await pool.query(`INSERT INTO public.v13_production_account
+     (id,owner_user_id,subaccount,exchange_index,key_fingerprint,cash_micros,initial_cash_micros)
+     VALUES($1,$2,1,2,$3,0,0)`,[other,randomUUID(),'a'.repeat(64)]);
+   // A same-intent decoy from a separate owner must never enter this proof.
+   await pool.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
+     VALUES('other-source',$1,'RECONCILIATION','{}',$2),
+     ('other-receipt',$1,'TERMINAL_ZERO_FILL_ARCHIVE_V1',
+       jsonb_build_object('intentId',$3::text,'sourceObservationId','other-source'),$2)`,[other,'c'.repeat(64),f.intent.id]);
+   await pool.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
+     SELECT 'unrelated-'||n,CASE WHEN n<=320000 THEN $1 ELSE $2 END,'RECONCILIATION','{}',$3
+     FROM generate_series(1,350000) n`,[account,other,'b'.repeat(64)]);
+   await pool.query('ANALYZE public.v13_production_observation');
+   const lookup='strata_observation_zero_fill_archive_lookup_v1';
+   const measure=async(indexed:boolean)=>{
+    let measured=false;
+    const reader={query:async(sql:string,args?:unknown[])=>{
+     assert.match(sql,/^SELECT r\.id,/);
+     const plan=(await restricted.query('EXPLAIN (ANALYZE,BUFFERS,TIMING OFF,FORMAT JSON) '+sql,args)).rows[0]['QUERY PLAN'][0];
+     const nodes=JSON.stringify(plan.Plan);
+     assert.equal(nodes.includes(lookup),indexed);
+     if(indexed)assert.match(nodes,/"Index Cond":"[^"]*account_id/);
+     measured=true;
+     t.diagnostic(JSON.stringify({indexed,executionMs:plan['Execution Time'],
+      buffers:plan.Plan['Shared Hit Blocks']+plan.Plan['Shared Read Blocks']}));
+     return restricted.query(sql,args);
+    }};
+    const proof=await readRetainedZeroFillOrders(reader,account,local,true);
+    assert.ok(measured);
+    assert.deepEqual(proof,history.retainedZeroFillOrders);
+   };
+   await measure(false);
+   const ddl=readFileSync('../../docs/operations/retained-zero-fill-lookup-index.sql','utf8');
+   await pool.query(ddl);
+   const index=async()=> (await pool.query(`SELECT indexrelid::oid AS oid,indisvalid AND indisready AND indislive AS ready,
+     pg_get_indexdef(indexrelid) AS definition FROM pg_index
+     WHERE indexrelid=$1::regclass AND indrelid='public.v13_production_observation'::regclass`,['public.'+lookup])).rows[0];
+   const created=await index();
+   assert.equal(created.ready,true);
+   assert.match(created.definition,/USING btree \(account_id\) WHERE .*TERMINAL_ZERO_FILL_ARCHIVE_V1.*TERMINAL_ZERO_FILL_EXIT_ARCHIVE_V1/);
+   await pool.query(ddl);
+   assert.deepEqual(await index(),created);
+   await measure(true);
+   assert.equal((await readNeverPostedReleaseHistory(restricted,account,true)).historyDigest,history.historyDigest);
+   assert.equal((await restricted.query("SELECT has_table_privilege(current_user,'public.v13_production_observation','UPDATE') AS allowed")).rows[0].allowed,false);
+  });
   for(const lock of [false,true])assert.equal((await readRetainedZeroFillOrders(restricted,account,local,lock)).length,1);
   const lockedHistory=await readNeverPostedReleaseHistory(restricted,account,true);
   assert.equal(lockedHistory.neverPosted.length,1);assert.equal(lockedHistory.retainedZeroFillOrders?.length,1);
