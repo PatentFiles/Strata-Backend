@@ -1,0 +1,6 @@
+# Strata production is owner-controlled. Strategy changes are developed on
+# independent branches and must pass the protected production review gate.
+# Shared execution, account recovery, funding, database, CI and this file
+# cannot be merged by a strategy collaborator without the owner's approval.
+* @PatentFiles
+/.github/ @PatentFiles
