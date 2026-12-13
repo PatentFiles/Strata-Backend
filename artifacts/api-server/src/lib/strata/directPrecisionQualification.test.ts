@@ -9,3 +9,5 @@ import './directRoundingAdapters.test';
 import './directRoundingRuntime.test';
 import './directOwnedMarketEvidence.test';
 import './directOwnedEntryRuntime.test';
+
+import './directPrecisionRollout.test';

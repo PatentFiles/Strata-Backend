@@ -52,12 +52,13 @@ function construct(value,{extra={},throwDiagnostic=false}={}){
 function verifySharedConstruction(c,enabled,finalEnabled=false,overlapEnabled=false,boundedEnabled=false,earlyDirectEnabled=false,initialMarketEnabled=false,cooperativeHeldEnabled=false){
   assert.equal(c.calls.length,2);const [session,controls]=c.calls;
   assert.equal(session.kind,"supervisor");assert.equal(session.options.publicMetadataPrefetch,enabled);
-  assert.deepEqual(Object.keys(session.options),["overlapFinalAccountSnapshot","boundedHistoryReads","publicMetadataPrefetch","finalPublicMetadataPrefetch","earlyDirectPublicMetadataPrefetch","overlapInitialMarketRead","bindCooperativeHeldIncumbent"]);
+  assert.deepEqual(Object.keys(session.options),["overlapFinalAccountSnapshot","boundedHistoryReads","directPrecisionSizing","publicMetadataPrefetch","finalPublicMetadataPrefetch","earlyDirectPublicMetadataPrefetch","overlapInitialMarketRead","bindCooperativeHeldIncumbent"]);
   assert.equal(session.options.earlyDirectPublicMetadataPrefetch,earlyDirectEnabled);
   assert.equal(session.options.overlapInitialMarketRead,initialMarketEnabled);
   assert.equal(session.options.finalPublicMetadataPrefetch,finalEnabled);
   assert.equal(session.options.overlapFinalAccountSnapshot,overlapEnabled);
   assert.equal(session.options.boundedHistoryReads,boundedEnabled);
+  assert.equal(typeof session.options.directPrecisionSizing,"function");
   assert.equal(session.options.bindCooperativeHeldIncumbent,cooperativeHeldEnabled);
   assert.equal(controls.kind,"controls");assert.equal(controls.pool,session.pool);
   assert.equal(controls.options.session,c.module.exports.personalTradingSession);
@@ -165,5 +166,26 @@ test("cooperative held incumbent binding requires its own exact true",()=>{
       assert.deepEqual(c.diagnostics,[]);
       assert.equal(c.values[cooperativeHeldFlag],value);
     }
+  }
+});
+
+
+// Construction must stay inert even if the platform release is configured.
+// Selection happens only when the worker supplies its authenticated scope.
+// The offline pool has no query method, so absent registry access fails
+// closed rather than inferring reviewed authority or opening a socket.
+test("Direct precision remains independently deferred and refuses unverified scope",async()=>{
+  const sha="a".repeat(40);
+  const scope={ownerId:"11111111-1111-4111-8111-111111111111",accountId:"fixture-account",releaseSha:sha};
+  for(const extra of [
+    {},
+    {NODE_ENV:"production",STRATA_DIRECT_PRECISION_ENABLED:"false",STRATA_DIRECT_PRECISION_RELEASE_SHA:sha,RAILWAY_GIT_COMMIT_SHA:sha},
+    {NODE_ENV:"production",STRATA_DIRECT_PRECISION_ENABLED:"true",STRATA_DIRECT_PRECISION_RELEASE_SHA:"b".repeat(40),RAILWAY_GIT_COMMIT_SHA:sha},
+    {NODE_ENV:"production",STRATA_DIRECT_PRECISION_ENABLED:"true",STRATA_DIRECT_PRECISION_RELEASE_SHA:sha,RAILWAY_GIT_COMMIT_SHA:sha}
+  ]){
+    const c=construct(undefined,{extra});c.run();verifySharedConstruction(c,false);
+    assert.equal(await c.calls[0].options.directPrecisionSizing(scope),false);
+    assert.equal(c.calls.length,2);
+    assert.equal(c.diagnostics.length,0);
   }
 });

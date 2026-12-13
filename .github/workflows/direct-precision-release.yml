@@ -1,0 +1,33 @@
+name: Direct precision exact worker qualification
+on:
+  pull_request:
+    paths:
+      - 'artifacts/api-server/src/lib/strata/**'
+      - 'artifacts/api-server/src/lib/v13-production/**'
+      - 'artifacts/api-server/src/lib/v13EntryCashRisk.ts'
+      - 'artifacts/api-server/scripts/run-v13-disposable-postgres.mjs'
+      - '.github/workflows/direct-precision-release.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  direct-precision-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        fee: [reviewed, durable]
+        price: [sizing, sizing52]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: sudo apt-get update && sudo apt-get install -y postgresql-16
+      - name: Exact native owner registry, HOLD fee bounds, and one intercepted send
+        working-directory: artifacts/api-server
+        run: PATH="/usr/lib/postgresql/16/bin:$PATH" node scripts/run-v13-disposable-postgres.mjs src/lib/strata/qualifiedPriceBuffer.postgres.test.ts ${{ matrix.fee }}/${{ matrix.price }}

@@ -15,6 +15,7 @@ import {joinAbortableProtectiveRead} from "../strata/protectivePreparationDeadli
 import {ExactMarketExpiredDuringRead,readForwardCycleFeeds,type ForwardReadFailure} from "../forwardFeedReadScope";
 import {assertAuthorizedEntrySourceReference} from "./sourceReference";
 import {WarrenBuffettResearch,type WarrenCandidate} from '../strategies/warrenBuffett';
+import {readKalshiBrtiShadowStatus} from "../kalshiBrtiShadowStream";
 import {WarrenSettlementTracker} from '../strategies/warrenSettlementV2';
 import {WARREN_BOT,WARREN_BOT_HASH} from '../strategies/warrenBotIdentity';
 import {canonical,requireProof} from "./types";
@@ -409,13 +410,14 @@ export class DirectEntrySource{
    // observations from the existing authenticated benchmark. No extra network,
    // database round trips, order admission changes or Champion signal changes.
    if(this.#warrenSettlementV2&&this.#usesBrti&&btc.brti){
-    const model=this.#warrenSettlementV2.observe(
+    const published=readKalshiBrtiShadowStatus(now);
+    const model=this.#warrenSettlementV2.observePublished(
      {ticker:market.ticker,target,openMs:open,closeMs:close},
-     {atMs:btc.brti.sourceTimestampMs,price:btc.price},now);
+     published.lastIndex,published.lastFrame,now);
     facts.warrenV2ValuationAvailable=model.ok;
     if(model.ok){
      const v=model.value;
-     Object.assign(facts,{warrenV2YesProbability:v.yesProbability,
+     Object.assign(facts,{warrenV2WindowSource:v.windowSource,warrenV2YesProbability:v.yesProbability,
       warrenV2ObservedClosingSamples:v.observedClosingSamples,
       warrenV2RemainingClosingSamples:v.remainingClosingSamples,
       warrenV2RequiredAverage:v.requiredRemainingAverage,

@@ -503,8 +503,8 @@ export function createProductionPersonalSession(
     /** Process-only experimental scheduling switches, never execution authority. */
     overlapFinalAccountSnapshot?: boolean;
     boundedHistoryReads?: boolean;
-    /** Inactive candidate; no production caller supplies this option. Requires reviewed registry. */
-    directPrecisionSizing?: boolean;
+    /** Default-off platform selection; a current owner registry is mandatory. */
+    directPrecisionSizing?: (scope:{ownerId:string;accountId:string;releaseSha:string})=>Promise<boolean>|boolean;
     /** Server-side binding only. Grants no command or successor authority. */
     bindCooperativeHeldIncumbent?: boolean;
     /** Offline/staging composition only. The API runtime never supplies it. */
@@ -777,7 +777,7 @@ export function createProductionPersonalSession(
       :directAllowed?DirectEntrySource.marketObservation(directScope,
         {policyHash,configuredStakeCents:configuredStake,policyRevision:number(loaded.row.risk_policy_revision),allocationPreset:text(loaded.row.risk_preset_id)},selectedBot):null;
     const rawOwnedTransport=directAllowed?createIndependentProductionFetch(()=>finalLedger,undefined,directRolloutScope,publicAdmission):personalProductionFetch;
-    const directRounding=!held&&options.directPrecisionSizing===true?createDirectRoundingRuntime(input.accountId,fingerprint,
+    const directRounding=!held&&directAllowed&&(await options.directPrecisionSizing?.({ownerId:input.userId,accountId:input.accountId,releaseSha:startupSha}))===true?createDirectRoundingRuntime(input.accountId,fingerprint,
       createDirectRoundingOwnedAdapters({query:(sql,values)=>{
         const tx=finalLedger?.currentTransaction();
         return tx?tx.query(sql,values):db.query(sql,values);

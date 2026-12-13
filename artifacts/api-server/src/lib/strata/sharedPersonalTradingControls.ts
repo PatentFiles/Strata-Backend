@@ -1,4 +1,6 @@
 import { pool } from "@workspace/db";
+import {selectDirectPrecisionSizing} from "./directPrecisionRollout";
+import {createDirectRoundingRegistry} from "./directRoundingRegistry";
 import { createProductionPersonalSession } from "./personalExecutionSupervisor";
 import { readPublicMetadataPrefetchConfig } from "./publicMetadataPrefetchConfig";
 import { createDatabaseUserScopePort } from "./userScopeDatabase";
@@ -41,6 +43,7 @@ const {
 } = createProductionPersonalSession(pool, {
   overlapFinalAccountSnapshot:finalAccountSnapshotOverlap.enabled,
   boundedHistoryReads:boundedHistoryReads.enabled,
+  directPrecisionSizing:scope=>selectDirectPrecisionSizing(scope,(owner,account)=>createDirectRoundingRegistry(pool,owner)(account)),
   publicMetadataPrefetch: publicMetadataPrefetch.enabled,
   finalPublicMetadataPrefetch:finalPublicMetadataPrefetch.enabled,
   earlyDirectPublicMetadataPrefetch:earlyDirectPublicMetadataPrefetch.enabled,

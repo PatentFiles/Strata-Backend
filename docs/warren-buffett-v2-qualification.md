@@ -23,14 +23,17 @@ seconds before the first future closing observation excluding its innovation.
 The normal CDF gives an uncalibrated continuous-outcome YES probability.
 No estimate claims an official settlement, certainty or a verified equality rule.
 
-Use exact, ordered whole-second observations only; do not interpolate 5 Hz
-ticks, use future revisions, substitute another venue or omit a missing closing
-second. An existing Warren worker records an availability/refusal and any
-computed probability, required remaining average, volatility and gross
-probability-versus-offer difference using its actual authenticated BRTI samples.
-No extra network requests are made. Incomplete one-second coverage can make
-the estimate unavailable, which is expected. A full official one-second capture
-and sample-convention verification are needed for broad final-minute coverage.
+Kalshi's documented quarter-hour accumulator is (close - 60 seconds, close],
+with the starting boundary excluded and the closing tick included:
+https://docs.kalshi.com/websockets/cfbenchmarks-value#averaging-semantics .
+The exact-second reference evaluator follows this convention. The Warren worker
+uses the existing authenticated one-second publisher's accumulated average
+and sample count, matching the current market close, index value, source and
+receipt timestamps. It refuses missing, stale, mismatched or incomplete
+accumulation. Volatility uses actual observed timestamps; no fabricated
+seconds or historical revisions are accepted. This is an observational
+forecast, not verified settlement or an order decision. No additional network
+requests are made. The existing 5 Hz entry source and C52/C53 are untouched.
 
 ## Entry economics and sizing
 
@@ -59,3 +62,16 @@ account-specific fee and rounding evidence is not available at that stage.
 4. Require exact-build qualification and explicit owner strategy/risk approval.
    Rollback by deploying the previous qualified build while stopped. Never
    delete trading history, replay uncertain orders or bypass account controls.
+
+## Direct rounding integration (separate from Warren strategy)
+
+Default-off STRATA_DIRECT_PRECISION_ENABLED and exact
+STRATA_DIRECT_PRECISION_RELEASE_SHA are platform qualification controls.
+At owner START the worker reads its actual current reviewed registry, scoped
+by the authenticated owner and account. No account-specific environment
+variables or synthetic approvals are supported. A missing approved scope
+retains existing conservative sizing at selection; once selected, missing,
+revoked, changed or expired evidence blocks new entries. The original
+transaction receipt's deadline cannot be extended by a refresh. The dedicated
+Direct Review provisioning and genuine owner approval are separate prerequisites;
+this change does not enable them or grant order authority.

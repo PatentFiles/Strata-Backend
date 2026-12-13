@@ -1,3 +1,4 @@
+import type {BrtiInstantFrame,BrtiWindowFrame} from '../cfBenchmarksSettlement';
 /** Warren Buffett V2, isolated valuation model.
  * It has NO order, network, credential, account or ledger authority.
  * The existing qualified bot continues to use its existing source proof.
@@ -27,7 +28,7 @@ export type WarrenValuation = Readonly<{
  requiredRemainingAverage:number; forecastClosingAverage:number; sigmaPerSqrtSecond:number;
  settlementStdDev:number; zScore:number; yesProbability:number;
  // No equality/rounding claim: this is a continuous distribution approximation.
- normalizedDistance:number; probabilityCalibrated:false; orderAuthority:false;
+ normalizedDistance:number; windowSource:'EXACT_SECONDS'|'KALSHI_1HZ_ACCUMULATOR'; probabilityCalibrated:false; orderAuthority:false;
 }>;
 type Refusal=Readonly<{ok:false;reason:string;orderAuthority:false}>;
 const no=(reason:string):Refusal=>({ok:false,reason,orderAuthority:false});
@@ -74,11 +75,11 @@ export function valueWarrenSettlement(m:WarrenMarket,ticks:readonly WarrenTick[]
  }
  const last=ticks[ticks.length-1]!;
  if(nowMs-last.atMs>s.maximumSourceAgeMs)return no('stale_benchmark_tick');
- // The settlement window is [close-60s,close). Require every published second
- // from its start through the latest observation; never fill a missing tick.
- const start=m.closeMs-60000,observed=ticks.filter(t=>t.atMs>=start);
- const expectedCount=last.atMs<start?0:(last.atMs-start)/1000+1;
- if(observed.length!==expectedCount||observed.some((t,i)=>t.atMs!==start+i*1000))
+ // Kalshi's quarter-hour accumulator is (close-60s,close]. The start
+ // boundary is excluded; the final sample is not observed before expiry.
+ const start=m.closeMs-60000,observed=ticks.filter(t=>t.atMs>start);
+ const expectedCount=Math.max(0,(last.atMs-start)/1000);
+ if(observed.length!==expectedCount||observed.some((t,i)=>t.atMs!==start+(i+1)*1000))
   return no('closing_window_incomplete');
  const r=60-observed.length;
  if(r<=0)return no('no_unobserved_settlement_samples');
@@ -92,7 +93,7 @@ export function valueWarrenSettlement(m:WarrenMarket,ticks:readonly WarrenTick[]
  }
  if(n<s.minVolatilitySamples||elapsed<=0)return no('insufficient_volatility_samples');
  const sigma=Math.max(s.minVolatilityUsdPerSqrtSecond,Math.sqrt(sumSquares/elapsed));
- const gap=observed.length?0:Math.max(0,(start-last.atMs)/1000-1);
+ const gap=observed.length?0:Math.max(0,(start-last.atMs)/1000);
  const observedSum=observed.reduce((a,b)=>a+b.price,0);
  const required=requiredRemainingAverage(m.target,observed.map(t=>t.price));
  const avg=(observedSum+r*last.price)/60;
@@ -105,7 +106,7 @@ export function valueWarrenSettlement(m:WarrenMarket,ticks:readonly WarrenTick[]
   observedClosingSamples:observed.length,remainingClosingSamples:r,requiredRemainingAverage:required,
   forecastClosingAverage:avg,sigmaPerSqrtSecond:sigma,settlementStdDev:std,zScore:z,
   yesProbability:probability,normalizedDistance:(last.price-m.target)/sigma,
-  probabilityCalibrated:false,orderAuthority:false}};
+  windowSource:'EXACT_SECONDS',probabilityCalibrated:false,orderAuthority:false}};
 }
 
 /** A price/depth-aware, conservative HOLD-to-settlement comparison. Inputs
@@ -159,10 +160,99 @@ export function compareWarrenQuote(value:WarrenValuation,q:WarrenSideQuote,limit
  * The estimate remains non-authoritative until settlement-source and out-of-
  * sample calibration checks qualify a separately versioned live strategy.
  */
+
+/** Use the authenticated once-per-second feed's own final-minute aggregate.
+ * The worker's cadence is not the publisher's cadence: the published sum/count
+ * may cover seconds that the worker did not individually observe. Require
+ * contemporaneous matching frames and the documented complete second count.
+ * Volatility uses actual timestamp differences, never interpolated prices.
+ */
+export function valueWarrenPublishedSettlement(m:WarrenMarket,ticks:readonly WarrenTick[],
+ instant:BrtiInstantFrame|null,window:BrtiWindowFrame|null,nowMs:number):
+ ReturnType<typeof valueWarrenSettlement>{
+ const s=WARREN_SETTLEMENT_V2;
+ if(!/^KXBTC15M-[A-Za-z0-9-]+$/.test(m.ticker)||!pos(m.target)||!safeTime(nowMs)||
+  !safeTime(m.openMs)||!safeTime(m.closeMs)||m.closeMs-m.openMs!==900000||
+  m.closeMs%900000!==0||nowMs<m.openMs||nowMs>=m.closeMs||ticks.length>181)
+  return no('invalid_market_or_clock');
+ if(!instant||instant.indexId!=='BRTI'||instant.settlementAuthority!==false||
+  !safeTime(instant.sourceTimestampMs)||!safeTime(instant.receivedAtMs)||
+  instant.sourceTimestampMs>instant.receivedAtMs||instant.receivedAtMs>nowMs||
+  nowMs-instant.sourceTimestampMs>s.maximumSourceAgeMs||!pos(Number(instant.currentIndexUsd)))
+  return no('stale_or_invalid_worker_benchmark_tick');
+ const last=ticks.at(-1);
+ if(!last||last.atMs!==instant.sourceTimestampMs||last.price!==Number(instant.currentIndexUsd))
+  return no('invalid_or_unordered_benchmark_tick');
+ let previous:WarrenTick|undefined;
+ for(const t of ticks){
+  if(!safeTime(t.atMs)||!pos(t.price)||t.atMs>last.atMs||(previous&&t.atMs<=previous.atMs))
+   return no('invalid_or_unordered_benchmark_tick');
+  previous=t;
+ }
+ const start=m.closeMs-60000;
+ let n=0,sum=0;
+ // Once the actual decision clock enters the final minute, do not value a
+ // pre-window source as if no observed accumulation existed.
+ if(nowMs>start){
+  if(last.atMs<=start||!window||window.kind!=='BRTI_FINAL_MINUTE_ESTIMATE'||
+   window.indexId!=='BRTI'||window.status!=='PROVISIONAL'||
+   window.quarterCloseTimestampMs!==m.closeMs||window.sourceTimestampMs!==last.atMs||
+   window.receivedAtMs!==instant.receivedAtMs||Number(window.currentIndexUsd)!==last.price||
+   !Number.isSafeInteger(window.windowSize)||window.windowSize<1||window.windowSize>=60||
+   window.windowSize!==Math.ceil((last.atMs-start)/1000)||!pos(Number(window.windowAverageUsd)))
+   return no('closing_window_incomplete');
+  n=window.windowSize;sum=n*Number(window.windowAverageUsd);
+ }
+ const recent=ticks.filter(t=>t.atMs>=last.atMs-s.volatilityLookbackSeconds*1000);
+ let sumSquares=0,elapsed=0,samples=0;
+ for(let i=1;i<recent.length;i++){
+  const dt=(recent[i]!.atMs-recent[i-1]!.atMs)/1000;
+  if(dt<0.5||dt>3)continue;
+  const diff=recent[i]!.price-recent[i-1]!.price;
+  sumSquares+=diff*diff;elapsed+=dt;samples++;
+ }
+ if(samples<s.minVolatilitySamples||elapsed<=0)return no('insufficient_volatility_samples');
+ const sigma=Math.max(s.minVolatilityUsdPerSqrtSecond,Math.sqrt(sumSquares/elapsed));
+ const r=60-n,g=n?0:Math.max(0,(start-last.atMs)/1000);
+ const required=(60*m.target-sum)/r,avg=(sum+r*last.price)/60;
+ const std=sigma*Math.sqrt(r*r*g+r*(r+1)*(2*r+1)/6)/60,z=(avg-m.target)/std;
+ if(!Number.isFinite(required)||!pos(sigma)||!pos(std)||!Number.isFinite(z))return no('invalid_valuation');
+ return {ok:true,value:{modelId:s.id,marketTicker:m.ticker,closeMs:m.closeMs,
+  observedAtMs:nowMs,latestTickMs:last.atMs,observedClosingSamples:n,remainingClosingSamples:r,
+  requiredRemainingAverage:required,forecastClosingAverage:avg,sigmaPerSqrtSecond:sigma,
+  settlementStdDev:std,zScore:z,yesProbability:clamp(warrenNormalCdf(z),0.000001,0.999999),
+  normalizedDistance:(last.price-m.target)/sigma,windowSource:'KALSHI_1HZ_ACCUMULATOR',
+  probabilityCalibrated:false,orderAuthority:false}};
+}
+
 export class WarrenSettlementTracker {
  private market:WarrenMarket|null=null;
  private ticks:WarrenTick[]=[];
  reset():void{this.market=null;this.ticks=[];}
+ /** Preserve actual source times; no interpolation. Reconnect or market
+  * changes reset local volatility history, not the provider's accumulator. */
+ observePublished(m:WarrenMarket,instant:BrtiInstantFrame|null,window:BrtiWindowFrame|null,
+  nowMs:number):ReturnType<typeof valueWarrenSettlement>{
+  if(this.market&&(this.market.ticker!==m.ticker||this.market.target!==m.target||
+    this.market.openMs!==m.openMs||this.market.closeMs!==m.closeMs))this.reset();
+  this.market={...m};
+  if(!instant||instant.indexId!=='BRTI'||instant.settlementAuthority!==false||
+   !safeTime(instant.sourceTimestampMs)||!safeTime(instant.receivedAtMs)||
+   instant.sourceTimestampMs>instant.receivedAtMs||instant.receivedAtMs>nowMs||
+   nowMs-instant.sourceTimestampMs>WARREN_SETTLEMENT_V2.maximumSourceAgeMs||
+   !pos(Number(instant.currentIndexUsd))){
+   this.reset();return no('stale_or_invalid_worker_benchmark_tick');
+  }
+  const tick={atMs:instant.sourceTimestampMs,price:Number(instant.currentIndexUsd)},prior=this.ticks.at(-1);
+  if(prior&&tick.atMs<prior.atMs){this.reset();return no('benchmark_clock_regression');}
+  if(prior&&tick.atMs===prior.atMs&&tick.price!==prior.price){
+   this.reset();return no('conflicting_benchmark_second');
+  }
+  if(!prior||tick.atMs>prior.atMs)this.ticks.push(tick);
+  this.ticks=this.ticks.filter(t=>t.atMs>=nowMs-180000).slice(-181);
+  return valueWarrenPublishedSettlement(m,this.ticks,instant,window,nowMs);
+ }
+
  observe(m:WarrenMarket,tick:WarrenTick,nowMs:number):ReturnType<typeof valueWarrenSettlement>{
   if(this.market&&(this.market.ticker!==m.ticker||this.market.target!==m.target||
     this.market.openMs!==m.openMs||this.market.closeMs!==m.closeMs))this.reset();

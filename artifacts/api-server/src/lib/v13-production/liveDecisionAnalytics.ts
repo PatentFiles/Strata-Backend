@@ -108,6 +108,7 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
   if(k.startsWith("warrenV2")){
    if(input.botId!==WARREN_BOT||input.stage!=="OBSERVATION")continue;
    if(k==="warrenV2ValuationAvailable"&&typeof v==="boolean")facts[k]=v;
+   else if(k==="warrenV2WindowSource"&&v==="KALSHI_1HZ_ACCUMULATOR")facts[k]=v;
    else if(k==="warrenV2Refusal"&&typeof v==="string"&&warrenV2Refusals.has(v))facts[k]=v;
    else if(warrenV2Numbers.has(k)&&typeof v==="number"&&Number.isFinite(v))facts[k]=v;
    continue;
