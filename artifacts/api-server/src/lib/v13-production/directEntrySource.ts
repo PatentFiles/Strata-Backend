@@ -15,6 +15,7 @@ import {joinAbortableProtectiveRead} from "../strata/protectivePreparationDeadli
 import {ExactMarketExpiredDuringRead,readForwardCycleFeeds,type ForwardReadFailure} from "../forwardFeedReadScope";
 import {assertAuthorizedEntrySourceReference} from "./sourceReference";
 import {WarrenBuffettResearch,type WarrenCandidate} from '../strategies/warrenBuffett';
+import {WarrenSettlementTracker} from '../strategies/warrenSettlementV2';
 import {WARREN_BOT,WARREN_BOT_HASH} from '../strategies/warrenBotIdentity';
 import {canonical,requireProof} from "./types";
 import {enqueueLiveDecision,liveAnalyticsFailure,type LiveDecisionPolicy,type LiveDecisionInput} from "./liveDecisionAnalytics";
@@ -181,6 +182,7 @@ export class DirectEntrySource{
  #prior:Prior|null=null;#points:Point[]=[];#running=false;#lastClock=-1;
  #retryRehearsal=false;
  #selectedBot:string=V13_CHAMPION_PARAMETER_SET.id;#warren:WarrenBuffettResearch|null=null;
+ #warrenSettlementV2:WarrenSettlementTracker|null=null;
  get strategyId():string{return this.#selectedBot;}
  #priceRetryStorage=false;
  #lastReadyMarket:string|null=null;
@@ -191,7 +193,7 @@ export class DirectEntrySource{
   if(!this.#usesBrti)return;
   requireProof(event&&isCurrentDecisionBrti(event),"brti_decision_unavailable");
   if(this.#lastBrti?.generation!==event.generation||this.#lastBrti.continuity!==event.continuity){
-   this.#prior=null;this.#points=[];this.#clearHeld();this.#warren?.invalidate();
+   this.#prior=null;this.#points=[];this.#clearHeld();this.#warren?.invalidate();this.#warrenSettlementV2?.reset();
   }
   this.#lastBrti=event;
  }
@@ -232,6 +234,7 @@ export class DirectEntrySource{
    book:createPublicBookReader()},Date.now,auditPolicy);
   source.#usesBrti=useBrti;
   source.#selectedBot=botId;source.#warren=botId===WARREN_BOT?new WarrenBuffettResearch():null;
+  source.#warrenSettlementV2=botId===WARREN_BOT&&useBrti?new WarrenSettlementTracker():null;
   source.#priceRetryStorage=process.env.STRATA_DIRECT_PRICE_RETRY_V1_SHA===scope.worker.releaseSha;
   return source;
  }
@@ -383,7 +386,7 @@ export class DirectEntrySource{
    if(targetReadiness==='waiting'){
     // Never derive a crossing through a missing target. No quote, source claim,
     // fee request, order or clock extension occurs while initialization waits.
-    this.#prior=null;this.#points=[];this.#warren?.invalidate();
+    this.#prior=null;this.#points=[];this.#warren?.invalidate();this.#warrenSettlementV2?.reset();
     audit.outcome='PASS';audit.reasonCode='market_target_initializing';
     audit.reasonDetail='Exact market target not published yet; waiting without an order.';
     return null;
@@ -405,8 +408,8 @@ export class DirectEntrySource{
    // Attach independent, non-order-authoritative V2 valuation only to Warren
    // observations from the existing authenticated benchmark. No extra network,
    // database round trips, order admission changes or Champion signal changes.
-   if(this.#warren&&this.#usesBrti&&btc.brti){
-    const model=this.#warren.observeSettlementV2(
+   if(this.#warrenSettlementV2&&this.#usesBrti&&btc.brti){
+    const model=this.#warrenSettlementV2.observe(
      {ticker:market.ticker,target,openMs:open,closeMs:close},
      {atMs:btc.brti.sourceTimestampMs,price:btc.price},now);
     facts.warrenV2ValuationAvailable=model.ok;
@@ -549,7 +552,7 @@ export class DirectEntrySource{
      failureFeedEndpoint:feedFailure.throttle.endpoint,failureFeedThrottlePhase:feedFailure.throttle.phase,
      failureFeedCooldownRemainingMs:feedFailure.throttle.remainingMs}:{}),
    }:{} )});
-   this.#prior=null;this.#points=[];this.#warren?.invalidate();throw e;
+   this.#prior=null;this.#points=[];this.#warren?.invalidate();this.#warrenSettlementV2?.reset();throw e;
   }finally{
    this.#running=false;
    if(this.#environment==="LIVE_OBSERVATION"&&this.#scope.ownerId&&this.#scope.worker)
