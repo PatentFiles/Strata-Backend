@@ -1,0 +1,130 @@
+import express, {type ErrorRequestHandler} from "express";
+import type {Pool,PoolClient} from "pg";
+import {decodeJwt,type JWTVerifyGetKey} from "jose";
+import {verifySupabaseAccessToken} from "../lib/strata/supabaseAuth";
+import {
+  isAccount,isDigest,isUser,matchesDiagnostic,policyDigest,retainedDiagnostic,roundingPolicy,
+} from "../lib/strata/directRoundingReviewEvidence";
+import {type IssuerScope} from "./config";
+import {APPROVE_DIRECT,directDecision} from "./decision";
+import {checkIssuerRoles} from "./preflight";
+
+const noAuthority = {releaseAuthorized:false,tradingAuthorized:false} as const;
+const refused = (reason:string) => ({ok:false as const,reason,reviewRecorded:false,...noAuthority});
+const fields = (v:unknown, names:string[]): v is Record<string,unknown> =>
+  !!v && typeof v==="object" && !Array.isArray(v) && Object.keys(v).length===names.length &&
+  names.every(k=>Object.hasOwn(v,k));
+type Session = {subject:string; expiresMs:number};
+type Action = "preflight"|"preview"|"confirm";
+
+async function gate(c:PoolClient, scope:IssuerScope, actor:string|null, account:string|null, decision:string|null) {
+  const r=await c.query(`SELECT private.strata_direct_review_gate_v1(
+    $1::uuid,$2::jsonb,$3::uuid,$4::text,$5::text) AS outcome`,
+  [scope.custodyId,JSON.stringify(scope.binding),actor,account,decision]);
+  return r.rows.length===1?r.rows[0].outcome:null;
+}
+
+async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|null,body:unknown) {
+  const deny=()=>refused("direct_review_scope_unavailable");
+  const confirm=action==="confirm";
+  const keys=confirm?["accountId","confirmation","previewDigest","diagnosticDigest","documentationPolicyDigest","expiresAtMs"]:["accountId"];
+  if (scope.binding.diagnostic!==retainedDiagnostic || scope.binding.documentationPolicyDigest!==policyDigest) return deny();
+  const request=fields(body,keys)?body:null;
+  const account=request && isAccount(request.accountId)?request.accountId:null;
+  if (action!=="preflight" && (!session || !account || session.expiresMs<=Date.now())) return deny();
+  if (confirm && (!request || request.confirmation!==APPROVE_DIRECT ||
+      request.documentationPolicyDigest!==policyDigest || request.diagnosticDigest!==retainedDiagnostic.receiptDigest ||
+      !isDigest(request.previewDigest) || !Number.isSafeInteger(request.expiresAtMs))) return deny();
+
+  let client:PoolClient|undefined;
+  let committed=false, destroy=false, committing=false;
+  try {
+    const c=client=await db.connect();
+    await c.query("BEGIN ISOLATION LEVEL READ COMMITTED "+(confirm?"READ WRITE":"READ ONLY"));
+    await c.query("SET LOCAL lock_timeout='2s'");
+    await c.query("SET LOCAL statement_timeout='5s'");
+    if (!await checkIssuerRoles(c)) return refused("direct_review_role_preflight_refused");
+    const current=await gate(c,scope,session?.subject??null,account,null);
+    const e=current?.evidence;
+    if (!e || !isUser(e.reviewer) || !isUser(e.owner) || e.owner===e.reviewer ||
+        e.custodyId!==scope.custodyId || !isUser(e.approvalReference) ||
+        e.subaccount!==1 || e.exchangeIndex!==2 || !Number.isSafeInteger(e.previousGeneration) ||
+        !Number.isSafeInteger(e.evidenceValidUntilMs) || current.ms>=e.evidenceValidUntilMs ||
+        (session && (e.accountId!==account || e.reviewer!==session.subject)) ||
+        !matchesDiagnostic(retainedDiagnostic,e,current.ms)) return deny();
+    if (action==="preflight") return {ok:true as const,reason:"issuer_preflight_only",reviewRecorded:false,...noAuthority};
+    // PostgreSQL hashes the same jsonb representation on both reads. The digest
+    // binds the decision reference, dedicated service, both current signers,
+    // eligibility window, actor and generation without exposing the signers.
+    const previewDigest=current.previewDigest;
+    if (!isDigest(previewDigest)) return deny();
+    if (!confirm) return {
+      ok:true as const,reason:"independent_review_required",reviewRecorded:false,...noAuthority,
+      accountId:account,owner:e.owner,subaccount:1,exchangeIndex:2,previousGeneration:e.previousGeneration,
+      previousState:e.previousState,previewDigest,diagnosticDigest:retainedDiagnostic.receiptDigest,
+      observedAtMs:retainedDiagnostic.observedAtMs,diagnosticSha:retainedDiagnostic.diagnosticSha,
+      result:"NUMBERED_SUBACCOUNT_AND_BOTH_SIGNERS_MATCH",documentation:roundingPolicy,
+      documentationPolicyDigest:policyDigest,evidenceValidUntilMs:e.evidenceValidUntilMs,
+      confirmation:APPROVE_DIRECT,
+    };
+    if (!request || !session || request.previewDigest!==previewDigest || typeof request.expiresAtMs!=="number") return deny();
+    const generation=e.previousGeneration+1;
+    const decision=directDecision(e,previewDigest,generation,current.ms,request.expiresAtMs,e.evidenceValidUntilMs,APPROVE_DIRECT);
+    if (!decision) return deny();
+    // The database locks the account first and independently reconstructs
+    // the scope under that lock. Do not commit an expired session or a
+    // mismatched readback even if the write function returned successfully.
+    const result=await gate(c,scope,session.subject,account,decision.record);
+    if (!result || result.reviewDigest!==decision.digest || result.accountId!==account ||
+      result.generation!==generation || result.expiresAtMs!==request.expiresAtMs ||
+      !await checkIssuerRoles(c) || Date.now()>=Math.min(session.expiresMs,result.expiresAtMs)) return deny();
+    committing=true;
+    await c.query("COMMIT");
+    committed=true;
+    return {ok:true as const,reason:"account_review_recorded",reviewRecorded:true,...noAuthority,
+      accountId:account,generation,reviewDigest:decision.digest,expiresAtMs:result.expiresAtMs};
+  } catch {
+    destroy=true;
+    // An uncertain COMMIT must never cause an automatic replay or a false denial.
+    return committing ? {ok:false as const,reason:"review_commit_unknown_read_back_before_retry",
+      reviewRecorded:null,...noAuthority} : refused("direct_review_unavailable");
+  } finally {
+    if (client) {
+      if (!committed && !committing) {try {await client.query("ROLLBACK");} catch {destroy=true;}}
+      client.release(destroy);
+    }
+  }
+}
+
+export const preflight=(db:Pool,scope:IssuerScope)=>review(db,scope,"preflight",null,null);
+
+export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey) {
+  const app=express();
+  app.disable("x-powered-by");
+  app.use((_req,res,next)=>{res.setHeader("Cache-Control","private, no-store");next();});
+  app.use(express.json({limit:"4kb",strict:true,inflate:false}));
+  const origin=scope.binding.authIssuer.replace(/\/auth\/v1$/,"");
+  for (const action of ["preview","confirm"] as const) {
+    app.post("/rounding/direct/"+action,async(req,res)=>{
+      if (!req.is("application/json") || Object.keys(req.query).length)
+        return void res.status(400).json(refused("invalid_direct_review_request"));
+      const token=/^Bearer ([^\s,]+)$/i.exec(req.header("authorization")??"")?.[1];
+      let session:Session;
+      try {
+        if (!token) throw Error();
+        const who=await verifySupabaseAccessToken(token,{supabaseUrl:origin,keys});
+        const claims=decodeJwt(token); // same verified token, never trust a browser identity field
+        if (who.issuer!==scope.binding.authIssuer || claims.role!=="authenticated" || !claims.exp ||
+            !Number.isSafeInteger(claims.exp*1000)) throw Error();
+        session={subject:who.subject.toLowerCase(),expiresMs:claims.exp*1000};
+      } catch { return void res.status(401).json(refused("verified_aal2_required")); }
+      const result=await review(db,scope,action,session,req.body);
+      res.status(result.ok?200:result.reviewRecorded===null?503:403).json(result);
+    });
+  }
+  const invalid:ErrorRequestHandler=(_error,_req,res,_next)=>{
+    res.status(400).json(refused("invalid_direct_review_request"));
+  };
+  app.use(invalid);
+  return app;
+}

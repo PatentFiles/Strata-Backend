@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 // A new cluster/database and credential-stripped child exist only for this run.
 const api = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const rounding = process.argv[2] === "--rounding-authority";
-const directReview = process.argv[2] === "src/routes/directRoundingReview.postgres.test.ts";
+const directReview = ["src/routes/directRoundingReview.postgres.test.ts",
+  "src/direct-review/trust.postgres.test.ts"].includes(process.argv[2]);
 const auditCursor = process.argv[2] === "--audit-cursor";
 const renewal = process.argv[2] === "--renewal";
 const recovery = ["--recovery","--settled-cash-recovery"].includes(process.argv[2]);

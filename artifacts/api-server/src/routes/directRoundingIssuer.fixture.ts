@@ -4,13 +4,14 @@ import {
   confirmedReviewer, currentReview, denied, exactBody, previewDirectReview,
 } from "../lib/strata/directRoundingReview";
 import {
-  type Diagnostic, isAccount, isDigest, isUser, policyDigest, retainedDiagnostic, sha256,
+  type Diagnostic, isAccount, isDigest, isUser, policyDigest, retainedDiagnostic,
 } from "../lib/strata/directRoundingReviewEvidence";
 
 // Standalone rehearsal component. No import from server startup, worker or
 // userExecutionRouter. No fallback to the runtime pool. Production issuance
 // requires independent integration and real custody of the approval role.
-export const CONFIRM_DIRECT = "I_REVIEWED_THE_DIRECT_ACCOUNT_AND_ROUNDING_DOCUMENTATION_V1";
+import {CONFIRM_DIRECT, directDecision} from "../direct-review/decision";
+export {CONFIRM_DIRECT};
 type Source = Readonly<{event: Diagnostic; validUntilMs: number; documentationPolicyDigest: string}>;
 const noChange = () => denied("direct_review_rejected");
 const dbTime = async (c: PoolClient) => Number((await c.query(
@@ -56,14 +57,10 @@ async function record(db: Pool, actor: string, raw: unknown, source: Source) {
     const {evidence} = review;
     const issued = await dbTime(c);
     const expires = raw.expiresAtMs;
-    if (!Number.isSafeInteger(issued) || issued >= expires || expires - issued > 2 * 60 * 60 * 1000)
-      return noChange();
     const generation = evidence.previousGeneration + 1;
-    const record = JSON.stringify({
-      kind: "DIRECT_ACCOUNT_REVIEW_V1", evidence, confirmation: CONFIRM_DIRECT,
-      generation, issuedAtMs: issued, expiresAtMs: expires, previewDigest: raw.previewDigest,
-    });
-    const digest = sha256(record);
+    const decision = directDecision(evidence, raw.previewDigest, generation, issued, expires, source.validUntilMs);
+    if (!decision) return noChange();
+    const {record,digest} = decision;
     await c.query(`
       INSERT INTO private.strata_direct_rounding_review_audit
         (account_id,scope_generation,review_record_digest,review_bytes)
