@@ -37,7 +37,7 @@ await a.query('BEGIN');await a.query(insert(9));const lower=b.query(insert(8)).t
 await c.query('SET ROLE anon');await rejects('SELECT * FROM private.strata_direct_rounding_authority',/permission denied/);await c.query('RESET ROLE');
 await c.query(`GRANT USAGE ON SCHEMA private TO rounding_reader;GRANT SELECT ON private.strata_direct_rounding_authority TO rounding_reader;SET ROLE rounding_reader`);assert.equal((await c.query('SELECT * FROM private.strata_direct_rounding_authority')).rowCount,0);await rejects(insert(7),/permission denied/);await c.query('RESET ROLE');pass('anon denied and runtime read role cannot approve; RLS default denies rows');
 
-await c.query(`CREATE TABLE private.kalshi_connection_credentials(owner_user_id uuid,financial_account_id uuid,key_fingerprint text,role text,revoked_at timestamptz,verified_at timestamptz,verification_reason text);
+await c.query(`CREATE TABLE private.kalshi_connection_credentials(owner_user_id uuid,financial_account_id uuid,key_fingerprint text,role text,revoked_at timestamptz,verified_at timestamptz,verification_reason text,provider_connection_id uuid DEFAULT '${owner}');
 INSERT INTO private.kalshi_connection_credentials VALUES('${owner}','${owner}','${'a'.repeat(64)}','restricted_execution',null,clock_timestamp(),'credential_verified'),('${owner}','${owner}','${'b'.repeat(64)}','verification',null,clock_timestamp(),'credential_verified');
 UPDATE private.strata_direct_rounding_authority SET state='REVOKED',revoked_at=clock_timestamp() WHERE scope_generation=3;`);
 await c.query(insert(10,'APPROVED'));

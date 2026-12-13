@@ -1,3 +1,7 @@
+import {assessWarrenV2Entry} from '../strategies/warrenV2EntryAssessment';
+import {WARREN_BOT,WARREN_BOT_HASH} from '../strategies/warrenBotIdentity';
+import {WARREN_SETTLEMENT_V2,type WarrenValuation} from '../strategies/warrenSettlementV2';
+import {planCashBoundEntry} from '../v13EntryCashRisk';
 import test from 'node:test';import assert from 'node:assert/strict';
 import {ownedMarketEvidence} from './personalExchangeRead';
 import {validateMarketEvidence} from './personalMarketAdapter';
@@ -43,3 +47,56 @@ for (const side of ['YES','NO'] as const) {
     await assert.rejects(refreshSealedExitDepth(side,()=>now,async()=>malformed),/market_book_malformed/);
   });
 }
+
+function warrenCandidateFixture(isDirect=true){
+ const book=ownedMarketEvidence({...fixture(),...(isDirect?{directRounding}:{})});
+ const hold=book.fee.cashRisk!.policyHash;
+ const planned=planCashBoundEntry({signal:'SCOUT',direction:'UP',referenceOffer:.52,maxStakeCents:500,
+   bestAskDollars:book.bestAskDollars,askLevels:book.asks,fee:book.fee,budgetCents:1500,holdPolicyHash:hold});
+ assert.ok(planned.ok,planned.ok?'':planned.reason);
+ const preparedBook={...book,fee:planned.feeEvidence};
+ const preflight={ok:true as const,plan:planned.plan,cashRisk:planned.cashRisk,
+  selectedFeeEvidence:planned.feeEvidence,plannedAllInCents:planned.cashRisk.plannedAllInCents,
+  policyHash:hold,strategyParameterSetId:'fixture',strategyParameterHash:'fixture',
+  feeEvidenceFingerprint:planned.feeEvidence.fingerprint};
+ // Synthetic valuation only. Real production values are sealed by DirectEntrySource.
+ const valuation:WarrenValuation={modelId:WARREN_SETTLEMENT_V2.id,marketTicker:fixture().market,
+  closeMs:now+900000,observedAtMs:now-1000,latestTickMs:now-1000,
+  observedClosingSamples:0,remainingClosingSamples:60,requiredRemainingAverage:100000,
+  forecastClosingAverage:100100,sigmaPerSqrtSecond:1,settlementStdDev:2,zScore:2,yesProbability:.9,
+  normalizedDistance:2,windowSource:'KALSHI_1HZ_ACCUMULATOR',probabilityCalibrated:false,orderAuthority:false};
+ const source={bot_strategy_id:WARREN_BOT,bot_spec_hash:WARREN_BOT_HASH,market_ticker:valuation.marketTicker,
+  market_close_ms:valuation.closeMs,direction:'UP' as const,warren_settlement_v2:valuation};
+ const input={nowMs:now,availableCashCents:4500,capitalRemainingCents:4500,holdPolicyHash:hold,
+  policy:{policyHash:hold,capitalLimitCents:4500} as Parameters<typeof assessWarrenV2Entry>[1]['policy']};
+ return {source,input,preflight,book:preparedBook};
+}
+test('Warren counterfactual uses proved cash bound and existing price/size without authorizing a trade',()=>{
+ const {source,input,preflight,book}=warrenCandidateFixture();
+ const before=JSON.stringify({source,input,preflight,book});
+ const result=assessWarrenV2Entry(source,input,preflight,book);
+ assert.ok(result.ok,result.ok?'':result.reason);
+ assert.equal(result.orderAuthority,false);
+ assert.equal(result.probabilityCalibrated,false);
+ assert.equal(result.priceMicros,preflight.cashRisk!.limitMicros);
+ assert.equal(result.allInCostMicros,book.fee.cashRisk!.entryCashDebitPerContractMicros);
+ assert.equal(result.originalContracts,preflight.plan.contracts);
+ assert.ok(result.contracts>0&&result.contracts<=preflight.plan.contracts);
+ assert.ok(result.candidateReserveCents*10000<=result.budgetMicros);
+ assert.equal(JSON.stringify({source,input,preflight,book}),before);
+});
+test('Warren assessment rejects stale, wrong-market, active exit, unproved depth and conservative dollar bounds',()=>{
+ const {source,input,preflight,book}=warrenCandidateFixture();
+ for(const result of [
+  assessWarrenV2Entry(source,{...input,nowMs:now+5000},preflight,book),
+  assessWarrenV2Entry({...source,market_ticker:'KXBTC15M-OTHER'},input,preflight,book),
+  assessWarrenV2Entry({...source,bot_strategy_id:undefined},input,preflight,book),
+  assessWarrenV2Entry(source,{...input,holdPolicyHash:undefined},preflight,book),
+  assessWarrenV2Entry(source,input,preflight,{...book,asks:[]}),
+  assessWarrenV2Entry(source,input,preflight,{...book,fee:{...book.fee,fingerprint:'bad'}}),
+ ]){assert.equal(result.ok,false);assert.equal(result.orderAuthority,false);}
+ const legacy=warrenCandidateFixture(false);
+ const result=assessWarrenV2Entry(legacy.source,legacy.input,legacy.preflight,legacy.book);
+ assert.equal(result.ok,false);
+ assert.equal(result.reason,'conservative_cost_bound_no_edge');
+});
