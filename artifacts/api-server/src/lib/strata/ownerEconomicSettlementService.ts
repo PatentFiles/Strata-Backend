@@ -130,6 +130,14 @@ export async function releaseRetirementReadLocks(tx:Pick<PoolClient,'query'|'rel
  tx.release();
 }
 
+/** Parallel read-only identity checks. No write, ticket renewal, receipt or
+ * trading capability is created; both original checks must still succeed. */
+export async function readEconomicSettlementIdentity<A,B>(metadata:()=>Promise<A>,inventory:()=>Promise<B>):Promise<[A,B]>{
+ const [m,i]=await Promise.allSettled([Promise.resolve().then(metadata),Promise.resolve().then(inventory)]);
+ if(m.status==='rejected')throw m.reason;
+ if(i.status==='rejected')throw i.reason;
+ return [m.value,i.value];
+}
 export function createEconomicSettlementService(deps:Deps){
  const db=deps.db??pool,now=deps.now??Date.now,sha=deps.sha??deployedGitSha,enabled=deps.enabled??economicSettlementEnabled;
  const check=()=>{const build=sha();requireProof(enabled()&&SHA.test(build),'economic_settlement_release_not_qualified');return build;};
@@ -154,13 +162,10 @@ export function createEconomicSettlementService(deps:Deps){
   // balance or an empty order list alone cannot establish account identity.
   const checkMetadata=()=>inspectRestrictedKeyMetadata(first.restricted.authority.material.keyId,first.verification.authority,get);
   const checkInventory=()=>inspectSubaccount1(first.verification.authority,get);
-  // Independent management reads have the same original timeout. Existing
-  // preview and writer retain their original sequence and authority.
-  const [metadata,inventory]=retirement?await Promise.all([checkMetadata(),checkInventory()]):await (async()=>{
-   const key=await checkMetadata();
-   requireProof(key.ok,'economic_settlement_current_key_metadata_unverified');
-   return [key,await checkInventory()] as const;
-  })();
+  // These independent management GETs share the same original five-second
+  // deadline. Drain both before proof construction or refusal; never start
+  // signed history early or retimestamp evidence when either finishes.
+  const [metadata,inventory]=await readEconomicSettlementIdentity(checkMetadata,checkInventory);
   requireProof(metadata.ok,'economic_settlement_current_key_metadata_unverified');
   requireProof(inventory.ok&&inventory.exists===true&&inventory.exchangeIndex2Exists===true,'economic_settlement_subaccount_inventory_unverified');
   const feed=await readBracketedSettledCash(first.restricted.authority.material,observed,{get,now});

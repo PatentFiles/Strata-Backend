@@ -102,14 +102,14 @@ export function readOwnerDischargeFeeds(ownerId:string,credentials:Parameters<ty
 }
 
 /** Authenticated Exchange Index 2 reads. A truncated page is a blocker, not an empty account. */
-export type BoundedHistoryReadOptions = {mode:"bounded_history_reads_v1";signal?:AbortSignal};
+export type BoundedHistoryReadOptions = {mode:"bounded_history_reads_v1";signal?:AbortSignal;admission?:"per_request_recovery_v1"};
 export async function readOwnedKalshiFeeds(
   creds: { keyId: string; privateKey: string },
   nowMs: number,
   get: typeof getScopedKalshiJson = getOwnedProductionKalshiJson,
   bounded?:BoundedHistoryReadOptions,
 ): Promise<OwnedKalshiRead | { ok: false; reason: string }> {
-  if(bounded&&bounded.mode!=="bounded_history_reads_v1")return {ok:false,reason:"bounded_history_mode_invalid"};
+  if(bounded&&(bounded.mode!=="bounded_history_reads_v1"||(bounded.admission!==undefined&&bounded.admission!=="per_request_recovery_v1")))return {ok:false,reason:"bounded_history_mode_invalid"};
   const controller=bounded?new AbortController():null;
   const signal=controller?(bounded?.signal?AbortSignal.any([controller.signal,bounded.signal]):controller.signal):undefined;
   const laneKey=controller?historyLaneCredentialKey(creds.keyId):null;
@@ -170,7 +170,13 @@ export async function readOwnedKalshiFeeds(
         const remaining=await gather(groups.slice(2));
         return [...fillResults,...remaining];
       };
-      results=memberReadBudgetEnabled()?await withMemberHistoryCredits(dedicatedSignerFingerprint(creds.keyId,creds.privateKey),signal,ordered):await ordered();
+      // Recovery has a fixed evidence deadline but ordered history phases.
+      // Admit each GET through the existing exact-scope quota boundary when
+      // its lane starts. Do not prepay later pages before slow fills finish.
+      // This preserves the 500ms per-request ticket and the legacy two-lane
+      // ceiling; no expired ticket is renewed and no failed GET is retried.
+      results=memberReadBudgetEnabled()&&bounded?.admission!=="per_request_recovery_v1"
+        ?await withMemberHistoryCredits(dedicatedSignerFingerprint(creds.keyId,creds.privateKey),signal,ordered):await ordered();
     }catch(error){fail(classifyOwnedKalshiReadFailure(error));return {ok:false,reason:failure!};}
     if(failure)return {ok:false,reason:failure};
   }else{

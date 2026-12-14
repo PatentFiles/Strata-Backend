@@ -62,6 +62,21 @@ test('shared member admission: cold start, roles, replicas, scope, no refunds an
   assert.equal(scan.ok,true,JSON.stringify({repeat,scan,scanPaths,admissionFailures}));if(scan.ok){assert.equal(scan.observedAtMs,originalObservation);assert.equal(scan.historicalCoverageComplete,true);}
   assert.equal(scanPaths.length,7);assert.equal(new Set(scanPaths).size,7);assert.ok(scanPaths[0].endsWith('/balance'));assert.ok(scanPaths.slice(1,3).every(p=>p.endsWith('/fills')),'both fill feeds dispatch before either order feed');
  }
+ // Recovery-only per-request credits preserve the native shared debit and exact
+ // account binding while waiting for already-sent fill pages to complete.
+ await pool.query("UPDATE private.strata_member_read_budget SET tokens=750,measured_at=clock_timestamp()+interval '1 hour'");
+ let recoveryCalls=0,completedFills=0;
+ const recoveryFetch:typeof fetch=async(url)=>{
+  recoveryCalls++;const p=new URL(String(url)).pathname;
+  if(p.endsWith('/fills')){await new Promise(r=>setTimeout(r,550));completedFills++;}
+  else if(!p.endsWith('/balance'))assert.equal(completedFills,2);
+  return Response.json(p.endsWith('/balance')?{subaccount:1,exchange_index:2,balance_dollars:'25.0000'}:
+   {[p.endsWith('/positions')?'market_positions':p.split('/').at(-1)!]:[]});
+ };
+ const recovery=await readOwnedKalshiFeeds(creds,originalObservation,(c,p,q,_f,_h,o,s)=>getScopedKalshiJson(c,p,q,recoveryFetch,'https://external-api.kalshi.com',o,s),
+  {mode:'bounded_history_reads_v1',admission:'per_request_recovery_v1'});
+ assert.equal(recovery.ok,true);assert.equal(recoveryCalls,7);
+ assert.equal(Number((await pool.query('SELECT tokens FROM private.strata_member_read_budget')).rows[0].tokens),690);
  // Later pagination is independently debited, never spends a second first-page credit.
  await pool.query("UPDATE private.strata_member_read_budget SET tokens=750,measured_at=clock_timestamp()+interval '1 hour'");
  let pagedCalls=0;const pagedFetch:typeof fetch=async(url)=>{pagedCalls++;const u=new URL(String(url)),p=u.pathname;

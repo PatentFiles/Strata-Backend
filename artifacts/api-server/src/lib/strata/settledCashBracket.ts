@@ -59,14 +59,14 @@ export async function readBracketedSettledCash(
   }
   return reply;
  };
- const scan=await readOwnedKalshiFeeds(creds,observedAt,pinnedGet,{mode:'bounded_history_reads_v1',signal});
+ const scan=await readOwnedKalshiFeeds(creds,observedAt,pinnedGet,{mode:'bounded_history_reads_v1',signal,admission:'per_request_recovery_v1'});
  if(!usable())return refuse('recovery_signed_bracket_expired');
  if(balanceFailure)return refuse(balanceFailure);
  if(!scan.ok)return refuse(scan.reason);
  const initial=balances[0];
  if(!initial||scan.cashMicros!==initial.cash||scan.historicalCoverageComplete!==true)
   return refuse('recovery_signed_bracket_history_incomplete');
- const verification=await readOwnedKalshiFeeds(creds,observedAt,pinnedGet,{mode:'bounded_history_reads_v1',signal});
+ const verification=await readOwnedKalshiFeeds(creds,observedAt,pinnedGet,{mode:'bounded_history_reads_v1',signal,admission:'per_request_recovery_v1'});
  if(!usable())return refuse('recovery_signed_bracket_expired');
  if(balanceFailure)return refuse(balanceFailure);
  if(!verification.ok)return refuse(verification.reason);
