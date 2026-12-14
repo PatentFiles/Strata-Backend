@@ -2,7 +2,7 @@ import {beginFeeAuthorityTiming,withFeeAuthorityTimingPurpose} from "./feeAuthor
 import {probeCurrentKalshiFeeApi} from "./twoSourceFeeEvidence";
 import type {PrefetchedPublicMetadata} from "./committedPublicMetadata";
 import {annotateFeeFailure,getFeeFailureDiagnostics} from "./feeFailureDiagnostics";
-import {hasContinuousGrantHistory,checkContinuousEligibility} from './continuousExecutionAuthorization';
+import {readEntryStanding} from './continuousExecutionAuthorization';
 import { pool,type PoolClient } from "@workspace/db";
 import { verifyMonetaryFeeContract } from "./monetaryFeeContract";
 import {
@@ -183,8 +183,9 @@ export function createGuardedReviewedApiFeeFetch(
     await client.query("SET LOCAL lock_timeout='1000ms'");
     await client.query("SET LOCAL statement_timeout='15000ms'");
    }
-   const standingMode=isEntry&&await withFeeAuthorityTimingPurpose("WIRE_FEE",()=>hasContinuousGrantHistory(client,ownerUserId,deployedSha!));
-   const standingAllowed=standingMode&&await withFeeAuthorityTimingPurpose("WIRE_FEE",()=>checkContinuousEligibility(client,ownerUserId,deployedSha!));
+   const standing=isEntry?await withFeeAuthorityTimingPurpose("WIRE_FEE",()=>
+     readEntryStanding(client,ownerUserId,executionAccountId,deployedSha!)):null;
+   const standingMode=standing?.enrolled===true,standingAllowed=standing?.allowed===true;
    if(standingMode&&!standingAllowed)throw new Error('standing_final_fee_wire_authority_closed');
    let finalAccount:{rows:Record<string,unknown>[]};
    const accountDone=withFeeAuthorityTimingPurpose("WIRE_FEE",()=>beginFeeAuthorityTiming("final_account_fence_query"));let accountOk=false;

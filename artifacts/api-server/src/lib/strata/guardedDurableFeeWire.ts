@@ -5,7 +5,7 @@ import {HISTORICAL_FEE_VERSION} from './historicalOwnerFeeBaseline';
  * additional fee protection, not a replacement for actual position ownership,
  * ledger reservation, reduce-only and UNKNOWN outcome reconciliation. */
 import type {PoolClient} from '@workspace/db';
-import {checkContinuousEligibility,hasContinuousGrantHistory} from './continuousExecutionAuthorization';
+import {checkContinuousEligibility,hasContinuousGrantHistory,readEntryStanding} from './continuousExecutionAuthorization';
 import {checkStandingExitReview} from './standingExecutionReview';
 import {deployedGitSha} from './deployedGitSha';
 import {FINAL_MONETARY_ACCOUNT_FENCE_SQL} from './guardedMonetaryFeeWire';
@@ -103,8 +103,10 @@ export function createGuardedDurableFeeFetch(
   if(isEntry){
    if(process.env.STRATA_PROTECTIVE_EXIT_SIGNED_RELEASE!=='true')
     throw Error('owner_v3_protective_exit_release_disabled');
-   const history=await (deps.hasHistory??hasContinuousGrantHistory)(tx,ownerId,sha);
-   const authorized=history&&await (deps.currentStanding??checkContinuousEligibility)(tx,ownerId,sha);
+   const authorized=deps.hasHistory||deps.currentStanding
+     ?await (deps.hasHistory??hasContinuousGrantHistory)(tx,ownerId,sha)&&
+       await (deps.currentStanding??checkContinuousEligibility)(tx,ownerId,sha)
+     :(await readEntryStanding(tx,ownerId,accountId,sha)).allowed;
    if(!authorized)throw Error('owner_v3_standing_entry_authority_not_current');
   }else{
    // An exit still requires a genuine, unrevoked current owner technical

@@ -326,7 +326,27 @@ export class DirectEntrySource{
     this.#scope.worker.releaseSha===process.env.RAILWAY_GIT_COMMIT_SHA,
     "direct_live_worker_scope_invalid");
  }
- async #assertDatabase(db:Query,lockedFinalHeldCustody=false){
+ #sourceSql(withCustody:boolean){
+  return "SELECT s.*,a.owner_user_id::text AS owner_id FROM public.strata_direct_entry_source s "+
+   "JOIN public.v13_production_account a ON a.id=s.account_id "+
+   (withCustody?"WHERE s.id=$6 AND s.account_id=custody.execution_account_id AND a.owner_user_id IS NOT DISTINCT FROM $2::uuid ":
+    "WHERE s.id=$1 AND s.account_id=$2 AND a.owner_user_id IS NOT DISTINCT FROM $3::uuid ")+
+   (this.#priceRetryStorage?"AND NOT EXISTS(SELECT 1 FROM private.strata_direct_price_refusal price_refusal WHERE price_refusal.source_id=s.id) ":"")+
+   (this.#retryRehearsal?"AND EXISTS(SELECT 1 FROM public.strata_direct_entry_current c WHERE c.source_id=s.id AND c.account_id=s.account_id AND c.crossing_key=s.crossing_key) AND NOT EXISTS(SELECT 1 FROM public.strata_direct_entry_refusal f WHERE f.source_id=s.id) ":"")+
+   "FOR SHARE OF s";
+ }
+ async #readSource(db:Query,id:string,withCustody:boolean){
+  if(withCustody){
+   requireProof(this.#environment==="LIVE_OBSERVATION"&&!this.#transferredPosition,
+    "direct_live_worker_lease_changed");
+   const locked=await this.#assertDatabase(db,false,id);
+   requireProof(locked,"direct_live_worker_lease_changed");
+   return locked;
+  }
+  await this.#assertDatabase(db);
+  return db.query(this.#sourceSql(false),[id,this.#scope.accountId,this.#scope.ownerId]);
+ }
+ async #assertDatabase(db:Query,lockedFinalHeldCustody=false,entryId?:string){
   if(this.#environment==="SIMULATION"){
    requireProof(simulationEnvironment(),"direct_entry_simulation_requires_disposable");
    const r=await db.query("SELECT current_database() AS db,host(inet_server_addr()) AS host");
@@ -338,7 +358,7 @@ export class DirectEntrySource{
    const held=this.#transferredPosition;
    // Same account, credential, holder and fence on every custody read.
    // STOP only closes entries; a still-owned non-killed lease can reduce.
-   const r=await db.query("SELECT l.execution_account_id FROM private.kalshi_account_worker_lease l "+
+   const sql="SELECT l.execution_account_id FROM private.kalshi_account_worker_lease l "+
     "JOIN public.v13_production_account a ON a.id=l.execution_account_id AND a.owner_user_id=l.owner_user_id "+
     "JOIN private.kalshi_connection_credentials c ON c.owner_user_id=a.owner_user_id AND c.financial_account_id=a.kalshi_connection_id "+
     "AND c.provider_connection_id=l.provider_connection_id AND c.vault_secret_id=l.vault_secret_id AND c.key_fingerprint=l.credential_fingerprint "+
@@ -356,12 +376,23 @@ export class DirectEntrySource{
      "AND l.provider_connection_id=$9::uuid AND l.vault_secret_id=$10::uuid "+
      "AND EXISTS (SELECT 1 FROM public.v13_live_money_policy p WHERE p.id=a.policy_id AND p.execution_account_id=a.id "+
      "AND p.state='APPROVED' AND p.policy_hash=$11) ":"")+
-    "FOR SHARE OF l,c",
-    [this.#scope.accountId,this.#scope.ownerId,pin.holderId,pin.fencingToken,pin.credentialFingerprint,
+    "FOR SHARE OF l,c";
+   const params=[this.#scope.accountId,this.#scope.ownerId,pin.holderId,pin.fencingToken,pin.credentialFingerprint,
      ...(held?[held.financialAccountId,held.credentialId,held.feeDigest,
-      held.providerConnectionId,held.vaultSecretId,held.policyHash]:[])]);
+      held.providerConnectionId,held.vaultSecretId,held.policyHash]:[])];
+   if(entryId!==undefined){
+    // Lock the worker and restricted credential before the correlated source
+    // read. A missing source is still distinct from missing lease custody.
+    const r=await db.query(`WITH custody AS MATERIALIZED (${sql})
+      SELECT custody.execution_account_id AS verified_account,entry.*
+      FROM custody LEFT JOIN LATERAL (${this.#sourceSql(true)}) entry ON true`,[...params,entryId]);
+    requireProof(r.rows.length===1&&r.rows[0].verified_account===this.#scope.accountId,"direct_live_worker_lease_changed");
+    return r;
+   }
+   const r=await db.query(sql,params);
    requireProof(r.rows.length===1&&r.rows[0].execution_account_id===this.#scope.accountId,"direct_live_worker_lease_changed");
   }
+  return undefined;
  }
  #now(){const n=this.clock();requireProof(time(n)&&n>=this.#lastClock,"direct_entry_clock_regressed");this.#lastClock=n;return n;}
  #seal(bytes:string){return createHmac("sha256",this.#secret).update(bytes,"utf8").digest("hex");}
@@ -626,17 +657,9 @@ export class DirectEntrySource{
     "native_recross_durable_source_mismatch");
  }
  async readExact(db:Query,id:string,now:number,
-  onBrtiRefusal?:(reason:"brti_missing"|"brti_invalid"|"brti_expired")=>void):Promise<DirectEvaluation|null>{
+  onBrtiRefusal?:(reason:"brti_missing"|"brti_invalid"|"brti_expired")=>void,withCustody=false):Promise<DirectEvaluation|null>{
   if(!UUID.test(id)||!time(now))return null;
-  await this.#assertDatabase(db);
-  const r=await db.query(
-   "SELECT s.*,a.owner_user_id::text AS owner_id FROM public.strata_direct_entry_source s "+
-   "JOIN public.v13_production_account a ON a.id=s.account_id "+
-   "WHERE s.id=$1 AND s.account_id=$2 AND a.owner_user_id IS NOT DISTINCT FROM $3::uuid "+
-   (this.#priceRetryStorage?"AND NOT EXISTS(SELECT 1 FROM private.strata_direct_price_refusal price_refusal WHERE price_refusal.source_id=s.id) ":"")+
-   (this.#retryRehearsal?"AND EXISTS(SELECT 1 FROM public.strata_direct_entry_current c WHERE c.source_id=s.id AND c.account_id=s.account_id AND c.crossing_key=s.crossing_key) AND NOT EXISTS(SELECT 1 FROM public.strata_direct_entry_refusal f WHERE f.source_id=s.id) ":"")+
-   "FOR SHARE OF s",
-   [id,this.#scope.accountId,this.#scope.ownerId]);
+  const r=await this.#readSource(db,id,withCustody);
   if(r.rows.length!==1)return null;
   const row=r.rows[0],bytes=row.evidence_bytes;
   if(typeof bytes!=="string"||Buffer.byteLength(bytes)>65536||row.evidence_sha256!==sha(bytes))return null;

@@ -42,6 +42,25 @@ export function unresolvedEconomicExposureSQL(account:string,client:string,kind?
  // A discharge can only retire an EXIT. ENTRY and NULL kinds still block.
  return ` AND (${kind} IS DISTINCT FROM 'EXIT' OR (${guarded.slice(5)}))`;
 }
+export const BOUNDED_ECONOMIC_CTE=`WITH selected AS MATERIALIZED (
+   SELECT d.*,d.xmin::text AS row_revision FROM private.strata_economic_exit_discharge d
+    WHERE execution_account_id=$1 ORDER BY request_id LIMIT 1001
+  )`;
+export const BOUNDED_ECONOMIC_ROWS=`SELECT d.*,CASE WHEN (SELECT count(*) FROM selected)<=1000
+    THEN private.strata_has_economic_exit_discharge($1,d.client_order_id)
+    ELSE false END AS canonical_verified FROM selected d`;
+const BOUNDED_ECONOMIC_PROOF_SQL=`${BOUNDED_ECONOMIC_CTE} ${BOUNDED_ECONOMIC_ROWS} ORDER BY request_id`;
+// Use the same bounded canonical proof as a scalar beside other locked
+// account facts. Preserve receipt order and the exact nested JSON payload.
+// Never treat a missing, non-array or truncated projection as no receipts.
+export const ECONOMIC_RECEIPTS_JSON=`(SELECT coalesce(json_agg(d ORDER BY d.request_id),'[]'::json)
+ FROM (${BOUNDED_ECONOMIC_ROWS}) d)`;
+
+export function verifiedReceiptArray(account:string,rows:unknown){
+ requireProof(Array.isArray(rows),"economic_discharge_receipt_unverified");
+ return verifiedEconomicProjection(account,rows);
+}
+
 export async function readEconomicExitDischarges(db:Query,account:string,_lock=false,projectCanonical:boolean|"bounded-prepare"=false,prepareReads?:PrepareReadCapture){
  if(!economicExitFinalityEnabled())return [] as Row[];
  // Immutable rows need SELECT only; the owning account lock fences new receipt
@@ -50,22 +69,20 @@ export async function readEconomicExitDischarges(db:Query,account:string,_lock=f
  // PREPARE and opted-in first-entry checks batch the proofs. Count only the
  // bounded set first, so histories beyond the existing cap still skip the
  // canonical function entirely. The same account lock fences the writers.
- const sql=projectCanonical==="bounded-prepare"?`WITH selected AS MATERIALIZED (
-   SELECT d.*,d.xmin::text AS row_revision FROM private.strata_economic_exit_discharge d
-    WHERE execution_account_id=$1 ORDER BY request_id LIMIT 1001
-  ) SELECT d.*,CASE WHEN (SELECT count(*) FROM selected)<=1000
-    THEN private.strata_has_economic_exit_discharge($1,d.client_order_id)
-    ELSE false END AS canonical_verified FROM selected d ORDER BY request_id`:
+ const sql=projectCanonical==="bounded-prepare"?BOUNDED_ECONOMIC_PROOF_SQL:
   `SELECT d.*,d.xmin::text AS row_revision${projectCanonical?',private.strata_has_economic_exit_discharge($1,d.client_order_id) AS canonical_verified':''}
   FROM private.strata_economic_exit_discharge d
   WHERE execution_account_id=$1 ORDER BY request_id LIMIT 1001`;
  const result=await observePrepareRead(prepareReads,'receipt_rows',()=>db.query(sql,[account]));
  if(!projectCanonical)return verifyEconomicExitDischargeRows(db,account,result.rows,prepareReads);
- requireProof(result.rows.length<=1000,'economic_discharge_history_capacity');
+ return verifiedEconomicProjection(account,result.rows);
+}
+export function verifiedEconomicProjection(account:string,rows:Row[]){
+ requireProof(rows.length<=1000,'economic_discharge_history_capacity');
  // One statement re-evaluates every immutable receipt using the canonical
  // SQL function. The financial writer repeats the proof under the owner lock.
  // Keep the proof-only column outside the original request/history digest.
- return result.rows.map(({canonical_verified,...d})=>{
+ return rows.map(({canonical_verified,...d})=>{
   verifiedReceipt(account,d);
   requireProof(canonical_verified===true,'economic_discharge_financial_contradiction');
   return d;

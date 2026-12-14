@@ -80,14 +80,19 @@ export function accountOrderTransmission(
   return { path: ORDER_PATH, body, keyId: material.keyId.trim() };
 }
 
-export async function lockOwnedAccountPolicy(tx: Pick<PoolClient, "query">, account: Account, ownerUserId: string) {
-  const { rows } = await tx.query(
-    `SELECT p.* FROM v13_live_money_policy p
+const OWNED_POLICY_LOCK=`SELECT p.* FROM v13_live_money_policy p
      JOIN v13_production_account a ON a.policy_id = p.id AND a.id = p.execution_account_id
      WHERE p.id = $1 AND a.id = $2 AND a.owner_user_id = $3::uuid AND p.state = 'APPROVED'
-     FOR SHARE OF p`,
+     FOR SHARE OF p`;
+
+export async function lockOwnedAccountPolicy(tx: Pick<PoolClient, "query">, account: Account, ownerUserId: string) {
+  const { rows } = await tx.query(
+    OWNED_POLICY_LOCK,
     [account.policy_id, account.id, ownerUserId],
   );
+  return checkedPolicy(rows);
+}
+function checkedPolicy(rows:Record<string,unknown>[]){
   requireProof(rows.length === 1, "production_policy_missing");
   const policy = decodePolicy(rows[0]!);
   requireProof(policy.policyHash === computeV13LiveMoneyPolicyHash(policy),
@@ -115,6 +120,25 @@ class OwnedAccountLedger extends ProductionLedger {
   protected override async recoverPreparedExits(tx:PoolClient,account:Account,intents:ReconciliationIntent[],snapshot:Snapshot):Promise<void> {
     await recoverPreparedOwnedExitIntents(tx,{ownerId:this.ownerUserId,account,intents,snapshot,
       observe:async(kind,value)=>{await this.observe(tx,kind,value);}});
+  }
+  override async firstEntryPolicy(tx: PoolClient, account: Account) {
+    // Both checks consume the same immutable policy row. Its SHARE lock
+    // lasts to commit. Never accept a policy supplied by the caller.
+    const {rows}=await tx.query(`WITH locked AS MATERIALIZED (${OWNED_POLICY_LOCK})
+      SELECT locked.*,(SELECT coalesce(json_agg(b),'[]'::json) FROM (
+        SELECT bot_id,bot_fingerprint,policy_hash,release_sha FROM private.strata_owner_bot_selection
+        WHERE owner_user_id=$3::uuid AND execution_account_id=$2 LIMIT 2
+      ) b) AS bot_selection FROM locked`,[account.policy_id,account.id,this.ownerUserId]);
+    requireProof(rows.length===1,"production_policy_missing");
+    const {bot_selection,...raw}=rows[0]!;
+    requireProof(Array.isArray(bot_selection),"bot_runtime_selection_ambiguous");
+    const p=checkedPolicy([raw]);
+    if(account.owner_held_policy!=null){
+      if(account.id!==this.accountId||this.state.ownerUserId!==this.ownerUserId||
+         p.policyHash!==heldPolicyHash(account,this.state.authenticatedUserId,this.ownerUserId))
+        throw new OwnerHeldPolicyScopeChanged();
+    }
+    return {p,selection:bot_selection as Record<string,unknown>[]};
   }
   override policy(tx: PoolClient, account: Account) {
     return lockOwnedAccountPolicy(tx, account, this.ownerUserId);
