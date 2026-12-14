@@ -84,3 +84,32 @@ test("a throwing display diagnostic sink cannot change upstream 429 or local coo
  assert.equal((await proxy()).retryAfterSeconds,7);
  assert.equal(calls,1);
 });
+
+test("open discovery cache expires at the verified BTC market boundary",async()=>{
+ let mono=0,calls=0;
+ const close=Date.parse("2026-12-14T18:15:00Z"),wall=()=>close-2000+mono;
+ const proxy=createKalshiDisplayProxy(async()=>{
+  calls++;
+  const end=calls===1?close:close+900000;
+  return Response.json({markets:[{ticker:"KXBTC15M-"+calls,status:"active",
+   open_time:new Date(end-900000).toISOString(),close_time:new Date(end).toISOString()}]});
+ },()=>mono,wall);
+ const first=await proxy();
+ mono=1999;assert.equal((await proxy()).observedAtMs,first.observedAtMs);
+ assert.equal(calls,1);
+ mono=2000;
+ const next=await proxy();assert.equal(calls,2);assert.equal(next.observedAtMs,close);
+ mono=9999;assert.equal((await proxy()).observedAtMs,close);assert.equal(calls,2);
+});
+
+test("empty, expired or malformed discovery uses a bounded short cache",async()=>{
+ for(const markets of [[],[{ticker:"KXBTC15M-OLD",status:"active",
+  open_time:"2026-12-14T18:00:00Z",close_time:"2026-12-14T18:15:00Z"}],
+  [{ticker:"KXBTC15M-INVALID",status:"active",open_time:"invalid",close_time:"invalid"}]]){
+  let mono=0,calls=0;
+  const wall=()=>Date.parse("2026-12-14T18:15:00Z")+mono;
+  const proxy=createKalshiDisplayProxy(async()=>{calls++;return Response.json({markets});},()=>mono,wall);
+  await proxy();mono=2499;await proxy();assert.equal(calls,1);
+  mono=2500;await proxy();assert.equal(calls,2);
+ }
+});
