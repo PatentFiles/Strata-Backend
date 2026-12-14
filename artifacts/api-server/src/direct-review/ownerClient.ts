@@ -73,31 +73,44 @@ export const ownerClient=String.raw`"use strict";
     if(v.reviewRecorded!==false||v.accountId!==accountId||el("account").value.trim()!==accountId||
        v.reason!=="owner_decision_required"||!Number.isSafeInteger(v.previewUntilMs)||
        !Number.isSafeInteger(v.evidenceValidUntilMs)||v.previewUntilMs>Date.now()+121000)throw Error();
+    const run=v.controlledRun;
+    if(run&&(!/^[a-f0-9]{40}$/.test(run.releaseSha)||!/^[a-f0-9]{64}$/.test(run.rules)||
+        !/^[a-f0-9-]{36}$/.test(run.requestId)||!/^[1-9][0-9]*$/.test(run.epoch)||
+        v.canApprove!==Boolean(v.confirmation)||v.canApprove===Boolean(v.revocation)))throw Error();
     view=v;el("review").hidden=false;el("revoke").hidden=!v.revocation;
+    el("duration").hidden=!!run;
+    el("approve").hidden=!!run&&!v.canApprove;
+    el("approve").textContent=run?"Approve Direct rounding for this run":"Approve Direct rounding";
     el("evidence").textContent=[
       "Account "+v.accountId,"Subaccount "+v.subaccount+" · Exchange "+v.exchangeIndex,
       "Previous decision "+v.previousState+" · Generation "+v.previousGeneration,
       "Signed diagnostic "+new Date(v.observedAtMs).toISOString(),
       "Receipt "+v.diagnosticDigest,"Rule digest "+v.documentationPolicyDigest,
       "Balance precision "+v.documentation.directBalanceMicros+" microdollars. Fees round up to one microdollar. No future rebate credited.",
-      "Approval cannot extend past "+new Date(v.evidenceValidUntilMs).toISOString()
+      ...(run?["ARM request "+run.requestId+" · epoch "+run.epoch,
+        "Backend "+run.releaseSha,"Routing rules "+run.rules,"Approved stake $"+(run.stakeCents/100).toFixed(2),
+        "This approval covers this run until STOP, disarm, revocation or a scope change.",
+        "Signed evidence refreshes automatically. START remains a separate decision.",
+        ...(v.canApprove&&v.previousState==="APPROVED"?["This replaces your previous approval."]:[])]:
+        ["Approval cannot extend past "+new Date(v.evidenceValidUntilMs).toISOString()])
     ].join("\n");
     status("Review the evidence and choose a decision.");timer=setInterval(tick,250);tick();
   });
   async function decide(revoke){
     const v=view;
     if(!v||v.accountId!==el("account").value.trim()||!el("ack").checked||Date.now()>=v.previewUntilMs||
-      (revoke&&!v.revocation))throw Error();
+      (revoke?!v.revocation:!v.confirmation))throw Error();
     const minutes=Number(el("minutes").value);
     const expiresAtMs=Math.min(v.evidenceValidUntilMs,Date.now()+minutes*60000);
     const body={accountId:v.accountId,previewDigest:v.previewDigest,diagnosticDigest:v.diagnosticDigest,
       documentationPolicyDigest:v.documentationPolicyDigest,confirmation:revoke?v.revocation:v.confirmation,
-      ...(revoke?{}:{expiresAtMs})};
+      ...(revoke||v.controlledRun?{}:{expiresAtMs})};
     clear();uncertain=true;
     const result=await request(revoke?"revoke":"confirm",body);
     if(result.reviewRecorded!==true||result.accountId!==v.accountId||
+      (v.controlledRun&&result.requestId!==v.controlledRun.requestId)||
       result.provenance!==(revoke?"OWNER_REVOKED":"OWNER_APPROVED"))throw Error();
-    uncertain=false;status((revoke?"Approval revoked.":"Owner approval recorded until "+new Date(result.expiresAtMs).toISOString()+".")+
+    uncertain=false;status((revoke?"Approval revoked.":v.controlledRun?"Owner approval recorded for this run.":"Owner approval recorded until "+new Date(result.expiresAtMs).toISOString()+".")+
       " Generation "+result.generation+". No trading or release authorized.");
   }
   action("approve",()=>decide(false));action("revoke",()=>decide(true));

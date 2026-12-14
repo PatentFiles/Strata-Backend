@@ -1,4 +1,5 @@
 import {pool} from '@workspace/db';
+import {requireDirectRunForStart,readDirectRun,requiresDirectRun} from './directControlledRun';
 import {assertOwnerArmFence, type ArmQuery, type OwnerArmFence} from './ownerArmContext';
 
 export type ArmClient = ArmQuery & {release(error?: Error): void};
@@ -114,6 +115,20 @@ export async function beginOwnerArm(input: {
       WHERE execution_account_id=$1 AND state IN ('PREPARING','STARTING')
         AND expires_at>clock_timestamp() AND control_epoch=$2::bigint`, [input.account,account.rows[0].epoch]);
     requireArm(active.rows.length === 0, 'owner_arm_already_preparing');
+    // A second tab cannot displace a confirmed READY, an active run or
+    // an ambiguous committed claim. STOP invalidates the epoch first.
+    if(process.env.STRATA_DIRECT_OWNER_RUN_SHA!==undefined){
+      const prior=await tx.query(`SELECT 1 FROM private.strata_owner_arm_attempt r
+        JOIN private.strata_direct_rounding_authority g ON g.account_id=r.execution_account_id
+          AND g.owner_user_id=r.owner_user_id AND g.run_binding->>'requestId'=r.request_id::text
+        WHERE r.execution_account_id=$1 AND r.control_epoch=$2::bigint AND r.owner_user_id=$3::uuid
+          AND (r.state='STARTED' OR (r.state='READY' AND r.expires_at>clock_timestamp()
+            AND g.state='APPROVED' AND g.revoked_at IS NULL)
+            OR EXISTS(SELECT 1 FROM public.v13_production_observation o
+              WHERE o.id='direct-run-claim:'||r.request_id::text AND o.account_id=r.execution_account_id))
+        LIMIT 1`,[input.account,input.expectedEpoch,input.owner]);
+      requireArm(prior.rows.length===0,'direct_owner_run_stop_required');
+    }
     await tx.query(`UPDATE private.strata_owner_arm_attempt SET state='BLOCKED',stage='interrupted',
       reason='owner_arm_preparation_expired',updated_at=clock_timestamp()
       WHERE execution_account_id=$1 AND state IN ('PREPARING','STARTING')`, [input.account]);
@@ -185,7 +200,32 @@ export async function beginPreparedStart(owner: string, requestId: string, sha: 
         AND a.execution_enabled=true AND a.kill_switch=false AND a.blocked_reason IS NULL
       RETURNING r.control_epoch::text AS epoch`, [requestId,owner,a.rows[0].id,sha]);
     requireArm(r.rows.length === 1, 'owner_arm_not_current_or_start_already_requested');
+    await requireDirectRunForStart(tx,{ownerId:owner,accountId:String(a.rows[0].id),releaseSha:sha},
+      requestId,String(r.rows[0].epoch));
     return {ownerId:owner,accountId:String(a.rows[0].id),requestId,epoch:String(r.rows[0].epoch),sha,phase:'STARTING'};
+  });
+}
+
+
+/** A late success response or an existing scheduler is not the initial claim.
+ * Only the same run with its committed claim and a still-owned lease can
+ * finish START. The independent entry guard rechecks them on every read.
+ */
+export async function finishPreparedStart(fence:OwnerArmFence,db:ArmDatabase=pool) {
+  const update=(tx:ArmQuery)=>tx.query(`UPDATE private.strata_owner_arm_attempt SET state='STARTED',stage='started',
+    reason='worker_start_recorded',updated_at=clock_timestamp()
+    WHERE request_id=$1::uuid AND owner_user_id=$2::uuid AND state='STARTING' RETURNING request_id`,
+    [fence.requestId,fence.ownerId]);
+  if(process.env.STRATA_DIRECT_OWNER_RUN_SHA===undefined){await update(db);return;}
+  await armTransaction(db,async tx=>{
+    const scope={ownerId:fence.ownerId,accountId:fence.accountId,releaseSha:fence.sha};
+    if(!await requiresDirectRun(tx,scope)){await update(tx);return;}
+    requireArm(fence.phase==='STARTING','owner_start_scope_changed');
+    await assertOwnerArmFence(tx,fence.ownerId);
+    requireArm((await update(tx)).rows.length===1,'owner_start_interrupted');
+    const grant=await readDirectRun(tx,scope);
+    requireArm(grant&&grant.authorityExpiresAtMs===null&&grant.runId===fence.requestId&&
+      grant.controlEpoch===fence.epoch,'direct_owner_run_claim_unverified');
   });
 }
 

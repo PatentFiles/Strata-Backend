@@ -5,7 +5,8 @@ import { heartbeatLeaseInTransaction } from "./transactionalWorkerHeartbeat";
 import {parseDurableFeeSource,verifyDurableFeeStage} from './durableFeeConsumers';
 import {DURABLE_FEE_VERSION,isDurableFeeVersion} from './durableOwnerFeePolicy';
 import {createGuardedDurableFeeFetch} from './guardedDurableFeeWire';
-import {combinedOwnerRelease,directPrecisionReleaseCurrent,directWorkerFeatures} from './directPrecisionRollout';
+import {requiresDirectRun,recordDirectRunClaim} from './directControlledRun';
+import {combinedOwnerRelease,directPrecisionReleaseCurrent,directWorkerFeatures,directRunPinned} from './directPrecisionRollout';
 import {createDirectRoundingRuntime} from './directRoundingRuntime';
 import {createDirectRoundingOwnedAdapters} from './directRoundingOwnedAdapters';
 import {releaseFailedStartLease} from "./failedStartLeaseCleanup";
@@ -780,11 +781,17 @@ export function createProductionPersonalSession(
         {policyHash,configuredStakeCents:configuredStake,policyRevision:number(loaded.row.risk_policy_revision),allocationPreset:text(loaded.row.risk_preset_id)},selectedBot):null;
     const rawOwnedTransport=directAllowed?createIndependentProductionFetch(()=>finalLedger,undefined,directRolloutScope,publicAdmission):personalProductionFetch;
     const precisionScope=Object.freeze({ownerId:input.userId,accountId:input.accountId,releaseSha:startupSha});
+    // Never reopen legacy entries on cold start after a run decision. A
+    // missing/mismatched grant only contains entries. Held recovery stays live.
+    const runRequired=!held&&!!directSource&&await requiresDirectRun(db,precisionScope).catch(()=>true);
     const features=await directWorkerFeatures(precisionScope,selectedBot===CHAMPION_BOT,
       !held&&!!directSource&&directAllowed&&nativeRecrossSelected(startupSha),
       !held&&directAllowed?options.directPrecisionSizing:undefined);
+    const holdRunEntries=runRequired&&(!features.precision||!features.recross||!directRunPinned(startupSha));
+    if(holdRunEntries)state.entriesAuthorized=false;
     const assertPrecisionRelease=()=>{
-      if(deployedGitSha()!==startupSha||features.combined!==combinedOwnerRelease()||!directPrecisionReleaseCurrent(startupSha))throw Error("direct_rounding_release_changed");
+      if(deployedGitSha()!==startupSha||features.combined!==combinedOwnerRelease()||!directPrecisionReleaseCurrent(startupSha)||
+        runRequired&&!directRunPinned(startupSha))throw Error("direct_rounding_release_changed");
     };
     const directRounding=features.precision?createDirectRoundingRuntime(input.accountId,fingerprint,
       createDirectRoundingOwnedAdapters({query:(sql,values)=>{
@@ -1169,6 +1176,7 @@ export function createProductionPersonalSession(
     if (drain) session.worker.runLifecycle = drain.run;
     if(directSource)session.executor.bindIndependentLiveSource(directSource);
     else { session.executor.containLiveEntries(); if(requireIndependentPaperCutover())state.entriesAuthorized=false; }
+    if(holdRunEntries)session.executor.containLiveEntries();
     finalLedger=session.executor.ledger;
     // Keep the exact selector and signed receipt on the entry fence used by
     // both the raw HTTP boundary and consumption of the one-use permit.
@@ -1394,8 +1402,9 @@ export function createProductionPersonalSession(
       technicalRelease.completeReconciliation(eligible);
       if(!eligible)throw new Error("production_entry_release_not_current");
     };
-    if(features.recross&&directSource&&nativeRecrossSelected(startupSha)){
+    if(!holdRunEntries&&features.recross&&directSource&&nativeRecrossSelected(startupSha)){
       session.executor.bindNativeTerminalZero(startupSha,policyHash,()=>
+        (!runRequired||directRunPinned(startupSha))&&
         features.combined===combinedOwnerRelease()&&(!features.combined||directPrecisionReleaseCurrent(startupSha))&&
         deployedGitSha()===startupSha&&technicalRelease.mayEnter(state.entriesAuthorized,state.accountKill)&&
         state.armRequested===true&&!state.globalKill&&state.presentedToken===state.fencingToken&&!ownerDisarmRequestedLocally&&
@@ -1665,7 +1674,7 @@ function leaseIdentity(row: Record<string, unknown>): {
 /** A prepared START must atomically validate its cancellation epoch and
  * acquire the worker fence. STOP/KILL before this transaction wins; STOP/KILL
  * after it still uses the existing supervisor/lease fencing path. */
-async function claimWorkerLease(
+export async function claimWorkerLease(
   db: Parameters<typeof claimWorkerLeaseUnfenced>[0],
   input: Parameters<typeof claimWorkerLeaseUnfenced>[1],
 ): ReturnType<typeof claimWorkerLeaseUnfenced> {
@@ -1680,6 +1689,7 @@ async function claimWorkerLease(
       await assertOwnerArmFence(tx,input.ownerUserId);
       const result=await claimWorkerLeaseUnfenced(tx,input);
       if(!result.ok)throw Error(result.reason);
+      await recordDirectRunClaim(tx,fence,input.holderId,result.fencingToken);
       return result;
     });
   }catch{return {ok:false,reason:'owner_start_interrupted_or_lease_unavailable'};}

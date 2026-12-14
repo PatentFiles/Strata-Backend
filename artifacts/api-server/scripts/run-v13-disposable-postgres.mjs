@@ -89,6 +89,33 @@ if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
     const sha=process.argv[4];
     if(!sha||!/^[a-f0-9]{40}$/.test(sha))throw Error('expected exact combined review revision');
     env.STRATA_COMBINED_FIXTURE_SHA=sha;
+    if(process.argv[5]==="controlled-run")env.STRATA_TEST_CONTROLLED_RUN="true";
+    if(process.argv[6]!==undefined){
+      if(process.argv[5]!=="controlled-run"||process.argv[6]!=="eight-hours")throw Error("unknown run profile");
+      env.STRATA_DISPOSABLE_SQL_CLOCK=join(root,"advance-eight-hours");
+      // Install the JS clock before imports capture Date.now. No SQL rewriting,
+      // monkey-patched clients, host clock changes or changes to timer deadlines.
+      const clock=join(root,"disposable-clock.cjs");
+      writeFileSync(clock,`
+        if(process.env.STRATA_DISPOSABLE_CLAIM_LOSS==="true")return;
+        const original=Date, fs=require("node:fs");
+        const marker=process.env.STRATA_DISPOSABLE_SQL_CLOCK;
+        if(marker!==require("node:path").join(__dirname,"advance-eight-hours"))throw Error("invalid disposable marker");
+        let shift=0;
+        const now=()=>original.now()+shift;
+        globalThis.Date=new Proxy(original,{
+          get:(target,key)=>key==="now"?now:Reflect.get(target,key),
+          construct:(target,args)=>Reflect.construct(target,args.length?args:[now()]),
+          apply:()=>new original(now()).toString()
+        });
+        globalThis.advanceDisposableRun=()=>{
+          if(shift!==0||process.env.STRATA_OFFLINE_ORDERS_DISABLED!=="true")throw Error("invalid clock advance");
+          fs.writeFileSync(marker,"8h",{flag:"wx",mode:0o600});
+          shift=8*3600000;
+        };
+      `);
+      env.NODE_OPTIONS+=" --require="+clock;
+    }
   }
   env.STRATA_OFFLINE_NATIVE_ZERO=mode;
   env.STRATA_OFFLINE_ORDERS_DISABLED='true';
@@ -165,12 +192,14 @@ try {
     if(ownerBrowser||provisioning||env.STRATA_COMBINED_FIXTURE_SHA||testFile==="src/direct-review/owner.postgres.test.ts"){
       if(ownerBrowser){
         env.STRATA_OWNER_CLIENT_TEST="true";
+        if(process.argv[3]==="controlled-run")env.STRATA_TEST_CONTROLLED_RUN="true";
         env.STRATA_TEST_CHROME=process.env.STRATA_TEST_CHROME;
         if(process.env.STRATA_TEST_PLAYWRIGHT_MODULES)env.NODE_PATH+=delimiter+process.env.STRATA_TEST_PLAYWRIGHT_MODULES;
       }
       if(provisioning){
         env.STRATA_DISPOSABLE_PREFLIGHT=join(root,"preflight.cjs");
         env.STRATA_DISPOSABLE_REVISION=process.argv[3];
+        if(process.argv[4]==="controlled-run")env.STRATA_TEST_CONTROLLED_RUN="true";
         if(!/^[a-f0-9]{40}$/.test(env.STRATA_DISPOSABLE_REVISION??""))throw Error("revision required");
       }
       env.STRATA_OFFLINE_ORDERS_DISABLED="true";

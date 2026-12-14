@@ -43,7 +43,7 @@ const {
 } = createProductionPersonalSession(pool, {
   overlapFinalAccountSnapshot:finalAccountSnapshotOverlap.enabled,
   boundedHistoryReads:boundedHistoryReads.enabled,
-  directPrecisionSizing:scope=>selectDirectPrecisionSizing(scope,(owner,account)=>createDirectRoundingRegistry(pool,owner)(account)),
+  directPrecisionSizing:scope=>selectDirectPrecisionSizing(scope,(owner,account)=>createDirectRoundingRegistry(pool,owner,Date.now,true)(account)),
   publicMetadataPrefetch: publicMetadataPrefetch.enabled,
   finalPublicMetadataPrefetch:finalPublicMetadataPrefetch.enabled,
   earlyDirectPublicMetadataPrefetch:earlyDirectPublicMetadataPrefetch.enabled,
