@@ -77,3 +77,24 @@ test('qualified NO reference uses exact direct-precision bound or falls back to 
  const narrow=planCashBoundEntry({...input,retainQualifiedReference:true,budgetCents:baseline.cashRisk.plannedAllInCents});
  assert.ok(narrow.ok);assert.equal(narrow.plan.contracts,3);assert.equal(narrow.plan.limitPrice,.48);
 });
+
+test("fixed Direct FINAL separates the signal offer from the pinned limit and debit",async()=>{
+ const {pinnedEntryDepthAvailable}=await import('./v13EntryCashRisk');
+ for(const [side,referenceOffer,limit,count,allIn] of [
+   ["YES",.52,.52,27,1458],["NO",.49,.46,31,1488],
+ ] as const){
+   const fee=fixture(limit,side,count),ask=limit.toFixed(4);
+   const askLevels=[{priceDollars:ask,availableContracts:"100"}];
+   const r=planCashBoundEntry({signal:"SCOUT",direction:side==="NO"?"DOWN":"UP",referenceOffer,
+     maxStakeCents:1500,budgetCents:1500,bestAskDollars:ask,askLevels,fee,
+     retainQualifiedReference:true,holdPolicyHash:fee.cashRisk!.policyHash});
+   assert.ok(r.ok);if(!r.ok)continue;
+   assert.equal(r.plan.limitPrice,limit);assert.equal(r.plan.contracts,count);
+   assert.equal(r.cashRisk.plannedAllInCents,allIn);assert.equal(r.cashRisk.reservedExitFeeCents,0);
+   assert.equal(pinnedEntryDepthAvailable(ask,askLevels,count,r.cashRisk.limitMicros),true);
+   const worse=(limit+.01).toFixed(4);
+   assert.equal(pinnedEntryDepthAvailable(worse,[{priceDollars:worse,availableContracts:"100"}],
+     count,r.cashRisk.limitMicros),false);
+   assert.equal(samePinnedCashModel(r.feeEvidence,fixture(limit+.01,side,count)),false);
+ }
+});

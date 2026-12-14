@@ -343,7 +343,12 @@ export class ProductionLedger {
     this.verifyConservation(a, totals);
   }
 
-  async finalAccountProof(tx: PoolClient, a: Account, snapshot: Snapshot, nowMs: number, projectDischargeProof:boolean|"bounded-prepare"=false): Promise<void> {
+  async finalAccountProof(tx: PoolClient, a: Account, snapshot: Snapshot, nowMs: number,
+    projectDischargeProof:boolean|"bounded-prepare"=false, onVerifiedBasis?:(basis:bigint)=>void): Promise<void> {
+    const scope=onVerifiedBasis?this.currentWireScopeToken():null;
+    if(onVerifiedBasis)requireProof(scope && tx===this.currentTransaction() && a.id===this.accountId &&
+      projectDischargeProof==="bounded-prepare" && economicExitFinalityEnabled(),
+      "production_final_position_basis_unverified");
     requireProof(canonical(snapshot.identity) === canonical(identity(a)) && snapshot.authenticated &&
       snapshot.complete && snapshot.cashExact && !snapshot.unexplainedCashActivity &&
       snapshot.observedAtMs <= nowMs && nowMs - snapshot.observedAtMs <= 15_000 &&
@@ -354,6 +359,7 @@ export class ProductionLedger {
     const eventIds = [...snapshot.fills.map(f => `fill:${f.id}`),
       ...snapshot.settlements.map(s => `settlement:${s.id}`)];
     type Projection={
+      position_basis?:unknown;
       known: Array<Pick<Intent,"client_order_id"|"request"|"exchange_order_id"|"terminal"|"filled_hundredths"> & {created_at:string}>;
       events: Array<{event_id:string;digest:string}>;
       positions: Array<{market:string;side:string;quantity_hundredths:string}>;
@@ -362,8 +368,13 @@ export class ProductionLedger {
     if(projectDischargeProof==="bounded-prepare"&&economicExitFinalityEnabled()){
       // One statement after the signed response. Do not reuse a pre-read
       // proof. The subsequent full economic recheck remains independent.
+      // The same account FOR UPDATE serializes reservations, fills and
+      // settlements through the wire clock. Include ALL position rows, even
+      // zero quantities. This is independent of the nonzero venue projection.
+      const basis=onVerifiedBasis?`,(SELECT coalesce(sum(basis_micros),0)::text
+        FROM public.v13_production_position WHERE account_id=$1) AS position_basis`:"";
       const {rows}=await tx.query<Projection&{receipts:unknown}>(`${BOUNDED_ECONOMIC_CTE}
-        SELECT facts.*,${ECONOMIC_RECEIPTS_JSON} AS receipts FROM (${FINAL_ACCOUNT_PROJECTION_SQL}) facts`,[a.id,eventIds]);
+        SELECT facts.*,${ECONOMIC_RECEIPTS_JSON} AS receipts${basis} FROM (${FINAL_ACCOUNT_PROJECTION_SQL}) facts`,[a.id,eventIds]);
       requireProof(rows.length===1,"production_final_account_changed_or_unproven");
       projection=rows[0]!;
       discharges=verifiedReceiptArray(a.id,rows[0].receipts);
@@ -400,6 +411,13 @@ export class ProductionLedger {
       .map(p => ({ market: p.market, side: p.side, quantity_hundredths: String(money(p.quantityHundredths)) }))
       .sort((x, y) => x.market.localeCompare(y.market) || x.side.localeCompare(y.side));
     requireProof(canonical(pos) === canonical(actual), "production_final_position_changed");
+    if(onVerifiedBasis){
+      const basis=projection.position_basis;
+      requireProof(this.currentWireScopeToken()===scope && tx===this.currentTransaction() &&
+        typeof basis==="string" && /^(0|[1-9][0-9]*)$/.test(basis),
+        "production_final_position_basis_unverified");
+      onVerifiedBasis(money(basis));
+    }
   }
 
   /** Owned-account subclasses may recover coupled never-sent EXIT markers.

@@ -24,7 +24,7 @@ import type {CommittedForwardSourceHint} from "../forwardTestSignalWake";
 import {ExecutionSubtimings} from "./executionSubtimings";
 import {recordEntryRefusalAudit,recordPrepareEntryPriceFacts,type EntryRefusalAuditCode} from "./entryRefusalAudit";
 import {captureFinalComparison,type FinalComparisonDiagnostics} from "./finalComparisonDiagnostics";
-import {entryCashProof,validEntryCashRisk,samePinnedCashModel,pinnedEntryDepthAvailable,type V13EntryCashProof} from "../v13EntryCashRisk";
+import {DIRECT_ENTRY_CASH_RISK_VERSION,entryCashProof,validEntryCashRisk,samePinnedCashModel,pinnedEntryDepthAvailable,type V13EntryCashProof} from "../v13EntryCashRisk";
 import {conservativeExitFeeMicros} from "./fractionalExitFee";
 import {requestQuantityHundredths,EXIT_QUANTITY_VERSION} from "./requestQuantity";
 import {planFractionalIocExit} from "./fractionalExitPlanner";
@@ -1316,6 +1316,7 @@ export class ProductionExecutor {
             throw error;
           }
           let entryStake = p.maxEntryStakeCents;
+          let projectFinalBasis=false;
           if (i.kind === "ENTRY") {
             const pinnedStake = i.decision.configuredStakeCents;
             const pinnedRevision = i.decision.stakeRevision;
@@ -1327,6 +1328,14 @@ export class ProductionExecutor {
             requireProof(noLossCap===(i.decision.noLossCap===true) &&
               (!("riskPresetId" in i.decision)||stake.presetId===(i.decision.riskPresetId??null)),
               "production_final_loss_policy_changed");
+            // This only selects where we read position basis. The locked stake,
+            // policy hash, decision digest and held receipt have all been
+            // checked above. All other plans retain the full loss query.
+            projectFinalBasis=!!combined && cashEntry && noLossCap && i.decision.noLossCap===true &&
+              stake.presetId===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID && i.decision.riskPresetId===stake.presetId &&
+              p.capitalLimitCents===4500 && pinnedCash.version===DIRECT_ENTRY_CASH_RISK_VERSION &&
+              pinnedCash.holdPolicyHash!==undefined && pinnedCash.holdPolicyHash===p.policyHash &&
+              pinnedCash.budgetCents===1500 && a.owner_held_policy!=null;
             entryStake = pinnedStake;
           }
           const plan = i.kind === "ENTRY" ? (cashEntry?{ok:true as const,plan:{contracts:i.request.contracts!,limitPrice:i.request.limitMicros/1_000_000}}:planV13IocEntry({
@@ -1363,7 +1372,9 @@ export class ProductionExecutor {
           let snapshot:Snapshot;
           if(pendingSnapshot){const outcome=await pendingSnapshot;if(!outcome.ok)throw outcome.error;snapshot=outcome.snapshot;}
           else snapshot=await readFinalSnapshot(oldest);
-          await this.ledger.finalAccountProof(tx,a,snapshot,this.now(),batchEntry?"bounded-prepare":false);
+          let verifiedBasis:bigint|undefined;
+          await this.ledger.finalAccountProof(tx,a,snapshot,this.now(),batchEntry?"bounded-prepare":false,
+            projectFinalBasis?basis=>{verifiedBasis=basis;}:undefined);
           if(economicProof){
             const fresh=await this.economicUnknownProof(tx,a,id,snapshot,undefined,batchEntry);
             requireProof(fresh?.receiptDigest===economicProof.receiptDigest,"economic_discharge_final_receipt_changed");
@@ -1390,7 +1401,11 @@ export class ProductionExecutor {
             if (source.entry_policy_version === V13_ENTRY_POLICY_VERSION) {
               if(!direct)await this.assertEntryPolicyWindow(tx, source);
             }
-            const losses = (await tx.query(`SELECT
+            // Only this invocation's fresh post-snapshot projection is usable.
+            // No PREPARE amount, stale read or default zero can cover a missing basis.
+            if(projectFinalBasis)requireProof(verifiedBasis!==undefined && i.decision.noLossCap===true,
+              "production_final_position_basis_unverified");
+            const losses = projectFinalBasis?undefined:(await tx.query(`SELECT
               (SELECT coalesce(sum(basis_micros),0)::text FROM v13_production_position WHERE account_id=$1) AS basis,
               (SELECT coalesce(sum(-least(pnl_micros,0)),0)::text FROM v13_production_event WHERE account_id=$1) AS total_loss,
               (SELECT coalesce(sum(-least(pnl_micros,0)),0)::text FROM v13_production_event WHERE account_id=$1
@@ -1410,7 +1425,7 @@ export class ProductionExecutor {
               requireProof(otherReserved>=0n&&plannedAllInCents===pinnedCash.plannedAllInCents&&
                 plannedAllInCents<=p.maxEntryAllInCents&&i.request.contracts!*i.request.limitMicros<=entryStake*10000&&
                 money(a.cash_micros)-otherReserved>=BigInt(plannedAllInCents)*10000n&&
-                BigInt(p.capitalLimitCents)*10000n-money(losses.basis)-otherReserved-
+                BigInt(p.capitalLimitCents)*10000n-(verifiedBasis??money(losses.basis))-otherReserved-
                  (i.decision.noLossCap===true?0n:money(losses.total_loss))>=BigInt(plannedAllInCents)*10000n,
                 "production_final_cash_bound_unaffordable");
             }

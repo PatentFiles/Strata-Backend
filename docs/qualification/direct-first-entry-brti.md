@@ -20,6 +20,16 @@ Each PREPARE pass checks the held receipt against the same policy it just share-
 
 PREPARE and DISPATCHED still commit separately. Signed account acquisition still begins inside the final locked transaction, after policy, release and uncertainty checks. The account-wide history floor, other uncertain IDs and their receipts share one snapshot here. The post-response account projection and fresh receipts share a different snapshot, followed by another economic proof. No signed data is acquired before reservation or carried from a different claim. No financial write, order term, quote clock, fee threshold, authority duration or owner action changes.
 
+## Scope of the final position basis read
+
+The previous review revision `99c3bd44` passed one of four timed incident replays on isolated PostgreSQL 17. Its source-to-clock durations were 262, 259 and 402 ms. The fourth replay expired at source. The locked basis and loss query accounted for 25 and 33 ms on two separate instrumented paths. Twenty alternating post-refusal plan comparisons measured median planning plus execution of 215 microseconds for the full query and 95 for basis alone. Removing only the event aggregates would leave nearly the entire delay.
+
+For the selected Direct first entry the new plan includes the independent sum of **all** position basis in the existing post-response account projection. The signed account, current policy, hold receipt, pinned decision, approved no-loss preset at revision 1, $15 stake and budget and $45 capital are required. The account lock spans that statement, the subsequent independent economic recheck, exact source, affordability test, final authority and fee checks. A missing or malformed amount rejects the attempt. This changes no reservation or settlement math. Every other plan keeps the full query and its original loss rules.
+
+The first reference is 27 YES at a 52¢ limit with $14.58 reserved. A second example is 31 NO with a 49¢ signal offer, 46¢ pinned limit and $14.88 reserved. A 47¢ final ask must be rejected on that second request. These examples are synthetic pricing checks only. Never reuse a previous crossing as evidence for a new order.
+
+The new plan saves at most one database round trip. Require independent repeated qualifying replays on the exact commit in both fee modes. Retain every miss and require both PREPARE passes on the modeled pending-book trace. The response held to 2,973 ms and the post-fee expiry remain negative controls. Neither the earlier observations nor an isolated fast success qualifies this revision.
+
 ## Disposable qualification
 
 Use a clean checkout, locked dependencies, Node and local PostgreSQL 17 with pgcrypto. Use an isolated shell with no credentials or database configuration. The runner creates a new disposable cluster per case, strips ambient configuration, denies external sockets, and sets all three execution switches false. The fixture uses the owner-run and worker entry points with signed synthetic GETs and four settlements and discharges. It intercepts submission before signing. An unsigned in-memory order shape goes through the real fee guards. A mandatory throw at the synchronous clock stops before raw order transport. The fixture separately rejects every non-GET at transport. No case requests a venue order.
