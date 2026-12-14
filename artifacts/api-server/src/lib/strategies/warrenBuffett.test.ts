@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {V13_CHAMPION_PARAMETER_SET,evaluateV13Strategy,type V13Input} from '@workspace/v13-strategy';
-import {WarrenBuffettResearch,WARREN_BUFFETT_SPEC,evaluateWarrenBuffettExit,type WarrenObservation,type WarrenCandidate} from './warrenBuffett';
+import {WarrenBuffettResearch,WARREN_BUFFETT_SPEC,evaluateWarrenBuffettExit,warrenQuoteAudit,type WarrenObservation,type WarrenCandidate} from './warrenBuffett';
 const open=Date.parse('2026-11-27T00:00:00Z');
 function snapshot(index:number,buffer:number,patch:Partial<WarrenObservation>={}):WarrenObservation{
  const nowMs=open+10000+index*2500;
@@ -130,4 +130,20 @@ test('original exit classifier and immutable entry parameters are retained exact
    velocity,upOffer:.51,downOffer:.51,freshness:'current',position:{status:'open',direction}};
   assert.deepEqual(evaluateWarrenBuffettExit(i),evaluateV13Strategy(i));
  }
+});
+
+test('Warren priced audit distinguishes delayed-cross repricing from invalid evidence',()=>{
+ const up=new WarrenBuffettResearch(),uc=candidate(up,[-1,3,10]);
+ const refused=priced(up,uc,.53,.48);
+ assert.deepEqual(warrenQuoteAudit(uc,refused,.53,.48),{
+  candidateOffer:.53,outcome:'PASS',reasonCode:'warren_market_already_repriced'});
+ const down=new WarrenBuffettResearch(),dc=candidate(down,[1,-3,-10]);
+ const stale=priced(down,dc,.49,.52,{market:'KXBTC15M-FOREIGN'});
+ assert.deepEqual(warrenQuoteAudit(dc,stale,.49,.52),{
+  candidateOffer:.52,outcome:'ERROR',reasonCode:'warren_quote_or_source_evidence_invalid'});
+ const next=new WarrenBuffettResearch(),nc=candidate(next,[1,-3,-10]);
+ const qualified=priced(next,nc,.53,.48);
+ assert.equal(qualified.outcome,'QUALIFIED');
+ assert.deepEqual(warrenQuoteAudit(nc,qualified,.53,.48),{
+  candidateOffer:.48,outcome:'PASS',reasonCode:'strategy_trigger_not_qualified'});
 });

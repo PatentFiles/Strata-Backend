@@ -228,32 +228,58 @@ export function valueWarrenPublishedSettlement(m:WarrenMarket,ticks:readonly War
 export class WarrenSettlementTracker {
  private market:WarrenMarket|null=null;
  private ticks:WarrenTick[]=[];
- reset():void{this.market=null;this.ticks=[];}
- /** Preserve actual source times; no interpolation. Reconnect or market
-  * changes reset local volatility history, not the provider's accumulator. */
- observePublished(m:WarrenMarket,instant:BrtiInstantFrame|null,window:BrtiWindowFrame|null,
-  nowMs:number):ReturnType<typeof valueWarrenSettlement>{
-  if(this.market&&(this.market.ticker!==m.ticker||this.market.target!==m.target||
-    this.market.openMs!==m.openMs||this.market.closeMs!==m.closeMs))this.reset();
-  this.market={...m};
-  if(!instant||instant.indexId!=='BRTI'||instant.settlementAuthority!==false||
+ private publishedMode=false;
+ reset():void{this.market=null;this.ticks=[];this.publishedMode=false;}
+ /** Record authentic benchmark history independently of the market target.
+  * This is volatility evidence only, never a settlement sample or order permit.
+  * The caller resets on authenticated feed generation/continuity changes. */
+ observePublishedReference(instant:BrtiInstantFrame|null,nowMs:number):Refusal|null{
+  if(!safeTime(nowMs)||!instant||instant.indexId!=='BRTI'||instant.settlementAuthority!==false||
    !safeTime(instant.sourceTimestampMs)||!safeTime(instant.receivedAtMs)||
    instant.sourceTimestampMs>instant.receivedAtMs||instant.receivedAtMs>nowMs||
    nowMs-instant.sourceTimestampMs>WARREN_SETTLEMENT_V2.maximumSourceAgeMs||
    !pos(Number(instant.currentIndexUsd))){
    this.reset();return no('stale_or_invalid_worker_benchmark_tick');
   }
+  if(!this.publishedMode){this.ticks=[];this.publishedMode=true;}
   const tick={atMs:instant.sourceTimestampMs,price:Number(instant.currentIndexUsd)},prior=this.ticks.at(-1);
   if(prior&&tick.atMs<prior.atMs){this.reset();return no('benchmark_clock_regression');}
   if(prior&&tick.atMs===prior.atMs&&tick.price!==prior.price){
    this.reset();return no('conflicting_benchmark_second');
   }
+  // A missing interval is not a measured price change. Restart the local
+  // volatility buffer when continuity cannot be established.
+  if(prior&&tick.atMs-prior.atMs>3000)this.ticks=[];
   if(!prior||tick.atMs>prior.atMs)this.ticks.push(tick);
   this.ticks=this.ticks.filter(t=>t.atMs>=nowMs-180000).slice(-181);
+  return null;
+ }
+
+ /** Preserve only reference-price history across a verified adjacent market
+  * rollover. The valuation itself always validates the new market's own
+  * accumulator; unrelated markets or changed identities restart the buffer. */
+ observePublished(m:WarrenMarket,instant:BrtiInstantFrame|null,window:BrtiWindowFrame|null,
+  nowMs:number):ReturnType<typeof valueWarrenSettlement>{
+  if(!/^KXBTC15M-[A-Za-z0-9-]+$/.test(m.ticker)||!pos(m.target)||!safeTime(nowMs)||
+   !safeTime(m.openMs)||!safeTime(m.closeMs)||m.closeMs-m.openMs!==900000||
+   m.closeMs%900000!==0||nowMs<m.openMs||nowMs>=m.closeMs){
+   this.reset();return no('invalid_market_or_clock');
+  }
+  const previous=this.market;
+  if(previous&&(previous.ticker!==m.ticker||previous.target!==m.target||
+    previous.openMs!==m.openMs||previous.closeMs!==m.closeMs)){
+   const adjacent=previous.ticker!==m.ticker&&previous.closeMs===m.openMs&&
+    previous.closeMs-previous.openMs===900000&&previous.closeMs%900000===0;
+   if(!adjacent)this.reset();
+  }
+  this.market={...m};
+  const refusal=this.observePublishedReference(instant,nowMs);
+  if(refusal)return refusal;
   return valueWarrenPublishedSettlement(m,this.ticks,instant,window,nowMs);
  }
 
  observe(m:WarrenMarket,tick:WarrenTick,nowMs:number):ReturnType<typeof valueWarrenSettlement>{
+  if(this.publishedMode)this.reset();
   if(this.market&&(this.market.ticker!==m.ticker||this.market.target!==m.target||
     this.market.openMs!==m.openMs||this.market.closeMs!==m.closeMs))this.reset();
   this.market={...m};
