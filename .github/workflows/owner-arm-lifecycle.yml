@@ -1,5 +1,7 @@
 name: Owner ARM lifecycle and cancellation
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -7,7 +9,7 @@ permissions:
 jobs:
   native-owner-arm:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -24,3 +26,15 @@ jobs:
           pnpm run test:owner-approved-policy-renewal
           pnpm run test:owner-arm-lifecycle
           pnpm run test:retained-zero-fill-exit
+      - name: Stable owner controls - STOP, DISARM, KILL and cancellation invariants
+        working-directory: artifacts/api-server
+        run: pnpm run test:stop-control-safety
+      - name: Recovery read budgets never share expiring permits across ordered phases
+        working-directory: artifacts/api-server
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgresql://test:test@127.0.0.1:1/unreachable
+        run: node --test scripts/settlement-history-budget.test.mjs
+      - name: Native PostgreSQL quota, owner isolation and phased recovery reads
+        working-directory: artifacts/api-server
+        run: node scripts/run-v13-disposable-postgres.mjs src/lib/strata/kalshiMemberReadBudget.postgres.test.ts
