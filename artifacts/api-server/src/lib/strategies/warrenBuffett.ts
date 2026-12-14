@@ -31,6 +31,15 @@ export type WarrenDecision=Readonly<{
  outcome:'PASS'|'ERROR'|'QUOTE_REQUIRED'|'QUALIFIED';reason:string;executionAuthority:'NONE';
  strategyId:typeof WARREN_BUFFETT_SPEC.id;candidate?:WarrenCandidate;referenceOffer?:number;
 }>;
+/** Reporting only. Preserve the actual delayed-cross candidate's side and quote.
+ * A quote rejected for invalid evidence is an ERROR, not a strategy PASS.
+ * Never use these diagnostic fields to admit an order or reopen a market. */
+export function warrenQuoteAudit(candidate:WarrenCandidate,priced:WarrenDecision|null,upOffer:number,downOffer:number){
+ const candidateOffer=candidate.direction==='UP'?upOffer:downOffer;
+ const reason=priced?.reason??'qualification_refused';
+ const outcome=priced?.outcome==='ERROR'||!priced?'ERROR' as const:'PASS' as const;
+ return {candidateOffer,outcome,reasonCode:priced?.outcome==='QUALIFIED'?'strategy_trigger_not_qualified':'warren_'+reason};
+}
 const time=(v:number)=>Number.isSafeInteger(v)&&v>0;
 const positive=(v:number)=>Number.isFinite(v)&&v>0;
 const offer=(v:number)=>Number.isFinite(v)&&v>0&&v<1;

@@ -15,7 +15,7 @@ import {emitDirectEntryRolloverGap,publishHeldRolloverDiagnostics} from "../roll
 import {joinAbortableProtectiveRead} from "../strata/protectivePreparationDeadline";
 import {ExactMarketExpiredDuringRead,readForwardCycleFeeds,type ForwardReadFailure} from "../forwardFeedReadScope";
 import {assertAuthorizedEntrySourceReference} from "./sourceReference";
-import {WarrenBuffettResearch,type WarrenCandidate} from '../strategies/warrenBuffett';
+import {WarrenBuffettResearch,warrenQuoteAudit,type WarrenCandidate} from '../strategies/warrenBuffett';
 import {readKalshiBrtiShadowStatus} from "../kalshiBrtiShadowStream";
 import {WarrenSettlementTracker,type WarrenValuation} from '../strategies/warrenSettlementV2';
 import {WARREN_BOT,WARREN_BOT_HASH} from '../strategies/warrenBotIdentity';
@@ -503,7 +503,15 @@ export class DirectEntrySource{
    audit.reasonDetail=decision.reason;
    Object.assign(facts,{upOffer:up,downOffer:down,entryOffer:decision.entrySideOffer,candidateOffer:decision.candidateOffer,
     freshCross:decision.freshCross,separation:decision.separation,qualifyingTrigger:decision.qualifyingTrigger});
-   audit.outcome="PASS";audit.reasonCode=decision.signal==="PASS"?"strategy_pass":"strategy_trigger_not_qualified";
+   if(this.#warren&&warren?.candidate){
+    const diagnostic=warrenQuoteAudit(warren.candidate,warrenPriced,up,down);
+    // C52/C53's immediate-cross classifier can have no candidate here.
+    // Record the actual delayed-cross side, even on a price refusal.
+    facts.candidateOffer=diagnostic.candidateOffer;
+    audit.outcome=diagnostic.outcome;audit.reasonCode=diagnostic.reasonCode;
+   }else{
+    audit.outcome="PASS";audit.reasonCode=decision.signal==="PASS"?"strategy_pass":"strategy_trigger_not_qualified";
+   }
    if(!decision.qualifyingTrigger||(!this.#warren&&!decision.freshCross)||decision.entrySideOffer===null||
     (decision.signal!=="SCOUT"&&decision.signal!=="CONFIRM")||(decision.direction!=="UP"&&decision.direction!=="DOWN"))return null;
    const id=randomUUID(),account=this.#scope.accountId,ticker=market.ticker,crossing=ticker+":first";
