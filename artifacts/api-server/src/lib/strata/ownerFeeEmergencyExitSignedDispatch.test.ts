@@ -24,7 +24,7 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
  marker?:boolean;reject?:boolean;badHistory?:boolean;rawSigned?:boolean;postReadRefusal?:"typed"|"raw";
  finalRows?: "wrong_identity"|"duplicate"|"query_error";
  resampleAgeMs?:number;lockedReadDelayMs?:number;
- invalidFinalSetup?:boolean;finalCommitRolledBack?:boolean;failPersist?:boolean;missingPersistenceProof?:boolean;failCommit?:boolean;commitDelayMs?:number;reservationAgeMs?:number;heartbeatAgeMs?:number;finalize?:boolean;leaseChanged?:boolean;finalizeFail?:string;secondFeeRejected?:boolean;secondFeeThrows?:boolean;clientOrderId?:string;reservationId?:string;initialPosition?:string;sourceAgeMs?:number;sourceProviderAgeMs?:number;directCustody?:"valid"|"invalid";directCustodyDelayMs?:number;releaseRemainingMs?:unknown;standing?:boolean;revokedStanding?:boolean;realFee?:boolean;count?:string;side?:"ask"|"bid"}={}){
+ invalidFinalSetup?:boolean;finalCommitRolledBack?:boolean;failPersist?:boolean;missingPersistenceProof?:boolean;failCommit?:boolean;commitDelayMs?:number;reservationAgeMs?:number;heartbeatAgeMs?:number;finalize?:boolean;leaseChanged?:boolean;finalizeFail?:string;secondFeeRejected?:boolean;secondFeeThrows?:boolean;clientOrderId?:string;reservationId?:string;initialPosition?:string;sourceAgeMs?:number;sourceProviderAgeMs?:number;directCustody?:"valid"|"invalid"|"expired";directCustodyDelayMs?:number;releaseRemainingMs?:unknown;standing?:boolean;revokedStanding?:boolean;realFee?:boolean;count?:string;side?:"ask"|"bid"}={}){
  const clientId=input.clientOrderId??CID,reservationId=input.reservationId??RES,count=input.count??"2.00",side=input.side??"ask";
  const calls:{fee:number;mark:number;post:number;read:number;releases:number;sql:string[]}={
    fee:0,mark:0,post:0,read:0,releases:0,sql:[],
@@ -93,7 +93,7 @@ function harness(input:{fill?:string;receipt?:boolean;denyLock?:boolean;fee?:boo
  const authorityDb={query:async(sql:string)=>({rows:sql.includes('AS standing_history')?[{standing_history:false}]:[{grant_id:RES,legacy_valid:true,valid_for_ms:60000}]})};
  const run=()=>dispatchReviewedProtectiveExitOnce({...identity,reservationId,order:{...o,count,side,client_order_id:clientId},
    ...(input.resampleAgeMs!==undefined?{advisoryAttempt:{}}:{}),
-   ...(input.directCustody?{directHeldSource:{assertExecutorBinding:()=>{},verifyHeldForFinalFence:async()=>{monotonic+=input.directCustodyDelayMs??0;return input.directCustody==='valid';}} as never}:{})},{
+   ...(input.directCustody?{directHeldSource:{assertExecutorBinding:()=>{},verifyHeldForFinalFence:async()=>{monotonic+=input.directCustodyDelayMs??0;return input.directCustody==='expired'?'brti_expired':input.directCustody==='valid';}} as never}:{})},{
    db,monotonicNow:()=>monotonic,verifyFee:(async()=>{
      calls.fee++;
      if(input.realFee)return verifyReviewedProtectiveExitFee(OWNER,identity.accountId,MARKET,{
@@ -699,5 +699,21 @@ test("the bounded final resample never renews truly expired or regressed source 
   const h=harness({directCustody:"valid",sourceAgeMs:4300,lockedReadDelayMs:520,resampleAgeMs,commitDelayMs:220,finalize:true});
   const r=await h.run();assert.equal(r.diagnosticStage,stage);assert.equal(h.calls.post,0);
   assert.equal(h.calls.sql.filter(q=>q.startsWith("/* protective_final_clock_resample */ ")).length,1);
+ }
+});
+
+test("authentic expired BRTI custody is durably no-send; invalid custody and lost cleanup remain UNKNOWN",async()=>{
+ for(const options of [
+  {directCustody:"expired" as const,expected:"BLOCKED"},
+  {directCustody:"invalid" as const,expected:"UNKNOWN"},
+  {directCustody:"expired" as const,finalizeFail:"commit",expected:"UNKNOWN"},
+  {directCustody:"expired" as const,leaseChanged:true,expected:"UNKNOWN"}
+ ]){
+  const h=harness({...options,sourceAgeMs:3200,sourceProviderAgeMs:120,finalize:true,side:"bid"});
+  const r=await h.run();
+  assert.equal(r.state,options.expected);assert.equal(r.postAttempted,false);
+  assert.equal(h.calls.post,0);assert.equal(h.calls.read,0);assert.equal(r.mayRetry,false);
+  assert.equal(isDurableProtectiveExitNoSend(r,{ownerId:OWNER,accountId:identity.accountId,reservationId:RES}),options.expected==="BLOCKED");
+  await h.run();assert.equal(h.calls.post,0);
  }
 });

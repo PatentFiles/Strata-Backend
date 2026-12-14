@@ -39,3 +39,16 @@ test('independent held receipt consumes original book/cycle clock and contract c
  assert.equal(remaining({...direct,source:{...held,original_oldest_ms:evaluated+1}},5000,0,market),null);
  assert.equal(remaining({...direct,source:{...held,market_close_ms:evaluated+15000}},5000,4001,market),-1);
 });
+
+test('authenticated BRTI provider clock tightens held wire lifetime without refreshing original evidence',()=>{
+ const evaluated=Date.parse(source.evaluated_at);
+ const held={...source,evaluation_source:'direct_held_live_v1',execution_environment:'LIVE_OBSERVATION',
+  original_oldest_ms:evaluated-256,market_close_ms:evaluated+15000,btc_provider_age_ms:120,
+  brti:{sourceTimestampMs:evaluated-120}};
+ const direct={sourceDirectHeldId:held.id,source:held};
+ assert.equal(remaining(direct,5000,0,market),2880);
+ assert.equal(remaining(direct,5000,2880,market),0);
+ assert.equal(remaining(direct,5000,4397,market),-1517);
+ assert.equal(remaining({...direct,source:{...held,brti:{sourceTimestampMs:evaluated-121}}},5000,0,market),null);
+ assert.equal(remaining(direct,1000,0,market),744);
+});
