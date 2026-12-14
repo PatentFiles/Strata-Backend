@@ -3,6 +3,31 @@ import {publicFeedRetryAfterMs} from "./publicFeedJson";
 const DISPLAY_ORIGIN="https://api.elections.kalshi.com/trade-api/v2/markets";
 const OPEN="?series_ticker=KXBTC15M&status=open&limit=100";
 const DISPLAY_CACHE_MS=8_000;
+const DISCOVERY_RETRY_CACHE_MS=2_500;
+const BTC_MARKET_WINDOW_MS=900_000;
+
+/** Open-list display caching must not retain a prior market past its known
+ * exchange close. Missing/malformed or not-yet-published metadata gets a
+ * short bounded cache; exact detail retains the normal cache. */
+function displayCacheLifetime(ticker:string|undefined,payload:unknown,observedAtMs:number):number{
+ if(ticker!==undefined)return DISPLAY_CACHE_MS;
+ const markets=(payload as {markets?:unknown[]}|null)?.markets;
+ if(!Array.isArray(markets)||!Number.isFinite(observedAtMs))return DISCOVERY_RETRY_CACHE_MS;
+ let earliestClose=Infinity;
+ for(const row of markets){
+  if(!row||typeof row!=="object")continue;
+  const m=row as Record<string,unknown>;
+  if(typeof m.ticker!=="string"||!/^KXBTC15M-/i.test(m.ticker)||
+   typeof m.open_time!=="string"||typeof m.close_time!=="string"||
+   (m.status!=="active"&&m.status!=="open"))continue;
+  const open=Date.parse(m.open_time),close=Date.parse(m.close_time);
+  if(!Number.isFinite(open)||!Number.isFinite(close)||close-open!==BTC_MARKET_WINDOW_MS||
+   open>observedAtMs||close<=observedAtMs)continue;
+  earliestClose=Math.min(earliestClose,close);
+ }
+ return Number.isFinite(earliestClose)
+  ?Math.min(DISPLAY_CACHE_MS,earliestClose-observedAtMs):DISCOVERY_RETRY_CACHE_MS;
+}
 const MAX_CACHE_KEYS=32;
 const DISPLAY_MIN_REQUEST_INTERVAL_MS=500;
 type DisplayThrottlePhase="provider_429"|"local_cooldown"|"local_budget";
@@ -77,7 +102,7 @@ export function createKalshiDisplayProxy(
     // An older concurrent success cannot refill the cache during a newer hold.
     if(generation!==throttleGeneration||received<holdUntil)return limited(holdUntil-received,"local_cooldown",endpoint,received);
     while(cached.size>=MAX_CACHE_KEYS)cached.delete(cached.keys().next().value!);
-    cached.set(path,{expires:received+DISPLAY_CACHE_MS,response:result});
+    cached.set(path,{expires:received+displayCacheLifetime(ticker,result.payload,result.observedAtMs!),response:result});
     return result;
    }catch{return {status:502,payload:{error:"Unable to reach Kalshi market data"}};}
   })();
