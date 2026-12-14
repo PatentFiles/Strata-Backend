@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {once} from "node:events";
-import {readFileSync} from "node:fs";
+import {readFileSync,writeSync} from "node:fs";
 import {request} from "node:http";
 import type {AddressInfo} from "node:net";
 import {Pool} from "pg";
@@ -43,6 +43,10 @@ export async function loseAfterFencedClaim(){
     state AS phase FROM private.strata_owner_arm_attempt WHERE state='STARTING'`);
   assert.equal(rows.length,1);assert.equal(rows[0].sha,sha);
   await claimOnly(db,rows[0]);
+  // This fixed non-secret witness is emitted only after the real disposable
+  // claim transaction has returned. It distinguishes abrupt loss from an
+  // assertion failure on Windows, which reports self-SIGKILL as exit code 1.
+  writeSync(1,"STRATA_DISPOSABLE_CLAIM_COMMITTED_BEFORE_KILL\n");
   process.kill(process.pid,"SIGKILL");
 }
 
@@ -93,7 +97,7 @@ export async function qualifyOwnerRun(setup:Pool,worker:Pool,owner:string,accoun
   const original=await createDirectRoundingRegistry(worker,owner)(account);
   assert.ok(original&&original.authorityExpiresAtMs!==null&&original.scopeGeneration===1);
   assert.equal(await createDirectRoundingRegistry(worker,owner,()=>Date.now()+7200001)(account),null);
-  await setup.query(readFileSync("../../docs/qualification/direct-review-controlled-run.sql","utf8"));
+  await setup.query(readFileSync("../../docs/qualification/direct-review-controlled-run.sql","utf8").replaceAll("\r\n","\n"));
   const inventory=await worker.connect();
   try{
     await inventory.query("BEGIN READ ONLY");
@@ -218,7 +222,16 @@ export async function qualifyOwnerRun(setup:Pool,worker:Pool,owner:string,accoun
       STRATA_DISPOSABLE_CLAIM_LOSS:"true",STRATA_DISPOSABLE_RECEIPT:JSON.stringify(retainedDiagnostic),
       LIVE_EXECUTION_ENABLED:"false",V13_PRODUCTION_EXECUTION_ENABLED:"false",FORWARD_TEST_PRODUCTION_WORKER_ENABLED:"false"
     }});
-    assert.equal(child.signal,"SIGKILL","claim was not durably committed in the isolated child");
+    assert.equal(child.error,undefined,"isolated child must not time out or fail to spawn");
+    assert.equal(child.stdout.split(/\r?\n/).filter(line=>line==="STRATA_DISPOSABLE_CLAIM_COMMITTED_BEFORE_KILL").length,1);
+    if(process.platform==="win32"){
+      assert.equal(child.status,1,"Windows self-SIGKILL must terminate abruptly");
+      assert.equal(child.signal,null);
+    }else{
+      assert.equal(child.signal,"SIGKILL","claim was not durably committed in the isolated child");
+      assert.equal(child.status,null);
+    }
+    // Independently verify the committed PostgreSQL claim below on every OS.
     assert.deepEqual((await worker.query(`SELECT w.state AS lease,w.arm_requested,r.state,
       (SELECT count(*)::int FROM private.strata_direct_rounding_authority g WHERE g.account_id=w.execution_account_id) AS decisions,
       (SELECT count(*)::int FROM public.v13_production_observation WHERE id='direct-run-claim:'||r.request_id::text) AS claims
