@@ -103,3 +103,48 @@ test('authoritative source accumulator supplies observed sum even if worker did 
  }
  assert.ok(latest?.ok);assert.equal(latest.value.observedClosingSamples,45);
 });
+
+test('published volatility stays warm across adjacent markets without reusing a closing accumulator',()=>{
+ const tracker=new WarrenSettlementTracker();
+ const instant=(t:number,price=48030)=>({indexId:'BRTI' as const,sourceTimestampMs:t,receivedAtMs:t,
+  currentIndexUsd:String(price),settlementAuthority:false as const});
+ // Old market's last 45 seconds may inform volatility, but its close is
+ // not the new market's settlement window or strike.
+ for(let t=close-45000;t<close;t+=1000){
+  tracker.observePublished(market,instant(t,48030+(t/1000%2)),null,t);
+ }
+ const next={ticker:'KXBTC15M-NEXT',target:48050,openMs:close,closeMs:close+900000};
+ for(let t=close;t<close+5000;t+=1000){
+  assert.equal(tracker.observePublishedReference(instant(t),t),null);
+ }
+ const t=close+5000,frame=instant(t);
+ const oldWindow={kind:'BRTI_FINAL_MINUTE_ESTIMATE' as const,indexId:'BRTI' as const,
+  sourceTimestampMs:t,receivedAtMs:t,quarterCloseTimestampMs:close,windowSize:59,
+  windowAverageUsd:'49000',currentIndexUsd:frame.currentIndexUsd,status:'PROVISIONAL' as const};
+ const r=tracker.observePublished(next,frame,oldWindow,t);
+ assert.ok(r.ok);
+ assert.equal(r.value.marketTicker,next.ticker);
+ assert.equal(r.value.observedClosingSamples,0);
+ assert.equal(r.value.remainingClosingSamples,60);
+ assert.equal(r.value.requiredRemainingAverage,next.target);
+ assert.equal(r.value.orderAuthority,false);
+ assert.equal(r.value.probabilityCalibrated,false);
+ // Changed identity must not reuse the warm buffer.
+ assert.equal(tracker.observePublished({...next,target:48051},instant(t+1000),null,t+1000).ok,false);
+});
+
+test('reference history is discarded after stale data, a clock regression, or a long observation gap',()=>{
+ const instant=(t:number)=>({indexId:'BRTI' as const,sourceTimestampMs:t,receivedAtMs:t,
+  currentIndexUsd:'48030',settlementAuthority:false as const});
+ for(const mode of ['stale','regressed','gap','explicit-reset']){
+  const tracker=new WarrenSettlementTracker(),t=market.openMs+50000;
+  for(let u=t-30000;u<=t;u+=1000)assert.equal(tracker.observePublishedReference(instant(u),u),null);
+  const ready=tracker.observePublished(market,instant(t),null,t);
+  assert.ok(ready.ok);
+  if(mode==='stale')assert.ok(tracker.observePublishedReference(instant(t),t+3001));
+  if(mode==='regressed')assert.ok(tracker.observePublishedReference(instant(t-1000),t));
+  if(mode==='explicit-reset')tracker.reset();
+  const next=t+5000;
+  assert.equal(tracker.observePublished(market,instant(next),null,next).ok,false,mode);
+ }
+});

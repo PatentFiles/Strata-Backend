@@ -401,7 +401,12 @@ export class DirectEntrySource{
    if(targetReadiness==='waiting'){
     // Never derive a crossing through a missing target. No quote, source claim,
     // fee request, order or clock extension occurs while initialization waits.
-    this.#prior=null;this.#points=[];this.#warren?.invalidate();this.#warrenSettlementV2?.reset();
+    this.#prior=null;this.#points=[];this.#warren?.invalidate();
+    // A missing contract target prevents entry, not observation of authenticated
+    // reference prices for the non-authoritative Warren volatility model.
+    if(this.#warrenSettlementV2&&this.#usesBrti&&btc.brti){
+     this.#warrenSettlementV2.observePublishedReference(readKalshiBrtiShadowStatus(now).lastIndex,now);
+    }else this.#warrenSettlementV2?.reset();
     audit.outcome='PASS';audit.reasonCode='market_target_initializing';
     audit.reasonDetail='Exact market target not published yet; waiting without an order.';
     return null;
