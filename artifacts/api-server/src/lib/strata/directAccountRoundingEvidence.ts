@@ -9,14 +9,21 @@ export type DirectAccountRoundingIdentity={
  accountId:string;subaccount:1;exchangeIndex:2;
  executionCredentialFingerprint:string;verificationCredentialFingerprint:string;
  documentationPolicyDigest:string;scopeGeneration:number;
- authorityIssuedAtMs:number;authorityExpiresAtMs:number;
-};
+ authorityIssuedAtMs:number;
+} & ({authorityExpiresAtMs:number} | {
+ // Only a registry read tied to a still-current STARTED owner run may return
+ // this branch. The signed observation itself ALWAYS has a finite deadline.
+ authorityExpiresAtMs:null;runId:string;controlEpoch:string;
+ releaseSha:string;routingRulesDigest:string;ownerDecisionDigest:string;
+});
 export type DirectAccountRoundingEvidence=DirectAccountRoundingIdentity&{
  observedAtMs:number;expiresAtMs:number;
  balanceResponseDigest:string;keyMetadataDigest:string;
 };
 const identityKeys=['version','accountId','subaccount','exchangeIndex','executionCredentialFingerprint','verificationCredentialFingerprint','documentationPolicyDigest','scopeGeneration','authorityIssuedAtMs','authorityExpiresAtMs'] as const;
-const evidenceKeys=[...identityKeys,'observedAtMs','expiresAtMs','balanceResponseDigest','keyMetadataDigest'];
+const runIdentityKeys=[...identityKeys,'runId','controlEpoch','releaseSha','routingRulesDigest','ownerDecisionDigest'] as const;
+const keys=(run:boolean)=>run?runIdentityKeys:identityKeys;
+const observationKeys=['observedAtMs','expiresAtMs','balanceResponseDigest','keyMetadataDigest'];
 const hash=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const time=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0;
 const record=(v:unknown):v is Record<string,unknown>=>v!==null&&typeof v==='object'&&!Array.isArray(v);
@@ -24,7 +31,7 @@ const record=(v:unknown):v is Record<string,unknown>=>v!==null&&typeof v==='obje
  * exact scope, revocation and current time. Unknown evidence cannot select the
  * direct precision model; it must use the existing non-direct fallback. */
 export function validDirectAccountRoundingEvidence(value:unknown):value is DirectAccountRoundingEvidence{
- if(!record(value)||Object.keys(value).sort().join(',')!==[...evidenceKeys].sort().join(','))return false;
+ if(!record(value)||Object.keys(value).sort().join(',')!==[...keys(value.authorityExpiresAtMs===null),...observationKeys].sort().join(','))return false;
  if(value.version!==DIRECT_ROUNDING_EVIDENCE_VERSION||typeof value.accountId!=='string'||
  value.accountId.length<1||value.accountId.length>200||value.accountId.trim()!==value.accountId||/[\x00-\x1f\x7f]/.test(value.accountId)||
  value.subaccount!==1||value.exchangeIndex!==2||
@@ -32,21 +39,28 @@ export function validDirectAccountRoundingEvidence(value:unknown):value is Direc
  value.executionCredentialFingerprint===value.verificationCredentialFingerprint||
  !hash(value.documentationPolicyDigest)||!hash(value.balanceResponseDigest)||!hash(value.keyMetadataDigest)||
  typeof value.scopeGeneration!=='number'||!Number.isSafeInteger(value.scopeGeneration)||value.scopeGeneration<1||
- !time(value.authorityIssuedAtMs)||!time(value.authorityExpiresAtMs)||
+ !time(value.authorityIssuedAtMs)||
+ (value.authorityExpiresAtMs===null?
+   (typeof value.runId!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.runId)||
+    typeof value.controlEpoch!=='string'||!/^[1-9][0-9]{0,18}$/.test(value.controlEpoch)||
+    typeof value.releaseSha!=='string'||!/^[0-9a-f]{40}$/.test(value.releaseSha)||
+    !hash(value.routingRulesDigest)||!hash(value.ownerDecisionDigest)):
+   !time(value.authorityExpiresAtMs))||
  !time(value.observedAtMs)||!time(value.expiresAtMs))return false;
  return value.authorityIssuedAtMs<=value.observedAtMs&&value.observedAtMs<value.expiresAtMs&&
- value.expiresAtMs<=value.authorityExpiresAtMs&&value.expiresAtMs-value.observedAtMs<=15000;
+ (value.authorityExpiresAtMs===null||time(value.authorityExpiresAtMs)&&value.expiresAtMs<=value.authorityExpiresAtMs)&&
+ value.expiresAtMs-value.observedAtMs<=15000;
 }
 /** Stable semantic identity: renewing an observation cannot renew or replace
  * authority, or invalidate an otherwise-identical original pinned intent. */
 export function directAccountRoundingIdentity(e:unknown):DirectAccountRoundingIdentity|null{
  if(!validDirectAccountRoundingEvidence(e))return null;
- return Object.fromEntries(identityKeys.map(key=>[key,e[key]])) as DirectAccountRoundingIdentity;
+ return Object.fromEntries(keys(e.authorityExpiresAtMs===null).map(key=>[key,Reflect.get(e,key)])) as DirectAccountRoundingIdentity;
 }
 /** `scope` comes from current trusted runtime authority, never the receipt being
  * checked. This is necessary but not sufficient: caller must also check that
  * this policy remains independently reviewed and unrevoked. */
 export function currentDirectAccountRoundingEvidence(value:unknown,scope:DirectAccountRoundingIdentity,nowMs:number):value is DirectAccountRoundingEvidence{
  if(!validDirectAccountRoundingEvidence(value)||!record(scope)||!time(nowMs)||nowMs<value.observedAtMs||nowMs>=value.expiresAtMs)return false;
- return identityKeys.every(key=>value[key]===scope[key]);
+ return keys(value.authorityExpiresAtMs===null).every(key=>Reflect.get(value,key)===Reflect.get(scope,key));
 }

@@ -49,3 +49,17 @@ jobs:
         if: matrix.fee == 'reviewed'
         working-directory: artifacts/api-server
         run: node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directOwnedMarketEvidence.test.ts
+
+      - name: Qualify owner-controlled run with the combined recovery implementation
+        working-directory: artifacts/api-server
+        run: node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directNativeCombined.postgres.test.ts ${{ matrix.fee }} "$(git rev-parse HEAD)" controlled-run
+      - name: Install isolated private owner browser test
+        if: matrix.fee == 'reviewed'
+        working-directory: artifacts/api-server
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Qualify exact issuer upgrade and authenticated owner browser
+        if: matrix.fee == 'reviewed'
+        working-directory: artifacts/api-server
+        run: |
+          node scripts/run-v13-disposable-postgres.mjs src/direct-review/provision.postgres.test.ts "$(git rev-parse HEAD)" controlled-run
+          node scripts/run-v13-disposable-postgres.mjs src/direct-review/ownerClient.test.ts controlled-run

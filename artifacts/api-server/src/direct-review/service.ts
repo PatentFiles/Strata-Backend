@@ -3,10 +3,10 @@ import type {Pool,PoolClient} from "pg";
 import {decodeJwt,type JWTVerifyGetKey} from "jose";
 import {verifySupabaseAccessToken} from "../lib/strata/supabaseAuth";
 import {
-  isAccount,isDigest,isUser,matchesDiagnostic,policyDigest,retainedDiagnostic,roundingPolicy,
+  isAccount,isDigest,isUser,matchesDiagnostic,policyDigest,retainedDiagnostic,roundingPolicy,controlledRunRules,
 } from "../lib/strata/directRoundingReviewEvidence";
 import {type IssuerScope} from "./config";
-import {OWNER_APPROVE_DIRECT,OWNER_REVOKE_DIRECT,ownerDecision} from "./decision";
+import {OWNER_APPROVE_DIRECT,OWNER_REVOKE_DIRECT,ownerDecision,OWNER_APPROVE_RUN,OWNER_REVOKE_RUN,runDecision} from "./decision";
 import {mountOwnerApp} from "./ownerApp";
 import {checkIssuerRoles} from "./preflight";
 
@@ -19,7 +19,8 @@ type Session = {subject:string; expiresMs:number};
 type Action = "preflight"|"preview"|"confirm"|"revoke";
 
 async function gate(c:PoolClient, scope:IssuerScope, actor:string|null, account:string|null, decision:string|null) {
-  const r=await c.query(`SELECT private.strata_direct_review_gate_v1(
+  const name=scope.runMode?"strata_direct_run_gate_v2":"strata_direct_review_gate_v1";
+  const r=await c.query(`SELECT private.${name}(
     $1::uuid,$2::jsonb,$3::uuid,$4::text,$5::text) AS outcome`,
   [scope.custodyId,JSON.stringify(scope.binding),actor,account,decision]);
   return r.rows.length===1?r.rows[0].outcome:null;
@@ -28,15 +29,18 @@ async function gate(c:PoolClient, scope:IssuerScope, actor:string|null, account:
 async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|null,body:unknown) {
   const deny=()=>refused("direct_review_scope_unavailable");
   const revoke=action==="revoke",confirm=action==="confirm"||revoke;
+  const run=scope.runMode;
+  const approveLabel=run?OWNER_APPROVE_RUN:OWNER_APPROVE_DIRECT;
+  const revokeLabel=run?OWNER_REVOKE_RUN:OWNER_REVOKE_DIRECT;
   const keys=confirm?["accountId","confirmation","previewDigest","diagnosticDigest","documentationPolicyDigest",
-    ...(revoke?[]:["expiresAtMs"])]:["accountId"];
+    ...(run||revoke?[]:["expiresAtMs"])]:["accountId"];
   if (scope.binding.mode!=="OWNER_ONLY" || scope.binding.diagnostic!==retainedDiagnostic || scope.binding.documentationPolicyDigest!==policyDigest) return deny();
   const request=fields(body,keys)?body:null;
   const account=request && isAccount(request.accountId)?request.accountId:null;
   if (action!=="preflight" && (!session || !account || session.expiresMs<=Date.now())) return deny();
-  if (confirm && (!request || request.confirmation!==(revoke?OWNER_REVOKE_DIRECT:OWNER_APPROVE_DIRECT) ||
+  if (confirm && (!request || request.confirmation!==(revoke?revokeLabel:approveLabel) ||
       request.documentationPolicyDigest!==policyDigest || request.diagnosticDigest!==retainedDiagnostic.receiptDigest ||
-      !isDigest(request.previewDigest) || (!revoke&&!Number.isSafeInteger(request.expiresAtMs)))) return deny();
+      !isDigest(request.previewDigest) || (!run&&!revoke&&!Number.isSafeInteger(request.expiresAtMs)))) return deny();
 
   let client:PoolClient|undefined;
   let committed=false, destroy=false, committing=false;
@@ -45,10 +49,10 @@ async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|nu
     await c.query("BEGIN ISOLATION LEVEL READ COMMITTED "+(confirm?"READ WRITE":"READ ONLY"));
     await c.query("SET LOCAL lock_timeout='2s'");
     await c.query("SET LOCAL statement_timeout='5s'");
-    if (!await checkIssuerRoles(c)) return refused("direct_review_role_preflight_refused");
+    if (!await checkIssuerRoles(c,run)) return refused("direct_review_role_preflight_refused");
     const current=await gate(c,scope,session?.subject??null,account,null);
     const e=current?.evidence;
-    if (!e || e.kind!=="DIRECT_ACCOUNT_OWNER_PREVIEW_V1" || !isUser(e.owner) ||
+    if (!e || e.kind!==(run&&session?"DIRECT_OWNER_RUN_PREVIEW_V2":"DIRECT_ACCOUNT_OWNER_PREVIEW_V1") || !isUser(e.owner) ||
         e.custodyId!==scope.custodyId || !isUser(e.provider) || !isUser(e.connection) ||
         !Number.isSafeInteger(e.previewUntilMs) || current.ms>=e.previewUntilMs ||
         e.subaccount!==1 || e.exchangeIndex!==2 || !Number.isSafeInteger(e.previousGeneration) ||
@@ -61,6 +65,10 @@ async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|nu
     // time window and generation without exposing the signers.
     const previewDigest=current.previewDigest;
     if (!isDigest(previewDigest)) return deny();
+    if (run && (!e.run || !isUser(e.run.requestId) || e.run.rules!==controlledRunRules ||
+      e.run.kind!=="DIRECT_OWNER_RUN_V2" || e.run.stakeCents!==1500 ||
+      e.run.releaseSha!==scope.binding.issuerRevision || !/^[1-9][0-9]*$/.test(e.run.epoch) ||
+      (e.canApprove===true)===(e.canRevoke===true))) return deny();
     if (!confirm) return {
       ok:true as const,reason:"owner_decision_required",reviewRecorded:false,...noAuthority,
       accountId:account,owner:e.owner,subaccount:1,exchangeIndex:2,previousGeneration:e.previousGeneration,
@@ -68,27 +76,33 @@ async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|nu
       observedAtMs:retainedDiagnostic.observedAtMs,diagnosticSha:retainedDiagnostic.diagnosticSha,
       result:"NUMBERED_SUBACCOUNT_AND_BOTH_SIGNERS_MATCH",documentation:roundingPolicy,
       documentationPolicyDigest:policyDigest,evidenceValidUntilMs:e.evidenceValidUntilMs,
-      previewUntilMs:e.previewUntilMs,confirmation:OWNER_APPROVE_DIRECT,
-      ...(e.previousState==="APPROVED"?{revocation:OWNER_REVOKE_DIRECT}:{}),
+      previewUntilMs:e.previewUntilMs,
+      ...(run?{controlledRun:{requestId:e.run.requestId,epoch:e.run.epoch,releaseSha:e.run.releaseSha,
+        rules:e.run.rules,stakeCents:e.run.stakeCents},canApprove:e.canApprove}:{}),
+      ...(!run||e.canApprove?{confirmation:approveLabel}:{}),
+      ...((run?e.canRevoke:e.previousState==="APPROVED")?{revocation:revokeLabel}:{}),
     };
     if (!request || !session || request.previewDigest!==previewDigest) return deny();
-    const generation=e.previousGeneration+1,expires=revoke?current.ms:request.expiresAtMs;
-    if(typeof expires!=="number"||(revoke&&e.previousState!=="APPROVED"))return deny();
-    const decision=ownerDecision(e,previewDigest,generation,current.ms,expires,e.evidenceValidUntilMs,revoke);
+    const generation=e.previousGeneration+1,expires=run||revoke?current.ms:request.expiresAtMs;
+    if(typeof expires!=="number"||(revoke&&e.previousState!=="APPROVED")||
+       (run&&(revoke?e.canRevoke:e.canApprove)!==true))return deny();
+    const decision=run?runDecision(e,previewDigest,generation,current.ms,revoke):
+      ownerDecision(e,previewDigest,generation,current.ms,expires,e.evidenceValidUntilMs,revoke);
     if (!decision) return deny();
     // The database locks the account first and independently reconstructs
     // the scope under that lock. Do not commit an expired session or a
     // mismatched readback even if the write function returned successfully.
     const result=await gate(c,scope,session.subject,account,decision.record);
     if (!result || result.reviewDigest!==decision.digest || result.accountId!==account ||
-      result.generation!==generation || result.provenance!==decision.provenance || result.expiresAtMs!==expires ||
-      !await checkIssuerRoles(c) || Date.now()>=Math.min(session.expiresMs,e.previewUntilMs,revoke?Infinity:expires)) return deny();
+      result.generation!==generation || result.provenance!==decision.provenance || (run?result.requestId!==e.run.requestId:result.expiresAtMs!==expires) ||
+      !await checkIssuerRoles(c,run) || Date.now()>=Math.min(session.expiresMs,e.previewUntilMs,run||revoke?Infinity:expires)) return deny();
     committing=true;
     await c.query("COMMIT");
     committed=true;
     return {ok:true as const,reason:revoke?"owner_approval_revoked":"owner_approval_recorded",
       provenance:decision.provenance,reviewRecorded:true,...noAuthority,
-      accountId:account,generation,reviewDigest:decision.digest,expiresAtMs:result.expiresAtMs};
+      accountId:account,generation,reviewDigest:decision.digest,
+      ...(run?{requestId:e.run.requestId}: {expiresAtMs:result.expiresAtMs})};
   } catch {
     destroy=true;
     // An uncertain COMMIT must never cause an automatic replay or a false denial.

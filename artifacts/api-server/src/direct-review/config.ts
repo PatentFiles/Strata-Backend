@@ -32,6 +32,8 @@ export function configuration(env: NodeJS.ProcessEnv, build: Build | null, mode:
     ssl:{rejectUnauthorized:true,servername:host},application_name:"strata-direct-review",
     options:"-c search_path=pg_catalog",connectionTimeoutMillis:4000,idleTimeoutMillis:5000,
     statement_timeout:5000,query_timeout:6500};
+  const runMode = env.STRATA_DIRECT_OWNER_RUN_SHA !== undefined;
+  if (runMode && env.STRATA_DIRECT_OWNER_RUN_SHA !== build.revision) return fail();
   const binding = Object.freeze({
     mode:"OWNER_ONLY" as const,projectId:env.RAILWAY_PROJECT_ID, environmentId:env.RAILWAY_ENVIRONMENT_ID,
     serviceId:env.RAILWAY_SERVICE_ID, issuerRevision:build.revision,
@@ -40,6 +42,6 @@ export function configuration(env: NodeJS.ProcessEnv, build: Build | null, mode:
   });
   const port = Number(env.PORT ?? "8080");
   if (!Number.isSafeInteger(port) || port<1 || port>65535) return fail();
-  return {db,port,origin,scope:Object.freeze({custodyId:env.STRATA_DIRECT_REVIEW_CUSTODY_ID,binding})};
+  return {db,port,origin,scope:Object.freeze({custodyId:env.STRATA_DIRECT_REVIEW_CUSTODY_ID,binding,runMode})};
 }
 export type IssuerScope = ReturnType<typeof configuration>["scope"];

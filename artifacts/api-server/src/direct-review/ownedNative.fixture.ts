@@ -76,6 +76,10 @@ export async function issueDisposableOwnerDecision(setup:Pool,worker:Pool,owner:
     assert.equal(result.provenance,"OWNER_APPROVED");assert.equal(result.releaseAuthorized,false);
     assert.equal(result.tradingAuthorized,false);
   }finally{server.close();await once(server,"close");await db.end();}
+  if(process.env.STRATA_TEST_CONTROLLED_RUN==="true"){
+    const {qualifyOwnerRun}=await import("./controlledNative.fixture");
+    return qualifyOwnerRun(setup,worker,owner,account,scope);
+  }
   return async()=>{
     assert.equal((await createDirectRoundingRegistry(worker,owner)(account))?.scopeGeneration,1);
     const rows=await setup.query(`SELECT a.review_provenance AS origin,a.owner_user_id=a.reviewed_by_user_id AS own,

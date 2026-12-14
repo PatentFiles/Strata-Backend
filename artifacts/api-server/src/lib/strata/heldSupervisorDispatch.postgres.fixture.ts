@@ -1086,7 +1086,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  if(quoteSwing||combinedZero)Object.assign(market,{price_level_structure:'tapered_deci_cent',price_ranges:[{start:'0.0000',end:'0.1000',step:'0.0010'},{start:'0.1000',end:'0.9000',step:'0.0100'},{start:'0.9000',end:'1.0000',step:'0.0010'}]});
  const held=economicSettlementFixture(at);
  // Keep the new live market distinct from the historical already-settled market.
- const successor='KXBTC15M-REHEARSAL-SUCCESSOR';market.ticker=successor;market.event_ticker=successor+'-EVENT';
+ let successor='KXBTC15M-REHEARSAL-SUCCESSOR';market.ticker=successor;market.event_ticker=successor+'-EVENT';
  const savedSubmit=AccountScopedExchange.prototype.submit,savedCancel=AccountScopedExchange.prototype.cancel;
  const register=DirectEntrySource.prototype.registerNative;
  let orphanRejected=0,changedReleaseRejected=0;
@@ -1571,9 +1571,9 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      assert.ok(nativeOwner&&nativeOwner.accountId===account);
      const checkEmpty=await checkCombinedDatabase(setup,nativeRuntime,owner,account);
      await checkEmpty();
-     controlObservation=await checkIndependentAccount(setup,nativeRuntime,sha);
      verifyOwner=await issueDisposableOwnerDecision(setup,nativeRuntime,owner,account,sha);
-     await verifyOwner();
+     controlObservation=await checkIndependentAccount(setup,nativeRuntime,sha);
+     if(process.env.STRATA_TEST_CONTROLLED_RUN!=="true")await verifyOwner();
    }
    const row=(await nativeRuntime.query(`SELECT session_user AS login,rolsuper,rolbypassrls,
      has_table_privilege(session_user,'public.strata_direct_entry_source','DELETE') AS may_delete,
@@ -1585,7 +1585,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     ...(sizing?{directPrecisionSizing:async(scope:{ownerId:string;accountId:string;releaseSha:string})=>{
       const {selectDirectPrecisionSizing}=await import('./directPrecisionRollout');
       const {createDirectRoundingRegistry}=await import('./directRoundingRegistry');
-      const read=(ownerId:string,accountId:string)=>createDirectRoundingRegistry(nativeRuntime??db,ownerId)(accountId);
+      const read=(ownerId:string,accountId:string)=>createDirectRoundingRegistry(nativeRuntime??db,ownerId,Date.now,true)(accountId);
       if(combinedZero){
         assert.ok(nativeRuntime);
         assert.equal(await selectDirectPrecisionSizing({...scope,ownerId:randomUUID()},read),false);
@@ -1595,13 +1595,33 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
       return selected;
     }}:{}),
     ...(exitOverlap?{kalshiGet:fixtureGet}:{})}:{});controls.push(control);
-  const started=await control.start({userId:owner,accountId:account,action:'START'});
+  const beforeStart={keys:verifiedKeys,balances:verifiedBalances};
+  const startWorker=()=>control!.start({userId:owner,accountId:account,action:'START'});
+  const started=combinedZero&&process.env.STRATA_TEST_CONTROLLED_RUN==="true"?
+    await (await import('../../direct-review/controlledNative.fixture')).withControlledStart(nativeRuntime!,startWorker):await startWorker();
   assert.equal(started.workerStarted,true,JSON.stringify({started,httpErrors}));
   const profile=()=>({firstExitClient,activeExitClient,wireExitClient,depthArgumentSignalSeen,depthSignalSeen,signedSignalSeen,exitPrepareCount,exitPreparedAt,depthAt,depthFinishedAt,balanceAt,advisoryGateAt,advisoryGateDoneAt,advisoryGateResult,reservePublicAt,reservePublicDoneAt,markFeeAt,markFeeDone,originalOldest,exitWireAge});
   const describe=async()=>({submitted,httpErrors,cash,qty,reads,...(exitOverlap?{protectiveFirstAttempt:profile()}:{}),
    account:(await setup.query("SELECT blocked_reason,cash_micros,reserved_micros FROM public.v13_production_account WHERE id=$1",[account])).rows,
    decisions:(await setup.query("SELECT stage,outcome,reason_code FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at DESC LIMIT 8",[account])).rows,
    intents:(await setup.query('SELECT state,kind FROM public.v13_production_intent WHERE account_id=$1',[account])).rows});
+  let horizon:Awaited<ReturnType<typeof import('./runHorizon.fixture').runHorizon>>|undefined;
+  if(combinedZero&&process.env.STRATA_TEST_CONTROLLED_RUN==="true"){
+    await until(async()=>verifiedKeys>beforeStart.keys&&verifiedBalances>beforeStart.balances&&reads>=2,describe);
+    if(process.env.STRATA_DISPOSABLE_SQL_CLOCK){
+      await pause(300);
+      const before={keys:verifiedKeys,balances:verifiedBalances,reads};
+      horizon=await (await import('./runHorizon.fixture')).runHorizon(setup,account,durable);
+      // New venue interval. No old quote, crossing, market or proof is carried over.
+      successor='KXBTC15M-REHEARSAL-LATER';
+      const finish=new Date(Date.now()+810000).toISOString();
+      Object.assign(market,{ticker:successor,event_ticker:successor+'-EVENT',
+        open_time:new Date(Date.now()-90000).toISOString(),close_time:finish,expiration_time:finish,
+        expected_expiration_time:finish,latest_expiration_time:finish});
+      await until(async()=>verifiedKeys>before.keys&&verifiedBalances>before.balances&&reads>=before.reads+3&&
+        await horizon!.refreshed(),describe);
+    }
+  }
   await until(async()=>reads>=1,describe);await pause(250);entryBookReads=0;btc=priceBufferReplay?100011:(quoteSwing||noIncident)?99990:profiled&&!second?99980:100020;
   if(nativeZero){
     const entries=async()=>(await setup.query(`SELECT i.*,s.evidence_bytes,s.evidence_sha256,s.entry_generation,
@@ -1638,6 +1658,15 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
       for(const intent of [first,next]){
         const proof=intent.decision.book.fee.cashRisk.roundingEvidence;
         assert.equal(proof.accountId,account);assert.equal(proof.documentationPolicyDigest,directPolicyDigest);
+        if(process.env.STRATA_TEST_CONTROLLED_RUN==="true"){
+          assert.equal(proof.releaseSha,sha);assert.equal(proof.scopeGeneration,6);
+          assert.equal(proof.authorityExpiresAtMs,null);assert.ok(proof.runId);
+          assert.ok(proof.expiresAtMs-proof.observedAtMs<=15000);
+          if(horizon){
+            assert.ok(proof.observedAtMs>=horizon.shifted);
+            assert.ok(proof.observedAtMs-proof.authorityIssuedAtMs>8*3600000);
+          }
+        }
         assert.equal(proof.executionCredentialFingerprint,fingerprint);
         assert.equal(proof.verificationCredentialFingerprint,dedicatedSignerFingerprint(verificationMaterial!.keyId,verificationMaterial!.privateKey));
         assert.equal(intent.decision.source.worker_pin.releaseSha,sha);
@@ -1663,8 +1692,9 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(orphanRejected,1);assert.equal(changedReleaseRejected,1);
     assert.equal(transportMutations,0);assert.equal(submitted.length,0);assert.deepEqual(httpErrors,[]);assert.deepEqual(nativeFailures,[]);
     assert.equal((await setup.query("SELECT to_regnamespace('strata_terminal_zero_candidate') IS NULL no_review")).rows[0].no_review,true);
+    if(horizon)await horizon.finish();
     console.log(combinedZero?"STRATA_DIRECT_NATIVE_PASS":"STRATA_NATIVE_ZERO_PASS",JSON.stringify({durable,restricted:!!nativeRuntime,nativeFences,transportMutations,orphanRejected,changedReleaseRejected,
-      ...(combinedZero?{...controlObservation,sha,directReleaseRejected,disabledReleaseRejected,verifiedKeys,verifiedBalances,disposableProvenance:"OWNER_APPROVED",auditRows:1}:{}),
+      ...(combinedZero?{...controlObservation,sha,directReleaseRejected,disabledReleaseRejected,verifiedKeys,verifiedBalances,disposableProvenance:"OWNER_APPROVED",auditRows:process.env.STRATA_TEST_CONTROLLED_RUN==="true"?6:1}:{}),
       signedZeroHistoryReads,recrossReserveMicros:next.reserved_micros,attempts:1,duplicateRefused:true,orders:0}));
     return;
   }

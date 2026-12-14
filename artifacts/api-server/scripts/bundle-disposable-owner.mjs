@@ -24,7 +24,7 @@ const fixture={name:"disposable-owner-evidence",setup(plugin){
       const source=readFileSync(args.path,"utf8");
       const contents=source.replace(/export const retainedDiagnostic: Diagnostic = Object\.freeze\(\{[\s\S]*?\}\);/,
         env.STRATA_COMBINED_FIXTURE_SHA?
-        'import {nativeOwner} from "../../direct-review/pair.fixture"; export const retainedDiagnostic: Diagnostic=Object.freeze(nativeOwner!.diagnostic);':
+        'import {nativeOwner} from "../../direct-review/pair.fixture"; export const retainedDiagnostic: Diagnostic=Object.freeze(process.env.STRATA_DISPOSABLE_CLAIM_LOSS==="true"?JSON.parse(process.env.STRATA_DISPOSABLE_RECEIPT!):nativeOwner!.diagnostic);':
         "export const retainedDiagnostic: Diagnostic = Object.freeze("+JSON.stringify(diagnostic)+");");
       if(source===contents||++count!==1)throw Error("fixture_pin_source_changed");
       return {contents,loader:"ts"};

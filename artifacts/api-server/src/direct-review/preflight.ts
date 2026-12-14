@@ -13,6 +13,17 @@ const permissions = [
   ["private.strata_direct_rounding_review_audit","","","*"],
 ] as const;
 
+const runGate = "private.strata_direct_run_gate_v2(uuid,jsonb,uuid,text,text)";
+const runPermissions = permissions.map(([relation,rd,upd,ins])=>({
+  relation,upd,rd:relation==="public.v13_production_account"
+    ? rd+",owner_control_epoch,kill_switch,execution_enabled,blocked_reason,fee_artifact_digest,policy_id"
+    : relation==="private.kalshi_connection_credentials"?rd+",id":rd,
+  ins:relation==="private.strata_direct_rounding_authority"?ins+",run_binding":ins,
+}));
+const armPermission={relation:"private.strata_owner_arm_attempt",
+  rd:"request_id,owner_user_id,execution_account_id,control_epoch,release_commit_sha,state,final_key_fingerprint,final_policy_hash,final_fee_digest,final_stake_cents,expires_at",
+  upd:"",ins:""};
+
 const CHECK = `
 WITH expected AS (
  -- Catalog lookup does not require exposing the public account schema
@@ -34,6 +45,10 @@ WITH expected AS (
  SELECT p.oid,p.proowner,p.prosecdef,p.proconfig,p.proacl,p.prosrc FROM pg_catalog.pg_proc p
  JOIN pg_catalog.pg_language l ON l.oid=p.prolang AND l.lanname='plpgsql'
  WHERE p.oid='private.strata_direct_review_gate_v1(uuid,jsonb,uuid,text,text)'::regprocedure
+), second_gate AS (
+ SELECT p.oid,p.proowner,p.prosecdef,p.proconfig,p.proacl,p.prosrc FROM pg_catalog.pg_proc p
+ JOIN pg_catalog.pg_language l ON l.oid=p.prolang AND l.lanname='plpgsql'
+ WHERE p.oid=to_regprocedure($7) AND $6::boolean
 ), runtime AS (
  SELECT oid FROM pg_catalog.pg_roles
  WHERE pg_has_role(oid,'strata_api_runtime','MEMBER') AND NOT rolsuper
@@ -71,13 +86,30 @@ SELECT session_user=$1 AND current_user=session_user
       AND cardinality(g.proconfig)=2
       -- SHA-256 of the exact function body in direct-rounding-custody.sql.
       AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='4a4eb5808e9e9e1997181b0d92852b935db5f7acbce990b29a39ea550028427a'
-      AND has_function_privilege($1,g.oid,'EXECUTE'))
- AND NOT EXISTS(SELECT 1 FROM runtime r,gate g WHERE has_function_privilege(r.oid,g.oid,'EXECUTE'))
+      AND has_function_privilege($1,g.oid,'EXECUTE')=(NOT $6))
+ AND (NOT $6 OR (
+   EXISTS(SELECT 1 FROM second_gate g WHERE g.proowner=$2::regrole AND g.prosecdef
+    AND g.proconfig @> ARRAY['search_path=pg_catalog','row_security=on'] AND cardinality(g.proconfig)=2
+    AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='aefcc9cc91ff4ba059b781fa16fcfce35ccdef88cbe61bfbc13e537bf2f03bd1'
+    AND has_function_privilege($1,g.oid,'EXECUTE'))
+   AND NOT EXISTS(SELECT 1 FROM second_gate g,
+     LATERAL pg_catalog.aclexplode(coalesce(g.proacl,acldefault('f',g.proowner))) a
+     WHERE a.grantee NOT IN (SELECT oid FROM principals) OR (a.grantee<>g.proowner AND a.is_grantable))
+   AND EXISTS(SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='private.strata_direct_rounding_authority'::regclass
+     AND tgname='zz_direct_run_immutable' AND tgenabled IN ('A','O'))
+   AND EXISTS(SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid=to_regclass('private.direct_owner_one_decision_per_run')
+      AND indrelid='private.strata_direct_rounding_authority'::regclass AND indisunique AND indisvalid AND indisready)
+   AND EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid='private.strata_direct_rounding_authority'::regclass
+      AND conname='direct_owner_run_v2' AND convalidated AND contype='c')
+   AND EXISTS(SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=to_regclass('private.strata_owner_arm_attempt')
+     AND tgname='strata_owner_arm_history_guard' AND tgenabled IN ('A','O'))))
+ AND NOT EXISTS(SELECT 1 FROM runtime r,(SELECT oid FROM gate UNION ALL SELECT oid FROM second_gate) g
+   WHERE has_function_privilege(r.oid,g.oid,'EXECUTE'))
  AND NOT EXISTS(SELECT 1 FROM principals p JOIN pg_catalog.pg_namespace n ON n.nspname !~ '^pg_'
     WHERE has_schema_privilege(p.oid,n.oid,'CREATE') OR n.nspowner=p.oid)
  AND NOT EXISTS(SELECT 1 FROM principals p JOIN pg_catalog.pg_proc f ON f.prosecdef
     JOIN pg_catalog.pg_namespace n ON n.oid=f.pronamespace
-    WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND f.oid<>(SELECT oid FROM gate)
+    WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND f.oid<>(SELECT oid FROM gate) AND NOT EXISTS(SELECT 1 FROM second_gate g WHERE g.oid=f.oid)
       AND has_schema_privilege(p.oid,n.oid,'USAGE') AND has_function_privilege(p.oid,f.oid,'EXECUTE'))
  AND NOT EXISTS(SELECT 1 FROM runtime r,objects o
     WHERE o.relation IN ('private.strata_direct_review_custody_v1','private.strata_direct_rounding_review_audit',
@@ -88,7 +120,7 @@ SELECT session_user=$1 AND current_user=session_user
     WHERE o.relowner=p.oid OR (has_schema_privilege(p.oid,o.relnamespace,'USAGE') AND (
       has_table_privilege(p.oid,o.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES') OR
       ((p.rolname=$1 OR o.id IS NULL) AND has_any_column_privilege(p.oid,o.oid,'SELECT,INSERT,UPDATE,REFERENCES')))))
- AND (SELECT count(*) FROM objects WHERE id IS NOT NULL)=6
+ AND (SELECT count(*) FROM objects WHERE id IS NOT NULL)=CASE WHEN $6 THEN 7 ELSE 6 END
  AND NOT EXISTS(SELECT 1 FROM objects o
     WHERE o.id IS NOT NULL AND (NOT has_schema_privilege($2,o.relnamespace,'USAGE')
       OR CASE WHEN o.relation='private.strata_runtime_auth_user_v1' THEN
@@ -116,8 +148,10 @@ SELECT session_user=$1 AND current_user=session_user
    AND tgname='serialize_direct_rounding_authority' AND tgenabled IN ('A','O'))
  AS permitted`;
 
-export async function checkIssuerRoles(c: PoolClient) {
-  const result = await c.query(CHECK,[login,writer,JSON.stringify(
-    permissions.map(([relation,rd,upd,ins])=>({relation,rd,upd,ins}))),retainedDiagnostic.receiptDigest,policyDigest]);
+export async function checkIssuerRoles(c: PoolClient,runMode=false) {
+  const columns=runMode?[...runPermissions,armPermission]:
+    permissions.map(([relation,rd,upd,ins])=>({relation,rd,upd,ins}));
+  const result = await c.query(CHECK,[login,writer,JSON.stringify(columns),
+    retainedDiagnostic.receiptDigest,policyDigest,runMode,runGate]);
   return result.rows.length===1 && result.rows[0]?.permitted===true;
 }
