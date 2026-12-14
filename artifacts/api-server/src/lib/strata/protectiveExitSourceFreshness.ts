@@ -28,6 +28,15 @@ export function protectiveExitSourceRemainingMs(owned:unknown,maxAge:unknown,age
   if(typeof oldest!=="number"||!Number.isSafeInteger(oldest)||oldest<0||oldest>evaluated||
      typeof close!=="number"||!Number.isSafeInteger(close)||close<=evaluated)return null;
   remaining=Math.min(remaining,maxAge-age-(evaluated-oldest),close-evaluated-age-1);
+  // The authenticated BRTI publisher expires delivered events after 3 seconds.
+  // Charge that original provider timestamp at the wire as well as at custody.
+  if(source.brti!==undefined){
+   const tick=source.brti as Record<string,unknown>|null;
+   const provider=tick?.sourceTimestampMs;
+   if(!tick||typeof provider!=="number"||!Number.isSafeInteger(provider)||provider<=0||
+      provider>evaluated||evaluated-provider!==source.btc_provider_age_ms)return null;
+   remaining=Math.min(remaining,3000-age-(evaluated-provider));
+  }
  }
  return Number.isFinite(remaining)?remaining:null;
 }

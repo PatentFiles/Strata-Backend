@@ -10,7 +10,7 @@ test("live decision reader waits for authenticated post-request tick; no cached/
  let now=Math.ceil(performance.timeOrigin)+12000;
  t.mock.method(Date,"now",()=>now);
  try {
-  const {openDecisionBrtiConnection,isCurrentDecisionBrti} = await import("../brtiDecisionPublisher");
+  const {openDecisionBrtiConnection,isCurrentDecisionBrti,decisionBrtiStatus} = await import("../brtiDecisionPublisher");
   const {createDecisionBrtiReader} = await import("./brtiDecisionFeed");
   const read=createDecisionBrtiReader();
   await assert.rejects(read(),/brti_decision_unavailable/);
@@ -44,8 +44,16 @@ test("live decision reader waits for authenticated post-request tick; no cached/
   assert.equal(second.price,100000.33);
   assert.ok(second.providerAt>first.providerAt);
 
+  // The authentic delivered tick can expire without becoming fabricated.
+  // A mutated or disconnected tick must never enter the no-send expiry lane.
+  assert.equal(decisionBrtiStatus(second.brti!),"current");
+  now=second.brti!.sourceTimestampMs+3001;
+  assert.equal(decisionBrtiStatus(second.brti!),"expired");
+  assert.equal(isCurrentDecisionBrti(second.brti!),false);
+  assert.equal(decisionBrtiStatus({...second.brti!,seq:second.brti!.seq+100}),"invalid");
   const blocked=read();
   socket.close();
+  assert.equal(decisionBrtiStatus(second.brti!),"invalid");
   await assert.rejects(blocked,/brti_decision_continuity_lost/);
   await assert.rejects(read(),/brti_decision_unavailable/);
  } finally {

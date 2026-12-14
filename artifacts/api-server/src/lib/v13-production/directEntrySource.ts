@@ -7,7 +7,7 @@ import type {Pool,PoolClient} from "@workspace/db";
 import {evaluateV13Strategy,needsV13EntryPrice,V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
 import {createPublicForwardTestFeeds,type ForwardTestFeeds} from "../forwardTestFeeds";
 import {createDecisionBrtiReader} from "../strata/brtiDecisionFeed";
-import {isCurrentDecisionBrti,type DecisionBrtiEvent} from "../brtiDecisionEvents";
+import {decisionBrtiStatus,isCurrentDecisionBrti,type DecisionBrtiEvent} from "../brtiDecisionEvents";
 import {liveBrtiMode} from "../strata/liveBrtiRelease";
 import {createCurrentMarketSingleFlight} from "../currentMarketSingleFlight";
 import {createPublicBookReader,type ReadonlyResearchBook} from "../forwardTestOrderbookDepth";
@@ -757,9 +757,15 @@ export class DirectEntrySource{
  /** Distinguish authentic expired evidence from corruption at the locked
   * signed-exit fence. Never grants send permission: the caller must enforce
   * the remaining lifetime at the actual transport boundary. */
- async verifyHeldForFinalFence(db:Query,id:string,parentId:string,now:number,expected:unknown):Promise<boolean>{
+ async verifyHeldForFinalFence(db:Query,id:string,parentId:string,now:number,expected:unknown):Promise<boolean|"brti_expired">{
   const source=await this.#readHeld(db,id,parentId,now,true);
-  return source!==null&&canonical(source)===canonical(expected);
+  if(!source||canonical(source)!==canonical(expected))return false;
+  // Expiry is a terminal local refusal, never an authorization to POST.
+  if(this.#usesBrti){
+   const status=source.brti?decisionBrtiStatus(source.brti):"invalid";
+   return status==="expired"?"brti_expired":status==="current";
+  }
+  return true;
  }
  async #readHeld(db:Query,id:string,parentId:string,now:number,allowExpired:boolean):Promise<DirectHeldEvaluation|null>{
   this.assertExecutorBinding(this.#environment==="SIMULATION"?"SIMULATION":"LIVE",this.#scope);
@@ -774,7 +780,10 @@ export class DirectEntrySource{
   try{
    const receipt=JSON.parse(bytes) as HeldReceipt,{producerSeal,...unsigned}=receipt,s=receipt.source;
    if(!HASH.test(producerSeal)||!timingSafeEqual(Buffer.from(producerSeal,"hex"),Buffer.from(this.#seal(JSON.stringify(unsigned)),"hex")))return null;
-   if(this.#usesBrti&&(!s.brti||!isCurrentDecisionBrti(s.brti)))return null;
+   // The locked final fence may classify an authentic expired event as no-send.
+   // Ordinary held reads still require a current event. Lost generation,
+   // continuity, delivery identity or a mutated receipt always fails closed.
+   if(this.#usesBrti&&(!s.brti||(allowExpired?decisionBrtiStatus(s.brti)==="invalid":!isCurrentDecisionBrti(s.brti))))return null;
    if(JSON.stringify(receipt)!==bytes||receipt.version!==1||receipt.account!==this.#scope.accountId||receipt.owner!==this.#scope.ownerId||
     s.id!==id||s.position_id!==parentId||s.account_id!==this.#scope.accountId||s.market_ticker!==pos.market||s.side!==pos.side||
     s.quantity_hundredths!==pos.quantity_hundredths||s.owner_user_id!==this.#scope.ownerId||
