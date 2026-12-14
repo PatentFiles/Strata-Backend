@@ -4,7 +4,8 @@ import {once} from "node:events";
 import {randomUUID} from "node:crypto";
 import type {AddressInfo} from "node:net";
 import {createLocalJWKSet,exportJWK,generateKeyPair,SignJWT} from "jose";
-import {owner,admin,service,runtime,setup,bind,account,scope} from "./ownerDatabase.fixture";
+import {readFileSync} from "node:fs";
+import {owner,admin,service,runtime,setup,bind,account,scope,execution} from "./ownerDatabase.fixture";
 import {reviewApp} from "./service";
 import {retainedDiagnostic} from "../lib/strata/directRoundingReviewEvidence";
 
@@ -16,13 +17,28 @@ test("private owner page with a simulated Supabase MFA provider and real SQL gat
   assert.equal(retainedDiagnostic.deploymentId,"10000000-0000-4000-8000-000000000001");
   t.after(async()=>{await Promise.all([admin.end(),service.end(),runtime.end()]);});
   await setup(true);await bind();
+  const runMode=process.env.STRATA_TEST_CONTROLLED_RUN==="true";
+  if(runMode){
+    await admin.query(`ALTER TABLE public.v13_production_account ADD COLUMN execution_enabled boolean DEFAULT true,
+      ADD COLUMN kill_switch boolean DEFAULT false,ADD COLUMN blocked_reason text,ADD COLUMN policy_id uuid DEFAULT gen_random_uuid(),
+      ADD COLUMN fee_artifact_digest text DEFAULT repeat('f',64)`);
+    await admin.query(readFileSync("../../supabase/migrations/20261125205247_owner_arm_preparation.sql","utf8").replaceAll("\r\n","\n"));
+    await admin.query(readFileSync("../../docs/qualification/direct-review-controlled-run.sql","utf8").replaceAll("\r\n","\n"));
+    await admin.query("UPDATE public.v13_production_account SET owner_control_epoch=1");
+    await admin.query(`INSERT INTO private.strata_owner_arm_attempt(request_id,owner_user_id,execution_account_id,
+      control_epoch,scope_digest,release_commit_sha,state,stage,reason,expires_at)
+      VALUES(gen_random_uuid(),$1,$2,1,repeat('d',64),$3,'PREPARING','account','preparing',now()+interval '15 minutes')`,
+      [owner,account,scope.binding.issuerRevision]);
+    await admin.query(`UPDATE private.strata_owner_arm_attempt SET state='READY',stage='ready',final_policy_hash=repeat('a',64),
+      final_fee_digest=repeat('f',64),final_stake_cents=1500,final_key_fingerprint=$1`,[execution]);
+  }
   const kp=await generateKeyPair("RS256");
   const keys=createLocalJWKSet({keys:[{...await exportJWK(kp.publicKey),use:"sig",alg:"RS256"}]});
   const sign=(aal:string)=>new SignJWT({role:"authenticated",aal}).setProtectedHeader({alg:"RS256"})
     .setSubject(owner).setAudience("authenticated").setIssuer(scope.binding.authIssuer)
     .setIssuedAt().setExpirationTime("4m").sign(kp.privateKey);
   const low=await sign("aal1"),high=await sign("aal2"),factor=randomUUID(),challenge=randomUUID();
-  const app=reviewApp(service,scope,keys,"sb_publishable_disposabletestonly0001");
+  const app=reviewApp(service,{...scope,runMode},keys,"sb_publishable_disposabletestonly0001");
   const server=app.listen(0,"127.0.0.1");await once(server,"listening");
   const origin="http://127.0.0.1:"+(server.address() as AddressInfo).port;
   const base=origin+"/rounding/direct/owner/";
@@ -98,9 +114,17 @@ test("private owner page with a simulated Supabase MFA provider and real SQL gat
       }
       assert.equal(await page.isChecked("#ack"),false);await page.check("#ack");
     };
-    await fresh();await page.click("#approve");await page.getByText(/Owner approval recorded/).waitFor();
+    await fresh();
+    assert.equal(await page.isVisible("#minutes"),!runMode);
+    if(runMode){
+      assert.match(await page.textContent("#evidence"),/epoch 1[\s\S]*until STOP/);
+      assert.equal(await page.textContent("#approve"),"Approve Direct rounding for this run");
+    }
+    await page.click("#approve");await page.getByText(/Owner approval recorded/).waitFor();
     assert.equal(approvals,1);assert.equal(await counts(),1);
-    await fresh();await page.click("#revoke");await page.getByText(/Approval revoked/).waitFor();
+    await fresh();
+    assert.equal(await page.isVisible("#approve"),!runMode);
+    await page.click("#revoke");await page.getByText(/Approval revoked/).waitFor();
     assert.equal(withdrawals,1);assert.equal(await counts(),2);
     await page.click("#logout");await page.waitForSelector("#login");
     assert.equal(signedOut,1);assert.equal(unverified+foreign+errors,0);

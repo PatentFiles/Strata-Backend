@@ -1,4 +1,5 @@
-import {matchesDiagnostic,retainedDiagnostic} from './directRoundingReviewEvidence';
+import {liveBrtiMode} from './liveBrtiRelease';
+import {matchesDiagnostic,retainedDiagnostic,controlledRunRules} from './directRoundingReviewEvidence';
 import type {DirectAccountRoundingIdentity} from './directAccountRoundingEvidence';
 export type DirectPrecisionScope=Readonly<{ownerId:string;accountId:string;releaseSha:string}>;
 type ReadAuthority=(owner:string,account:string)=>Promise<Readonly<DirectAccountRoundingIdentity>|null>;
@@ -27,6 +28,11 @@ export function directPrecisionReleaseCurrent(releaseSha:string,env:NodeJS.Proce
   env.RAILWAY_GIT_COMMIT_SHA===releaseSha&&
   (!combinedOwnerRelease(env)||(env.STRATA_NATIVE_ZERO_RECROSS_ENABLED==='true'&&env.STRATA_NATIVE_ZERO_RECROSS_SHA===releaseSha));
 }
+export function directRunPinned(releaseSha:string,env:NodeJS.ProcessEnv=process.env):boolean{
+ try{return env.STRATA_DIRECT_OWNER_RUN_SHA===releaseSha&&combinedOwnerRelease(env)&&
+   directPrecisionReleaseCurrent(releaseSha,env)&&liveBrtiMode(releaseSha,env)==='kalshi_authenticated_5hz';}
+ catch{return false;}
+}
 /** Platform-wide, default-off feature qualification. The account's exact
  * existing reviewed registry is consulted through an owner-bound reader.
  * No owner IDs, account IDs, or financial terms are configured in Railway.
@@ -45,7 +51,9 @@ export async function selectDirectPrecisionSizing(scope:DirectPrecisionScope,rea
   return !!authority&&authority.version==='KALSHI_DIRECT_NUMBERED_SUBACCOUNT_V1'&&
    authority.accountId===scope.accountId&&authority.subaccount===1&&authority.exchangeIndex===2&&
    Number.isSafeInteger(at)&&Number.isSafeInteger(authority.authorityIssuedAtMs)&&
-   Number.isSafeInteger(authority.authorityExpiresAtMs)&&authority.authorityIssuedAtMs<=at&&
-   at<authority.authorityExpiresAtMs&&Number.isSafeInteger(authority.scopeGeneration)&&authority.scopeGeneration>0;
+   authority.authorityIssuedAtMs<=at&&Number.isSafeInteger(authority.scopeGeneration)&&authority.scopeGeneration>0&&
+   (authority.authorityExpiresAtMs===null?
+     directRunPinned(scope.releaseSha,env)&&authority.releaseSha===scope.releaseSha&&authority.routingRulesDigest===controlledRunRules:
+     env.STRATA_DIRECT_OWNER_RUN_SHA===undefined&&Number.isSafeInteger(authority.authorityExpiresAtMs)&&at<authority.authorityExpiresAtMs);
  }catch{return false;}
 }

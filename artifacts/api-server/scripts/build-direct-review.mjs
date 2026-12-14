@@ -13,6 +13,7 @@ const paths = ["artifacts/api-server/src/direct-review","artifacts/api-server/sr
   "artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts","artifacts/api-server/src/lib/strata/supabaseAuth.ts",
   "artifacts/api-server/scripts/build-direct-review.mjs","scripts/build-metadata.mjs",
   "artifacts/api-server/package.json","pnpm-lock.yaml","docs/qualification/direct-rounding-custody.sql",
+  "docs/qualification/direct-review-controlled-run.sql",
   "artifacts/api-server/railway.direct-review.json"];
 const metadata = captureBuildMetadata(root,paths);
 const result = await build({absWorkingDir:root,entryPoints:["artifacts/api-server/src/direct-review/main.ts"],

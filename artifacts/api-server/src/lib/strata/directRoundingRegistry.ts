@@ -1,3 +1,4 @@
+import {readDirectRun} from './directControlledRun';
 import {matchesDiagnostic,policyDigest,retainedDiagnostic,sha256,isUser} from './directRoundingReviewEvidence';
 import {DIRECT_ROUNDING_EVIDENCE_VERSION,currentDirectAccountRoundingEvidence,type DirectAccountRoundingIdentity} from './directAccountRoundingEvidence';
 /** Requires reviewed candidate schema; read-only, no approval writes. Missing
@@ -34,7 +35,12 @@ AND r.expires_at<=r.issued_at+interval '2 hours'
 AND NOT EXISTS(SELECT 1 FROM private.strata_direct_rounding_authority later WHERE later.account_id=r.account_id AND later.scope_generation>r.scope_generation)
 LIMIT 2 FOR SHARE OF execution_credential, verification_credential`;
 type Query={query:(sql:string,values:unknown[])=>Promise<{rows:Record<string,unknown>[]}>};
-export function createDirectRoundingRegistry(db:Query,ownerUserId:string,now:()=>number=Date.now){return async(accountId:string):Promise<DirectAccountRoundingIdentity|null>=>{try{
+export function createDirectRoundingRegistry(db:Query,ownerUserId:string,now:()=>number=Date.now,selection=false){return async(accountId:string):Promise<DirectAccountRoundingIdentity|null>=>{try{
+ const controlled=process.env.STRATA_DIRECT_OWNER_RUN_SHA!==undefined;
+ if(controlled){
+   const run=await readDirectRun(db,{accountId,ownerId:ownerUserId,releaseSha:process.env.RAILWAY_GIT_COMMIT_SHA??''},selection,now);
+   if(run)return run;
+ }
  const result=await db.query(DIRECT_ROUNDING_AUTHORITY_SQL,[accountId,ownerUserId]);if(result.rows.length!==1)return null;const r=result.rows[0]!;
  // A self-signed row or a provenance string alone conveys no authority.
  // Only the one commissioned scope that reconstructs the retained receipt
@@ -42,6 +48,7 @@ export function createDirectRoundingRegistry(db:Query,ownerUserId:string,now:()=
  if(r.documentation_policy_digest!==policyDigest)return null;
  const pinned=matchesDiagnostic(retainedDiagnostic,{accountId,executionFingerprint:r.execution_fingerprint as string,
    verificationFingerprint:r.verification_fingerprint as string},now());
+ if(pinned&&controlled)return null; // No promotion, renewal or revival of a V1 owner grant.
  if(pinned?(r.independent_review!==false||r.review_provenance!=="OWNER_APPROVED"||!isUser(r.provider)||
    accountId!=="strata-account-"+sha256("strata:v13:"+r.provider+":1:2").slice(0,24)):
     (r.independent_review!==true||r.review_provenance!=null))return null;

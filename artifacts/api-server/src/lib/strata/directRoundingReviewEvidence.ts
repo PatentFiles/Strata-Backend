@@ -26,6 +26,8 @@ export const roundingPolicy = Object.freeze({
 });
 export const sha256 = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
 export const policyDigest = sha256(JSON.stringify(roundingPolicy));
+// Exact fee-rounding document plus the only qualified strategy and entry route.
+export const controlledRunRules = sha256("DIRECT_OWNER_RUN_V2:1:2:CHAMPION:NATIVE_ZERO:"+policyDigest);
 export const isDigest = (value: unknown): value is string =>
   typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 export const isAccount = (value: unknown): value is string =>
