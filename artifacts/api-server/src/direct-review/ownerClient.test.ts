@@ -22,8 +22,8 @@ test("private owner page with a simulated Supabase MFA provider and real SQL gat
     await admin.query(`ALTER TABLE public.v13_production_account ADD COLUMN execution_enabled boolean DEFAULT true,
       ADD COLUMN kill_switch boolean DEFAULT false,ADD COLUMN blocked_reason text,ADD COLUMN policy_id uuid DEFAULT gen_random_uuid(),
       ADD COLUMN fee_artifact_digest text DEFAULT repeat('f',64)`);
-    await admin.query(readFileSync("../../supabase/migrations/20261125205247_owner_arm_preparation.sql","utf8"));
-    await admin.query(readFileSync("../../docs/qualification/direct-review-controlled-run.sql","utf8"));
+    await admin.query(readFileSync("../../supabase/migrations/20261125205247_owner_arm_preparation.sql","utf8").replaceAll("\r\n","\n"));
+    await admin.query(readFileSync("../../docs/qualification/direct-review-controlled-run.sql","utf8").replaceAll("\r\n","\n"));
     await admin.query("UPDATE public.v13_production_account SET owner_control_epoch=1");
     await admin.query(`INSERT INTO private.strata_owner_arm_attempt(request_id,owner_user_id,execution_account_id,
       control_epoch,scope_digest,release_commit_sha,state,stage,reason,expires_at)
