@@ -1,3 +1,5 @@
+import {WARREN_BOT} from '../strategies/warrenBotIdentity';
+import {recordWarrenExitRefusal} from './warrenExitDiagnostics';
 import {ownerArmFence,assertOwnerArmFence,withoutOwnerArmFence} from './ownerArmContext';
 import {armTransaction,type ArmDatabase} from './ownerArmStore';
 import {protectiveRecoveryLivenessStage} from "./protectiveRecoveryLiveness";
@@ -853,6 +855,7 @@ export function createProductionPersonalSession(
         const control=new AbortController();
         let advisoryPublicRead:object|undefined,initialFeeRead:object|undefined,reserveWindow:PostCommitProtectiveWindow|undefined;
         protectivePreparationControl=control;
+        let diagnosticIntentId:string|undefined,diagnosticReason:unknown;
         try {
           // Fresh entries are halted as soon as an outbound EXIT intent is
           // prepared. Never initiate a second entry when exit evidence is
@@ -869,10 +872,11 @@ export function createProductionPersonalSession(
             ownerId:input.userId,accountId:input.accountId,market:selection.market,
             holderId,fencingToken:claimed.fencingToken,
           },initialReadDeadline):undefined;
-          const {request,sealFreshness} = await session.executor.prepareExitWithCommittedRequest(
+          const {id,request,sealFreshness} = await session.executor.prepareExitWithCommittedRequest(
             selection.positionId,selection.minimumExitMicros/1_000_000,selection.directHeldId,
             directSource&&(apiSource||durableSource)?{refreshHeldBeforeIntent:true,deadline:initialReadDeadline}:undefined,
           );
+          diagnosticIntentId=id;
           protectivePreparationControl=null;
           protectivePreparationScope=null;
           // The new read still initiates independently after financial COMMIT.
@@ -915,6 +919,7 @@ export function createProductionPersonalSession(
             economicEvidence:session.executor.captureEconomicProtectiveEvidence(String(order.client_order_id)),
             ...(directSource?{directHeldSource:directSource}:{}),
           });
+          if(outcome.state!=='RECONCILED')diagnosticReason=outcome.reason;
           if(outcome.diagnosticStage)reportProtectiveDiagnostic("final_fence",outcome.diagnosticStage,outcome.diagnosticFault);
           if(outcome.postReadDiagnosticStage)reportProtectiveDiagnostic("post_read",outcome.postReadDiagnosticStage);
           // Preserve a known local no-send as a temporary reconciliation hold,
@@ -925,6 +930,7 @@ export function createProductionPersonalSession(
             reportStickyEntryHold:()=>{protectiveExitFailureLatched=true;},
           });
         } catch (error) {
+          diagnosticReason=error instanceof Error?error.message:undefined;
           // Keep a recoverable same-session hold separate from operator STOP
           // or integrity failures. Only the later scoped signed flat pass can clear it.
           technicalRelease.beginReconciliation();
@@ -949,6 +955,10 @@ export function createProductionPersonalSession(
           reserveWindow?.abandonReads(new Error("protective_reserve_read_cleanup"));
           if(protectivePreparationControl===control){protectivePreparationControl=null;protectivePreparationScope=null;}
           await Promise.allSettled([drainProtectiveAdvisoryPublicRead(advisoryPublicRead),drainIndependentProtectiveInitialFee(initialFeeRead)]);
+          // After the send/reconciliation path and speculative-read cleanup:
+          // never delay a protective order or change its result for telemetry.
+          if(directSource?.strategyId===WARREN_BOT&&diagnosticIntentId)
+            await recordWarrenExitRefusal(db,{ownerId:input.userId,accountId:input.accountId,intentId:diagnosticIntentId},diagnosticReason);
         }
       },
       // Only the backend-held, authenticated vault signer can read UNKNOWN

@@ -717,3 +717,18 @@ test("authentic expired BRTI custody is durably no-send; invalid custody and los
   await h.run();assert.equal(h.calls.post,0);
  }
 });
+import {recordWarrenExitRefusal} from './warrenExitDiagnostics';
+test('Warren refusal telemetry records only exact owner-bound allowlisted diagnostics after execution',async()=>{
+ const calls:Array<{sql:string;args:unknown[]}>=[],db={query:async(sql:string,args:unknown[])=>{calls.push({sql,args});}};
+ const scope={ownerId:OWNER,accountId:'owner-account',intentId:'prepared-exit'};
+ for(const reason of [undefined,null,'private upstream response','warren_protective_progress_fence_changed'])
+  await recordWarrenExitRefusal(db,scope,reason);
+ assert.equal(calls.length,0);
+ await recordWarrenExitRefusal(db,scope,'protective_exit_unknown_marker_unverified');
+ assert.equal(calls.length,1);assert.match(calls[0]!.sql,/INSERT INTO public.v13_production_observation/);
+ assert.match(calls[0]!.sql,/a.owner_user_id=\$3::uuid/);assert.match(calls[0]!.sql,/i.kind='EXIT'/);
+ assert.match(calls[0]!.sql,/diagnosticOnly/);assert.match(calls[0]!.sql,/ON CONFLICT DO NOTHING/);
+ assert.doesNotMatch(calls[0]!.sql,/UPDATE|DELETE|PROVEN_NOT_POSTED/);
+ assert.deepEqual(calls[0]!.args,['prepared-exit','owner-account',OWNER,'protective_exit_unknown_marker_unverified']);
+ await recordWarrenExitRefusal({query:async()=>{throw Error('unavailable');}},scope,'protective_exit_unknown_marker_unverified');
+});
