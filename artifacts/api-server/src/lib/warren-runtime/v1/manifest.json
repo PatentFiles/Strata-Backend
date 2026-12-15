@@ -31,7 +31,11 @@
     },
     {
       "path": "artifacts/api-server/src/lib/strata/ownerArmContext.ts",
-      "baselineSha256": "0a1eacc4c38be5acee50c4bc2cebfa619b0bb14caf864e6e735b4ad71528eb4b"
+      "baselineSha256": "35b5e736e3e83dabd6b8d315922a97c440b7c432113b1192ed848518ea4cb47c"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/strata/sharedReactivation.fixture.ts",
+      "baselineSha256": "86e37f89bd15ff387a217c5e1cf24b23fc95fbfe240e5c56b7a07bc5371a0a91"
     },
     {
       "path": "lib/db/src/poolConfig.ts",
@@ -838,7 +842,7 @@
       "source": "artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts",
       "path": "strata/personalExecutionSupervisor.ts",
       "sourceSha256": "128aab8e0c9132911c207b11ea2e65c8725cd0bd3dafdd842208d97ca8e651a8",
-      "forkSha256": "9da66984f411efcf181e5f19bfe3eb0ade9b67d1327e825f4072b4c8fff8e204"
+      "forkSha256": "0ecd305ca0760b43c4c96363df455a0a69634b173d60a83d9d94fdec5b42674f"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/personalHistoryMappingDiagnostic.ts",
@@ -1132,7 +1136,7 @@
       "source": "artifacts/api-server/src/lib/v13-production/executor.ts",
       "path": "v13-production/executor.ts",
       "sourceSha256": "587930b7f06fd913409ac6ee73fd74a021f7c8a5dacf86fec5e32e804882bb64",
-      "forkSha256": "33706c7f94804caedf47ba5174183dce412f946ad029b34eb127f082bee99a42"
+      "forkSha256": "0401bcbe69430cd375b37868ee1ce52d0c4b711c3609e449b9683fa032ac74ff"
     },
     {
       "source": "artifacts/api-server/src/lib/v13-production/finalComparisonDiagnostics.ts",

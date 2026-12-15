@@ -1,3 +1,4 @@
+import {reviewGeneration,type Review} from './sharedReactivation.fixture';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {readOwnerBotCatalog} from '../strategies/ownerBotCatalog';
 import {platformFeeUploadEnabled} from './platformFeeUploadMode';
@@ -16,6 +17,7 @@ export const OWNER_START_CONFIRM = 'START_MY_PREPARED_ACCOUNT_V1';
 const riskNames = ['capital_limit_cents','max_entry_stake_cents','max_entry_all_in_cents',
   'max_daily_loss_cents','max_total_loss_cents','max_open_positions','max_quote_age_ms','max_fee_evidence_age_ms'] as const;
 export type OwnerArmScope = {
+  maintenance?:Review;
   ownerId:string;accountId:string;releaseSha:string;policyId:string;policyHash:string;policyVersion:number;
   botId:string;botRevision:number;botSpecHash:string;
   controlEpoch:string;initialLeaseRequired:boolean;stakeCents:number;feeDigest:string;feeSource:string;feeVersion:string;fingerprint:string;minimumExitMicros:number;
@@ -33,6 +35,7 @@ export async function readOwnerArmScope(owner:string):Promise<OwnerArmScope> {
   requireArm(await ownerArmSchemaReady(),'owner_arm_platform_upgrade_required');
   const sha=deployedGitSha();
   requireArm(publicSelfServiceReleaseQualified(sha),'public_self_service_release_not_qualified');
+  const maintenance=await reviewGeneration(pool,owner,sha);
   const a=await readOwnedSelfServiceScope(pool,owner,sha);
   requireArm(a,'owner_arm_account_scope_unverified');
   requireArm(a.commissioned,'owner_arm_complete_wallet_setup');
@@ -62,7 +65,7 @@ export async function readOwnerArmScope(owner:string):Promise<OwnerArmScope> {
   requireArm(bot.ok&&bot.currentPolicyVerified&&!!bot.currentBotId,'owner_arm_bot_selection_unverified');
   const spec=bot.bots.find(x=>x.id===bot.currentBotId);
   requireArm(spec&&typeof spec.parameterHash==='string'&&spec.status==='LIVE_QUALIFIED','owner_arm_bot_release_not_qualified');
-  const core={ownerId:owner,accountId:a.accountId,releaseSha:sha,policyId:String(p.policy_id),
+  const core={...(maintenance?{maintenance}:{}),ownerId:owner,accountId:a.accountId,releaseSha:sha,policyId:String(p.policy_id),
     botId:bot.currentBotId!,botRevision:bot.selectionRevision,botSpecHash:spec!.parameterHash!,
     policyHash:a.policyHash,policyVersion:Number(p.version),controlEpoch:String(p.control_epoch),initialLeaseRequired,stakeCents:a.stakeCents,
     feeDigest:String(p.fee_artifact_digest),feeSource:String(p.fee_source_url),
@@ -88,7 +91,8 @@ export async function reviewOwnerArm(owner:string) {
 }
 
 export function unchangedArmMoney(a:OwnerArmScope,b:OwnerArmScope):boolean {
-  return a.ownerId===b.ownerId&&a.accountId===b.accountId&&a.releaseSha===b.releaseSha&&
+  return a.maintenance?.generation===b.maintenance?.generation&&a.maintenance?.tree===b.maintenance?.tree&&
+    a.maintenance?.session===b.maintenance?.session&&a.ownerId===b.ownerId&&a.accountId===b.accountId&&a.releaseSha===b.releaseSha&&
     a.fingerprint===b.fingerprint&&a.botId===b.botId&&a.botRevision===b.botRevision&&a.botSpecHash===b.botSpecHash&&
     a.stakeCents===b.stakeCents&&a.feeDigest===b.feeDigest&&
     a.minimumExitMicros===b.minimumExitMicros&&riskNames.every(k=>a.limits[k]===b.limits[k]);

@@ -94,6 +94,23 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
+const generationFixture=process.argv[2]==="src/routes/sharedReactivation.postgres.test.ts";
+const schedulerOnly=process.argv[2]==="--managed-scheduler";
+const managedRelease=schedulerOnly||process.argv[2]==="src/routes/managedRelease.postgres.test.ts";
+const sharedDisable=managedRelease||generationFixture||process.argv[2]==="src/routes/sharedDisable.postgres.test.ts";
+if(schedulerOnly){
+  env.STRATA_SHARED_DRAIN_ENABLED=env.STRATA_SCHEDULER_DISPOSABLE_ONLY="true";
+  env.STRATA_DISPOSABLE_SCHEDULER_DIR=root;
+}
+if(generationFixture){
+  // Synthetic identities belong only to the disposable test bundle.
+  env.STRATA_SHARED_REACTIVATION_SHA=env.RAILWAY_GIT_COMMIT_SHA="2".repeat(40);
+}
+if(sharedDisable){
+  if(process.argv.length!==3)throw Error("unexpected_shared_disable_arguments");
+  env.STRATA_OFFLINE_ORDERS_DISABLED=env.STRATA_RESTRICTED_RUNTIME_AUTH="true";
+  env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED="false";
+}
 if(warrenIsolation&&process.argv[3]==='latency')env.STRATA_DISPOSABLE_WARREN_LATENCY_CASE=process.argv[4]??'durable';
 if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
     'src/lib/strata/directNativeCombined.postgres.test.ts'].includes(process.argv[2])){
@@ -212,15 +229,35 @@ function run(command, args, options = {}) {
 console.info("ISOLATED_FINAL_OVERLAP_ENV",JSON.stringify({port,fullSuite,final:env.STRATA_FINAL_PUBLIC_METADATA_PREFETCH_ENABLED,older:env.STRATA_PUBLIC_METADATA_PREFETCH_ENABLED}));
 let started = false;
 try {
-  run(executable(bin, "initdb"), ["-D", join(root, "data"), "-U", user, "--auth=trust", "--no-locale", "--encoding=UTF8", "--no-sync",
+  run(executable(bin, "initdb"), ["-D", join(root, "data"), "-U", managedRelease?"supabase_admin":user, "--auth=trust", "--no-locale", "--encoding=UTF8", "--no-sync",
     "--set=shared_buffers=16MB"]);
   // Configuration avoids nested shell quoting differences in Windows pg_ctl.
   appendFileSync(join(root,'data','postgresql.conf'), "\nunix_socket_directories = ''\n");
+  if(schedulerOnly){
+    // One ephemeral loopback certificate, never an inherited CA or key.
+    const config=join(root,"tls.cnf"),key=join(root,"data","server.key"),cert=join(root,"data","server.crt");
+    writeFileSync(config,"[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost\n");
+    run("openssl",["req","-x509","-nodes","-newkey","rsa:2048","-days","1","-config",config,"-keyout",key,"-out",cert],
+      {stdio:"ignore"});
+    run(process.execPath,["-e","require('node:fs').chmodSync(process.argv[1],0o600)",key]);
+    env.STRATA_DATABASE_CA_CERT=readFileSync(cert,"utf8");
+    appendFileSync(join(root,"data","postgresql.conf"),"\nssl = on\n");
+    const hba=join(root,"data","pg_hba.conf");
+    writeFileSync(hba,"hostssl postgres strata_maintenance_observer 127.0.0.1/32 scram-sha-256\n"+
+      "host postgres strata_maintenance_observer 127.0.0.1/32 reject\n"+readFileSync(hba,"utf8"));
+  }
   run(executable(bin, "pg_ctl"), ["-D", join(root, "data"), "-l", join(root, "postgres.log"), "-o",
     // Every test client is pinned to loopback TCP. Do not also require a Unix
     // socket, which restricted test containers may not permit creating.
     `-h 127.0.0.1 -p ${port}`, "-w", "start"]);
   started = true;
+  if(managedRelease){
+    // Only the new, loopback-only cluster created above. Keep bootstrap OID 10
+    // distinct from the disposable schema fixture and the non-superuser installer.
+    run(process.execPath,["-e",`const c=new(require("pg").Client)({
+      connectionString:"postgresql://supabase_admin@127.0.0.1:${port}/postgres"});
+      c.connect().then(()=>c.query("CREATE ROLE v13_test LOGIN SUPERUSER")).finally(()=>c.end());`]);
+  }
   run(executable(bin, "createdb"), ["-h", "127.0.0.1", "-p", String(port), "-U", user, db]);
   // Only the newly created cluster receives DDL. This is test setup, not a
   // migration runner, publish hook, or application startup behavior.
@@ -233,7 +270,7 @@ try {
     // Both workflow callers reserve additional setup and cleanup headroom.
     run(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["run", "test:v13-safety-all"], { timeout: 1_200_000 });
   } else {
-    const testFile = warrenIsolation?warrenCases[process.argv[3]]:telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
+    const testFile = schedulerOnly?"src/routes/managedRelease.postgres.test.ts":warrenIsolation?warrenCases[process.argv[3]]:telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
     if(ownerBrowser||provisioning||env.STRATA_COMBINED_FIXTURE_SHA||testFile==="src/direct-review/owner.postgres.test.ts"){
       if(env.STRATA_FIXTURE_CLASS_VARIANT||env.STRATA_FIXTURE_CLASS_RECROSS){
         const digest=process.env.STRATA_FIXTURE_ISSUER_DIGEST;
@@ -263,6 +300,8 @@ try {
     } else if(warrenIsolation)run(process.execPath,['scripts/bundle-warren-runtime-tests.mjs',testFile,join(root,'acceptance.cjs')]);
     else run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
       ["exec", "esbuild", testFile, "--bundle", "--platform=node", "--format=cjs",
+    ...(managedRelease?["--define:__STRATA_BUILD__="+JSON.stringify({revision:(schedulerOnly?"1":"2").repeat(40),tree:(schedulerOnly?"a":"b").repeat(40),dirty:false,provenance:"git-at-build"})]:[]),
+    ...(generationFixture?["--define:__STRATA_BUILD__="+JSON.stringify({revision:"2".repeat(40),tree:"3".repeat(40),dirty:false})]:[]),
     `--outfile=${root}/acceptance.cjs`, "--external:pg-native", "--external:pdfjs-dist",
     "--external:pdfjs-dist/*", "--external:pino", "--external:pino-pretty"]);
     if(['terminal_zero_v2_crash','terminal_zero_v2_native_intent','terminal_zero_v2_newer_flat','terminal_zero_v2_native_reserve'].includes((env.STRATA_OFFLINE_BUFFER_CASE??'').split('/')[1])){
@@ -289,6 +328,23 @@ try {
         delete recovery.STRATA_OFFLINE_KILL_AFTER_RESERVE;
         run(process.execPath, ["--test", `${root}/acceptance.cjs`],{env:recovery});
       }else run(process.execPath, ["--test", `${root}/acceptance.cjs`],{env:cold});
+    }else if(schedulerOnly){
+      // Separate cold module graph, no flag and no observer connection.
+      const normal={...env,STRATA_DISPOSABLE_DRAIN_OFF_PROBE:"true"};
+      delete normal.STRATA_SHARED_DRAIN_ENABLED;
+      run(process.execPath,["--test",join(root,"acceptance.cjs")],{env:normal});
+      run(process.execPath,["--test",join(root,"acceptance.cjs")]);
+    }else if(sharedDisable){
+      run(process.execPath, ["--test", `${root}/acceptance.cjs`]);
+      // Only this invocation's newly initialized loopback cluster. No
+      // in-memory coordinator or previous worker connection can survive.
+      run(executable(bin,"pg_ctl"),["-D",join(root,"data"),"-m","immediate","-w","stop"]);
+      started=false;
+      run(executable(bin,"pg_ctl"),["-D",join(root,"data"),"-l",join(root,"postgres.log"),
+        "-o",`-h 127.0.0.1 -p ${port}`,"-w","start"]);
+      started=true;
+      run(process.execPath, ["--test", `${root}/acceptance.cjs`],{
+        env:{...env,STRATA_DISPOSABLE_DISABLE_RESTART:"true"}});
     }else{    run(process.execPath, ["--test", `${root}/acceptance.cjs`]);
     }
   }

@@ -1,3 +1,5 @@
+import {sharedDrainOnly} from "./sharedMaintenanceMode";
+import {verifyArmReview} from './sharedReactivation.fixture';
 import {withApprovedPolicyReleaseRenewal} from './ownerPolicyReleaseRenewal';
 import {createHash} from 'node:crypto';
 import {pool} from '@workspace/db';
@@ -92,6 +94,7 @@ export async function runOwnerArmStages(steps:OwnerArmStages):Promise<void> {
 }
 
 export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePort) {
+  if(sharedDrainOnly)return armNo("shared_drain_only");
   const parsed=parseOwnerArmBody(body);
   if(!UUID.test(owner)||!parsed)return armNo('owner_arm_explicit_scoped_consent_required');
   let fence:OwnerArmFence|undefined;
@@ -113,7 +116,7 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
     // real process registry can prove this owner is not scheduled.
     const needsLeaseRecovery=view.workerLeaseState==='owned';
     const started=await beginOwnerArm({owner,account:scope.accountId,requestId:parsed.requestId,
-      scopeDigest:parsed.scopeDigest,sha:scope.releaseSha,expectedEpoch:scope.controlEpoch});
+      scopeDigest:parsed.scopeDigest,sha:scope.releaseSha,expectedEpoch:scope.controlEpoch,maintenance:scope.maintenance});
     if(!started)return readOwnerArmOutcome(owner,parsed.requestId);
     fence=started;
     await withOwnerArmFence(fence,async()=>{
@@ -166,6 +169,7 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
 }
 
 export async function startPreparedOwner(owner:string,body:unknown,port:UserScopePort,db:ArmDatabase=pool) {
+  if(sharedDrainOnly)return armNo("shared_drain_only");
   if(!UUID.test(owner)||!isRecord(body)||Object.keys(body).sort().join(',')!=='confirmation,requestId'||
     body.confirmation!==OWNER_START_CONFIRM||!UUID.test(String(body.requestId)))return armNo('owner_start_explicit_prepared_consent_required');
   let fence:OwnerArmFence|undefined;
@@ -178,6 +182,7 @@ export async function startPreparedOwner(owner:string,body:unknown,port:UserScop
       // risk, current market, release and atomic worker-lease checks.
       const cash=await port.reconcileCash(owner,{confirmation:'RECORD_OWNED_SUBACCOUNT_CASH'});
       requireArm(cash.ok,cash.reason);
+      verifyArmReview(owner,activeFence.sha,activeFence.maintenance);
       const result=await port.control(owner,'START');
       requireArm(result.ok,result.reason??'owner_start_not_confirmed');
       await finishPreparedStart(activeFence,db);
