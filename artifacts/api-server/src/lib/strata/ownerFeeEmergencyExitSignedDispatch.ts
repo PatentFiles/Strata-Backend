@@ -1,3 +1,4 @@
+import {WARREN_BOT} from '../strategies/warrenBotIdentity';
 import {startWarrenProtectiveRead} from './warrenProtectiveReadPipeline';
 import {inspectEconomicProtectiveEvidence} from './economicExitProtectiveEvidence';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
@@ -85,7 +86,7 @@ const fail=(reason:string,state:Result["state"]="BLOCKED",postAttempted=false):R
 type Receipt=IocRecoveryObservation["response"];
 type Material={keyId:string;privateKey:string};
 type Input={ownerId:string;accountId:string;reservationId:string;
-  material:Material;order:Readonly<EmergencyExitOrder>;lease:ExitWorkerLease;directHeldSource?:DirectEntrySource;economicEvidence?:object;initialFeeRead?:object;advisoryAttempt?:object};
+  material:Material;order:Readonly<EmergencyExitOrder>;lease:ExitWorkerLease;directHeldSource?:DirectEntrySource;economicEvidence?:object;initialFeeRead?:object;advisoryAttempt?:object;warrenFinalFeeRead?:object};
 /** Narrow seams are for isolated tests; not injectable by public controllers. */
 type Ports={
  db?:DB;now?:()=>number;monotonicNow?:()=>number;
@@ -402,7 +403,7 @@ async function withFinalReleaseFence(input:Input, sha:string,send:(beforeSend:()
    // settlement proof on this real locked final sender, not just on ARM.
    operation="economic_evidence_read";
    const economicProof=await measure("economic_evidence",()=>inspectEconomicProtectiveEvidence(c!,input.economicEvidence,
-     {ownerId:input.ownerId,accountId:input.accountId,clientId:String(input.order.client_order_id),intentId:String(row.economic_target_intent_id)},Date.now()));
+     {ownerId:input.ownerId,accountId:input.accountId,clientId:String(input.order.client_order_id),intentId:String(row.economic_target_intent_id)},Date.now(),input.directHeldSource?.strategyId===WARREN_BOT));
    // This read is after the exact locked intent/reservation match and before
    // any final COMMIT or send. Only verified expiry gets audited no-send.
    if(economicProof?.kind==="expired")return {attempted:false,receipt:null,expiredBeforeSend:true,diagnosticStage:"economic_evidence_expired_before_commit"};
@@ -561,6 +562,43 @@ export async function drainIndependentProtectiveInitialFee(token:object|undefine
  const pending=initialReads.get(token);initialReads.delete(token);
  if(pending)await Promise.allSettled([pending]);
 }
+/** The third provider sample is independent of RESERVE and MARK. Warren may
+ * read it during the local reservation transaction; it cannot mutate money,
+ * mark custody, sign, send, or renew any prior observation. A one-use token
+ * binds exact serialized order, owner, account, signer, lease and release. */
+type WarrenFinalRead={scope:InitialFeeScope;orderHash:string;signer:string;releaseSha:string;
+ policy:ProtectivePolicy;final:FinalProviderCapture;result:Awaited<ReturnType<ReturnType<typeof protectiveFeeReader>['checkFee']>>};
+const warrenFinalReads=new WeakMap<object,Promise<WarrenFinalRead>>();
+export function beginWarrenProtectiveFinalFee(strategyId:string|undefined,scope:InitialFeeScope,
+ material:Material,order:Readonly<EmergencyExitOrder>):object|undefined{
+ if(strategyId!==WARREN_BOT)return undefined;
+ const releaseSha=protectiveDispatchSha();
+ if(!releaseSha||!UUID.test(scope.ownerId)||!validOrder(order)||scope.market!==order.ticker||
+  !Number.isSafeInteger(scope.fencingToken)||scope.fencingToken<1)return undefined;
+ const signer=dedicatedSignerFingerprint(material.keyId,material.privateKey);
+ if(!signer)return undefined;
+ const token=Object.freeze({}),bound=Object.freeze({...scope});
+ const orderHash=createHash('sha256').update(JSON.stringify(order)).digest('hex');
+ const pending=(async():Promise<WarrenFinalRead>=>{
+  const policy=await readOwnerV3ProtectiveSource(bound.ownerId,bound.accountId);
+  if(policy.mode==='UNAVAILABLE'||policy.mode==='OWNER_V3')throw Error('warren_final_fee_source_unavailable');
+  const durable=policy.mode==='OWNER_DURABLE',start=performance.now(),wall=Date.now();
+  const final:FinalProviderCapture={fresh:()=>{
+   const elapsed=performance.now()-start,age=Date.now()-wall,limit=durable?5000:3000;
+   return Number.isFinite(elapsed)&&elapsed>=0&&elapsed<=limit&&Number.isFinite(age)&&age>=0&&age<=limit;
+  },...(durable&&'sourceUrl' in policy?{durable:captureDurableProtectiveFinalMetadata({
+   owner:bound.ownerId,account:bound.accountId,sha:releaseSha,source:policy.sourceUrl,ticker:bound.market})}:
+   {reviewed:readExactEmergencyFeeEvidence(bound.market)})};
+  void final.reviewed?.catch(()=>undefined);
+  const result=await protectiveFeeReader(policy,bound.ownerId,bound.accountId,releaseSha,final).checkFee('ORDER_ENTRY',bound.market);
+  return {scope:bound,orderHash,signer,releaseSha,policy,final,result};
+ })();
+ warrenFinalReads.set(token,pending);void pending.catch(()=>undefined);return token;
+}
+export async function drainWarrenProtectiveFinalFee(token:object|undefined):Promise<void>{
+ if(!token)return;const pending=warrenFinalReads.get(token);warrenFinalReads.delete(token);
+ if(pending)await Promise.allSettled([pending]);
+}
 export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports={}):Promise<Result>{
  // Test seams must NEVER be reachable from a Railway process, even if
  // NODE_ENV is accidentally or maliciously set to "test" in deployment.
@@ -624,7 +662,23 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
  // marking. Neither advisory stage can adopt this capture and no result
  // from either advisory stage is accepted as this independent final sample.
  let final:FinalProviderCapture|undefined;
- if(input.advisoryAttempt&&!ports.verifyFee&&(ownerDurable||!ownerV3)){
+ let prefetchedFinal:WarrenFinalRead|undefined;
+ if(input.warrenFinalFeeRead){
+  const token=input.warrenFinalFeeRead,pending=warrenFinalReads.get(token);warrenFinalReads.delete(token);
+  if(input.directHeldSource?.strategyId!==WARREN_BOT||!pending||ports.verifyFee)
+   return fail('protective_exit_warren_final_scope_unverified');
+  try{
+   prefetchedFinal=await pending;const p=prefetchedFinal,scope=p.scope;
+   if(p.releaseSha!==releaseSha||scope.ownerId!==ownerId||scope.accountId!==accountId||scope.market!==order.ticker||
+    scope.holderId!==lease.holderId||scope.fencingToken!==lease.fencingToken||p.policy.mode!==policy.mode||
+    ('sourceUrl' in p.policy?p.policy.sourceUrl:null)!==('sourceUrl' in policy?policy.sourceUrl:null)||
+    p.orderHash!==createHash('sha256').update(JSON.stringify(order)).digest('hex')||
+    p.signer!==dedicatedSignerFingerprint(material.keyId,material.privateKey)||!p.final.fresh())
+     return fail('protective_exit_warren_final_scope_unverified');
+   final=p.final;
+  }catch{return fail('protective_exit_warren_final_read_unavailable');}
+ }
+ if(!final&&input.advisoryAttempt&&!ports.verifyFee&&(ownerDurable||!ownerV3)){
   const start=performance.now(),wall=Date.now(),ticker=String(order.ticker);
   const fresh=()=>{
    const elapsed=performance.now()-start,age=Date.now()-wall;
@@ -637,7 +691,7 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
    {fresh,reviewed:readExactEmergencyFeeEvidence(ticker)};
   void final.reviewed?.catch(()=>undefined);
  }
- const readFinalFee=async()=>final?protectiveFeeReader(policy,ownerId,accountId,releaseSha,final).checkFee("ORDER_ENTRY",String(order.ticker)):
+ const readFinalFee=async()=>prefetchedFinal?prefetchedFinal.result:final?protectiveFeeReader(policy,ownerId,accountId,releaseSha,final).checkFee("ORDER_ENTRY",String(order.ticker)):
    checkFee("ORDER_ENTRY",String(order.ticker));
  const overlappedFee=startWarrenProtectiveRead(input.directHeldSource?.strategyId,!!final,readFinalFee);
  let marker:Awaited<ReturnType<typeof markOwnedEmergencyExitUnknownForReview>>;

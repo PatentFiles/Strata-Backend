@@ -57,7 +57,7 @@ import {reconcileOwnedProtectiveExits} from "./ownerFeeEmergencyExitWorkerRecove
 import { sealedFinancialProtectiveExitOrder, sealFinancialProtectiveExitRequest, postCommitProtectiveWindow,
   verifySealedExitDepthWithinWindow, ProtectiveExitBookMoved, ProtectiveExitPostCommitExpired, refreshSealedExitDepth, type PostCommitProtectiveWindow } from "./ownedProtectiveFinancialIntent";
 import { reserveOwnedEmergencyExitProof } from "./ownerFeeEmergencyExitReserve";
-import { dispatchReviewedProtectiveExitOnce, beginIndependentProtectiveInitialFee,drainIndependentProtectiveInitialFee } from "./ownerFeeEmergencyExitSignedDispatch";
+import { dispatchReviewedProtectiveExitOnce, beginIndependentProtectiveInitialFee,drainIndependentProtectiveInitialFee,beginWarrenProtectiveFinalFee,drainWarrenProtectiveFinalFee } from "./ownerFeeEmergencyExitSignedDispatch";
 import { verifyProtectiveExitStartupRelease } from "./protectiveExitStartupRelease";
 import { verifyPersonalStartupAuthority } from "./personalStartupAuthority";
 import {checkContinuousEligibility,renewContinuousTechnicalLease,hasContinuousGrantHistory} from "./continuousExecutionAuthorization";
@@ -853,7 +853,7 @@ export function createProductionPersonalSession(
           throw new Error("protective_exit_worker_lease_or_kill_changed");
         }
         const control=new AbortController();
-        let advisoryPublicRead:object|undefined,initialFeeRead:object|undefined,reserveWindow:PostCommitProtectiveWindow|undefined;
+        let advisoryPublicRead:object|undefined,initialFeeRead:object|undefined,warrenFinalFeeRead:object|undefined,reserveWindow:PostCommitProtectiveWindow|undefined;
         protectivePreparationControl=control;
         let diagnosticIntentId:string|undefined;
         try {
@@ -868,7 +868,7 @@ export function createProductionPersonalSession(
           // strategy, approved policy/fees, book, stake and exit floor.
           const initialReadDeadline=protectivePreparationDeadline(control.signal);
           protectivePreparationScope=initialReadDeadline;
-          initialFeeRead=directSource&&(apiSource||durableSource)?beginIndependentProtectiveInitialFee({
+          initialFeeRead=directSource&&directSource.strategyId!==WARREN_BOT&&(apiSource||durableSource)?beginIndependentProtectiveInitialFee({
             ownerId:input.userId,accountId:input.accountId,market:selection.market,
             holderId,fencingToken:claimed.fencingToken,
           },initialReadDeadline):undefined;
@@ -896,6 +896,14 @@ export function createProductionPersonalSession(
           if(supportsSealOverlap&&!sealFreshness)throw new ProtectiveExitPostCommitExpired();
           const window=supportsSealOverlap&&sealFreshness?postCommitProtectiveWindow(sealFreshness,now):undefined;
           reserveWindow=window;
+          if(window&&directSource?.strategyId===WARREN_BOT&&(apiSource||durableSource)){
+            // A distinct fresh provider/authority read, not a restamped old
+            // result. The committed order's original source window bounds it.
+            // Starting before a potentially slow financial preparation wasted
+            // its five-second lifetime before the dispatcher could consume it.
+            initialFeeRead=beginIndependentProtectiveInitialFee({ownerId:input.userId,
+              accountId:input.accountId,market:selection.market,holderId,fencingToken:claimed.fencingToken},window);
+          }
           const order=window?sealFinancialProtectiveExitRequest(selection,request)
             :sealedFinancialProtectiveExitOrder(selection,request,await refreshSealedExitDepth(selection.side,now,
               ()=>get(material,depthPath,"?depth=100")));
@@ -908,7 +916,10 @@ export function createProductionPersonalSession(
           },window.signal);
           const lease = { holderId, fencingToken: claimed.fencingToken };
           const advisoryAttempt=directSource&&(apiSource||durableSource)
-            ?createProtectiveFeeAdvisoryAttempt(input.userId,input.accountId,material,order,lease,advisoryPublicRead):undefined;
+            ?createProtectiveFeeAdvisoryAttempt(input.userId,input.accountId,material,order,lease,advisoryPublicRead,directSource.strategyId):undefined;
+          if(directSource?.strategyId===WARREN_BOT&&(apiSource||durableSource))
+            warrenFinalFeeRead=beginWarrenProtectiveFinalFee(directSource.strategyId,
+              {ownerId:input.userId,accountId:input.accountId,market:selection.market,holderId,fencingToken:claimed.fencingToken},material,order);
           const reservation = await reserveOwnedEmergencyExitProof(
             input.userId, input.accountId, material, order, lease, undefined, advisoryAttempt,
             window?{window,verifyDepth:()=>verifySealedExitDepthWithinWindow(order,request,now,window,
@@ -923,6 +934,7 @@ export function createProductionPersonalSession(
             ownerId: input.userId, accountId: input.accountId,
             reservationId: reservation.reservationId, material, order, lease,
             ...(initialFeeRead?{initialFeeRead}:{}),
+            ...(warrenFinalFeeRead?{warrenFinalFeeRead}:{}),
             ...(advisoryAttempt?{advisoryAttempt}:{}),
             economicEvidence:session.executor.captureEconomicProtectiveEvidence(String(order.client_order_id)),
             ...(directSource?{directHeldSource:directSource}:{}),
@@ -964,7 +976,7 @@ export function createProductionPersonalSession(
           // signed reconciliation is ever canceled by aborting this scope.
           reserveWindow?.abandonReads(new Error("protective_reserve_read_cleanup"));
           if(protectivePreparationControl===control){protectivePreparationControl=null;protectivePreparationScope=null;}
-          await Promise.allSettled([drainProtectiveAdvisoryPublicRead(advisoryPublicRead),drainIndependentProtectiveInitialFee(initialFeeRead)]);
+          await Promise.allSettled([drainProtectiveAdvisoryPublicRead(advisoryPublicRead),drainIndependentProtectiveInitialFee(initialFeeRead),drainWarrenProtectiveFinalFee(warrenFinalFeeRead)]);
         }
       },
       // Only the backend-held, authenticated vault signer can read UNKNOWN

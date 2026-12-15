@@ -1,3 +1,4 @@
+import {WARREN_BOT} from '../strategies/warrenBotIdentity';
 import {AsyncLocalStorage} from "node:async_hooks";
 import {boundedProtectiveStandaloneSelect} from "./protectivePreparationDeadline";
 import {createHash} from "node:crypto";
@@ -30,8 +31,11 @@ type Material={keyId:string;privateKey:string};
 type AdvisoryLease=Readonly<{holderId:string;fencingToken:number}>;
 type Attempt={ownerId:string;accountId:string;orderHash:string;signer:string;holderId:string;
  fence:number;start:number;phase:"RESERVE"|"MARK"|"CONSUMED";
- pending?:ReturnType<typeof readExactEmergencyFeeEvidence>;markerStart?:number;markerPending?:ReturnType<typeof readExactEmergencyFeeEvidence>};
+ pending?:ReturnType<typeof readExactEmergencyFeeEvidence>;markerStart?:number;markerPending?:ReturnType<typeof readExactEmergencyFeeEvidence>;
+ capture?:object;warrenMarkerPrefetch?:boolean;markerProof?:Promise<EmergencyExitDecision>};
 const attempts=new WeakMap<object,Attempt>();
+const warrenAttempts=new WeakSet<object>();
+export const isWarrenProtectiveAdvisory=(token:object|undefined)=>!!token&&warrenAttempts.has(token);
 type PublicScope=Readonly<{ownerId:string;accountId:string;market:string;holderId:string;fence:number}>;
 // Observation-only phase label. A label never carries fee bytes, an
 // authenticated attempt, an approval or permission to send anything.
@@ -40,6 +44,7 @@ export function currentProtectiveAdvisoryPublicPhase(){return advisoryPublicPhas
 const readAdvisoryPublicFee=(phase:"RESERVE"|"MARK",ticker:string,signal?:AbortSignal)=>
   advisoryPublicPhase.run(phase,()=>readExactEmergencyFeeEvidence(ticker,undefined,undefined,signal));
 const pendingAdvisoryReads=new WeakMap<object,ReturnType<typeof readExactEmergencyFeeEvidence>>();
+const pendingMarkerProofs=new WeakMap<object,Promise<EmergencyExitDecision>>();
 const captures=new WeakMap<object,{scope:PublicScope;start:number;pending:ReturnType<typeof readExactEmergencyFeeEvidence>}>();
 /** Public read only. No authority or account database lookup occurs until the
  * tightly scoped worker has committed and checked the actual sealed request. */
@@ -58,11 +63,12 @@ export function beginProtectiveAdvisoryPublicRead(scope:PublicScope,signal?:Abor
 export async function drainProtectiveAdvisoryPublicRead(token:object|undefined):Promise<void>{
  if(!token)return;
  const pending=pendingAdvisoryReads.get(token);pendingAdvisoryReads.delete(token);captures.delete(token);
- if(pending)await Promise.allSettled([pending]);
+ const marker=pendingMarkerProofs.get(token);pendingMarkerProofs.delete(token);
+ await Promise.allSettled([...(pending?[pending]:[]),...(marker?[marker]:[])]);
 }
 const orderHash=(order:EmergencyExitOrder)=>createHash("sha256").update(JSON.stringify(order)).digest("hex");
 export function createProtectiveFeeAdvisoryAttempt(
- ownerId:string,accountId:string,material:Material,order:EmergencyExitOrder,lease:AdvisoryLease,capture?:object,
+ ownerId:string,accountId:string,material:Material,order:EmergencyExitOrder,lease:AdvisoryLease,capture?:object,strategyId?:string,
 ):object{
  const token=Object.freeze({});
  const signer=dedicatedSignerFingerprint(material.keyId,material.privateKey);
@@ -76,9 +82,12 @@ export function createProtectiveFeeAdvisoryAttempt(
  if(signer&&UUID.test(ownerId)&&ACCOUNT_ID.test(accountId)&&
      /^KXBTC15M-[A-Za-z0-9-]+$/.test(String(order.ticker))&&order.reduce_only===true&&
      /^[A-Za-z0-9._:-]{1,128}$/.test(lease.holderId)&&
-     Number.isSafeInteger(lease.fencingToken)&&lease.fencingToken>0)
-  attempts.set(token,{ownerId,accountId,orderHash:orderHash(order),signer,
-    holderId:lease.holderId,fence:lease.fencingToken,start:prior?.start??performance.now(),phase:"RESERVE",pending:prior?.pending});
+     Number.isSafeInteger(lease.fencingToken)&&lease.fencingToken>0){
+  if(strategyId===WARREN_BOT)warrenAttempts.add(token);
+ attempts.set(token,{ownerId,accountId,orderHash:orderHash(order),signer,
+    holderId:lease.holderId,fence:lease.fencingToken,start:prior?.start??performance.now(),phase:"RESERVE",pending:prior?.pending,
+    capture,warrenMarkerPrefetch:strategyId===WARREN_BOT});
+ }
  return token;
 }
 export async function inspectProtectiveAdvisoryAttempt(
@@ -87,8 +96,6 @@ export async function inspectProtectiveAdvisoryAttempt(
  reserveDepth?:Readonly<{depthReady:Promise<void>;window:PostCommitProtectiveWindow}>,
 ):Promise<EmergencyExitDecision>{
  const a=attempts.get(token);
- // Consumed on invocation, including on a rejected stage. A failed reserve
- // cannot authorize a marker: the marker still requires actual locked PREPARED.
  if(!a||a.phase!==stage||a.ownerId!==ownerId||a.accountId!==accountId||
     a.holderId!==lease.holderId||a.fence!==lease.fencingToken||
     a.orderHash!==orderHash(order)||a.signer!==dedicatedSignerFingerprint(material.keyId,material.privateKey)){
@@ -96,47 +103,56 @@ export async function inspectProtectiveAdvisoryAttempt(
  }
  a.phase=stage==="RESERVE"?"MARK":"CONSUMED";
  if(stage==="MARK")attempts.delete(token);
- // MARK requires its own plain current fee observation. It runs in parallel
- // with MARK's independent signed account/history and pending-count reads.
- // There is no age extension and no other phase can adopt these bytes.
+ // Each phase creates a separate signed account/history read and a separate
+ // public fee observation. Never reuse RESERVE's financial evidence for MARK.
+ const readPhase=(phase:"RESERVE"|"MARK",window?:typeof reserveDepth)=>
+  inspectOwnedEmergencyExitRead(ownerId,accountId,material,order,{
+   ...(window?{db:boundedProtectiveStandaloneSelect(window.window,pool)}:{}),
+   readFeeds:(creds,observedAt)=>readOwnedKalshiFeeds(creds,observedAt,(...args)=>{
+    args[5]=ownerId;return getOwnedProductionKalshiJson(...args);
+   },{mode:"bounded_history_reads_v1",signal:window
+     ?AbortSignal.any([AbortSignal.timeout(3000),window.window.signal]):AbortSignal.timeout(3000)}),
+   requireCompleteHistory:true,readFees:async(ticker)=>{
+    const timed=()=>performance.now()-(phase==="MARK"?a.markerStart??NaN:a.start);
+    const invalid={ok:false as const,reason:"emergency_exit_advisory_expired"};
+    if(!Number.isFinite(timed())||timed()<0||timed()>3000)return invalid;
+    if(phase==="RESERVE"&&!a.pending)a.pending=readAdvisoryPublicFee("RESERVE",ticker,window?.window.signal);
+    const pending=phase==="MARK"?a.markerPending:a.pending;
+    if(!pending)return invalid;
+    const fee=await pending;
+    return timed()>=0&&timed()<=3000&&fee.ok&&fee.marketTicker===ticker?fee:invalid;
+   }
+  });
+ if(stage==="MARK"&&a.markerProof){
+  // The original MARK clock is never advanced on adoption. A slow reserve
+  // transaction cannot turn old prefetched financial evidence into a new read.
+  const current=()=>{const age=performance.now()-(a.markerStart??NaN);return Number.isFinite(age)&&age>=0&&age<=3000;};
+  const before=current(),proof=await a.markerProof;
+  return before&&current()?proof:deny("emergency_exit_advisory_expired");
+ }
  let startMarkerWhenReady:(()=>void)|undefined;
  if(stage==="RESERVE"){
-  // Capture the distinct MARK public sample during RESERVE's advisory read.
-  // It has no financial authority. MARK still needs fresh signed account
-  // evidence and a subsequently committed, matching locked reservation.
-  const startMarkerFee=()=>{
-    reserveDepth?.window.check();
-    a.markerStart=performance.now();
-    a.markerPending=readAdvisoryPublicFee("MARK",String(order.ticker),reserveDepth?.window.signal);
-    void a.markerPending.catch(()=>undefined);
+  const startMarker=()=>{
+   reserveDepth?.window.check();
+   a.markerStart=performance.now();
+   a.markerPending=readAdvisoryPublicFee("MARK",String(order.ticker),reserveDepth?.window.signal);
+   void a.markerPending.catch(()=>undefined);
+   if(a.warrenMarkerPrefetch&&reserveDepth){
+    // Warren only: two distinct read-only signed observations may run in
+    // parallel after the financial EXIT is committed. Neither RESERVE nor
+    // MARK changes an exchange position; all locked transitions still follow
+    // the original serial order. No fields or timestamps are reused.
+    // Actual MARK still requires its own committed matching PREPARED row,
+    // exact lease/owner/order proof and fresh evidence. This grants no send.
+    a.markerProof=readPhase("MARK").catch(()=>deny("emergency_exit_independent_reads_unavailable"));
+    if(a.capture)pendingMarkerProofs.set(a.capture,a.markerProof);
+   }
   };
-  if(!reserveDepth)startMarkerFee();
-  else startMarkerWhenReady=startMarkerFee;
+  if(!reserveDepth||a.warrenMarkerPrefetch)startMarker();else startMarkerWhenReady=startMarker;
  }
- const markerStarted=a.markerStart??NaN;
-
- const proof=inspectOwnedEmergencyExitRead(ownerId,accountId,material,order,{
-  ...(reserveDepth?{db:boundedProtectiveStandaloneSelect(reserveDepth.window,pool)}:{}),
-  // Each advisory stage still gets its own new signed balance and the complete
-  // same current/archive groups. Use the existing bounded per-credential lane.
-  readFeeds:(creds,observedAt)=>readOwnedKalshiFeeds(creds,observedAt,(...args)=>{
-   args[5]=ownerId;return getOwnedProductionKalshiJson(...args);
-  },{mode:"bounded_history_reads_v1",signal:reserveDepth
-    ?AbortSignal.any([AbortSignal.timeout(3000),reserveDepth.window.signal])
-    :AbortSignal.timeout(3000)}),
-  requireCompleteHistory:true,readFees:async(ticker)=>{
-  const timed=()=>performance.now()-(stage==="MARK"?markerStarted:a.start);
-  const invalid={ok:false as const,reason:"emergency_exit_advisory_expired"};
-  if(!Number.isFinite(timed())||timed()<0||timed()>3000)return invalid;
-    if(stage==="RESERVE"&&!a.pending)a.pending=readAdvisoryPublicFee("RESERVE",ticker,reserveDepth?.window.signal);
-  const pending=stage==="MARK"?a.markerPending:a.pending;
-  if(!pending)return invalid;
-  const fee=await pending;
-  return timed()>=0&&timed()<=3000&&fee.ok&&fee.marketTicker===ticker?fee:invalid;
- }});
+ const proof=readPhase(stage,reserveDepth);
  if(reserveDepth&&startMarkerWhenReady)void Promise.all([reserveDepth.depthReady,proof])
-  .then(([,result])=>{if(result.diagnosticEligible)startMarkerWhenReady?.();})
-  .catch(()=>undefined); // No stale/failing read can produce a MARK capture.
+  .then(([,result])=>{if(result.diagnosticEligible)startMarkerWhenReady?.();}).catch(()=>undefined);
  return proof;
 }
 export async function inspectOwnedEmergencyExitRead(

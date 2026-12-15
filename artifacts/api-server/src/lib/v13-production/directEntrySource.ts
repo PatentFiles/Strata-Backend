@@ -1,3 +1,4 @@
+import {orderedOwnerReads} from '../strata/economicRecoveryReadBatch';
 import {currentCross,nativeKey,nativeRecrossSelected,type NativeOrigin} from "./nativeTerminalZero";
 import {directBookDepthAudit} from "./directBookDepthAudit";
 import type {CommittedForwardSourceHint} from '../forwardTestSignalWake';
@@ -326,10 +327,23 @@ export class DirectEntrySource{
     this.#scope.worker.releaseSha===process.env.RAILWAY_GIT_COMMIT_SHA,
     "direct_live_worker_scope_invalid");
  }
- async #assertDatabase(db:Query,lockedFinalHeldCustody=false){
+ async #assertDatabase(db:Query,lockedFinalHeldCustody=false,
+  following?:readonly (readonly [string,(string|null)[]])[]){
+  let batched:((index:number)=>Promise<{rows:Record<string,unknown>[]}>)|undefined;
+  const read=async(sql:string,args?:unknown[])=>{
+   if(following&&this.#selectedBot===WARREN_BOT&&lockedFinalHeldCustody&&
+      typeof (db as unknown as {escapeLiteral?:unknown}).escapeLiteral==='function'){
+    requireProof(args?.every(v=>v===null||typeof v==='string'),'warren_held_read_batch_scope_invalid');
+    // The native simple protocol preserves statement order, row locks and a
+    // new READ COMMITTED snapshot for each statement. Only transport is batched.
+    batched=await orderedOwnerReads(db,true,[[sql,args as (string|null)[]],...following]);
+    return batched(0);
+   }
+   return db.query(sql,args);
+  };
   if(this.#environment==="SIMULATION"){
    requireProof(simulationEnvironment(),"direct_entry_simulation_requires_disposable");
-   const r=await db.query("SELECT current_database() AS db,host(inet_server_addr()) AS host");
+   const r=await read("SELECT current_database() AS db,host(inet_server_addr()) AS host");
    requireProof(r.rows.length===1&&r.rows[0].db===new URL(process.env.V13_DISPOSABLE_DATABASE_URL!).pathname.slice(1)&&
     r.rows[0].host==="127.0.0.1","direct_entry_simulation_requires_disposable");
   }else{
@@ -338,7 +352,7 @@ export class DirectEntrySource{
    const held=this.#transferredPosition;
    // Same account, credential, holder and fence on every custody read.
    // STOP only closes entries; a still-owned non-killed lease can reduce.
-   const r=await db.query("SELECT l.execution_account_id FROM private.kalshi_account_worker_lease l "+
+   const r=await read("SELECT l.execution_account_id FROM private.kalshi_account_worker_lease l "+
     "JOIN public.v13_production_account a ON a.id=l.execution_account_id AND a.owner_user_id=l.owner_user_id "+
     "JOIN private.kalshi_connection_credentials c ON c.owner_user_id=a.owner_user_id AND c.financial_account_id=a.kalshi_connection_id "+
     "AND c.provider_connection_id=l.provider_connection_id AND c.vault_secret_id=l.vault_secret_id AND c.key_fingerprint=l.credential_fingerprint "+
@@ -362,6 +376,7 @@ export class DirectEntrySource{
       held.providerConnectionId,held.vaultSecretId,held.policyHash]:[])]);
    requireProof(r.rows.length===1&&r.rows[0].execution_account_id===this.#scope.accountId,"direct_live_worker_lease_changed");
   }
+  return batched;
  }
  #now(){const n=this.clock();requireProof(time(n)&&n>=this.#lastClock,"direct_entry_clock_regressed");this.#lastClock=n;return n;}
  #seal(bytes:string){return createHmac("sha256",this.#secret).update(bytes,"utf8").digest("hex");}
@@ -682,14 +697,17 @@ export class DirectEntrySource{
    return Object.freeze(s);
   }catch{return null;}
  }
- async #heldPosition(db:Query,id:string){
-  const r=await db.query(
+ #heldPositionRead(id:string):[string,(string|null)[]]{
+  return [
    "SELECT p.id,p.account_id,p.market,p.side,p.quantity_hundredths::text AS quantity_hundredths "+
    "FROM public.v13_production_position p JOIN public.v13_production_account a ON a.id=p.account_id "+
    "JOIN public.v13_production_intent i ON i.id=p.id AND i.account_id=p.account_id "+
    "WHERE p.id=$1 AND p.account_id=$2 AND a.owner_user_id IS NOT DISTINCT FROM $3::uuid "+
    "AND p.quantity_hundredths>0 AND i.kind='ENTRY' AND i.terminal IS TRUE",
-   [id,this.#scope.accountId,this.#scope.ownerId]);
+   [id,this.#scope.accountId,this.#scope.ownerId]];
+ }
+ async #heldPosition(db:Query,id:string){
+  const [sql,args]=this.#heldPositionRead(id),r=await db.query(sql,args);
   return r.rows.length===1?r.rows[0]:null;
  }
  async captureHeld(db:Query,parentId:string,signal?:AbortSignal):Promise<string|null>{
@@ -704,7 +722,17 @@ export class DirectEntrySource{
    signal?.throwIfAborted();
    if(!pos||!TICKER.test(pos.market)||!["YES","NO"].includes(pos.side)){this.#clearHeld();return null;}
    const cycle=this.#now(),deadline=AbortSignal.timeout(AGE);
-   const {btc,market}=await readForwardCycleFeeds(this.feeds,pos.market,signal,deadline,undefined,!!signal);
+   const heldSignal=signal?AbortSignal.any([signal,deadline]):deadline;
+   // The held market is already exact and account-bound. Warren can fetch its
+   // book alongside the new benchmark tick rather than spending tick lifetime
+   // waiting for a subsequent book request. Never reuse a previous book/tick.
+   const parallel=this.#selectedBot===WARREN_BOT&&this.feeds.book?
+     await (async()=>{
+      const reads=[readForwardCycleFeeds(this.feeds,pos.market,signal,deadline,undefined,!!signal),
+        joinAbortableProtectiveRead(heldSignal,()=>this.feeds.book!(pos.market,heldSignal))] as const;
+      try{return await Promise.all(reads);}catch(error){await Promise.allSettled(reads);throw error;}
+     })():undefined;
+   const {btc,market}=parallel?parallel[0]:await readForwardCycleFeeds(this.feeds,pos.market,signal,deadline,undefined,!!signal);
    this.#observeBrti(btc.brti);
    signal?.throwIfAborted();
    const now=this.#now(),provider=btc.providerAt.getTime(),received=btc.receivedAt.getTime(),fetched=market.fetchedAt.getTime(),
@@ -729,7 +757,7 @@ export class DirectEntrySource{
    const velocity=observedVelocity(this.#heldPoints);
    requireProof(this.feeds.book,"direct_held_book_missing");
    const bookSignal=signal?AbortSignal.any([signal,deadline]):deadline;
-   const book=signal?await joinAbortableProtectiveRead(bookSignal,()=>this.feeds.book!(pos.market,bookSignal)):
+   const book=parallel?parallel[1]:signal?await joinAbortableProtectiveRead(bookSignal,()=>this.feeds.book!(pos.market,bookSignal)):
     await this.feeds.book(pos.market,bookSignal);
    const observed=this.#now();deadline.throwIfAborted();signal?.throwIfAborted();
    const quote=top(book,pos.market,cycle,observed,pos.side as "YES"|"NO"),oldest=Math.min(cycle,provider,received,fetched,quote.started);
@@ -783,11 +811,15 @@ export class DirectEntrySource{
  async #readHeld(db:Query,id:string,parentId:string,now:number,allowExpired:boolean):Promise<DirectHeldEvaluation|null>{
   this.assertExecutorBinding(this.#environment==="SIMULATION"?"SIMULATION":"LIVE",this.#scope);
   if(!UUID.test(id)||!time(now)||(this.#transferredPosition&&parentId!==this.#transferredPosition.positionId))return null;
-  await this.#assertDatabase(db,allowExpired);
-  const pos=await this.#heldPosition(db,parentId);
+  const receiptRead:[string,(string|null)[]]=[
+   "SELECT payload,digest FROM public.v13_production_observation WHERE id=$1 AND account_id=$2 AND kind=$3 FOR SHARE",
+   [id,this.#scope.accountId,this.#environment==="SIMULATION"?"DIRECT_HELD_SIMULATION_V1":"DIRECT_HELD_LIVE_V1"]];
+  const batch=await this.#assertDatabase(db,allowExpired,
+   allowExpired&&this.#selectedBot===WARREN_BOT?[this.#heldPositionRead(parentId),receiptRead]:undefined);
+  const positions=batch?await batch(1):undefined;
+  const pos=positions?(positions.rows.length===1?positions.rows[0]:null):await this.#heldPosition(db,parentId);
   if(!pos)return null;
-  const r=await db.query("SELECT payload,digest FROM public.v13_production_observation WHERE id=$1 AND account_id=$2 "+
-   "AND kind=$3 FOR SHARE",[id,this.#scope.accountId,this.#environment==="SIMULATION"?"DIRECT_HELD_SIMULATION_V1":"DIRECT_HELD_LIVE_V1"]);
+  const r=batch?await batch(2):await db.query(receiptRead[0],receiptRead[1]);
   const row=r.rows[0],bytes=row?.payload?.bytes;
   if(r.rows.length!==1||typeof bytes!=="string"||Buffer.byteLength(bytes)>65536||sha(bytes)!==row.digest)return null;
   try{

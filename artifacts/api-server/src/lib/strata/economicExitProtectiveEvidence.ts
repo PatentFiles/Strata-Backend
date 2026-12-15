@@ -12,9 +12,9 @@ export function captureEconomicProtectiveEvidence(scope:Scope,snapshot:Snapshot)
  const token=Object.freeze({});evidence.set(token,{...scope,snapshot:structuredClone(snapshot)});return token;
 }
 export async function inspectEconomicProtectiveEvidence(db:Parameters<typeof readEconomicExitDischarges>[0],
- token:object|undefined,scope:Scope&{intentId:string},nowMs:number){
+ token:object|undefined,scope:Scope&{intentId:string},nowMs:number,batchCanonical=false){
  if(!economicExitFinalityEnabled())return null;
- const rows=await readEconomicExitDischarges(db,scope.accountId,true);
+ const rows=await readEconomicExitDischarges(db,scope.accountId,true,batchCanonical?'bounded-prepare':false);
  if(rows.length===0)return null;
  const carry=token&&evidence.get(token);
  requireProof(carry&&carry.ownerId===scope.ownerId&&carry.accountId===scope.accountId&&carry.clientId===scope.clientId,

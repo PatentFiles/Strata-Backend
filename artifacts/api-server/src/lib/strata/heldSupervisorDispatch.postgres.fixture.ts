@@ -738,7 +738,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'|'terminal_zero_v2_crash'|'terminal_zero_v2_native_intent'|'terminal_zero_v2_newer_flat'|'terminal_zero_v2_native_reserve'|'native_terminal_zero'|'direct_native_combined',warrenPipeline=false,warrenReadDelayMs=0){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'|'terminal_zero_v2_crash'|'terminal_zero_v2_native_intent'|'terminal_zero_v2_newer_flat'|'terminal_zero_v2_native_reserve'|'native_terminal_zero'|'direct_native_combined',warrenPipeline=false,warrenReadDelayMs=0,warrenDbDelayMs=0,warrenExpectExpiry=false){
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
   const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
@@ -994,11 +994,15 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const exactTailByReservation=new Map<string,{clientId:string;heldAgeAtFenceMs?:number;heartbeatAgeAtFenceMs?:number;
    economicObservedAtMs?:number;economicAgeAtLockedReadMs?:number;economicAgeAfterLockedReadMs?:number}>();
  const originalConnect=db.connect.bind(db),originalQuery=db.query;
+ if(warrenPipeline)db.query=(async function(this:typeof db,...args:unknown[]){
+  if(qty>0&&warrenDbDelayMs>0)await pause(warrenDbDelayMs);
+  return Reflect.apply(originalQuery,this,args);
+ }) as typeof db.query;
  if(exitOverlap)db.query=(function(this:typeof db,...args:unknown[]){
   if(!exactAdvisoryGate(args[0]))return Reflect.apply(originalQuery,this,args);
   return observeAdvisoryGate(args[0],()=>Reflect.apply(originalQuery,this,args));
  }) as typeof db.query;
- if(incident||exitOverlap)db.connect=(async (...args:unknown[])=>{
+ if(incident||exitOverlap||warrenPipeline)db.connect=(async (...args:unknown[])=>{
   const c=await (originalConnect as (...as:unknown[])=>Promise<any>)(...args);
   if(args.length||!c)return c;
   const query=c.query,release=c.release;
@@ -1007,6 +1011,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   c.query=async (sql:unknown,...as:unknown[])=>{
    if(exitOverlap&&exactAdvisoryGate(sql))
     return observeAdvisoryGate(sql,()=>query.call(c,sql,...as));
+   if(warrenPipeline&&qty>0&&warrenDbDelayMs>0)await pause(warrenDbDelayMs);
    if(!incident)return query.call(c,sql,...as);
    if(typeof sql==="string"&&sql.includes("AS source_age_ms")&&sql.includes("r.state='UNKNOWN'")&&
       !sql.startsWith("/* protective_final_clock_resample */ ")){
@@ -1205,13 +1210,17 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     const b=JSON.parse(String(init?.body)),count=Math.round(Number(b.count)*100),id='venue-'+(submitted.length+1);
     if(warrenPipeline&&b.reduce_only===true){
      const receivedAt=Date.now();
-     const row=(await setup.query(`SELECT decision->'ownedEvaluation'->'source' source
-       FROM public.v13_production_intent WHERE account_id=$1 AND client_order_id=$2`,[account,b.client_order_id])).rows[0];
-     const source=row?.source,provider=source?.brti?.provider_at_ms??source?.brti?.providerAtMs;
+     const row=(await setup.query(`SELECT i.decision->'ownedEvaluation'->'source' source,
+        p.decision->'source'->>'bot_strategy_id' AS opening_bot
+       FROM public.v13_production_intent i JOIN public.v13_production_intent p
+        ON p.id=i.parent_id AND p.account_id=i.account_id
+       WHERE i.account_id=$1 AND i.client_order_id=$2`,[account,b.client_order_id])).rows[0];
+     assert.equal(row?.opening_bot,WARREN_BOT,'fixture must exercise the recorded Warren strategy');
+     const source=row?.source,provider=source?.brti?.sourceTimestampMs;
      assert.ok(source?.brti,'Warren exit must use a genuine fixture-publisher BRTI capability');
      const age=receivedAt-Number(provider??source.original_oldest_ms);
      assert.ok(age>=0&&age<=3000,JSON.stringify({age,brti:source.brti}));
-     console.log('WARREN_BRTI_EXIT_WIRE',JSON.stringify({readDelayMs:warrenReadDelayMs,ageMs:age,side:b.side,price:b.price,count:b.count,reduceOnly:b.reduce_only}));
+     console.log('WARREN_BRTI_EXIT_WIRE',JSON.stringify({readDelayMs:warrenReadDelayMs,dbDelayMs:warrenDbDelayMs,ageMs:age,side:b.side,price:b.price,count:b.count,reduceOnly:b.reduce_only}));
     }
     assert.equal(b.ticker,successor);assert.equal(b.subaccount,1);assert.equal(b.exchange_index,2);
     assert.equal(b.time_in_force,'immediate_or_cancel');assert(!submitted.some(x=>x.id===b.client_order_id));
@@ -1538,6 +1547,13 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   await seedCombinedStanding(setup,{owner,reviewer,grant,account,policyHash,sha});
   const retired=await recordEconomicRehearsalReceipt(setup,held);
   if(warrenPipeline){
+   // Match the already-installed production proof planner configuration.
+   // Same canonical function body, permissions and financial checks; this
+   // qualified migration changes only join order, never receipt meaning.
+   await setup.query(readFileSync('../../supabase/migrations/20261127154500_economic_discharge_join_order.sql','utf8'));
+   const config=(await setup.query(`SELECT proconfig,prosecdef FROM pg_proc
+    WHERE oid='private.strata_has_economic_exit_discharge(text,text)'::regprocedure`)).rows[0];
+   assert.ok(config.proconfig.includes('join_collapse_limit=1'));assert.equal(config.prosecdef,false);
    // Synthetic owner choice in this credential-stripped disposable cluster only.
    Object.assign(process.env,{STRATA_WARREN_BUFFETT_LIVE_ENABLED:'true',STRATA_WARREN_BUFFETT_LIVE_SHA:sha});
    await setup.query(readFileSync('../../lib/db/owner-self-release/009_owner_bot_selection.sql','utf8'));
@@ -2123,6 +2139,22 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    console.log("PROTECTIVE_POST_COMMIT_NEGATIVE",JSON.stringify({durable,adverse,depthAbortAt,originalOldest,signedLate}));
    return;
   }
+  if(warrenPipeline&&warrenExpectExpiry){
+   const blocked=async()=>setup.query(`SELECT i.id,i.state,i.terminal,i.exchange_order_id,i.filled_hundredths,
+      i.decision->'ownedEvaluation'->'source'->'brti'->>'sourceTimestampMs' AS original_brti,
+      p.decision->'source'->>'bot_strategy_id' AS opening_bot
+     FROM public.v13_production_intent i JOIN public.v13_production_intent p ON p.id=i.parent_id AND p.account_id=i.account_id
+     WHERE i.account_id=$1 AND i.market=$2 AND i.kind='EXIT' AND i.state='BLOCKED' AND i.terminal`,[account,successor]);
+   await until(async()=>(await blocked()).rows.length>0,describe,30000);
+   const rows=(await blocked()).rows;
+   assert.ok(rows.every(r=>r.opening_bot===WARREN_BOT&&r.exchange_order_id===null&&Number(r.filled_hundredths)===0&&Number(r.original_brti)>0));
+   assert.equal(submitted.length,1,'expired evidence never sends a protective order');
+   assert.ok(qty>0,'unfilled position is retained, not fabricated flat');
+   await control.stop({userId:owner,accountId:account,action:'KILL'});
+   console.log('WARREN_LATENCY_REFUSAL_SAFE',JSON.stringify({readDelayMs:warrenReadDelayMs,dbDelayMs:warrenDbDelayMs,
+     outboundExitOrders:0,positionRetained:true,blockedExits:rows.length,realOrders:0}));
+   return;
+  }
   let entryReadsAtPostCommitStop:number|undefined;
   if(adverse==="post_commit_stop"){
    await until(async()=>Boolean(depthAt&&balanceAt),describe,9000);
@@ -2274,7 +2306,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     if(oldRecoveryDiagnostic===undefined)delete process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
     else process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED=oldRecoveryDiagnostic;
    }
-   if(incident||exitOverlap)db.connect=originalConnect as typeof db.connect;
+   if(incident||exitOverlap||warrenPipeline)db.connect=originalConnect as typeof db.connect;
    if(exitOverlap)db.query=originalQuery;
    if(feeStale){console.warn=originalWarn;Date.now=economicRawClock;}
    if(serialAB)Error.stackTraceLimit=oldStackLimit;
