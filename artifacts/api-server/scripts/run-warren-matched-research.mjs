@@ -27,6 +27,8 @@ try{
  const compiled=await build({absWorkingDir:api,entryPoints:entries,bundle:true,platform:'node',format:'cjs',
   outdir:temporary,outbase:'src/lib/strategies',outExtension:{'.js':'.cjs'},metafile:true,logLevel:'warning'});
  const allowed=[
+  /^artifacts\/api-server\/src\/lib\/warren-runtime\/v1\/base-strategy\/(?:index|parameters|entryPolicy|release)\.ts$/,
+  /^artifacts\/api-server\/src\/lib\/warren-runtime\/v1\/strategies\/warrenBuffett\.ts$/,
   /^artifacts\/api-server\/src\/lib\/strategies\/(?:championWarrenResearch(?:\.test)?|warrenBuffett)\.ts$/,
   /^artifacts\/api-server\/src\/lib\/strategies\/matchedReplay\/[A-Za-z0-9.-]+\.ts$/,
   /^artifacts\/api-server\/src\/lib\/(?:rolloverStrikeDiagnostics|forwardTestCadence)\.ts$/,

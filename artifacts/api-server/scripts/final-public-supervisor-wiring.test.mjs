@@ -57,6 +57,14 @@ const built=await build({stdin:{contents:entry,resolveDir:base,sourcefile:'offli
  b.onResolve({filter:/.*/},args=>{
   if(args.path==='@workspace/v13-strategy')return {path:base+'/lib/v13-strategy/src/index.ts'};
   if(stubs[args.path]){stubUses.push({importer:args.importer,path:args.path});return {path:args.path,namespace:'offline'};}
+  // The versioned Warren graph shares the same explicitly forbidden I/O
+  // boundaries, with rebased import paths. Do not permit real timers/network
+  // merely because a reviewed source file moved to the isolated engine.
+  if(args.path.startsWith('.')){
+   const canonical=path.resolve(args.resolveDir,args.path).replace(path.normalize(lib+'/warren-runtime/v1')+path.sep,path.normalize(lib)+path.sep);
+   const stub=Object.keys(stubs).find(key=>key.startsWith('.')&&path.resolve(strata,key)===canonical);
+   if(stub){stubUses.push({importer:args.importer,path:stub});return {path:stub,namespace:'offline'};}
+  }
   if(args.path==='./accountProductionSession'&&path.normalize(args.importer)===path.normalize(strata+'/personalExecutionSupervisor.ts'))return {path:'session-wrapper',namespace:'offline'};
   if(args.path==='./personalExchangeRead'&&path.normalize(args.importer)===path.normalize(strata+'/personalExecutionSupervisor.ts'))return {path:'feeds-wrapper',namespace:'offline'};
  });
@@ -116,6 +124,9 @@ function fixture(value,{api=true,old='false',cooperative=false}={}){
  const query=async(sql,args=[])=>{
   assert.doesNotMatch(typeof sql==='string'?sql:sql.text,/offline_forbidden_class_first_entry_standing/);
   f.sql.push({sql,args});
+  if(typeof sql==='string'&&sql.startsWith('SELECT a.id,s.bot_id,')&&sql.includes('AS position_bots')){
+   ownedRow(args[0],args[1]);return {rows:[{id:args[0],bot_id:null,position_bots:[]}]};
+  }
   if(sql.includes('-- personal-session:signer'))return {rows:[ownedRow(args[1],args[0])]};
   if(sql.includes("FROM live_execution_config WHERE id = 'singleton'"))return {rows:[{live_execution_enabled:true,manual_kill_switch:false}]};
   if(sql==='SELECT request FROM v13_production_intent WHERE account_id = $1')return {rows:[]};
