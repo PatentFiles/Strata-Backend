@@ -2,6 +2,13 @@ import type {PoolClient} from "pg";
 
 export const priceGate="private.strata_champion_policy_gate_v2(uuid,jsonb,uuid,text,jsonb)";
 const permissions=[
+  ["private.strata_durable_owner_fee_model","model_id,owner_user_id,execution_account_id,release_commit_sha,approved_policy_hash,source_capture_id,official_source_digest,policy_version,formula_version,effective_date,confirmation,genuine_source_verified,source_kind,historical_baseline_id,approved_at","","model_id,owner_user_id,execution_account_id,release_commit_sha,approved_policy_hash,source_capture_id,official_source_digest,policy_version,formula_version,effective_date,confirmation,genuine_source_verified,source_kind,historical_baseline_id"],
+  ["private.strata_durable_owner_fee_state","model_id,known_publication_change,entry_revoked,monitor_state","entry_revoked","model_id"],
+  ["private.strata_durable_historical_baseline","baseline_id,source_kind,content_sha256,original_bytes,effective_date,formula_version","",""],
+  ["private.strata_railway_official_fee_capture_v5","execution_account_id,content_sha256,captured_at,capture_id","",""],
+  ["private.strata_platform_official_fee_capture_v1","content_sha256,captured_at","",""],
+  ["private.strata_platform_uploaded_fee_schedule","upload_id,baseline_id,supported_terms_id","",""],
+  ["private.strata_platform_fee_withdrawal","upload_id","",""],
   ["private.strata_runtime_auth_user_v1","id,email_confirmed_at,banned_until","id",""],
   ["private.strata_direct_review_custody_v1","*","id",""],
   ["private.kalshi_connection_credentials","id,owner_user_id,financial_account_id,provider_connection_id,key_fingerprint,role,revoked_at,verified_at,verification_reason","id",""],
@@ -33,7 +40,7 @@ export async function checkPriceIssuer(c:PoolClient) {
  SELECT * FROM pg_proc WHERE oid=to_regprocedure($2) AND prosecdef AND proowner=(SELECT oid FROM w)
  AND prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
  AND proconfig @> ARRAY['search_path=pg_catalog','row_security=on'] AND cardinality(proconfig)=2
- AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='c1372b8635841da35db624bd5704f76035ac790da7b2ba56dc69b4956552a894'
+ AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='ddf87e5c00dece1eb8d3935c318f6ed64000bfb300418b8a5cd99108405c8ac3'
  ), receipts AS (
  SELECT oid FROM pg_class WHERE oid IN ('private.strata_class_review_v2'::regclass,
    'private.strata_class_revocation_v2'::regclass) AND relrowsecurity
@@ -105,7 +112,7 @@ export async function checkPriceIssuer(c:PoolClient) {
    JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgenabled='O' AND NOT f.prosecdef AND
     (n.nspname,c.relname,f.proname,encode(sha256(convert_to(f.prosrc,'UTF8')),'hex')) IN
     (('public','v13_production_account','strata_check_owner_held_policy','bbb7c5349ac8827414f19a5c4329415b3bc41b5bf5d4dbbc7413561491511264'),
-     ('public','v13_live_money_policy','strata_review_policy_guard','f05a062f5a03f875c6f9757ad2d882a02a31062289b030f054b983d6e8422d99'),
+     ('public','v13_live_money_policy','strata_review_policy_guard','594e25a237d8901b70cf052985899e89bdecb3e2475fe437298b8f9d54fe2c52'),
      ('private','strata_class_review_v2','strata_immutable_class_receipt','3e468b675d2ddb58b45eff20c2f7e681418ee174f4a36a2dd4fc7f9e1b7f3caa'),
      ('private','strata_class_revocation_v2','strata_immutable_class_receipt','3e468b675d2ddb58b45eff20c2f7e681418ee174f4a36a2dd4fc7f9e1b7f3caa')))=5 AS ok`,
  [JSON.stringify(permissions.map(([rel,rd,upd,ins])=>({rel,rd,upd,ins}))),priceGate]);
