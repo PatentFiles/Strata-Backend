@@ -30,6 +30,10 @@ before(async()=>{
  await pool.query(readFileSync("../../lib/db/drizzle/0050_strata_live_decision_history.sql","utf8"));
  // The exact live-history read model requires historical owner selection evidence.
  // Disposable fixture creates only the read columns; production migrations own the actual table.
+ await pool.query(`CREATE TABLE private.strata_protective_exit_local_no_send(
+  reservation_id uuid PRIMARY KEY,owner_user_id uuid NOT NULL,execution_account_id text NOT NULL,
+  client_order_id text NOT NULL,market_ticker text NOT NULL,reducing_side text NOT NULL,reason text NOT NULL,
+  UNIQUE(execution_account_id,client_order_id))`);
  await pool.query(`CREATE TABLE private.strata_owner_bot_selection_history(
   execution_account_id text NOT NULL,owner_user_id uuid NOT NULL,
   to_bot_id text NOT NULL,approved_at timestamptz NOT NULL,
@@ -356,4 +360,59 @@ test('Warren V2 observation fields are scoped, numeric, non-authoritative and ex
  const exported=await readLiveHistoryExportBatch(owner,{recordType:'LIVE_DECISION',limit:'1000'});
  const found=exported.rows.find(x=>x.row_id==='decision:'+event.id);
  assert.ok(found);assert.equal((found.details as any).facts.warrenV2YesProbability,.65);
+});
+
+test('exit history uses its exact immutable parent bot and retained no-send receipt without inventing fills',async()=>{
+ const m='KXBTC15M-EXIT-HISTORY',at=new Date(now-500).toISOString();
+ const entry={source:{bot_strategy_id:WARREN_BOT,worker_pin:{releaseSha:sha}}};
+ const held={ownedEvaluation:{source:{btc_price:44596.53,target:44659.77,signed_buffer:-63.24,
+  velocity:4.5979,evaluated_at:at,worker_pin:{releaseSha:sha}},
+  decision:{reason:'Exited because directional velocity faded',positionExitReason:'Momentum invalidated'}}};
+ const ids=['parent-audit','foreign-parent','child-audit','foreign-child','wrong-market-child','recorded-child'];
+ try{
+  for(const [id,account] of [['parent-audit','account-a'],['foreign-parent','account-b']])
+   await pool.query(`INSERT INTO public.v13_production_intent
+    (id,account_id,market,side,kind,state,terminal,created_at,filled_hundredths,decision,request)
+    VALUES($1,$2,$3,'NO','ENTRY','TERMINAL',true,$4,700,$5,'{}')`,[id,account,m,new Date(now-1000),entry]);
+  for(const [id,parent,market,decision] of [
+   ['child-audit','parent-audit',m,held],['foreign-child','foreign-parent',m,held],
+   ['wrong-market-child','parent-audit',m+'-OTHER',held],
+   ['recorded-child','parent-audit',m,{...held,source:{bot_strategy_id:'v13-champion-2-c52-confirm53'}}]]){
+   await pool.query(`INSERT INTO public.v13_production_intent
+    (id,account_id,market,side,kind,state,terminal,created_at,filled_hundredths,parent_id,decision,request,client_order_id)
+    VALUES($1,'account-a',$2,'NO','EXIT','BLOCKED',true,$3,0,$4,$5,'{"limitMicros":700000}',$6)`,
+    [id,market,at,parent,decision,'v13p-'+id]);
+  }
+  await pool.query(`INSERT INTO private.strata_protective_exit_local_no_send VALUES
+   ('90000000-0000-4000-8000-000000000001',$1,'account-a','v13p-child-audit',$2,'NO','final_evidence_expired')`,[A,m]);
+  await pool.query(`INSERT INTO public.v13_production_observation VALUES
+   ('warren-refusal-fixture','account-a','PROTECTIVE_EXIT_REFUSAL',$1,$2)`,
+   [{id:'child-audit',reason:'protective_exit_unknown_marker_unverified',diagnosticOnly:true},at]);
+  const query={market:m,from:new Date(now-2000).toISOString(),to:new Date(now+1000).toISOString()};
+  const page=await readLiveHistory(owner,query),child=page.rows.find(r=>r.row_id==='intent:child-audit')!;
+  assert.equal(child.bot_id,WARREN_BOT);assert.equal(child.bot_source,'RECORDED_INTENT');
+  assert.equal(child.details.botIdentityOrigin,'parent_entry');
+  assert.equal(child.reason_code,'protective_exit_final_evidence_expired');
+  assert.match(String(child.reason_detail),/Exit was not sent/);
+  assert.equal(child.details.btcPrice,'44596.53');assert.equal(child.details.velocity,'4.5979');
+  assert.equal(child.details.exitTrigger,'Momentum invalidated');
+  assert.equal(child.details.originalRefusal,'protective_exit_unknown_marker_unverified');
+  assert.equal(child.submitted_orders,0);assert.equal(child.fill_count,'0');assert.equal(child.net_pnl_micros,null);
+  assert.equal(page.rows.find(r=>r.row_id==='intent:foreign-child')?.bot_id,null);
+  assert.equal(page.rows.find(r=>r.row_id==='intent:wrong-market-child')?.bot_id,null);
+  assert.equal(page.rows.find(r=>r.row_id==='intent:recorded-child')?.bot_id,'v13-champion-2-c52-confirm53');
+  const exported:Record<string,unknown>[]=[];let cursor:string|undefined,scanned=0;
+  do{const batch=await readLiveHistoryExportBatch(owner,{...query,limit:'1000',cursor});
+   exported.push(...batch.rows);cursor=batch.nextCursor??undefined;assert.ok(++scanned<10);
+  }while(cursor);
+  assert.deepEqual(exported.find(r=>r.row_id==='intent:child-audit'),child);
+  // A receipt from a different owner can never explain this account's order.
+  await pool.query('UPDATE private.strata_protective_exit_local_no_send SET owner_user_id=$1',[B]);
+  const denied=(await readLiveHistory(owner,query)).rows.find(r=>r.row_id==='intent:child-audit')!;
+  assert.equal(denied.reason_code,'ledger_blocked_reason_unrecorded');
+ }finally{
+  await pool.query("DELETE FROM public.v13_production_observation WHERE id='warren-refusal-fixture'");
+  await pool.query("DELETE FROM private.strata_protective_exit_local_no_send WHERE client_order_id='v13p-child-audit'");
+  await pool.query('DELETE FROM public.v13_production_intent WHERE id=ANY($1::text[])',[ids]);
+ }
 });
