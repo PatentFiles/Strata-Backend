@@ -3,7 +3,7 @@ import {ownerClient} from "./ownerClient";
 
 /** Only the isolated issuer may serve this first-party page. The private
  * forward must terminate on loopback, with no public or shared ingress. */
-export function mountOwnerApp(app:Express,authIssuer:string,publishableKey:string) {
+export function mountOwnerApp(app:Express,authIssuer:string,publishableKey:string,price=false) {
   if(!/^https:\/\/[a-z0-9]{20}\.supabase\.co\/auth\/v1$/.test(authIssuer)||
      !/^sb_publishable_[A-Za-z0-9_-]{16,160}$/.test(publishableKey))throw Error("owner_client_configuration_required");
   const base="/rounding/direct/owner";
@@ -45,12 +45,13 @@ button:disabled{opacity:.45;cursor:default}#revoke{background:#8e3126}#logout{co
 <button id="verify">Verify code</button></section>
 <section id="lookup" hidden><h2>Review account evidence</h2>
 <label>Execution account ID<input id="account" spellcheck="false" autocomplete="off"></label>
-<button id="preview">Preview evidence</button></section>
-<section id="review" hidden><h2>Owner decision</h2><div id="evidence"></div>
+${price?'<button id="policy">Preview Champion pricing</button> ':""}<button id="preview">Preview evidence</button></section>
+<section id="review" hidden><h2 id="title">Owner decision</h2><div id="evidence"></div>
 <p><a href="https://docs.kalshi.com/getting_started/fee_rounding" target="_blank" rel="noreferrer noopener">Kalshi fee rounding documentation</a></p>
 <p id="clock" role="timer"></p>
 <label id="duration">Approval duration<select id="minutes"><option>15</option><option>30</option><option>60</option><option>120</option></select></label>
-<label><input type="checkbox" id="ack"> I have checked this account, its Direct membership and the rounding rules.</label>
+${price?'<label id="feeWindow" hidden><input type="checkbox" id="feeAck"> I approve reducing the maximum age of fee evidence from 15,000 ms to 5,000 ms for this policy.</label>':""}
+<label><input type="checkbox" id="ack"><span id="attest"> I have checked this account, its Direct membership and the rounding rules.</span></label>
 <div><button id="approve" disabled>Approve Direct rounding</button>
 <button hidden id="revoke" disabled>Revoke my approval</button></div></section>
 <p id="status" role="status" aria-live="polite">Sign in and verify your enrolled authenticator to continue.</p>

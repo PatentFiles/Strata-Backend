@@ -36,6 +36,30 @@ const bundled=await build({entryPoints:[entry],bundle:true,write:false,platform:
   }}],
 });
 const source=bundled.outputFiles[0].text;
+// Importing the owner registry creates the first-entry query scope. Its
+// constructor is inert. Reading or entering a worker scope during process
+// configuration is forbidden, even if the caller catches the exception.
+function offlineRequire(name,calls){
+  if(name==="node:async_hooks"){
+    const forbidden=()=>{calls.push({kind:"forbidden-scope"});throw Error("worker_scope_forbidden_in_configuration_test");};
+    return Object.freeze({AsyncLocalStorage:class {
+      getStore(){return forbidden();}
+      run(){return forbidden();}
+    }});
+  }
+  assert.equal(name,"node:crypto");
+  return Object.freeze({createHash});
+}
+test("configuration permits only inert scope construction and policy hashing",()=>{
+  const calls=[];
+  const scope=new (offlineRequire("node:async_hooks",calls).AsyncLocalStorage)();
+  assert.equal(calls.length,0);
+  assert.throws(()=>scope.getStore(),/worker_scope_forbidden/);
+  assert.throws(()=>scope.run({},()=>assert.fail("unreachable")),/worker_scope_forbidden/);
+  assert.equal(calls.length,2);
+  assert.throws(()=>offlineRequire("node:net",calls),assert.AssertionError);
+  assert.deepEqual(Object.keys(offlineRequire("node:crypto",calls)),["createHash"]);
+});
 function construct(value,{extra={},throwDiagnostic=false}={}){
   const calls=[],diagnostics=[],envReads=[];
   const values=Object.freeze({...extra,...(value===undefined?{}:{[flag]:value})});
@@ -43,11 +67,7 @@ function construct(value,{extra={},throwDiagnostic=false}={}){
     set(){throw Error("environment_mutation_forbidden");}});
   const module={exports:{}};
   const context={module,exports:module.exports,process:{env},calls,
-    // The owner registry hashes its policy at import. Keep all other imports forbidden.
-    require(name){
-      assert.equal(name,"node:crypto");
-      return Object.freeze({createHash});
-    },
+    require(name){return offlineRequire(name,calls);},
     console:{warn(...args){diagnostics.push(args);if(throwDiagnostic)throw Error("diagnostic_unavailable");}},
     Date:{now(){throw Error("eligibility_clock_forbidden_in_configuration_test");}},
     performance:{now(){throw Error("clock_forbidden_in_configuration_test");}},

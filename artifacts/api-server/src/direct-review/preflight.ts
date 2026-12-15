@@ -1,5 +1,6 @@
 import type {PoolClient} from "pg";
 import {policyDigest,retainedDiagnostic} from "../lib/strata/directRoundingReviewEvidence";
+import {priceGate,checkPriceIssuer} from "./pricePreflight";
 import {login,writer} from "./config";
 
 // Effective privileges include PUBLIC and inherited privileges. Lock columns
@@ -110,6 +111,7 @@ SELECT session_user=$1 AND current_user=session_user
  AND NOT EXISTS(SELECT 1 FROM principals p JOIN pg_catalog.pg_proc f ON f.prosecdef
     JOIN pg_catalog.pg_namespace n ON n.oid=f.pronamespace
     WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND f.oid<>(SELECT oid FROM gate) AND NOT EXISTS(SELECT 1 FROM second_gate g WHERE g.oid=f.oid)
+      AND NOT ($8::boolean AND p.rolname=$1 AND f.oid IS NOT DISTINCT FROM to_regprocedure($9))
       AND has_schema_privilege(p.oid,n.oid,'USAGE') AND has_function_privilege(p.oid,f.oid,'EXECUTE'))
  AND NOT EXISTS(SELECT 1 FROM runtime r,objects o
     WHERE o.relation IN ('private.strata_direct_review_custody_v1','private.strata_direct_rounding_review_audit',
@@ -151,7 +153,8 @@ SELECT session_user=$1 AND current_user=session_user
 export async function checkIssuerRoles(c: PoolClient,runMode=false) {
   const columns=runMode?[...runPermissions,armPermission]:
     permissions.map(([relation,rd,upd,ins])=>({relation,rd,upd,ins}));
+  const price=runMode&&process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA!==undefined;
   const result = await c.query(CHECK,[login,writer,JSON.stringify(columns),
-    retainedDiagnostic.receiptDigest,policyDigest,runMode,runGate]);
-  return result.rows.length===1 && result.rows[0]?.permitted===true;
+    retainedDiagnostic.receiptDigest,policyDigest,runMode,runGate,price,priceGate]);
+  return result.rows.length===1 && result.rows[0]?.permitted===true && (!price||await checkPriceIssuer(c));
 }

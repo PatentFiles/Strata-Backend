@@ -90,7 +90,38 @@ if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
     if(!sha||!/^[a-f0-9]{40}$/.test(sha))throw Error('expected exact combined review revision');
     env.STRATA_COMBINED_FIXTURE_SHA=sha;
     if(process.argv[5]==="controlled-run")env.STRATA_TEST_CONTROLLED_RUN="true";
-    if(process.argv[6]!==undefined){
+    if(process.argv[5]==="controlled-run"&&/^brti-(incident|fixed|slow|gap|price|lease|credential|reserve|stop|unknown|late|fast|off)$/.test(process.argv[6]??"")){
+      env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED="false";
+      env.STRATA_DISPOSABLE_BRTI_CASE=process.argv[6].slice(5);
+      const profile=/^class-(49|50|50R|50N|52|53)-(4[5-9]|5[0-4])(?:-(tail|double|guards))?$/.exec(process.argv[7]??"");
+      if(profile){
+        if(process.argv.length!==8)throw Error("unexpected class argument");
+        const [,signal,ask,stress]=profile;
+        if(stress&&!(mode==="reviewed"&&signal==="49"&&ask==="47"&&
+          ((stress==="double"&&process.argv[6]==="brti-late")||
+           (stress==="tail"&&process.argv[6]==="brti-incident")||
+           (stress==="guards"&&process.argv[6]==="brti-fast"))))throw Error("invalid class stress mode");
+        env.STRATA_FIXTURE_FINAL_CENTS=ask;
+        env.STRATA_FIXTURE_SIGNAL_CENTS=signal.slice(0,2);
+        env.STRATA_FIXTURE_CLASS_VARIANT=signal;
+        if(stress)env.STRATA_FIXTURE_CLASS_STRESS=stress;
+      }else if(process.argv[7]!==undefined){
+        if(process.argv[7]!=="baseline"||!["incident","fixed","slow","gap"].includes(env.STRATA_DISPOSABLE_BRTI_CASE))
+          throw Error("unexpected baseline comparison");
+        env.STRATA_DISPOSABLE_BRTI_BASELINE="true";
+      }
+    }else if(process.argv[5]==="controlled-run"&&process.argv[6]==="fee-window"&&process.argv.length===8){
+      if(!["15000","5000","3500","10000","no-consent"].includes(process.argv[7]))throw Error("unknown fee-window predecessor");
+      env.STRATA_FIXTURE_FEE_WINDOW=process.argv[7];
+      // Use the existing hard-fenced class setup, terminating before a run or worker claim.
+      env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED="false";
+      env.STRATA_DISPOSABLE_BRTI_CASE="price";
+      env.STRATA_FIXTURE_CLASS_VARIANT=env.STRATA_FIXTURE_SIGNAL_CENTS="50";
+      env.STRATA_FIXTURE_FINAL_CENTS="53";
+    }else if(process.argv[5]==="controlled-run"&&process.argv[6]==="class-recross"&&process.argv.length===7){
+      env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED="false";
+      env.STRATA_FIXTURE_CLASS_RECROSS="true";
+    }else if(process.argv[6]!==undefined){
       if(process.argv[5]!=="controlled-run"||process.argv[6]!=="eight-hours")throw Error("unknown run profile");
       env.STRATA_DISPOSABLE_SQL_CLOCK=join(root,"advance-eight-hours");
       // Install the JS clock before imports capture Date.now. No SQL rewriting,
@@ -190,6 +221,16 @@ try {
   } else {
     const testFile = telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
     if(ownerBrowser||provisioning||env.STRATA_COMBINED_FIXTURE_SHA||testFile==="src/direct-review/owner.postgres.test.ts"){
+      if(env.STRATA_FIXTURE_CLASS_VARIANT||env.STRATA_FIXTURE_CLASS_RECROSS){
+        const digest=process.env.STRATA_FIXTURE_ISSUER_DIGEST;
+        if(!/^[a-f0-9]{64}$/.test(digest??""))throw Error("exact private issuer source digest required");
+        env.STRATA_FIXTURE_ISSUER_DIGEST=digest;
+        if(env.STRATA_FIXTURE_FEE_WINDOW||env.STRATA_DISPOSABLE_BRTI_CASE==="incident"&&env.STRATA_FIXTURE_CLASS_VARIANT==="50"){
+          if(!process.env.STRATA_TEST_CHROME)throw Error("isolated browser required");
+          env.STRATA_TEST_CHROME=process.env.STRATA_TEST_CHROME;
+          if(process.env.STRATA_TEST_PLAYWRIGHT_MODULES)env.NODE_PATH+=delimiter+process.env.STRATA_TEST_PLAYWRIGHT_MODULES;
+        }
+      }
       if(ownerBrowser){
         env.STRATA_OWNER_CLIENT_TEST="true";
         if(process.argv[3]==="controlled-run")env.STRATA_TEST_CONTROLLED_RUN="true";

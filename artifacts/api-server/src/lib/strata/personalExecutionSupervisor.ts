@@ -60,7 +60,7 @@ import { reserveOwnedEmergencyExitProof } from "./ownerFeeEmergencyExitReserve";
 import { dispatchReviewedProtectiveExitOnce, beginIndependentProtectiveInitialFee,drainIndependentProtectiveInitialFee } from "./ownerFeeEmergencyExitSignedDispatch";
 import { verifyProtectiveExitStartupRelease } from "./protectiveExitStartupRelease";
 import { verifyPersonalStartupAuthority } from "./personalStartupAuthority";
-import {checkContinuousEligibility,renewContinuousTechnicalLease,hasContinuousGrantHistory} from "./continuousExecutionAuthorization";
+import {checkContinuousEligibility,renewContinuousTechnicalLease,hasContinuousGrantHistory,readEntryStanding} from "./continuousExecutionAuthorization";
 import {deployedGitSha,requireIndependentPaperCutover} from "./deployedGitSha";
 import {
   openOwnedExecutionSession,
@@ -1404,10 +1404,9 @@ export function createProductionPersonalSession(
     session.executor.authorizeFinalEntry=async tx=>{
       if(protectiveExitPending)throw Error("production_protective_exit_reconciliation_pending");
       const sha=deployedGitSha();
-      const hasGrant=/^[a-f0-9]{40}$/.test(sha)
-        ?await hasContinuousGrantHistory(tx,input.userId,sha):false;
-      const eligible=hasGrant
-        ?await checkContinuousEligibility(tx,input.userId,sha)
+      const standing=/^[a-f0-9]{40}$/.test(sha)
+        ?await readEntryStanding(tx,input.userId,input.accountId,sha):null;
+      const eligible=standing?.enrolled?standing.allowed
         :(await verifyProtectiveExitStartupRelease(tx,input.userId)).ok;
       technicalRelease.completeReconciliation(eligible);
       if(!eligible)throw new Error("production_entry_release_not_current");

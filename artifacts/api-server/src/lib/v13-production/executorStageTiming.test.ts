@@ -63,7 +63,7 @@ test("5001ms source remains rejected under the unchanged five-second policy and 
  ]);
 });
 
-test("real prepare path preserves price refusal and records normalized book for each side",async()=>{
+async function checkPrepareRefusal(hasReferencePolicy:boolean){
  for(const direction of ["DOWN","UP"] as const){
   const now=10000,down=direction==="DOWN";
   const source={evaluation_source:"paper",strategy_parameter_set_id:V13_CHAMPION_PARAMETER_SET.id,
@@ -85,6 +85,7 @@ test("real prepare path preserves price refusal and records normalized book for 
   const ledger={accountId:"account",pool:{query:async()=>({rows:[source]})},
    transaction:async(fn:(tx:unknown,a:unknown)=>unknown)=>fn(tx,{id:"account",cash_micros:"25000000",reserved_micros:"0"}),
    policy:async()=>({entryPolicyVersion:V13_LEGACY_ENTRY_POLICY,maxQuoteAgeMs:5000,
+    ...(hasReferencePolicy?{entryLimitSource:"SIGNAL_REFERENCE_OFFER"}:{}),
     capitalLimitCents:2500,maxEntryStakeCents:500,strategyParameterSetId:V13_CHAMPION_PARAMETER_SET.id,
     strategyParameterHash:V13_CHAMPION_PARAMETER_HASH})};
   const executor=new ProductionExecutor(ledger as never,{mode:"SIMULATION",market:async(_market:string,side:string)=>{
@@ -94,6 +95,11 @@ test("real prepare path preserves price refusal and records normalized book for 
   }} as never,()=>now);
   executor.gate=async()=>{};
   const events:StageTiming[]=[];executor.timingObserver=e=>{events.push(e);throw Error("observer_failure")};
+  if(!hasReferencePolicy){
+   await assert.rejects(executor.prepareEntry("evaluation"),/^Error: live_money_class_authority_unproven$/);
+   assert.equal(writes,0);assert.equal(bookReads,1);
+   continue;
+  }
   await assert.rejects(executor.prepareEntry("evaluation"),error=>{
    assert.match((error as Error).message,/^live_money_best_ask_above_signal_ceiling$/);
    assert.deepEqual(getPrepareEntryPriceFacts(error),{referenceOfferMicros:480000,effectiveCeilingMicros:480000,recheckAskMicros:490000});
@@ -104,4 +110,6 @@ test("real prepare path preserves price refusal and records normalized book for 
   assert.equal(d.reason,"live_money_best_ask_above_signal_ceiling");
   assert.equal(d.entryPrice?.effectiveCeiling,.48);assert.equal(d.entryPrice?.bestAskDollars,.49);
  }
-});
+}
+test("real prepare path preserves price refusal and records normalized book for each side",()=>checkPrepareRefusal(true));
+test("missing entry limit source refuses authority before classifying a price refusal on either side",()=>checkPrepareRefusal(false));

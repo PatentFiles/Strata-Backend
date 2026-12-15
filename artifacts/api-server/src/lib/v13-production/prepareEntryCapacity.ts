@@ -16,6 +16,30 @@ export async function readPrepareEntryCapacity(
  accountId:string,dayStart:Date,
 ):Promise<{open:string;basis:string;total_loss:string;daily_loss:string}> {
  const {rows}=await query(PREPARE_ENTRY_CAPACITY_SQL,[accountId,dayStart]);
+ return verifyCapacity(rows);
+}
+
+export const ownedStakeLock=(owner:"$2"|"$3",afterCapacity=false)=>`SELECT s.configured_stake_cents, s.revision,s.risk_preset_id,s.risk_preset_revision,s.risk_capital_cents
+        FROM strata_configured_stake s
+        JOIN v13_production_account a ON a.id = s.execution_account_id
+        WHERE s.execution_account_id = $1 AND a.owner_user_id = ${owner}::uuid
+        ${afterCapacity?"AND NOT capacity.has_prepared ":""}FOR UPDATE OF s`;
+
+// A pending order must still prevent taking the stake lock. The materialized
+// capacity read precedes the correlated, uniquely scoped FOR UPDATE.
+const CAPACITY_WITH_STAKE=`WITH capacity AS MATERIALIZED (${PREPARE_ENTRY_CAPACITY_SQL})
+ SELECT capacity.*,locked.* FROM capacity
+ LEFT JOIN LATERAL (${ownedStakeLock("$3",true)}) locked ON true`;
+
+export async function readFirstEntryCapacity(
+ query:(sql:string,params:unknown[])=>Promise<{rows:Record<string,unknown>[]}>,
+ accountId:string,dayStart:Date,owner:string,
+){
+ const {rows}=await query(CAPACITY_WITH_STAKE,[accountId,dayStart,owner]);
+ return {capacity:verifyCapacity(rows),stake:rows[0]!};
+}
+
+function verifyCapacity(rows:Record<string,unknown>[]){
  requireProof(Array.isArray(rows)&&rows.length===1&&rows[0]&&typeof rows[0].has_prepared==='boolean',
   'production_prepare_capacity_unverified');
  const row=rows[0];

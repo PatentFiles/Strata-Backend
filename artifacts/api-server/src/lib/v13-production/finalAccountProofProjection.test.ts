@@ -378,3 +378,45 @@ for (const [name,mutate,expected] of [
   ["ambiguous returned event rows refuse",(f:MalformedFixture)=>f.eventRows=[{event_id:"fill:fill",digest:digest(fill)},{event_id:"fill:fill",digest:digest(fill)}],"production_final_event_history_ambiguous"],
   ["batch query failure propagates",(f:MalformedFixture)=>f.rejectSql="SELECT event_id,digest","fixture-query-failed"],
 ] as const) test(`final event digest batch: ${name}`,async()=>{const f=defaultFixture();mutate(f);const out=await run(f);assert.equal(out.result,expected);assert.equal(out.calls.filter(c=>c.sql===projectionSql).length,1);});
+
+// The projection is optional. No observation escapes before the signed
+// account, settlements, positions and active transaction have all passed.
+test("fixed Direct FINAL basis is exact and local to the locked signed snapshot",async()=>{
+  const flag="STRATA_ECONOMIC_EXIT_FINALITY_ENABLED",was=process.env[flag];
+  let amount:unknown="9007199254740993",reads=0,wrongPosition=false,include=true;
+  const tx={
+    query:async(sql:string,params:unknown[])=>{
+      if(sql.startsWith("BEGIN;"))return [{command:"BEGIN"},{command:"SELECT",rows:[a]}];
+      if(sql==="COMMIT"||sql==="ROLLBACK")return {rows:[]};
+      assert.ok(sql.includes(" AS receipts")&&sql.includes(projectionSql));
+      assert.equal(sql.includes(" AS position_basis"),include);
+      if(include)assert.match(sql,/sum\(basis_micros\),0\)::text\s+FROM public\.v13_production_position WHERE account_id=\$1\) AS position_basis/);
+      assert.equal(params[0],a.id);reads++;
+      return {rows:[{receipts:[],known:[intent],positions:wrongPosition?[]:pos,
+        events:Object.entries(events).map(([event_id,digest])=>({event_id,digest})),
+        ...(include?{position_basis:amount}:{})}]};
+    },
+    release(){},
+  };
+  const ledger=new ProductionLedger({connect:async()=>tx} as never,a.id);
+  const observations:bigint[]=[];
+  const record=(v:bigint)=>{observations.push(v);};
+  const read=()=>ledger.transaction((c,account)=>ledger.finalAccountProof(c,account,
+    snap as never,now,"bounded-prepare",include?record:undefined));
+  try{
+    process.env[flag]="true";
+    await assert.rejects(ledger.finalAccountProof(tx as unknown as PoolClient,a,snap as never,now,
+      "bounded-prepare",record),/production_final_position_basis_unverified/);
+    assert.equal(reads,0);
+    await read();amount="0";await read();
+    assert.deepEqual(observations,[9007199254740993n,0n]);
+    for(amount of [undefined,null,0,-1,"-1","1.5","00",""," 1",false]){
+      await assert.rejects(read(),/production_final_position_basis_unverified/);
+    }
+    amount="3000";wrongPosition=true;
+    await assert.rejects(read(),/production_final_position_changed/);
+    wrongPosition=false;include=false;await read();
+    assert.deepEqual(observations,[9007199254740993n,0n]);
+    assert.equal(reads,14);
+  }finally{if(was===undefined)delete process.env[flag];else process.env[flag]=was;}
+});

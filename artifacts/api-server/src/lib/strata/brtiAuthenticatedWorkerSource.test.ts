@@ -67,7 +67,18 @@ test("runtime wiring preserves existing live exits and protects every BRTI entry
  const source=readFileSync(resolve(root,"src/lib/v13-production/directEntrySource.ts"),"utf8");
  const worker=readFileSync(resolve(root,"src/lib/v13-production/worker.ts"),"utf8");
  assert.match(source,/btc:useBrti\?createDecisionBrtiReader\(\):feeds\.btc/);
- assert.match(source,/this\.#usesBrti&&\(!s\.brti\|\|!isCurrentDecisionBrti\(s\.brti\)\)/);
+ // Entry takes exactly one status sample. The former boolean expression
+ // cannot distinguish a custody gap from authentic expiry.
+ const entry=source.slice(source.indexOf(" async readExact("),source.indexOf(" async #heldPosition("));
+ assert.match(entry,/if\(this\.#usesBrti\)\{[\s\S]*const status=s\.brti\?decisionBrtiStatus\(s\.brti\):"missing";\s*if\(status!=="current"\)\{/);
+ assert.equal(entry.match(/decisionBrtiStatus\(s\.brti\)/g)?.length,1);
+ assert.match(entry,/onBrtiRefusal\?\.\(status==="expired"\?"brti_expired":status==="invalid"\?"brti_invalid":"brti_missing"\);\s*return null;/);
+ // Only the locked held fence can classify still-authentic expiry.
+ assert.match(source,/this\.#readHeld\(db,id,parentId,now,false\)/);
+ assert.match(source,/allowExpired\?decisionBrtiStatus\(s\.brti\)==="invalid":!isCurrentDecisionBrti\(s\.brti\)/);
+ assert.match(source,/return status==="expired"\?"brti_expired":status==="current";/);
+ const dispatch=readFileSync(resolve(root,"src/lib/strata/ownerFeeEmergencyExitSignedDispatch.ts"),"utf8");
+ assert.match(dispatch,/if\(custody==="brti_expired"\)return \{attempted:false,receipt:null,expiredBeforeSend:true,[^}]+\};\s*if\(custody!==true\)return denied\("held_source_custody"\);/);
  assert.match(source,/this\.#observeBrti\(btc\.brti\)/);
  assert.match(source,/evaluateV13Strategy\(input\)/);
  assert.doesNotMatch(source,/liveEmergencyPolicyBlockReason/);
