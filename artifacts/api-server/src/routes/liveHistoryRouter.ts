@@ -1,10 +1,21 @@
 import {readLiveHistoryExportBatch} from "../lib/strata/liveHistoryExport";
 import { Router, type IRouter, type RequestHandler } from "express";
-import {readLiveHistory,LiveHistoryRequestError} from "../lib/strata/liveHistoryReadModel";
+import {readLiveHistory,readLiveHistoryAccounts,LiveHistoryRequestError} from "../lib/strata/liveHistoryReadModel";
 
 /** Read-only authenticated ledger and live decision projection. */
 export function createLiveHistoryRouter(requireUser: RequestHandler): IRouter {
   const router: IRouter = Router();
+  const directoryReads=new Set<string>();
+  router.get('/live-history/accounts',requireUser,async(req,res)=>{
+    res.setHeader('Cache-Control','private, no-store');
+    const actor=res.locals.strata as {subject:string;role:string|null}|undefined;
+    if(!actor){res.status(401).json({error:'Unauthorized'});return;}
+    if(directoryReads.has(actor.subject)||directoryReads.size>=4){res.setHeader('Retry-After','2');res.status(429).json({error:'history_account_directory_busy'});return;}
+    directoryReads.add(actor.subject);
+    try{const result=await readLiveHistoryAccounts(actor,req.query);if(!res.destroyed)res.json(result);}
+    catch(e){if(!res.destroyed){if(e instanceof LiveHistoryRequestError)res.status(e.status).json({error:e.message});else res.status(503).json({error:'history_account_directory_unavailable'});}}
+    finally{directoryReads.delete(actor.subject);}
+  });
   const active=new Set<string>();
   const acquire=(subject:string)=>{if(active.has(subject)||active.size>=2)return false;active.add(subject);return true;};
   router.get("/live-history", requireUser, async (req,res)=>{

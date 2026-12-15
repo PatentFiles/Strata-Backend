@@ -4,7 +4,7 @@ import {readFileSync} from "node:fs";
 import {pool} from "@workspace/db";
 import {V13_CHAMPION_PARAMETER_HASH} from '@workspace/v13-strategy';
 import {normalizeLiveDecision,writeLiveDecisionBatch,liveAnalyticsFailure,normalizeLinkedLiveDecision,confirmedBatch} from "../v13-production/liveDecisionAnalytics";
-import {readLiveHistory,parseLiveHistoryQuery,LiveHistoryRequestError} from "./liveHistoryReadModel";
+import {readLiveHistory,readLiveHistoryAccounts,parseLiveHistoryQuery,LiveHistoryRequestError} from "./liveHistoryReadModel";
 const url=process.env.V13_DISPOSABLE_DATABASE_URL;
 assert.match(url??"",/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/);
 assert.equal(process.env.DATABASE_URL,url);
@@ -415,4 +415,40 @@ test('exit history uses its exact immutable parent bot and retained no-send rece
   await pool.query("DELETE FROM private.strata_protective_exit_local_no_send WHERE client_order_id='v13p-child-audit'");
   await pool.query('DELETE FROM public.v13_production_intent WHERE id=ANY($1::text[])',[ids]);
  }
+});
+test('lightweight account directory survives unavailable history and never trusts a forged administrator',async()=>{
+ const own=await readLiveHistoryAccounts(owner,{});assert.equal(own.version,'LIVE_HISTORY_ACCOUNTS_V1');
+ assert.deepEqual(own.accounts.map(a=>a.id),['account-a']);
+ const all=await readLiveHistoryAccounts(admin,{scope:'all'});assert.deepEqual(new Set(all.accounts.map(a=>a.id)),new Set(['account-a','account-b']));
+ await assert.rejects(readLiveHistoryAccounts(owner,{scope:'all'}),e=>e instanceof LiveHistoryRequestError&&e.status===403);
+ await assert.rejects(readLiveHistoryAccounts({...owner,role:'ADMIN'},{scope:'all'}),e=>e instanceof LiveHistoryRequestError&&e.status===403);
+ await assert.rejects(readLiveHistoryAccounts(admin,{scope:'all',account:'account-b'}),e=>e instanceof LiveHistoryRequestError&&e.status===400);
+ // The directory depends only on owner/account metadata, not the activity log.
+ const client=await pool.connect();await client.query('BEGIN');
+ try{await client.query('ALTER TABLE private.strata_live_decision_log_v1 RENAME TO unavailable_test_log');
+  const oneConnection={connect:async()=>({query:(sql:string,v?:unknown[])=>{
+   if(sql.startsWith('BEGIN')||sql==='COMMIT'||sql==='ROLLBACK')return Promise.resolve({rows:[]});
+   return client.query(sql,v);
+  },release(){}})};
+  const result=await readLiveHistoryAccounts(admin,{scope:'all'},oneConnection as never);assert.equal(result.accounts.length,2);
+ }finally{await client.query('ROLLBACK');client.release();}
+});
+
+test('reporting index is idempotent and high-volume noise cannot hide exact owner refusal evidence',async()=>{
+ const migration=readFileSync('../../supabase/migrations/20261215145627_live_history_exit_refusal_lookup.sql','utf8');
+ const c=await pool.connect();try{await c.query('BEGIN');await c.query(migration);await c.query(migration);await c.query('COMMIT');}finally{c.release();}
+ await pool.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,observed_at)
+ SELECT 'noise-'||g,'account-b','UNRELATED',jsonb_build_object('id','blocked-exit','padding',repeat('x',500)),clock_timestamp()
+ FROM generate_series(1,30000) g`);
+ const indexes=await pool.query("SELECT indisvalid FROM pg_index WHERE indexrelid='public.strata_history_exit_refusal_lookup_v1'::regclass");assert.equal(indexes.rows[0].indisvalid,true);
+ const scope=await readLiveHistory(owner,{});assert.ok(scope.rows.every(r=>r.account_id==='account-a'));
+ assert.equal(scope.rows.filter(r=>r.row_id==='intent:blocked-exit').length,1);
+ await pool.query("DELETE FROM public.v13_production_observation WHERE kind='UNRELATED'");
+});
+
+test('summary covering index stays private and does not change projected records or totals',async()=>{
+ const before=await readLiveHistory(admin,{scope:'all'});
+ const c=await pool.connect();try{await c.query('BEGIN');const sql=readFileSync('../../supabase/migrations/20261215150624_live_history_summary_cover.sql','utf8');await c.query(sql);await c.query(sql);await c.query('COMMIT');}finally{c.release();}
+ const after=await readLiveHistory(admin,{scope:'all',from:before.from,to:before.to});assert.deepEqual(after,before);
+ const p=await pool.query("SELECT has_table_privilege('authenticated','private.strata_live_decision_log_v1','SELECT') AS allowed");assert.equal(p.rows[0].allowed,false);
 });

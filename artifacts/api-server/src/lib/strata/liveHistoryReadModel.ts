@@ -69,6 +69,17 @@ WITH accounts AS MATERIALIZED (
  WHERE i.created_at BETWEEN $4::timestamptz AND $5::timestamptz
  AND ($15::text IS DISTINCT FROM 'LIVE_DECISION')
  AND ($14::text[] IS NULL OR i.id=ANY($14::text[]))
+), exit_refusals AS MATERIALIZED (
+ -- Resolve the first recorded refusal once for the filtered intent cohort.
+ -- A correlated lateral scan here previously scanned the entire observation
+ -- journal once per EXIT, timing out even when the requested page was small.
+ SELECT DISTINCT ON (o.account_id,o.payload->>'id') o.account_id,
+   o.payload->>'id' AS intent_id,o.payload->>'reason' AS reason,o.observed_at
+ FROM public.v13_production_observation o JOIN intents i
+   ON i.kind='EXIT' AND i.account_id=o.account_id AND i.id=o.payload->>'id'
+ WHERE o.kind='PROTECTIVE_EXIT_REFUSAL' AND o.payload->>'diagnosticOnly'='true'
+   AND o.payload->>'reason' ~ '^[a-z][a-z0-9_]{0,127}$'
+ ORDER BY o.account_id,o.payload->>'id',o.observed_at,o.id
 ), ledger_rows AS MATERIALIZED (
  SELECT 'intent:'||i.id AS row_id,i.created_at AS observed_at,
    i.account_id,COALESCE(NULLIF(btrim(i.display_name),''),'Unnamed account') AS account_name,
@@ -148,13 +159,7 @@ WITH accounts AS MATERIALIZED (
  LEFT JOIN public.v13_production_intent parent ON i.kind='EXIT' AND parent.id=i.parent_id
   AND parent.account_id=i.account_id AND parent.kind='ENTRY'
   AND parent.market=i.market AND parent.side=i.side AND parent.created_at<=i.created_at
- LEFT JOIN LATERAL (
-  SELECT o.payload->>'reason' AS reason,o.observed_at FROM public.v13_production_observation o
-  WHERE i.kind='EXIT' AND o.account_id=i.account_id AND o.kind='PROTECTIVE_EXIT_REFUSAL'
-   AND o.payload->>'id'=i.id AND o.payload->>'diagnosticOnly'='true'
-   AND o.payload->>'reason' ~ '^[a-z][a-z0-9_]{0,127}$'
-  ORDER BY o.observed_at,o.id LIMIT 1
- ) refusal ON true
+ LEFT JOIN exit_refusals refusal ON refusal.account_id=i.account_id AND refusal.intent_id=i.id
  LEFT JOIN private.strata_protective_exit_local_no_send no_send ON i.kind='EXIT'
   AND i.state='BLOCKED' AND i.terminal AND i.exchange_order_id IS NULL AND i.filled_hundredths=0
   AND no_send.execution_account_id=i.account_id AND no_send.owner_user_id=i.owner_user_id AND no_send.client_order_id=i.client_order_id
@@ -363,3 +368,26 @@ export async function readLiveHistory(actor:Actor,raw:Record<string,unknown>,db:
 }
 
 export const projectHistoryIntentBatchSql=()=>historySql(true);
+
+/** Lightweight directory independent of the much larger history/summary read.
+ * Recheck administrator status in the same read-only transaction; JWT role
+ * alone never authorizes access to other owners. No activity/name guessing. */
+export async function readLiveHistoryAccounts(actor:Actor,raw:Record<string,unknown>,db:Pick<Pool,'connect'>=pool){
+ if(Object.keys(raw).some(k=>k!=='scope'))throw new LiveHistoryRequestError(400,'invalid_history_account_filters');
+ const q=parseLiveHistoryQuery(raw,actor),c=await db.connect();let discard:Error|undefined;
+ try{
+  await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  await c.query("SET LOCAL statement_timeout='1s'; SET LOCAL lock_timeout='500ms'");
+  if(q.scope==='all'){
+   const role=await c.query('SELECT role FROM public.profiles WHERE id=$1::uuid',[actor.subject]);
+   if(role.rows.length!==1||role.rows[0]?.role!=='ADMIN')throw new LiveHistoryRequestError(403,'administrator_scope_required');
+  }
+  const accounts=await c.query(`SELECT a.id,COALESCE(NULLIF(btrim(p.display_name),''),'Unnamed account') AS name
+   FROM public.v13_production_account a LEFT JOIN public.profiles p ON p.id=a.owner_user_id
+   WHERE a.owner_user_id IS NOT NULL AND a.subaccount=1 AND a.exchange_index=2
+   AND ($2::boolean OR a.owner_user_id=$1::uuid) ORDER BY name,a.id LIMIT 1001`,[actor.subject,q.scope==='all']);
+  if(accounts.rows.length>1000)throw Error('history_account_directory_capacity_exceeded');
+  await c.query('COMMIT');return {version:'LIVE_HISTORY_ACCOUNTS_V1' as const,scope:q.scope,accounts:accounts.rows};
+ }catch(e){try{await c.query('ROLLBACK');}catch{discard=new Error('history_accounts_rollback_failed');}throw e;}
+ finally{c.release(discard);}
+}
