@@ -25,6 +25,13 @@ test('Warren fork has exact reviewed bytes and independent executor, exit sender
  walk(root);
 });
 test('no Warren dependency can import mutable Champion strategy or financial implementation',()=>{
+ // The generation fence is platform custody. Permit only the two reviewed
+ // consumers and named imports. No namespace, dynamic or re-export access.
+ const generation=resolve('src/lib/strata/sharedReactivation.fixture.ts');
+ const remaining=new Map([
+  ['strata/personalExecutionSupervisor.ts',['assertWorkerWire','captureWorkerRelease','checkArmGeneration','reactivationEnabled','type WorkerRelease']],
+  ['v13-production/executor.ts',['admitWorkerRelease','reactivationEnabled','type WorkerRelease']],
+ ]);
  for(const f of files){const source=readFileSync(f,'utf8');const ast=ts.createSourceFile(f,source,ts.ScriptTarget.Latest,true);
   function walk(n){let spec=null;
    if((ts.isImportDeclaration(n)||ts.isExportDeclaration(n))&&n.moduleSpecifier&&ts.isStringLiteral(n.moduleSpecifier))spec=n.moduleSpecifier.text;
@@ -33,10 +40,31 @@ test('no Warren dependency can import mutable Champion strategy or financial imp
     assert.equal(n.arguments.length,1);assert.ok(ts.isStringLiteral(n.arguments[0]),'computed runtime import:'+f);spec=n.arguments[0].text;
    }
    if(spec){assert.notEqual(spec,'@workspace/v13-strategy');
-    if(spec.startsWith('.'))assert.ok(resolveRelative(f,spec),'unreviewed cross-engine dependency:'+relative(root,f)+':'+spec);
+    if(spec.startsWith('.')){
+     const target=resolveRelative(f,spec),consumer=relative(root,f);
+     assert.ok(target,'unreviewed cross-engine dependency:'+consumer+':'+spec);
+     if(target===generation){
+      assert.ok(remaining.has(consumer)&&ts.isImportDeclaration(n),'unexpected generation access:'+consumer);
+      const clause=n.importClause,bindings=clause?.namedBindings;
+      assert.ok(!clause?.name&&!clause?.isTypeOnly&&bindings&&ts.isNamedImports(bindings));
+      assert.deepEqual(bindings.elements.map(e=>e.getText(ast)),remaining.get(consumer));
+      remaining.delete(consumer);
+     }
+    }
     else assert.ok(external.has(spec),'unreviewed external dependency:'+spec);
    }ts.forEachChild(n,walk);
   }walk(ast);
+ }
+ assert.equal(remaining.size,0,'missing generation checks');
+});
+test('generation authentication and build identity remain pinned behind the platform boundary',()=>{
+ // These transitive dependencies are never direct import privileges.
+ for(const [p,hash] of [
+  ['src/lib/strata/supabaseAuth.ts','0a987d4e43429675649994b56595faca4b7e750fde9428d4b9f546e8a3852f26'],
+  ['src/lib/buildProvenance.ts','b9d3dbe763d72f370907565b545e6b0b5d97de77b540544211974f8210ac72d0'],
+ ]){
+  assert.equal(bridges.has(resolve(p)),false);
+  assert.equal(digest(p),hash,'platform change requires BOTH-engine qualification:'+p);
  }
 });
 test('shared platform trust boundaries cannot silently drift from the qualified baseline',()=>{

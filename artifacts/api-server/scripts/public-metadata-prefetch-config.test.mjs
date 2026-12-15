@@ -61,14 +61,17 @@ test("configuration permits only inert scope construction and policy hashing",()
   assert.throws(()=>offlineRequire("node:net",calls),assert.AssertionError);
   assert.deepEqual(Object.keys(offlineRequire("node:crypto",calls)),["createHash"]);
 });
-function construct(value,{extra={},throwDiagnostic=false}={}){
+function construct(value,{extra={},throwDiagnostic=false,bootId}={}){
   const calls=[],diagnostics=[],envReads=[];
   const values=Object.freeze({...extra,...(value===undefined?{}:{[flag]:value})});
   const env=new Proxy(values,{get(target,key){envReads.push(key);return target[key];},
     set(){throw Error("environment_mutation_forbidden");}});
   const module={exports:{}};
   const context={module,exports:module.exports,process:{env},calls,
-    require(name){return offlineRequire(name,calls);},
+    require(name){
+      const allowed=offlineRequire(name,calls);
+      return name==="node:crypto"&&bootId?Object.freeze({...allowed,randomUUID:bootId}):allowed;
+    },
     console:{warn(...args){diagnostics.push(args);if(throwDiagnostic)throw Error("diagnostic_unavailable");}},
     Date:{now(){throw Error("eligibility_clock_forbidden_in_configuration_test");}},
     performance:{now(){throw Error("clock_forbidden_in_configuration_test");}},
@@ -95,12 +98,32 @@ function verifySharedConstruction(c,enabled,finalEnabled=false,overlapEnabled=fa
   assert.equal(controls.kind,"controls");assert.equal(controls.pool,session.pool);
   assert.equal(controls.options.session,c.module.exports.personalTradingSession);
   assert.equal(c.module.exports.personalTradingControls.session,c.module.exports.personalTradingSession);
-  assert.deepEqual(c.envReads,[flag,finalFlag,initialMarketFlag,earlyDirectFlag,overlapFlag,boundedFlag,cooperativeHeldFlag,
+  assert.deepEqual(c.envReads,["STRATA_SHARED_DRAIN_ENABLED",flag,finalFlag,initialMarketFlag,earlyDirectFlag,overlapFlag,boundedFlag,cooperativeHeldFlag,
    'STRATA_WARREN_PUBLIC_METADATA_PREFETCH_ENABLED','STRATA_WARREN_FINAL_PUBLIC_METADATA_PREFETCH_ENABLED',
    'STRATA_WARREN_EARLY_DIRECT_PUBLIC_METADATA_PREFETCH_ENABLED','STRATA_WARREN_OVERLAP_INITIAL_MARKET_READ_ENABLED',
    'STRATA_WARREN_FINAL_ACCOUNT_SNAPSHOT_OVERLAP_ENABLED','STRATA_WARREN_BOUNDED_HISTORY_READS_ENABLED'],
-   "each engine reads only its explicit independent optimization flags");
+   "one cold drain check precedes the independent engine flags");
 }
+
+test("cold drain blocks both worker starts and malformed mode fails before construction",async()=>{
+  let boots=0;
+  const bootId=()=>{boots++;return "offline-boot";};
+  const bad=construct(undefined,{extra:{STRATA_SHARED_DRAIN_ENABLED:"1"},bootId});
+  assert.throws(bad.run,/drain_mode_invalid/);
+  assert.deepEqual(bad.calls,[]);
+  assert.equal(boots,0);
+  const cold=construct(undefined,{extra:{STRATA_SHARED_DRAIN_ENABLED:"true"},bootId});
+  cold.run();
+  verifySharedConstruction(cold,false);
+  for(const bot of ["v13-champion-2-c52-confirm53","warren-buffett-delayed-cross-v1"]){
+    const result=await cold.module.exports.personalTradingControls.session.start({bot});
+    assert.equal(result.ok,false);
+    assert.equal(result.workerStarted,false);
+    assert.equal(result.reason,"shared_drain_only");
+  }
+  assert.equal(boots,1);
+  assert.equal(cold.calls.length,3);
+});
 
 test("unset and exact false retain OFF at the actual shared supervisor construction",()=>{
   for(const value of [undefined,"false"]){
