@@ -84,6 +84,8 @@ export const ownerClient=String.raw`"use strict";
        v.terms.scoutCents!==52||v.terms.confirmCents!==53||v.terms.capitalCents!==4500||v.terms.entryCents!==1500||
        !["durable","reviewed"].includes(v.feeMode)||!["approve","revoke","revoked"].includes(v.action)||
        (v.action==="approve")!==!!v.confirmation||(v.action==="revoke")!==!!v.revocation)throw Error();
+    if(v.modelConsent!==(v.feeMode==="durable"&&v.action==="approve"?
+      "BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1":null))throw Error();
     if(!Number.isSafeInteger(v.feeMs)||v.feeMs<1||v.feeMs>5000||
        (v.previousFeeMs===15000
          ? v.action!=="approve"||v.feeMs!==5000||v.feeConsent!==feeConsent
@@ -95,7 +97,9 @@ export const ownerClient=String.raw`"use strict";
     el("title").textContent="Champion pricing · V2";
     el("approve").textContent="Approve Champion pricing";
     el("revoke").textContent="Revoke Champion pricing";
-    el("attest").textContent=v.revocation?" I withdraw Champion pricing and retain HOLD.":" I approve this change to my price limits and retain HOLD.";
+    el("attest").textContent=v.revocation?" I withdraw Champion pricing and retain HOLD.":v.modelConsent?
+      " I approve these price limits, retain HOLD and bind the same historical fee document to the new policy.":
+      " I approve this change to my price limits and retain HOLD.";
     el("evidence").textContent=[
       "Account "+accountId, "Release "+v.releaseSha, "Current policy "+v.policyHash,
       "Champion parameters "+v.parameterHash,"Fee mode "+v.feeMode,
@@ -107,6 +111,7 @@ export const ownerClient=String.raw`"use strict";
       "BRTI up to 3 seconds · Quote up to "+v.quoteMs+" ms · Fee evidence up to "+v.feeMs+" ms",
       ...(v.feeConsent?["Current fee evidence limit 15,000 ms. Proposed limit 5,000 ms.",
         "Older evidence will block entry. Your fee formula, fee source and cash limits stay the same."]:[]),
+      ...(v.modelConsent?["This replaces the old fee model for entry. The historical document may be out of date. Current rates and release authorization require separate checks."]:[]),
       "One later attempt requires a new crossing and signed terminal zero fill. No retry after an uncertain outcome.",
       "This policy persists across runs on this release until revoked or invalidated. Direct approval remains separate for each run."
     ].join("\n");
@@ -150,6 +155,7 @@ export const ownerClient=String.raw`"use strict";
       clear();uncertain=true;
       const result=await request(revoke?"policy/revoke":"policy/confirm",{
         accountId:v.accountId,previewDigest:v.previewDigest,confirmation:revoke?v.revocation:v.confirmation,
+        ...(v.modelConsent?{modelConsent:v.modelConsent}:{}),
         ...(v.feeConsent?{feeConsent:v.feeConsent}:{})});
       if(result.reviewRecorded!==true||result.accountId!==v.accountId||result.reviewDigest!==v.previewDigest||
         result.reason!==(revoke?"owner_policy_revoked":"owner_policy_recorded"))throw Error();

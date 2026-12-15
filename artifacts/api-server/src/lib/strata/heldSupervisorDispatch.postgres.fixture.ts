@@ -123,6 +123,7 @@ async function reset(artifact:string,db:Pool=pool){
  await db.query("INSERT INTO auth.users(id,email,email_confirmed_at) VALUES($1,'reviewer@example.invalid',clock_timestamp())",[reviewer]);
  await db.query('DELETE FROM private.role_assignments');
  await db.query("INSERT INTO private.role_assignments VALUES('reviewer@example.invalid','ADMIN')");
+ if(!process.env.STRATA_FIXTURE_FEE_WINDOW){
  const reviewed=new Date(Date.now()-30000),issued=new Date(Date.now()-20000),consented=new Date(Date.now()-10000);
  await db.query(`INSERT INTO private.strata_api_fee_rate_reviews(owner_user_id,reviewer_user_id,rate_decision_digest,
   fee_model_version,confirmation,review_note,verified_rate_source,signed_at,expires_at)
@@ -144,6 +145,7 @@ async function reset(artifact:string,db:Pool=pool){
   review_url,release_evidence_digest,expires_at) VALUES($1,$2,$3,'https://github.com/PatentFiles/Strata-Backend/pull/1',$4,clock_timestamp()+interval '1 hour')`,[sha,reviewer,owner,hash]);
  await db.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
   VALUES($1,$2,'OWNER_ACTIVATION_REQUEST','{}',$3)`,[randomUUID(),account,hash]);
+ }
  await db.query('INSERT INTO vault.decrypted_secrets(id,decrypted_secret) VALUES($1,$2)',[secret,JSON.stringify({api_key_id:material.keyId,private_key:material.privateKey})]);
  await db.query(`INSERT INTO public.forward_test_evaluations(id,evaluated_at,market_ticker,btc_price,target,signed_buffer,
   absolute_buffer,seconds_remaining,feed_freshness,previous_side,current_side,fresh_cross,crossing_consumed,signal,direction,
@@ -152,16 +154,13 @@ async function reset(artifact:string,db:Pool=pool){
   VALUES('supervisor-source',clock_timestamp(),$1,101,100,1,1,100,'current','UP','UP',false,false,'PASS','UP',false,
    'synthetic external paper feed',false,$2,$3,1,.60,.41,0,0,0)`,[request.market,V13_CHAMPION_PARAMETER_SET.id,V13_CHAMPION_PARAMETER_HASH]);
 }
-async function seedHistoricalDurableFee(db:Pool,nativeSchema=false,phase:'all'|'terms'|'model'='all'){
+async function seedHistoricalDurableFee(db:Pool,nativeSchema=false){
  const modelId='99999999-9999-4999-8999-999999999999';
  process.env.STRATA_DURABLE_OWNER_FEE_ENABLED='true';process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED='true';
- if(phase!=='model'){
  await db.query("UPDATE public.v13_production_account SET fee_artifact_digest=$1 WHERE id=$2",[HISTORICAL_BASELINE_SHA256,account]);
  await db.query("UPDATE public.v13_live_money_policy SET fee_policy_version=$1,fee_source_url=$2,fee_formula_version=$3 WHERE id=$4",[HISTORICAL_FEE_VERSION,'strata-durable-owner-fee://'+modelId,'standard-quadratic-0.07-v1',policy]);
  policyHash=computeV13LiveMoneyPolicyHash(decodePolicy((await db.query("SELECT * FROM public.v13_live_money_policy WHERE id=$1",[policy])).rows[0]));
  await db.query("UPDATE public.v13_live_money_policy SET policy_hash=$2 WHERE id=$1",[policy,policyHash]);
- }
- if(phase==='terms')return;
  if(nativeSchema){
   // The restricted-role integration already installed the full fixture
   // schema. Use the same synthetic owner data as ownerDurableStakePolicy.postgres.test.
@@ -178,7 +177,8 @@ async function seedHistoricalDurableFee(db:Pool,nativeSchema=false,phase:'all'|'
     (model_id,owner_user_id,execution_account_id,release_commit_sha,approved_policy_hash,official_source_digest,
      source_kind,historical_baseline_id,policy_version,formula_version,effective_date,confirmation,genuine_source_verified)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'standard-quadratic-0.07-v1','2026-07-07',$10,false)`,
-    [modelId,owner,account,sha,policyHash,HISTORICAL_BASELINE_SHA256,HISTORICAL_SOURCE_KIND,HISTORICAL_BASELINE_ID,HISTORICAL_FEE_VERSION,HISTORICAL_MODEL_CONFIRM]);
+    [modelId,owner,account,['15000','stale-market'].includes(process.env.STRATA_FIXTURE_FEE_WINDOW??'')?'a'.repeat(40):sha,
+     process.env.STRATA_FIXTURE_FEE_WINDOW==='wrong-hash'?'0'.repeat(64):policyHash,HISTORICAL_BASELINE_SHA256,HISTORICAL_SOURCE_KIND,HISTORICAL_BASELINE_ID,HISTORICAL_FEE_VERSION,HISTORICAL_MODEL_CONFIRM]);
   await db.query("INSERT INTO private.strata_durable_owner_fee_state(model_id) VALUES($1)",[modelId]);
   return;
  }
@@ -531,11 +531,12 @@ export async function withPublicHeldReplacementFixture(options?:{
  }
 }
 
-async function completePublicInventory(ownerId:string,financialId:string,providerId:string,restrictedFingerprint?:string){
+async function completePublicInventory(ownerId:string,financialId:string,providerId:string,restrictedFingerprint?:string,verificationProvided=false){
  const primary=randomUUID();
  await db.query('INSERT INTO vault.secrets(id) VALUES($1)',[primary]);
  await db.query('UPDATE private.provider_connections SET vault_secret_id=$2 WHERE id=$1',[providerId,primary]);
- const roles=['provisioning','verification','account_setup_execution'];
+ const roles=['provisioning','account_setup_execution'];
+ if(!verificationProvided)roles.push('verification');
  if(restrictedFingerprint)roles.push('restricted_execution');
  for(const role of roles){
   const vaultId=randomUUID();
@@ -1506,6 +1507,14 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     return keys?respond({api_keys:[{api_key_id:material.keyId,subaccount:1,scopes:['read','write::trade']},{api_key_id:verificationMaterial.keyId,scopes:['read']}]}):
       respond({subaccount_balances:[{subaccount_number:1,exchange_index:2,balance:'25.0000',updated_ts:Date.now()}]});
    }
+   if(process.env.STRATA_FIXTURE_FEE_WINDOW&&/^\/trade-api\/v2\/(portfolio|historical)\//.test(path)){
+    const headers=new Headers(init?.headers),ts=headers.get('KALSHI-ACCESS-TIMESTAMP');
+    assert.equal(method,'GET');assert.equal(headers.get('KALSHI-ACCESS-KEY'),material.keyId);
+    assert.ok(verify('sha256',Buffer.from(ts+'GET'+path),{key:createPublicKey(material.privateKey),
+      padding:constants.RSA_PKCS1_PSS_PADDING,saltLength:32},Buffer.from(headers.get('KALSHI-ACCESS-SIGNATURE')!,'base64')));
+    return respond({balance_dollars:'25.000000',subaccount:1,exchange_index:2,
+      orders:[],fills:[],market_positions:[],settlements:[],cursor:''});
+   }
    if(method==='POST'){
     if(profiled){mockWireCalls++;transportReached=Date.now();assert.equal(JSON.parse(String(init?.body)).side,second?'bid':'ask');assert.equal(JSON.parse(String(init?.body)).price,'0.5000');return respond({},503);}
     assert.equal(path,'/trade-api/v2/portfolio/events/orders');
@@ -1760,7 +1769,10 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     if(active){moved.add(active.id);if(overnight)await pause(5100);if(oneSidedHeld)oneSidedReads++;const resp=respond({orderbook_fp:noIncident?{yes_dollars:oneSidedHeld?[]:[['0.4900','100.00']],no_dollars:[['0.4400','100.00']]}:{yes_dollars:[['0.4400','100.00']],no_dollars:oneSidedHeld?[]:[['0.4900','100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;}
    }
    if(path.endsWith('/orderbook')){entryBookReads++;const noBid=incident?'0.4900':priceRefusal&&entryBookReads>1?'0.4800':'0.5000';const yesBid=incident&&qty>0?'0.4500':'0.5000';if(oneSidedHeld&&qty>0)oneSidedReads++;const resp=respond({orderbook_fp:noIncident?{yes_dollars:oneSidedHeld&&qty>0?[]:[['0.4800','100.00']],no_dollars:[[qty>0?'0.4500':'0.4700','100.00']]}:{yes_dollars:[[yesBid,'100.00']],no_dollars:oneSidedHeld&&qty>0?[]:[[noBid,'100.00']]}});Object.defineProperty(resp,'url',{value:u.href});return resp;}
-   if(path==='/trade-api/v2/markets')return respond({markets:[market],cursor:''});
+   if(path==='/trade-api/v2/markets'){
+    if(process.env.STRATA_FIXTURE_FEE_WINDOW==='stale-market')await pause(5100);
+    return respond({markets:[market],cursor:''});
+   }
    if(path==='/trade-api/v2/markets/'+successor)return respond({market:adverse==='mismatch'&&durations.prepare_entry?{...market,ticker:successor+'-OTHER'}:market});
    if(path==='/trade-api/v2/series/KXBTC15M')return respond({series:{ticker:'KXBTC15M',exchange_index:2,fee_type:'quadratic',fee_multiplier:'1'}});
    if(path==='/trade-api/v2/events/'+market.event_ticker)return respond({event:{event_ticker:market.event_ticker,series_ticker:'KXBTC15M',exchange_index:2,fee_type_override:null,fee_multiplier_override:null}});
@@ -1862,11 +1874,16 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   if(windowCase||amendClass&&latency==="price"&&referenceCents===50&&finalAsk===53){
    assert.ok(amendClass&&latency==="price"&&aboveClass&&combinedZero&&sizing&&verificationMaterial);
    assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED,"true");
-   const age=windowCase&&windowCase!=="no-consent"?Number(windowCase):15000;
+   const age=windowCase&&/^\d+$/.test(windowCase)?Number(windowCase):15000;
    assert.ok([15000,10000,5000,3500].includes(age));
    await setup.query("UPDATE public.v13_live_money_policy SET max_fee_evidence_age_ms=$2 WHERE id=$1",[policy,age]);
   }
-  if(durable)await seedHistoricalDurableFee(setup,nativeZero,amendClass?'terms':'all');
+  if((windowCase==='15000'||windowCase==='stale-market')&&durable){
+   Object.assign(process.env,{STRATA_PUBLIC_SELF_SERVICE_ENABLED:'true',STRATA_PUBLIC_SELF_SERVICE_QUALIFIED_SHA:sha});
+   await setup.query('UPDATE public.v13_production_account SET minimum_exit_micros=10000 WHERE id=$1',[account]);
+   await completePublicInventory(owner,financial,provider,undefined,true);
+  }
+  if(durable)await seedHistoricalDurableFee(setup,nativeZero);
   else {
    policyHash=computeV13LiveMoneyPolicyHash(decodePolicy((await setup.query("SELECT * FROM public.v13_live_money_policy WHERE id=$1",[policy])).rows[0]));
    await setup.query("UPDATE public.v13_live_money_policy SET policy_hash=$2 WHERE id=$1",[policy,policyHash]);
@@ -1904,8 +1921,32 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      const amendment=await (await import('./ownerClassPolicy.fixture')).exercisePolicyAmendment(
        setup,nativeRuntime,owner,account,early,durable,fourthRefusal);
      if(windowCase){
-       if(windowCase==="10000"||windowCase==="no-consent")assert.equal(amendment,null);
-       else {assert.ok(amendment);await amendment.withdraw();}
+       if(["10000","no-consent","wrong-hash","revoked","changed"].includes(windowCase))assert.equal(amendment,null);
+       else {assert.ok(amendment);
+         if(durable&&(windowCase==="15000"||windowCase==="stale-market")){
+           const {readOwnerArmScope,OWNER_ARM_CONFIRM}=await import('./ownerArmScope');
+           const {prepareOwnerArm}=await import('./ownerArmPreparation');
+           const scope=await readOwnerArmScope(owner);
+           assert.equal(scope.policyHash,amendment.hash);
+           const requestId=randomUUID();
+           const lease=(await setup.query("SELECT state,arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1 AND owner_user_id=$2",[account,owner])).rows;
+           assert.ok(lease.length===0||lease.length===1&&lease[0].state==='released'&&!lease[0].arm_requested);
+           const result=await prepareOwnerArm(owner,{requestId,confirmation:OWNER_ARM_CONFIRM,scopeDigest:scope.scopeDigest},
+             {settings:async()=>({ownerUserId:owner,workerRunning:false,workerLeaseState:lease[0]?.state})} as unknown as Parameters<typeof prepareOwnerArm>[2]);
+           const attempt=(await setup.query("SELECT state,stage,reason FROM private.strata_owner_arm_attempt WHERE request_id=$1",[requestId])).rows[0];
+           console.log("ARM_FEE_HANDOFF",result.ok,attempt?.state,attempt?.stage,attempt?.reason);
+           const stale=windowCase==='stale-market';
+           assert.equal(result.ok,false);
+           assert.equal(attempt?.stage,stale?'fee_authorization':'qualifying');
+           assert.equal(attempt.reason,stale?'durable_reauthorization_fresh_market_unverified':'public_release_platform_execution_not_qualified');
+           assert.equal(attempt.state,'BLOCKED');
+           assert.equal((await setup.query(`SELECT 1 FROM private.strata_durable_fee_release_authorization
+             WHERE state='RECORDED' AND release_commit_sha=$1 AND policy_hash=$2 AND owner_user_id=$3 AND execution_account_id=$4`,
+             [sha,amendment.hash,owner,account])).rowCount,stale?0:1);
+           assert.equal(transportMutations,0);
+         }
+         await amendment.withdraw();
+       }
        const untouched=await setup.query("SELECT count(*) AS n FROM public.v13_production_intent");
        assert.equal(untouched.rows[0].n,"0");
        console.log("FEE_WINDOW_NO_RUN_NO_INTENTS",windowCase);
@@ -1914,7 +1955,6 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      if(amendClass){
        assert.ok(amendment);
        policy=amendment.id;policyHash=amendment.hash;revokePricing=amendment.withdraw;
-       if(durable)await seedHistoricalDurableFee(setup,true,'model');
      }else assert.equal(amendment,null);
    }
    await setup.query("UPDATE public.v13_production_account SET kill_switch=false,execution_enabled=true WHERE id=$1",[account]);

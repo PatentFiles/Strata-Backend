@@ -23,7 +23,7 @@ SELECT current_setting('transaction_read_only')='on' AND current_user=session_us
  EXISTS(SELECT FROM gate g JOIN pg_roles p ON p.oid=g.proowner WHERE p.rolname='strata_champion_policy_writer'
     AND NOT (p.rolsuper OR p.rolcreaterole OR p.rolcreatedb OR p.rolcanlogin OR p.rolinherit OR p.rolbypassrls OR p.rolreplication)
     AND g.prosecdef AND g.proconfig @> ARRAY['search_path=pg_catalog','row_security=on'] AND cardinality(g.proconfig)=2
-    AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='c1372b8635841da35db624bd5704f76035ac790da7b2ba56dc69b4956552a894'
+    AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='ddf87e5c00dece1eb8d3935c318f6ed64000bfb300418b8a5cd99108405c8ac3'
     AND has_function_privilege('strata_direct_review_service',g.oid,'EXECUTE')
     AND NOT EXISTS(SELECT FROM pg_roles b WHERE b.rolname IN ('anon','authenticated','service_role','strata_api_runtime')
        AND has_function_privilege(b.oid,g.oid,'EXECUTE'))) AS policy_gate_pinned;

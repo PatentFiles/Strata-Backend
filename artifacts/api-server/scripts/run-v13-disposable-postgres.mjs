@@ -125,7 +125,7 @@ if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
         env.STRATA_DISPOSABLE_BRTI_BASELINE="true";
       }
     }else if(process.argv[5]==="controlled-run"&&process.argv[6]==="fee-window"&&process.argv.length===8){
-      if(!["15000","5000","3500","10000","no-consent"].includes(process.argv[7]))throw Error("unknown fee-window predecessor");
+      if(!["15000","5000","3500","10000","no-consent","wrong-hash","revoked","changed","stale-market"].includes(process.argv[7]))throw Error("unknown fee-window predecessor");
       env.STRATA_FIXTURE_FEE_WINDOW=process.argv[7];
       // Use the existing hard-fenced class setup, terminating before a run or worker claim.
       env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED="false";

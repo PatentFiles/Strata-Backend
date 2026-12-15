@@ -190,8 +190,14 @@ BEGIN
         AND c.evidence->'feeMs'=to_jsonb(NEW.max_fee_evidence_age_ms)
         AND NEW.max_fee_evidence_age_ms=CASE WHEN p.max_fee_evidence_age_ms=15000 THEN 5000
              ELSE p.max_fee_evidence_age_ms END
-        AND to_jsonb(NEW)-ARRAY['id','version','supersedes_policy_id','state','created_at','approved_at','entry_limit_source','policy_hash']
-          =jsonb_set(to_jsonb(p),'{max_fee_evidence_age_ms}',to_jsonb(NEW.max_fee_evidence_age_ms))-ARRAY['id','version','supersedes_policy_id','state','created_at','approved_at','entry_limit_source','policy_hash'])
+        AND CASE WHEN p.fee_policy_version='owner_attested_historical_terms_v1' THEN
+          c.evidence->>'modelConsent'='BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1'
+          AND p.fee_source_url='strata-durable-owner-fee://'||(c.evidence->>'previousModel')
+          AND NEW.fee_source_url='strata-durable-owner-fee://'||(c.evidence->>'successorModel')
+          AND NEW.fee_source_url<>p.fee_source_url
+         ELSE NEW.fee_source_url=p.fee_source_url END
+        AND to_jsonb(NEW)-ARRAY['fee_source_url','id','version','supersedes_policy_id','state','created_at','approved_at','entry_limit_source','policy_hash']
+          =jsonb_set(to_jsonb(p),'{max_fee_evidence_age_ms}',to_jsonb(NEW.max_fee_evidence_age_ms))-ARRAY['fee_source_url','id','version','supersedes_policy_id','state','created_at','approved_at','entry_limit_source','policy_hash'])
      THEN RAISE EXCEPTION 'new_owner_policy_required'; END IF;
  END IF;
  RETURN NEW;
@@ -300,6 +306,34 @@ CREATE POLICY champion_append_v2 ON private.strata_class_review_v2 FOR INSERT TO
 GRANT SELECT, INSERT(policy_id,owner_id,decision,evidence) ON private.strata_class_revocation_v2 TO strata_champion_policy_writer;
 CREATE POLICY champion_read_v2 ON private.strata_class_revocation_v2 FOR SELECT TO strata_champion_policy_writer USING(true);
 CREATE POLICY champion_append_v2 ON private.strata_class_revocation_v2 FOR INSERT TO strata_champion_policy_writer WITH CHECK(true);
+-- No direct service or worker grants. Only the pinned, non-login issuer function can bind a successor.
+GRANT SELECT(model_id,owner_user_id,execution_account_id,release_commit_sha,approved_policy_hash,source_capture_id,official_source_digest,policy_version,formula_version,effective_date,confirmation,genuine_source_verified,source_kind,historical_baseline_id,approved_at), INSERT(model_id,owner_user_id,execution_account_id,release_commit_sha,approved_policy_hash,source_capture_id,official_source_digest,policy_version,formula_version,effective_date,confirmation,genuine_source_verified,source_kind,historical_baseline_id) ON private.strata_durable_owner_fee_model TO strata_champion_policy_writer;
+CREATE POLICY champion_read_v2 ON private.strata_durable_owner_fee_model FOR SELECT TO strata_champion_policy_writer USING(true);
+CREATE POLICY champion_append_v2 ON private.strata_durable_owner_fee_model FOR INSERT TO strata_champion_policy_writer WITH CHECK(EXISTS (SELECT FROM private.strata_class_review_v2 cr
+    WHERE cr.transition_xid=pg_current_xact_id() AND cr.evidence->>'successorModel'=model_id::text
+    AND cr.account_id=execution_account_id AND cr.owner_id=owner_user_id AND cr.policy_hash=approved_policy_hash
+    AND cr.evidence->>'modelOrigin'=release_commit_sha AND cr.evidence->>'feeDigest'=official_source_digest
+    AND cr.evidence->>'baseline'=historical_baseline_id AND source_kind='OWNER_ATTESTED_HISTORICAL_BASELINE'
+    AND NOT genuine_source_verified AND source_capture_id IS NULL));
+GRANT SELECT(model_id,known_publication_change,entry_revoked,monitor_state), UPDATE(entry_revoked), INSERT(model_id) ON private.strata_durable_owner_fee_state TO strata_champion_policy_writer;
+CREATE POLICY champion_read_v2 ON private.strata_durable_owner_fee_state FOR SELECT TO strata_champion_policy_writer USING(true);
+CREATE POLICY champion_write_v2 ON private.strata_durable_owner_fee_state FOR UPDATE TO strata_champion_policy_writer USING(NOT entry_revoked AND NOT known_publication_change) WITH CHECK(entry_revoked AND NOT known_publication_change);
+CREATE POLICY champion_bound_v2 ON private.strata_durable_owner_fee_state AS RESTRICTIVE FOR UPDATE TO strata_champion_policy_writer
+  USING(NOT entry_revoked AND NOT known_publication_change)
+  WITH CHECK(entry_revoked AND NOT known_publication_change AND EXISTS (SELECT FROM private.strata_class_review_v2 cr
+    WHERE cr.transition_xid=pg_current_xact_id() AND cr.evidence->>'previousModel'=model_id::text));
+CREATE POLICY champion_append_v2 ON private.strata_durable_owner_fee_state FOR INSERT TO strata_champion_policy_writer WITH CHECK(EXISTS (SELECT FROM private.strata_class_review_v2 cr
+    WHERE cr.transition_xid=pg_current_xact_id() AND cr.evidence->>'successorModel'=model_id::text));
+GRANT SELECT(baseline_id,source_kind,content_sha256,original_bytes,effective_date,formula_version) ON private.strata_durable_historical_baseline TO strata_champion_policy_writer;
+CREATE POLICY champion_read_v2 ON private.strata_durable_historical_baseline FOR SELECT TO strata_champion_policy_writer USING(true);
+GRANT SELECT(execution_account_id,content_sha256,captured_at,capture_id) ON private.strata_railway_official_fee_capture_v5 TO strata_champion_policy_writer;
+CREATE POLICY champion_read_v2 ON private.strata_railway_official_fee_capture_v5 FOR SELECT TO strata_champion_policy_writer USING(true);
+GRANT SELECT(content_sha256,captured_at) ON private.strata_platform_official_fee_capture_v1 TO strata_champion_policy_writer;
+CREATE POLICY champion_read_v2 ON private.strata_platform_official_fee_capture_v1 FOR SELECT TO strata_champion_policy_writer USING(true);
+GRANT SELECT(upload_id,baseline_id,supported_terms_id) ON private.strata_platform_uploaded_fee_schedule TO strata_champion_policy_writer;
+CREATE POLICY champion_read_v2 ON private.strata_platform_uploaded_fee_schedule FOR SELECT TO strata_champion_policy_writer USING(true);
+GRANT SELECT(upload_id) ON private.strata_platform_fee_withdrawal TO strata_champion_policy_writer;
+CREATE POLICY champion_read_v2 ON private.strata_platform_fee_withdrawal FOR SELECT TO strata_champion_policy_writer USING(true);
 CREATE FUNCTION private.strata_champion_policy_gate_v2(
  p_custody uuid,p_binding jsonb,p_subject uuid,p_account text,p_input jsonb
 ) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $gate$
@@ -320,6 +354,11 @@ DECLARE
  action_name text;
  fee_ms integer;
  fee_consent text;
+ source_model uuid;
+ successor uuid;
+ model_origin text;
+ baseline text;
+ model_consent constant text:='BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1';
  version_name constant text:='DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1';
 BEGIN
  IF (session_user='strata_direct_review_service' AND current_user='strata_champion_policy_writer'
@@ -400,6 +439,45 @@ BEGIN
  ELSIF p.max_fee_evidence_age_ms BETWEEN 1 AND 5000 THEN
    fee_ms:=p.max_fee_evidence_age_ms;
  ELSE RETURN NULL; END IF;
+ -- A stored fee URL names an immutable model, not a transferable authorization.
+ -- Bind the reviewed document and original release to this one new policy.
+ IF action_name='approve' AND p.fee_policy_version='owner_attested_historical_terms_v1' THEN
+   successor:=(p_input->>'nonce')::uuid;
+   IF issue THEN
+     IF p_input->>'modelConsent' IS DISTINCT FROM model_consent THEN RETURN NULL; END IF;
+     PERFORM pg_advisory_xact_lock_shared(1958371201,1);
+     PERFORM 1 FROM private.strata_durable_owner_fee_state s
+       WHERE 'strata-durable-owner-fee://'||s.model_id::text=p.fee_source_url
+       AND NOT s.entry_revoked AND NOT s.known_publication_change FOR UPDATE;
+     IF NOT FOUND THEN RETURN NULL; END IF;
+   END IF;
+   SELECT m.model_id,m.release_commit_sha,m.historical_baseline_id INTO STRICT source_model,model_origin,baseline
+    FROM private.strata_durable_owner_fee_model m
+    JOIN private.strata_durable_owner_fee_state s USING(model_id)
+    JOIN private.strata_durable_historical_baseline b ON b.baseline_id=m.historical_baseline_id
+    WHERE m.execution_account_id=p_account AND m.owner_user_id=p_subject
+     AND m.approved_policy_hash=p.policy_hash AND p.fee_source_url='strata-durable-owner-fee://'||m.model_id::text
+     AND m.model_id<>successor AND m.approved_at<=issued AND m.release_commit_sha ~ '^[0-9a-f]{40}$'
+     AND NOT s.entry_revoked AND NOT s.known_publication_change AND s.monitor_state<>'changed'
+     AND m.source_kind='OWNER_ATTESTED_HISTORICAL_BASELINE' AND b.source_kind=m.source_kind
+     AND NOT m.genuine_source_verified AND m.source_capture_id IS NULL
+     AND m.confirmation='I_APPROVE_OWNER_ATTESTED_HISTORICAL_FEE_TERMS_V1'
+     AND m.policy_version=p.fee_policy_version AND m.formula_version=p.fee_formula_version
+     AND b.formula_version=m.formula_version AND m.effective_date=b.effective_date AND b.effective_date='2026-07-07'
+     AND m.official_source_digest=pair.fee AND b.content_sha256=pair.fee
+     AND encode(sha256(b.original_bytes),'hex')=pair.fee
+     AND pair.fee='c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601'
+     AND (b.baseline_id='repository-july-07-2026-c326a69f-v1' OR
+      (b.baseline_id='platform-upload-'||pair.fee AND EXISTS(
+       SELECT FROM private.strata_platform_uploaded_fee_schedule u WHERE u.baseline_id=b.baseline_id
+       AND u.supported_terms_id='kalshi-july-07-2026-eea4ebde-v1'
+       AND u.upload_id=(SELECT max(upload_id) FROM private.strata_platform_uploaded_fee_schedule)
+       AND NOT EXISTS(SELECT FROM private.strata_platform_fee_withdrawal w WHERE w.upload_id=u.upload_id))))
+     AND NOT EXISTS(SELECT FROM private.strata_railway_official_fee_capture_v5 x
+        WHERE x.execution_account_id=p_account AND x.content_sha256<>pair.fee)
+     AND NOT EXISTS(SELECT FROM private.strata_platform_official_fee_capture_v1 x WHERE x.content_sha256<>pair.fee);
+ ELSIF p_input ? 'modelConsent' THEN RETURN NULL;
+ END IF;
  IF issue AND (CASE WHEN fee_consent IS NULL THEN NOT (p_input ? 'feeConsent')
                      ELSE p_input->'feeConsent'=to_jsonb(fee_consent) END) IS NOT TRUE THEN RETURN NULL; END IF;
  proof:=jsonb_build_object('version',version_name,'owner',p_subject,'account',p_account,'previous',p.id,
@@ -417,10 +495,14 @@ BEGIN
    'confirmation',CASE WHEN action_name='approve' THEN 'APPROVE_CHAMPION_CEILING_V2_WITH_HOLD'
       ELSE 'REVOKE_CHAMPION_CEILING_V2_KEEP_HOLD' END,
    'issued',p_input->>'issued','nonce',p_input->>'nonce','aal','aal2','action',action_name);
+ IF successor IS NOT NULL THEN
+   proof:=proof||jsonb_build_object('previousModel',source_model,'successorModel',successor,
+     'modelOrigin',model_origin,'baseline',baseline,'modelConsent',model_consent);
+ END IF;
  fingerprint:=encode(sha256(convert_to(proof::text,'UTF8')),'hex');
  IF NOT issue THEN
    RETURN jsonb_build_object('policy',to_jsonb(p),'fee',pair.fee,'digest',fingerprint,'action',action_name,
-     'previousFeeMs',p.max_fee_evidence_age_ms,'feeMs',fee_ms,'feeConsent',fee_consent);
+     'previousFeeMs',p.max_fee_evidence_age_ms,'feeMs',fee_ms,'feeConsent',fee_consent,'modelConsent',proof->>'modelConsent');
  END IF;
  IF (mode=action_name AND p_input->>'digest'=fingerprint AND p_input->>'confirmation'=proof->>'confirmation'
      AND issued<=at_time AND issued>clock_timestamp()-interval '120 seconds' AND at_time<=clock_timestamp()
@@ -449,13 +531,37 @@ BEGIN
         champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,champion_selected_at,
         capital_limit_cents,max_entry_stake_cents,max_entry_all_in_cents,max_open_positions,
         max_daily_loss_cents,max_total_loss_cents,max_quote_age_ms,fee_ms,
-        fee_policy_version,fee_source_url,fee_formula_version,require_full_depth,
+        fee_policy_version,coalesce('strata-durable-owner-fee://'||successor::text,fee_source_url),fee_formula_version,require_full_depth,
         entry_time_in_force,version_name,next_hash,approved_by,at_time FROM public.v13_live_money_policy
         WHERE id=p.id AND state='REVOKED' RETURNING * INTO STRICT next_row;
+ IF successor IS NOT NULL THEN
+   INSERT INTO private.strata_durable_owner_fee_model
+    (model_id,owner_user_id,execution_account_id,release_commit_sha,approved_policy_hash,
+     source_capture_id,official_source_digest,policy_version,formula_version,effective_date,
+     confirmation,genuine_source_verified,source_kind,historical_baseline_id)
+   SELECT successor,owner_user_id,execution_account_id,release_commit_sha,next_hash,
+     source_capture_id,official_source_digest,policy_version,formula_version,effective_date,
+     confirmation,genuine_source_verified,source_kind,historical_baseline_id
+    FROM private.strata_durable_owner_fee_model WHERE model_id=source_model
+      AND owner_user_id=p_subject AND execution_account_id=p_account AND approved_policy_hash=p.policy_hash;
+   IF NOT FOUND THEN RAISE EXCEPTION 'fee_predecessor_changed'; END IF;
+   INSERT INTO private.strata_durable_owner_fee_state(model_id) VALUES(successor);
+   UPDATE private.strata_durable_owner_fee_state SET entry_revoked=true
+    WHERE model_id=source_model AND NOT entry_revoked AND NOT known_publication_change;
+   IF NOT FOUND THEN RAISE EXCEPTION 'fee_predecessor_revoked'; END IF;
+ END IF;
  UPDATE public.v13_production_account SET policy_id=next_id,
    owner_held_policy=owner_held_policy||jsonb_build_object('policyId',next_id,'policyHash',next_hash)
    WHERE id=p_account AND policy_id=p.id AND kill_switch AND NOT execution_enabled;
  IF NOT FOUND THEN RAISE EXCEPTION 'hold_transition_failed'; END IF;
+ -- Flush the existing deferred historical-capture check under its restricted
+ -- writer. The account and publication locks remain held until commit.
+ IF successor IS NOT NULL THEN
+   SET CONSTRAINTS private.durable_enrollment_deadline IMMEDIATE;
+   SET CONSTRAINTS private.durable_enrollment_deadline DEFERRED;
+ END IF;
+ IF c.valid_until<=clock_timestamp() OR at_time<=clock_timestamp()-interval '10 seconds'
+    OR issued<=clock_timestamp()-interval '120 seconds' THEN RAISE EXCEPTION 'decision_expired'; END IF;
  RETURN jsonb_build_object('digest',fingerprint,'policy',to_jsonb(next_row),'id',next_id);
 END;
 $gate$;

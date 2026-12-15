@@ -8,6 +8,7 @@ import {checkIssuerRoles} from "./preflight";
 const ceiling="DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1";
 const approve="APPROVE_CHAMPION_CEILING_V2_WITH_HOLD";
 const feeConsent="ACCEPT_CHAMPION_MAX_FEE_EVIDENCE_15000_TO_5000_MS_V1";
+const modelConsent="BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1";
 const revoke="REVOKE_CHAMPION_CEILING_V2_KEEP_HOLD";
 const denied={ok:false,reason:"owner_policy_unavailable",reviewRecorded:false,releaseAuthorized:false,tradingAuthorized:false};
 const terms={scoutCents:52,confirmCents:53,entryCents:1500,capitalCents:4500};
@@ -66,7 +67,9 @@ export function priceReview(db:Pool,scope:IssuerScope) {
       if(!cached||cached.owner!==owner||cached.account!==account||cached.action!==(withdraw?"revoke":"approve")
         ||req.confirmation!==(withdraw?revoke:approve))return denied;
       const expected=!withdraw&&cached.p.maxFeeEvidenceAgeMs===15000?feeConsent:null;
-      if(Object.keys(req).length!==(expected?4:3)||
+      const bind=!withdraw&&cached.p.feePolicyVersion==="owner_attested_historical_terms_v1";
+      if(Object.keys(req).length!==3+Number(!!expected)+Number(bind)||
+         (bind?req.modelConsent!==modelConsent:"modelConsent" in req)||
          (expected?req.feeConsent!==expected:"feeConsent" in req))return denied;
       pending.delete(digest as string);
     }
@@ -89,10 +92,13 @@ export function priceReview(db:Pool,scope:IssuerScope) {
       if(!(until>Math.max(Date.now(),now.getTime())))return denied;
       const next=cached&&!withdraw?{...cached.p,id:"class-v2-"+sha+"-"+digest,version:cached.p.version+1,
         maxFeeEvidenceAgeMs:feeTerms(cached.p,true).feeMs,
+        feeSourceUrl:cached.p.feePolicyVersion==="owner_attested_historical_terms_v1"
+          ?"strata-durable-owner-fee://"+nonce:cached.p.feeSourceUrl,
         supersedesPolicyId:cached.p.id,entryLimitSource:ceiling as typeof ceiling,approvedAt:now}:null;
       const nextHash=next?computeV13LiveMoneyPolicyHash(next):null;
       const input={action:cached?.action??"preview",issued,nonce,rules:controlledRunRules,documentation:policyDigest,sha,
          ...(write?{digest,confirmation:req.confirmation,nextHash,confirmedAt:now.toISOString(),
+           ...(req.modelConsent!==undefined?{modelConsent:req.modelConsent}:{}),
            ...(req.feeConsent!==undefined?{feeConsent:req.feeConsent}:{})}:{})};
       const value=(await c.query("SELECT private.strata_champion_policy_gate_v2($1,$2,$3,$4,$5) AS v",
         [scope.custodyId,scope.binding,owner,account,input])).rows[0]?.v;
@@ -101,19 +107,20 @@ export function priceReview(db:Pool,scope:IssuerScope) {
         const p=decodePolicy(value.policy);
         const feeMode=validate(p,account,owner,value.fee,value.action==="approve");
         const window=feeTerms(p,value.action==="approve");
-        if(value.previousFeeMs!==window.previousFeeMs||value.feeMs!==window.feeMs||
+        if(value.modelConsent!==(feeMode==="durable"&&value.action==="approve"?modelConsent:null)||
+           value.previousFeeMs!==window.previousFeeMs||value.feeMs!==window.feeMs||
            value.feeConsent!==window.feeConsent)return denied;
         if(!["approve","revoke","revoked"].includes(value.action)||pending.size>=128)return denied;
         if(value.action!=="revoked")pending.set(value.digest,{owner,account,p,nonce,issued,until,action:value.action});
         return {...denied,ok:true,reason:"owner_policy_preview",accountId:account,action:value.action,
           previewUntilMs:until,previewDigest:value.digest,feeMode,policyHash:p.policyHash,releaseSha:sha,
-          entryVersion:ceiling,terms,quoteMs:p.maxQuoteAgeMs,...window,parameterHash:p.strategyParameterHash,
+          entryVersion:ceiling,terms,modelConsent:value.modelConsent,quoteMs:p.maxQuoteAgeMs,...window,parameterHash:p.strategyParameterHash,
           ...(value.action==="approve"?{confirmation:approve}:value.action==="revoke"?{revocation:revoke}:{})};
       }
       if(value.digest!==digest||value.id!==(next?.id??cached.p.id)||
         (withdraw?value.revoked!==true:value.policy?.policy_hash!==nextHash||
             computeV13LiveMoneyPolicyHash(decodePolicy(value.policy))!==nextHash)||
-        !await checkIssuerRoles(c,true)||Date.now()>=until||!priceEnabled(scope))return denied;
+        !await checkIssuerRoles(c,true)||Date.now()>=until||Date.now()>=session.expiresMs||!priceEnabled(scope))return denied;
       commit=true;await c.query("COMMIT");
       return {...denied,ok:true,reviewRecorded:true,accountId:account,reviewDigest:digest,
         reason:withdraw?"owner_policy_revoked":"owner_policy_recorded",policyHash:nextHash??cached.p.policyHash};

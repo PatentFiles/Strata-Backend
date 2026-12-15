@@ -76,7 +76,7 @@ BEGIN
  IF EXISTS(SELECT 1 FROM private.strata_class_review_v2) OR EXISTS(SELECT 1 FROM private.strata_class_revocation_v2)
    OR EXISTS(SELECT 1 FROM public.v13_live_money_policy WHERE entry_limit_source<>'SIGNAL_REFERENCE_OFFER')
    OR NOT EXISTS(SELECT 1 FROM pg_proc WHERE oid='private.strata_champion_policy_gate_v2(uuid,jsonb,uuid,text,jsonb)'::regprocedure
-         AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='c1372b8635841da35db624bd5704f76035ac790da7b2ba56dc69b4956552a894') THEN
+         AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='ddf87e5c00dece1eb8d3935c318f6ed64000bfb300418b8a5cd99108405c8ac3') THEN
    RAISE EXCEPTION 'preserve_policy_history';
  END IF;
 END $$;
@@ -142,6 +142,24 @@ DROP POLICY champion_append_v2 ON private.strata_class_review_v2;
 REVOKE SELECT, INSERT(policy_id,owner_id,decision,evidence) ON private.strata_class_revocation_v2 FROM strata_champion_policy_writer;
 DROP POLICY champion_read_v2 ON private.strata_class_revocation_v2;
 DROP POLICY champion_append_v2 ON private.strata_class_revocation_v2;
+REVOKE SELECT(model_id,owner_user_id,execution_account_id,release_commit_sha,approved_policy_hash,source_capture_id,official_source_digest,policy_version,formula_version,effective_date,confirmation,genuine_source_verified,source_kind,historical_baseline_id,approved_at), INSERT(model_id,owner_user_id,execution_account_id,release_commit_sha,approved_policy_hash,source_capture_id,official_source_digest,policy_version,formula_version,effective_date,confirmation,genuine_source_verified,source_kind,historical_baseline_id) ON private.strata_durable_owner_fee_model FROM strata_champion_policy_writer;
+DROP POLICY champion_read_v2 ON private.strata_durable_owner_fee_model;
+DROP POLICY champion_append_v2 ON private.strata_durable_owner_fee_model;
+REVOKE SELECT(model_id,known_publication_change,entry_revoked,monitor_state), UPDATE(entry_revoked), INSERT(model_id) ON private.strata_durable_owner_fee_state FROM strata_champion_policy_writer;
+DROP POLICY champion_read_v2 ON private.strata_durable_owner_fee_state;
+DROP POLICY champion_write_v2 ON private.strata_durable_owner_fee_state;
+DROP POLICY champion_bound_v2 ON private.strata_durable_owner_fee_state;
+DROP POLICY champion_append_v2 ON private.strata_durable_owner_fee_state;
+REVOKE SELECT(baseline_id,source_kind,content_sha256,original_bytes,effective_date,formula_version) ON private.strata_durable_historical_baseline FROM strata_champion_policy_writer;
+DROP POLICY champion_read_v2 ON private.strata_durable_historical_baseline;
+REVOKE SELECT(execution_account_id,content_sha256,captured_at,capture_id) ON private.strata_railway_official_fee_capture_v5 FROM strata_champion_policy_writer;
+DROP POLICY champion_read_v2 ON private.strata_railway_official_fee_capture_v5;
+REVOKE SELECT(content_sha256,captured_at) ON private.strata_platform_official_fee_capture_v1 FROM strata_champion_policy_writer;
+DROP POLICY champion_read_v2 ON private.strata_platform_official_fee_capture_v1;
+REVOKE SELECT(upload_id,baseline_id,supported_terms_id) ON private.strata_platform_uploaded_fee_schedule FROM strata_champion_policy_writer;
+DROP POLICY champion_read_v2 ON private.strata_platform_uploaded_fee_schedule;
+REVOKE SELECT(upload_id) ON private.strata_platform_fee_withdrawal FROM strata_champion_policy_writer;
+DROP POLICY champion_read_v2 ON private.strata_platform_fee_withdrawal;
 DROP TABLE private.strata_class_revocation_v2, private.strata_class_review_v2;
 DROP FUNCTION private.strata_immutable_class_receipt();
 REVOKE USAGE ON SCHEMA private,public FROM strata_champion_policy_writer;

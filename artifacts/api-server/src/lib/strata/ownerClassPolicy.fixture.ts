@@ -60,6 +60,10 @@ async function browserDecision(origin:string,auth:string,low:string,high:string,
     const text=await page.textContent("#evidence");
     for(const phrase of [account,sha,"50¢ SCOUT may pay 52¢","53¢","$15","$45",durable?"durable":"reviewed","Hold to settlement"])
       assert.ok(text.includes(phrase),"class_missing_term");
+    if(durable){
+      assert.ok(text.includes("The historical document may be out of date."));
+      assert.ok((await page.textContent("#attest")).includes("bind the same historical fee document"));
+    }
     assert.deepEqual(received,["preview"]);assert.ok(await page.isDisabled("#approve"));
     await page.check("#ack");
     if(previous===15000){
@@ -202,10 +206,10 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
     }catch(e){await issuer.end();throw e;}
   }
   const payload=(v:any)=>({accountId:account,previewDigest:v.previewDigest,confirmation:v.confirmation??v.revocation,
-    ...(v.feeConsent?{feeConsent:v.feeConsent}:{})});
+    ...(v.modelConsent?{modelConsent:v.modelConsent}:{}),...(v.feeConsent?{feeConsent:v.feeConsent}:{})});
   let app=await launch();
   try{
-    if(windowCase==="10000"){
+    if(windowCase==="10000"||windowCase==="wrong-hash"){
       assert.equal((await app.post("preview",{accountId:account})).code,403);
       assert.deepEqual(await original(),{...old,guard:(await original()).guard,rule:(await original()).rule});
       assert.equal((await worker.query("SELECT 1 FROM private.strata_class_review_v2")).rowCount,0);
@@ -217,9 +221,27 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
     assert.equal(begin.feeConsent,old.fee_ms===15000?consent:null);
     assert.equal((await app.post("confirm",{...payload(begin),feeConsent:"ACCEPT"})).code,403);
     assert.equal((await app.post("confirm",{...payload(begin),feeMs:15000})).code,403);
+    if(durable){
+      assert.equal(begin.modelConsent,"BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1");
+      const {modelConsent:_,...missing}=payload(begin);
+      assert.equal((await app.post("confirm",missing)).code,403);
+      assert.equal((await app.post("confirm",{...missing,modelConsent:"ACCEPT"})).code,403);
+    }
     if(old.fee_ms===15000){
       const {feeConsent:_,...generic}=payload(begin);
       assert.equal((await app.post("confirm",generic)).code,403);
+    }
+    if(windowCase==="revoked"||windowCase==="changed"){
+      assert.ok(durable);
+      const flag=windowCase==="revoked"?"entry_revoked":"known_publication_change";
+      assert.equal((await db.query("UPDATE private.strata_durable_owner_fee_state SET "+flag+"=true")).rowCount,1);
+      assert.equal((await app.post("confirm",payload(begin))).code,403);
+      assert.equal((await app.post("preview",{accountId:account})).code,403);
+      assert.equal((await db.query("SELECT 1 FROM private.strata_durable_owner_fee_model")).rowCount,1);
+      assert.equal((await original()).policy_hash,old.policy_hash);
+      assert.equal((await worker.query("SELECT 1 FROM private.strata_class_review_v2")).rowCount,0);
+      console.log("FEE_WINDOW_INVALIDATED",windowCase);
+      return null;
     }
     if(windowCase==="no-consent"){
       const unchanged=await original();
@@ -273,12 +295,16 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
     finally{await db.query("ALTER TABLE public.v13_production_account DROP CONSTRAINT fail_late_class_rehearsal");}
     assert.equal((await worker.query("SELECT 1 FROM private.strata_class_review_v2")).rowCount,0);
     assert.equal((await original()).policy_hash,old.policy_hash);
+    if(durable)assert.deepEqual((await db.query(`SELECT approved_policy_hash,entry_revoked FROM private.strata_durable_owner_fee_model
+      JOIN private.strata_durable_owner_fee_state USING(model_id)`)).rows,[{approved_policy_hash:old.policy_hash,entry_revoked:false}]);
     if(process.env.STRATA_TEST_CHROME)await browserDecision(app.origin,scope.binding.authIssuer,low,high,account,sha,durable,old.fee_ms);
     else{
-      const v=await app.preview(),invoke=()=>app.post("confirm",payload(v));
-      const results=await Promise.all([invoke(),invoke()]);
+      const v=await app.preview(),second=await app.preview(),invoke=()=>app.post("confirm",payload(v));
+      assert.notEqual(v.previewDigest,second.previewDigest);
+      const results=await Promise.all([invoke(),app.post("confirm",payload(second))]);
       assert.deepEqual(results.map(x=>x.code).sort(),[200,403],"class_one_confirm");
       assert.equal((await invoke()).code,403);
+      assert.equal((await app.post("confirm",payload(second))).code,403);
     }
     await app.close();app=await launch();
     const current=await app.preview();assert.equal(current.action,"revoke");
@@ -290,7 +316,10 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
     const receipts=await db.query(`SELECT c.policy_id,c.policy_hash,c.evidence->>'version' AS version,
       old.max_fee_evidence_age_ms AS predecessor_ms,p.max_fee_evidence_age_ms AS successor_ms,
       c.evidence->'previousFeeMs' AS previous_ms,c.evidence->'feeMs' AS approved_ms,c.evidence->>'feeConsent' AS window_opt_in,
-      p.fee_policy_version=old.fee_policy_version AND p.fee_source_url=old.fee_source_url
+      p.fee_policy_version=old.fee_policy_version AND CASE WHEN old.fee_policy_version='owner_attested_historical_terms_v1' THEN
+       p.fee_source_url='strata-durable-owner-fee://'||(c.evidence->>'successorModel')
+       AND old.fee_source_url='strata-durable-owner-fee://'||(c.evidence->>'previousModel')
+       AND p.fee_source_url<>old.fee_source_url ELSE p.fee_source_url=old.fee_source_url END
         AND p.fee_formula_version=old.fee_formula_version AND p.max_quote_age_ms=old.max_quote_age_ms AS unchanged,
       c.decision=encode(sha256(convert_to(c.evidence::text,'UTF8')),'hex') AS matches
       FROM private.strata_class_review_v2 c
@@ -307,6 +336,20 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
       [old.fee_ms,old.fee_ms,expected,expected,old.fee_ms===15000?consent:null,true]);
     assert.deepEqual(await otherSnapshot(),otherBefore);
     assert.equal(current.feeMs,expected);assert.equal(current.feeConsent,null);
+    if(durable){
+      assert.equal((await db.query(`SELECT 1 FROM private.strata_class_review_v2 c
+        JOIN private.strata_durable_owner_fee_model a ON a.model_id::text=c.evidence->>'previousModel'
+        JOIN private.strata_durable_owner_fee_model b ON b.model_id::text=c.evidence->>'successorModel'
+        JOIN private.strata_durable_owner_fee_state s ON s.model_id=a.model_id AND s.entry_revoked
+        JOIN private.strata_durable_owner_fee_state t ON t.model_id=b.model_id AND NOT t.entry_revoked
+        WHERE a.owner_user_id=b.owner_user_id AND b.owner_user_id=c.owner_id
+          AND a.execution_account_id=b.execution_account_id AND b.execution_account_id=c.account_id
+          AND a.release_commit_sha=b.release_commit_sha AND a.approved_policy_hash=c.previous_hash
+          AND b.approved_policy_hash=c.policy_hash AND NOT b.genuine_source_verified
+          AND a.historical_baseline_id=b.historical_baseline_id AND a.official_source_digest=b.official_source_digest
+          AND c.evidence->>'modelConsent'=$1`,[begin.modelConsent])).rowCount,1);
+      assert.equal((await db.query("SELECT 1 FROM private.strata_durable_fee_release_authorization")).rowCount,0);
+    }
     console.log("FEE_WINDOW_RECEIPT",old.fee_ms,expected);
     assert.equal(row.version,CLASS_IOC_V2);assert.equal(row.matches,true);assert.equal(row.policy_hash,current.policyHash);
     await assert.rejects(db.query("DELETE FROM private.strata_class_review_v2 WHERE account_id=$1",[account]),/immutable_class_receipt/);
