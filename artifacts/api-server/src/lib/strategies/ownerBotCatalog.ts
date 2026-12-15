@@ -64,9 +64,11 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
  WHERE a.owner_user_id=$1::uuid AND a.subaccount=1 AND a.exchange_index=2 LIMIT 2`,[owner])).rows;}catch{return error('owner_bot_catalog_schema_unavailable');}
  if(rows.length!==1)return error('owned_account_missing_or_ambiguous');
  const a=rows[0]!,sha=deployedGitSha();
- const policyOk=a.policy_state==='APPROVED'&&a.strategy_parameter_set_id===CHAMPION_BOT&&
-   a.strategy_parameter_hash===V13_CHAMPION_PARAMETER_HASH&&HEX.test(String(a.policy_hash));
  const selected=typeof a.selected_bot==='string'?a.selected_bot:CHAMPION_BOT;
+ const expectedSet=selected===WARREN_BOT?WARREN_BUFFETT_SPEC.baseStrategyId:CHAMPION_BOT;
+ const expectedHash=selected===WARREN_BOT?WARREN_BUFFETT_SPEC.baseParameterHash:V13_CHAMPION_PARAMETER_HASH;
+ const policyOk=a.policy_state==='APPROVED'&&a.strategy_parameter_set_id===expectedSet&&
+   a.strategy_parameter_hash===expectedHash&&HEX.test(String(a.policy_hash));
  const selectionValid=!a.selected_bot||digest(selected)===a.selected_fingerprint;
  // Changing approved financial terms requires a fresh *separate* owner review.
  // Only a release SHA rotation with the exact unchanged policy is eligible

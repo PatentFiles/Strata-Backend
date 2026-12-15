@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {V13_CHAMPION_PARAMETER_SET,evaluateV13Strategy,type V13Input} from '@workspace/v13-strategy';
+import {V13_CHAMPION_PARAMETER_SET,evaluateV13Strategy,type V13Input} from '../warren-runtime/v1/base-strategy';
+import {V13_CHAMPION_PARAMETER_SET as mutableChampionBaseline} from '@workspace/v13-strategy';
 import {WarrenBuffettResearch,WARREN_BUFFETT_SPEC,evaluateWarrenBuffettExit,warrenQuoteAudit,type WarrenObservation,type WarrenCandidate} from './warrenBuffett';
 const open=Date.parse('2026-11-27T00:00:00Z');
 function snapshot(index:number,buffer:number,patch:Partial<WarrenObservation>={}):WarrenObservation{
@@ -124,6 +125,7 @@ test('pre-open observations and crossed books are never confirmation evidence',(
 });
 test('original exit classifier and immutable entry parameters are retained exactly',()=>{
  assert.equal(WARREN_BUFFETT_SPEC.entryParameters,V13_CHAMPION_PARAMETER_SET.parameters);
+ assert.notEqual(WARREN_BUFFETT_SPEC.entryParameters,mutableChampionBaseline.parameters);
  assert.equal(WARREN_BUFFETT_SPEC.liveSelectable,false);assert.equal(WARREN_BUFFETT_SPEC.trainingStatus,'NOT_TRAINED');
  for(const direction of ['up','down'] as const)for(const buffer of [-20,0,20])for(const velocity of [-1,0,1]){
   const i:V13Input={marketTicker:'KXBTC15M-EXIT',btcPrice:100000+buffer,target:100000,previousBuffer:0,

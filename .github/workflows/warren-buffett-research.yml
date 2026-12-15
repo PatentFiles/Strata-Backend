@@ -3,6 +3,11 @@ on:
   pull_request:
     paths:
       - 'artifacts/api-server/src/lib/strategies/**'
+      - 'artifacts/api-server/src/lib/warren-runtime/**'
+      - 'artifacts/api-server/src/lib/strata/botRuntimeRouting*'
+      - 'artifacts/api-server/src/lib/strata/ownedRuntimeScope*'
+      - 'artifacts/api-server/src/lib/strata/sharedPersonalTradingControls.ts'
+      - 'artifacts/api-server/scripts/*warren-runtime*'
       - 'artifacts/api-server/src/lib/v13-production/**'
       - 'artifacts/api-server/src/lib/strata/ownerArmScope.ts'
       - 'artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts'

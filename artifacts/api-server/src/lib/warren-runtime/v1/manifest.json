@@ -1,0 +1,1331 @@
+{
+  "version": "WARREN_RUNTIME_FORK_V1",
+  "baseline": "3d2be1a4a820cf80c633be7d72a7525e1a7edf49",
+  "botId": "warren-buffett-delayed-cross-v1",
+  "authority": "NONE_WITHOUT_EXISTING_OWNER_AND_EXACT_RELEASE_APPROVAL",
+  "accounting": "Independent implementation; existing owner-account ledger remains the sole cash authority. No balance/history copied.",
+  "sharedBoundaries": [
+    {
+      "path": "artifacts/api-server/src/lib/brtiDecisionEvents.ts",
+      "baselineSha256": "64db525807348b945f5952d264eae9feac252ac061ce91b8aa2db938b3c88c7e"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/kalshiAccountClient.ts",
+      "baselineSha256": "815359d7b691bee9e610270191476ff07af1e9d410d3ffd60ea00c0084ece784"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/kalshiBrtiShadowStream.ts",
+      "baselineSha256": "cd03073cc453b63e4959ae0379ddb676deccd951ba261d4ee9ea1f33c9e456d9"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/logger.ts",
+      "baselineSha256": "29e1ca75036fe917595a3a74fd450857d845836fe0625c30b9caa02df4acba62"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/readOnlyRateLimit.ts",
+      "baselineSha256": "091478436134275465e11c19bd4f225acdc4478ad6f6d77ffb85d2c5cbc1a7c5"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/strata/deployedGitSha.ts",
+      "baselineSha256": "4039c47e4dc83c8759b20bfe2761369031b59003a0a896045ee2a3ce24a53847"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/strata/ownerArmContext.ts",
+      "baselineSha256": "0a1eacc4c38be5acee50c4bc2cebfa619b0bb14caf864e6e735b4ad71528eb4b"
+    },
+    {
+      "path": "lib/db/src/poolConfig.ts",
+      "baselineSha256": "49b992404767117b526a28a596eabf5489647ed016038014d49fccca2f52a56d"
+    }
+  ],
+  "externalPackages": [
+    "@workspace/db",
+    "@workspace/db/pool-checkout-timing",
+    "drizzle-orm",
+    "node:async_hooks",
+    "node:buffer",
+    "node:crypto",
+    "node:fs/promises",
+    "node:path",
+    "node:perf_hooks",
+    "pdfjs-dist/legacy/build/pdf.mjs",
+    "pg"
+  ],
+  "files": [
+    {
+      "source": "lib/v13-strategy/src/entryPolicy.ts",
+      "path": "base-strategy/entryPolicy.ts",
+      "sourceSha256": "358c3694fb7d67e3f34a2988f4c2c077f6de6d2bc5b72772399ad124f5ca29b5",
+      "forkSha256": "358c3694fb7d67e3f34a2988f4c2c077f6de6d2bc5b72772399ad124f5ca29b5"
+    },
+    {
+      "source": "lib/v13-strategy/src/index.ts",
+      "path": "base-strategy/index.ts",
+      "sourceSha256": "8a1e48ecd3c4b9c61e8b443484e941fc0a2f968d10f3623c852ec721ac17a984",
+      "forkSha256": "8a1e48ecd3c4b9c61e8b443484e941fc0a2f968d10f3623c852ec721ac17a984"
+    },
+    {
+      "source": "lib/v13-strategy/src/parameters.ts",
+      "path": "base-strategy/parameters.ts",
+      "sourceSha256": "2248f31c7c829a3273d64ea5bf50db7226ae5d078949819c70ae4434ed55feda",
+      "forkSha256": "2248f31c7c829a3273d64ea5bf50db7226ae5d078949819c70ae4434ed55feda"
+    },
+    {
+      "source": "lib/v13-strategy/src/release.ts",
+      "path": "base-strategy/release.ts",
+      "sourceSha256": "6b9b8a5b858448eb021ec7f078013b83d7223f2510f34319bde7d1902085f4f1",
+      "forkSha256": "6b9b8a5b858448eb021ec7f078013b83d7223f2510f34319bde7d1902085f4f1"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/btcFeedDiagnostics.ts",
+      "path": "btcFeedDiagnostics.ts",
+      "sourceSha256": "f9958fc154f844facb0dd953ea2e1a3428f5cc3afa74e5b3c466891f49bb1865",
+      "forkSha256": "f9958fc154f844facb0dd953ea2e1a3428f5cc3afa74e5b3c466891f49bb1865"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/cfBenchmarksSettlement.ts",
+      "path": "cfBenchmarksSettlement.ts",
+      "sourceSha256": "76ea86e4029e5212b78f3751ad97b9c16e828a5c88b4e27d47448353d22098ff",
+      "forkSha256": "76ea86e4029e5212b78f3751ad97b9c16e828a5c88b4e27d47448353d22098ff"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/currentMarketSingleFlight.ts",
+      "path": "currentMarketSingleFlight.ts",
+      "sourceSha256": "885d7006e45c160dd2016624ac99388db15dc7fb3eb57c754ef81bffb2f660cb",
+      "forkSha256": "885d7006e45c160dd2016624ac99388db15dc7fb3eb57c754ef81bffb2f660cb"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/directPrecisionCashBounds.ts",
+      "path": "directPrecisionCashBounds.ts",
+      "sourceSha256": "69a50e957f89c98ac7fc0ad97f304e0804eaf7c96946db36f6f5b00f86c68dbd",
+      "forkSha256": "69a50e957f89c98ac7fc0ad97f304e0804eaf7c96946db36f6f5b00f86c68dbd"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/entryCashFeeRepricing.ts",
+      "path": "entryCashFeeRepricing.ts",
+      "sourceSha256": "7e90d19c4585f153ba601d6a139fb2303ae8fadeb7032ca808680766de98527c",
+      "forkSha256": "dc56c5f79923db78d80cd3b0a801171f07d83d1460a10183c1ab57691880e2ea"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/forwardFeedReadScope.ts",
+      "path": "forwardFeedReadScope.ts",
+      "sourceSha256": "4d16059686970c8cedfc12c2bb3912e357dec545e1cbaf48bd03388bbac2719b",
+      "forkSha256": "4d16059686970c8cedfc12c2bb3912e357dec545e1cbaf48bd03388bbac2719b"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/forwardTestCadence.ts",
+      "path": "forwardTestCadence.ts",
+      "sourceSha256": "bbc8a6fcbfe1108fceb9e7cf2c20456581e9319288850f7caf280c335719ae49",
+      "forkSha256": "bbc8a6fcbfe1108fceb9e7cf2c20456581e9319288850f7caf280c335719ae49"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/forwardTestFeeds.ts",
+      "path": "forwardTestFeeds.ts",
+      "sourceSha256": "b5f48f4efd2f7eb91d178a879bd542f567f3620f9dae0e0f1fa90b6057e65d0b",
+      "forkSha256": "9296a08144afcf6f732d47ad7454a416c181b3d4202b7060ccf09cb20bd4f347"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/forwardTestOrderbookDepth.ts",
+      "path": "forwardTestOrderbookDepth.ts",
+      "sourceSha256": "fa2fa2834036e78f57da4d4e5e94dfd7a5f72831c2b2244d49e33532fff6e39b",
+      "forkSha256": "867630acf6d237d29162a42a91bb97d29bbb024adca63ec34229965d877f4e46"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/forwardTestSignalWake.ts",
+      "path": "forwardTestSignalWake.ts",
+      "sourceSha256": "78b7c7c374f61d27d86b38dc010a89d5ef378de56f127bfb023a0ca4280e8de7",
+      "forkSha256": "78b7c7c374f61d27d86b38dc010a89d5ef378de56f127bfb023a0ca4280e8de7"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/kalshiSubaccountInventory.ts",
+      "path": "kalshiSubaccountInventory.ts",
+      "sourceSha256": "665b23934b2833a2cc70b38a32a8341f936aa0ef6e93d5b46d0fbe7c9c003cb2",
+      "forkSha256": "665b23934b2833a2cc70b38a32a8341f936aa0ef6e93d5b46d0fbe7c9c003cb2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/microLiveEntryFees.ts",
+      "path": "microLiveEntryFees.ts",
+      "sourceSha256": "04dc69168ec2af14ad7cd6ff98bdedf29485a382c3e6fce05b4b59a9b7cb2819",
+      "forkSha256": "04dc69168ec2af14ad7cd6ff98bdedf29485a382c3e6fce05b4b59a9b7cb2819"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/microLiveFeeApproval.ts",
+      "path": "microLiveFeeApproval.ts",
+      "sourceSha256": "fcad81546c0f43cbdfd595d46417ee9645802d4e9c79d1bf8b71503ad1f8285b",
+      "forkSha256": "fcad81546c0f43cbdfd595d46417ee9645802d4e9c79d1bf8b71503ad1f8285b"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/microLiveFeeArtifact.ts",
+      "path": "microLiveFeeArtifact.ts",
+      "sourceSha256": "9ffa7845e89486f0be6a14e15d85ac8e89cdf04982b4fbb866fe12add824e617",
+      "forkSha256": "9ffa7845e89486f0be6a14e15d85ac8e89cdf04982b4fbb866fe12add824e617"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/microLiveFeeVerification.ts",
+      "path": "microLiveFeeVerification.ts",
+      "sourceSha256": "c6dcad5056770902a787da68c09c4ef2f6a96f1e3aa661527ee16219940ec297",
+      "forkSha256": "c6dcad5056770902a787da68c09c4ef2f6a96f1e3aa661527ee16219940ec297"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/microLiveMoney.ts",
+      "path": "microLiveMoney.ts",
+      "sourceSha256": "733837b10d8922b07007135c1e68d7b2a5e7842e3b6a3b10624cf72467aacca2",
+      "forkSha256": "733837b10d8922b07007135c1e68d7b2a5e7842e3b6a3b10624cf72467aacca2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/microLiveStandardFeeArithmetic.ts",
+      "path": "microLiveStandardFeeArithmetic.ts",
+      "sourceSha256": "4789d6ee046a6b48d29394da3250d3ff2fc38ea77f69fb9c77323041797d6381",
+      "forkSha256": "4789d6ee046a6b48d29394da3250d3ff2fc38ea77f69fb9c77323041797d6381"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/microLiveSubaccountCreation.ts",
+      "path": "microLiveSubaccountCreation.ts",
+      "sourceSha256": "695ed3b2c3e5ded7d07879e866e93ddda206a645a849d1ff7326960176c95b69",
+      "forkSha256": "695ed3b2c3e5ded7d07879e866e93ddda206a645a849d1ff7326960176c95b69"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/publicFeedJson.ts",
+      "path": "publicFeedJson.ts",
+      "sourceSha256": "c268f321debb4fdc0484f13308077cdefa1284dcb9948379c624d91d998f17df",
+      "forkSha256": "c268f321debb4fdc0484f13308077cdefa1284dcb9948379c624d91d998f17df"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/rolloverEventStrike.ts",
+      "path": "rolloverEventStrike.ts",
+      "sourceSha256": "4499006e58301958a489d88325e73d0e9a7302beaa477bd912b6a27db29f2f03",
+      "forkSha256": "4499006e58301958a489d88325e73d0e9a7302beaa477bd912b6a27db29f2f03"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/rolloverReadShapeEvidence.ts",
+      "path": "rolloverReadShapeEvidence.ts",
+      "sourceSha256": "ac2f2c7dfb1bc2e22ee150f307de139549c05bce5368fb7a52ac98ee68833321",
+      "forkSha256": "e18af4f1d4f79b8c0020c06f830be68d8886f7f0365d1ccaced75f9b369cd4cd"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/rolloverStrikeDiagnostics.ts",
+      "path": "rolloverStrikeDiagnostics.ts",
+      "sourceSha256": "7023e6ce29ce195e2e3336b9df6279594f0e7955652f7ce93541d92adb20249f",
+      "forkSha256": "20aeb85a93b8b9749ae81bad9c7646d27a09d7a9ceb75880db9fbedd57d0025d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/sourceQuoteProvenance.ts",
+      "path": "sourceQuoteProvenance.ts",
+      "sourceSha256": "e789e0b86d5e4eb126ac5e51b207a537007baac6f09b7ab2d1b85386cd955e54",
+      "forkSha256": "5ca8157a9b0d4fef8b7b96bef5abf44f0bd7c5a139a715fed0b17fe373df3030"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/accountCommissioningContext.ts",
+      "path": "strata/accountCommissioningContext.ts",
+      "sourceSha256": "f47df07951cd61f2058dc17db776981cf4e5215cba3bf7c75b363809117c9af2",
+      "forkSha256": "f47df07951cd61f2058dc17db776981cf4e5215cba3bf7c75b363809117c9af2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/accountCredentialProbe.ts",
+      "path": "strata/accountCredentialProbe.ts",
+      "sourceSha256": "9bbdab597a688b997db7263403a8fffc8e5dc0f16af903f3862d57c93cbbb9d4",
+      "forkSha256": "9bbdab597a688b997db7263403a8fffc8e5dc0f16af903f3862d57c93cbbb9d4"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/accountCredentialStore.ts",
+      "path": "strata/accountCredentialStore.ts",
+      "sourceSha256": "7ef4bd36a74d2c9f1d6b3b16abdf6d547ef90c127b61df6a2528405d13334234",
+      "forkSha256": "7ef4bd36a74d2c9f1d6b3b16abdf6d547ef90c127b61df6a2528405d13334234"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/accountProductionSession.ts",
+      "path": "strata/accountProductionSession.ts",
+      "sourceSha256": "905ffafe57d83fdfe963bb9cf41c07028aff525fe4b5b30ba9f8e16e5c02ada0",
+      "forkSha256": "50e9f16f1db7b3d050e8d28ecea74c10c651bf1ddc8df8d98f5869773b3db477"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/accountScopedExecution.ts",
+      "path": "strata/accountScopedExecution.ts",
+      "sourceSha256": "60a1c69f9d6d4dc39c8c01638d0111981ae6f779a9f24a136ba7d003f77c2060",
+      "forkSha256": "60a1c69f9d6d4dc39c8c01638d0111981ae6f779a9f24a136ba7d003f77c2060"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/acknowledgedEntryHistoryGap.ts",
+      "path": "strata/acknowledgedEntryHistoryGap.ts",
+      "sourceSha256": "4b2605158ab20824ff8f1133ebc5263cc54da4e6b0030bb4bff2016f13896c75",
+      "forkSha256": "4b2605158ab20824ff8f1133ebc5263cc54da4e6b0030bb4bff2016f13896c75"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/apiFeeGrantEligibility.ts",
+      "path": "strata/apiFeeGrantEligibility.ts",
+      "sourceSha256": "5ea5172e25ba65254a027e40d844e5b7ed165b25e30fc750cab86cf6b5773074",
+      "forkSha256": "5ea5172e25ba65254a027e40d844e5b7ed165b25e30fc750cab86cf6b5773074"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/apiFeePolicyReviewCandidate.ts",
+      "path": "strata/apiFeePolicyReviewCandidate.ts",
+      "sourceSha256": "d1ee2a3123e880a1cbdb30717a39fc6301b9ea248dceab042fd3dfd4d2c21c42",
+      "forkSha256": "d1ee2a3123e880a1cbdb30717a39fc6301b9ea248dceab042fd3dfd4d2c21c42"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/apiFeeRateReference.ts",
+      "path": "strata/apiFeeRateReference.ts",
+      "sourceSha256": "ff3a2793c5bb8e95f6a3bc284111a193a9cc7c730a9f93cdc42a2a03cec33db1",
+      "forkSha256": "ff3a2793c5bb8e95f6a3bc284111a193a9cc7c730a9f93cdc42a2a03cec33db1"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/apiFeeSourceStage.ts",
+      "path": "strata/apiFeeSourceStage.ts",
+      "sourceSha256": "6ac461d7f871831f33a738763b88e25d40064f6ddc12fe4839f1468d6b015a42",
+      "forkSha256": "3da82a55338f2efd40ec318e57ea154c8705f36ab9b208985f9286a79b646bce"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/apiFeeStandingDelegation.ts",
+      "path": "strata/apiFeeStandingDelegation.ts",
+      "sourceSha256": "4023cd28148240a781a3e25caabf1889512ff2a211ffec59e671683bb4b70131",
+      "forkSha256": "5b47efff965cd9e5d22531a1969c3e531ffbd580c3e706110d0e0f1989df36c9"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/approvedDynamicStakeSnapshot.ts",
+      "path": "strata/approvedDynamicStakeSnapshot.ts",
+      "sourceSha256": "ce543a6b96b44864b51fd96a97653f8519dd79d5142f8faf3297860f37dc38c6",
+      "forkSha256": "ce543a6b96b44864b51fd96a97653f8519dd79d5142f8faf3297860f37dc38c6"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/approvedPolicyRow.ts",
+      "path": "strata/approvedPolicyRow.ts",
+      "sourceSha256": "20f8d9fd9faef178a42c8d1d9334fd6f0430a7ed872d90273b08b3860ddaab46",
+      "forkSha256": "8a32eadcde06a56634ff7458d27e22c1ccb8230a0c5a47b7c67ccb8b11952509"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/bindClassCeiling.ts",
+      "path": "strata/bindClassCeiling.ts",
+      "sourceSha256": "244c528533d7ceb45af00477e814258f446ffd1092e1f9c162cfb4786d087858",
+      "forkSha256": "4acdf104d492a8c05807c86f1054c529c86cd6380957c24ff8b57d8cd85c04c7"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/boundedHistoryReadLane.ts",
+      "path": "strata/boundedHistoryReadLane.ts",
+      "sourceSha256": "3b645356d4c9168c8bd2904ecea31899f274d60164378ef54e76e28104fa89fd",
+      "forkSha256": "79a258b478853118b0aae4e3fb6dc92f3cfdfb83c39baad661a8bbe999204616"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/boundedUnknownEntryReadRunner.ts",
+      "path": "strata/boundedUnknownEntryReadRunner.ts",
+      "sourceSha256": "8d4d5420a8dd4f08d10c96714f34f28b9b96756893d5f8c47f8a56c2c58a3d76",
+      "forkSha256": "8d4d5420a8dd4f08d10c96714f34f28b9b96756893d5f8c47f8a56c2c58a3d76"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/brtiDecisionFeed.ts",
+      "path": "strata/brtiDecisionFeed.ts",
+      "sourceSha256": "a05647b21bf2c6f0e11ec830be81131aa07b923fccbea09b3e1c88bf5d12bff4",
+      "forkSha256": "a04be5695a16ee510a135471d581f22f662eed085c321701fbec5bf257b2c748"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/cashTransferPolicy.ts",
+      "path": "strata/cashTransferPolicy.ts",
+      "sourceSha256": "c3b4a3639c363b32e8a3bef06ce192dd7077265de212ee2fba53d2d62398b05d",
+      "forkSha256": "f606b1d34cae58e274e678cd4f77d6e75b1d791f3dcdd754872643ae5a79f586"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/commissioning.ts",
+      "path": "strata/commissioning.ts",
+      "sourceSha256": "f58199039ee6eca39ca6e25ea874aba3eb3d8b04951dcf7575d0341f7d4cd23c",
+      "forkSha256": "7702264f54e60f16653448d36d814707a903da73b29c80d90268329f422fc78e"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/committedPublicMetadata.ts",
+      "path": "strata/committedPublicMetadata.ts",
+      "sourceSha256": "27f72d02458237b7fbdedf9bead71109e37acf7fd6e4031c68659647b37a2b91",
+      "forkSha256": "27f72d02458237b7fbdedf9bead71109e37acf7fd6e4031c68659647b37a2b91"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/configuredStake.ts",
+      "path": "strata/configuredStake.ts",
+      "sourceSha256": "3f360e4491d912cce87d9c70602688879b6030adb397a9cf721a540a56204673",
+      "forkSha256": "64e535527fadc43c94d2639a3803446b70dc632887e2346da70a51e3242f52aa"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/continuousExecutionAuthorization.ts",
+      "path": "strata/continuousExecutionAuthorization.ts",
+      "sourceSha256": "647bb000a32fccb61cd0eb6da9a5c9876d4df49b311350e60be3a1485f0941a3",
+      "forkSha256": "f380a7567c74393c4e9252768f5d1d88b56e6e0b53b57ca67ea3a9955ec4e203"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/cooperativeHeldHandoff.ts",
+      "path": "strata/cooperativeHeldHandoff.ts",
+      "sourceSha256": "93c43646d4cdbc892d1c94597511be1e793f6923a058866c5174ca64f42e8ae3",
+      "forkSha256": "4a958e240df4fd2fbcf528d69bcfb95858574c8722704e5686013f8fceb50ec0"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/directAccountRoundingComposer.ts",
+      "path": "strata/directAccountRoundingComposer.ts",
+      "sourceSha256": "89ca573e1a2c782fe2d1ce3e765700ca12f50f3baec9565036f3697330f7ad48",
+      "forkSha256": "d31cd6427aabeb2252d6dc055959098ff278e99643bd16475931f9a4c16693af"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/directAccountRoundingEvidence.ts",
+      "path": "strata/directAccountRoundingEvidence.ts",
+      "sourceSha256": "05e1a3b96f57c0755c29b0728df479fc838f71440c99f36ca9bb1ee8ba4d0a0c",
+      "forkSha256": "05e1a3b96f57c0755c29b0728df479fc838f71440c99f36ca9bb1ee8ba4d0a0c"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/directAccountRoundingRecords.ts",
+      "path": "strata/directAccountRoundingRecords.ts",
+      "sourceSha256": "9bc864e6666a116d24c4a88b120b6d5f84886aa745b103d83bbadf7c3540b3d0",
+      "forkSha256": "9bc864e6666a116d24c4a88b120b6d5f84886aa745b103d83bbadf7c3540b3d0"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/directControlledRun.ts",
+      "path": "strata/directControlledRun.ts",
+      "sourceSha256": "093b2c4b272b998b61829c8fbf9c26f2038f1c908248c80f3c71abeee9e8f409",
+      "forkSha256": "608cc1cde194ee187fb08c7fef7c31ebf9eb1cf8bb83db351d84ed1811361389"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/directPrecisionRollout.ts",
+      "path": "strata/directPrecisionRollout.ts",
+      "sourceSha256": "1afa8aa00457a3b702b087e0d9005ab5e081cad9ec087f04840ea37b5fb79b2b",
+      "forkSha256": "630936e162b41e63206b0e0319df8d59f932985049960982712c01e8047743e9"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/directRoundingOwnedAdapters.ts",
+      "path": "strata/directRoundingOwnedAdapters.ts",
+      "sourceSha256": "e8c376bc76185fa0ef86e307c104e562ce41dce76fe336623d6b66c13c03304a",
+      "forkSha256": "39de8e4453d52614d7f0e4171661f8eb80a9b7c114d122f8f6cdf5fd47265a8b"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/directRoundingRegistry.ts",
+      "path": "strata/directRoundingRegistry.ts",
+      "sourceSha256": "7d5a77dba17213aae3b09d2ff31604963b08e97352a0f9fb00c9ebbb411c9c0f",
+      "forkSha256": "e2e3fd90df4e04a824db1e92a4827077653f5c58d23ba67f0c331d4c8127a37c"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts",
+      "path": "strata/directRoundingReviewEvidence.ts",
+      "sourceSha256": "e4b988324b58707c1259fe6d0ff009388e25bfc2829117850a8ec54bf5c18bf0",
+      "forkSha256": "e4b988324b58707c1259fe6d0ff009388e25bfc2829117850a8ec54bf5c18bf0"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/directRoundingRuntime.ts",
+      "path": "strata/directRoundingRuntime.ts",
+      "sourceSha256": "81f57cf79be2580565d4e8b3c432db15fba9509b26f30477f34077fc3b6f8bde",
+      "forkSha256": "38d8e12933e801e84ff8b58be6162bafdbfbd3685b3146b683160d2de278e91a"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/directRoundingTransport.ts",
+      "path": "strata/directRoundingTransport.ts",
+      "sourceSha256": "e34e85360e31fd2abd218e8e04d0b820af497184f275e0281afbd4cb51020482",
+      "forkSha256": "77bc589ca62241fb198aafe60530eb0b9abe58f8c6b1e67f9d62c8656f9afbdb"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/durableFeeConsumers.ts",
+      "path": "strata/durableFeeConsumers.ts",
+      "sourceSha256": "7277d23341a5bc54920662b56e8e17966659629050e4399e8aa5ebebbf2e6686",
+      "forkSha256": "f6d40968243422b2ced571ba3c3f3656f0ff17e4920df6855c9799b7a4f86a02"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/durableFeeReleaseBinding.ts",
+      "path": "strata/durableFeeReleaseBinding.ts",
+      "sourceSha256": "8495dbeeab0f800d84c218130efb1e3f84f32331a9c888cc0b96fb2ab9aac66b",
+      "forkSha256": "8495dbeeab0f800d84c218130efb1e3f84f32331a9c888cc0b96fb2ab9aac66b"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/durableOwnerFeePolicy.ts",
+      "path": "strata/durableOwnerFeePolicy.ts",
+      "sourceSha256": "4584b7dd91d0f29b8fc050ed58f4af9a162e080e0482392f2412b4193e3edfa2",
+      "forkSha256": "da4d6dae05dfc8e010d9048f518fac113550d5c6ca01563bd852e91a33527caa"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/durablePhaseMetadata.ts",
+      "path": "strata/durablePhaseMetadata.ts",
+      "sourceSha256": "652363b5edaa39f39b9b7fc23a8151fb07fc180a28540b5989448925fb972690",
+      "forkSha256": "22ad4af3758c2b7c0beb5ccfdb981f0b87aa26aeefe9f0cbe1b1bf4da319fcd0"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/dynamicFeeOrderRiskV4.ts",
+      "path": "strata/dynamicFeeOrderRiskV4.ts",
+      "sourceSha256": "0ce395379fcb5604d3ec9112bee46e5e7c32340f9d416235c96366db4d5cd360",
+      "forkSha256": "0ce395379fcb5604d3ec9112bee46e5e7c32340f9d416235c96366db4d5cd360"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/dynamicOfficialFeeSchedule.ts",
+      "path": "strata/dynamicOfficialFeeSchedule.ts",
+      "sourceSha256": "915f80bad3df64f77a26b809034bbd6c8f084ad01c7838ab73c6cc4929743272",
+      "forkSha256": "915f80bad3df64f77a26b809034bbd6c8f084ad01c7838ab73c6cc4929743272"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/economicExitDischargeScope.ts",
+      "path": "strata/economicExitDischargeScope.ts",
+      "sourceSha256": "2d28a598a2b5e640d1a25533f7a597061933f70daeea03b3eceb0c2e0ab3ccff",
+      "forkSha256": "4b11a23fd013ab1bbd0d3aecb265d181d01c8b818a608b48da82ccd881c828b5"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/economicExitProtectiveEvidence.ts",
+      "path": "strata/economicExitProtectiveEvidence.ts",
+      "sourceSha256": "89d90ee82bacf925cfe5d076edf827b09a28f02596854a34237533fe34224edc",
+      "forkSha256": "8fe38c5c823e25c08a3245b6ccdc7469f95683a468fc6733d3261f09b9008fe8"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/economicExitRuntimeEvidence.ts",
+      "path": "strata/economicExitRuntimeEvidence.ts",
+      "sourceSha256": "02561181e59519d11a1f731a3add3b8ff2f52705b872a0665f602dab7da368f0",
+      "forkSha256": "bbb25fb8c4138d689678074a3318cb797ddd957defdc2bb30c85feca2a2353fc"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/entryMetadataSnapshot.ts",
+      "path": "strata/entryMetadataSnapshot.ts",
+      "sourceSha256": "cd3b616d272553bf9c85096ec4f4fc4c23c8f7872e1b4cf61aead071e3efad74",
+      "forkSha256": "cd3b616d272553bf9c85096ec4f4fc4c23c8f7872e1b4cf61aead071e3efad74"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/entryWireClock.ts",
+      "path": "strata/entryWireClock.ts",
+      "sourceSha256": "0fb0fb3f245652e7da75a647023b988f263707b220b2f3de4d81eb35ef07298d",
+      "forkSha256": "0fb0fb3f245652e7da75a647023b988f263707b220b2f3de4d81eb35ef07298d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/failedStartLeaseCleanup.ts",
+      "path": "strata/failedStartLeaseCleanup.ts",
+      "sourceSha256": "b780ad25eb8741ba3a2305e808ffa3d695a1052b0b7aae29533fa17aa5d84bd1",
+      "forkSha256": "b780ad25eb8741ba3a2305e808ffa3d695a1052b0b7aae29533fa17aa5d84bd1"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/feeAuthorityTiming.ts",
+      "path": "strata/feeAuthorityTiming.ts",
+      "sourceSha256": "6aa711f772db269177216acf80d48db39cda1f9b916e9fba2db7a8bc4bd38cd0",
+      "forkSha256": "6aa711f772db269177216acf80d48db39cda1f9b916e9fba2db7a8bc4bd38cd0"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/feeFailureDiagnostics.ts",
+      "path": "strata/feeFailureDiagnostics.ts",
+      "sourceSha256": "9d948e23f37e3af79fd8dd3bc0183eee8cbc150221f75a65738257bfaa2058cf",
+      "forkSha256": "9d948e23f37e3af79fd8dd3bc0183eee8cbc150221f75a65738257bfaa2058cf"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/feeVerificationTiming.ts",
+      "path": "strata/feeVerificationTiming.ts",
+      "sourceSha256": "0d7ee4610e54c1d6d7a0c5fc263fe0fa4936af60bcf814a08e56e4337190253c",
+      "forkSha256": "0d7ee4610e54c1d6d7a0c5fc263fe0fa4936af60bcf814a08e56e4337190253c"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/finalPublicMetadataPhases.ts",
+      "path": "strata/finalPublicMetadataPhases.ts",
+      "sourceSha256": "33ec0be50249bb36124fad536dec0c6859602b87a5870d402bf47b2c95656bdc",
+      "forkSha256": "37a39bdb751f0baf1b1e9930526eb4982c185c1adbc5aeb1eac283c059c82b9a"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/frozenRestrictedCredentialRecovery.ts",
+      "path": "strata/frozenRestrictedCredentialRecovery.ts",
+      "sourceSha256": "7ee05906d07e588af331f135c7a2c5c64c1cc01997906ba76d138a7662c62ea2",
+      "forkSha256": "7ee05906d07e588af331f135c7a2c5c64c1cc01997906ba76d138a7662c62ea2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/gatherReadOnlyMarketEvidence.ts",
+      "path": "strata/gatherReadOnlyMarketEvidence.ts",
+      "sourceSha256": "c59aa8b911435e6ac8b77aa80e13edc534c8c7f17c0aacf8d5207beb4d085df8",
+      "forkSha256": "c59aa8b911435e6ac8b77aa80e13edc534c8c7f17c0aacf8d5207beb4d085df8"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/guardedDurableFeeWire.ts",
+      "path": "strata/guardedDurableFeeWire.ts",
+      "sourceSha256": "a160187327b846fda7dca337f95d44b4848f50a8396d02f7474e04470b038066",
+      "forkSha256": "1cb585913b20f7d7945f4f4efd008b8f7c3ae7a4923ea023159f1341cbc5cfb7"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/guardedMonetaryFeeWire.ts",
+      "path": "strata/guardedMonetaryFeeWire.ts",
+      "sourceSha256": "224c44cde91f2b3925d351c993d2c23f08cbba3c6919830aa59c4c1cf1467da5",
+      "forkSha256": "224c44cde91f2b3925d351c993d2c23f08cbba3c6919830aa59c4c1cf1467da5"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/guardedOwnerFeeWire.ts",
+      "path": "strata/guardedOwnerFeeWire.ts",
+      "sourceSha256": "1d629e2e93c90248521ac2a32b998f4a90c1d75f3ddd0e15ec5cdd65110eb6d7",
+      "forkSha256": "1d629e2e93c90248521ac2a32b998f4a90c1d75f3ddd0e15ec5cdd65110eb6d7"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/guardedOwnerV3FeeWire.ts",
+      "path": "strata/guardedOwnerV3FeeWire.ts",
+      "sourceSha256": "daf735ff22aa9eed2221af2206c367b5961a215f4ffa1d3983ed251e0a15de9a",
+      "forkSha256": "7aa6980c6c49ef67082488a5ee7986c9bb91e5cf953ab5a0bee109eb932d7da2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/guardedReviewedApiFeeWire.ts",
+      "path": "strata/guardedReviewedApiFeeWire.ts",
+      "sourceSha256": "c241b73087660432a2418046f0e8b6729031a5aebb561e4ef067afd889704ee2",
+      "forkSha256": "620493e831499edb68b1afb97d494f87c7281c30f77454de924c4cacaf6a6ac7"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/heldProtectiveMarketFee.ts",
+      "path": "strata/heldProtectiveMarketFee.ts",
+      "sourceSha256": "57676d0c8dd2a6b14a9c0c9027c9cbcacb5af95a7b1a11054d584433e9e02df5",
+      "forkSha256": "0c10a7d57d279a7fec4b645932533c178f89fb6cc6cd94a0fb13f8d328db1893"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/historicalOwnerFeeBaseline.ts",
+      "path": "strata/historicalOwnerFeeBaseline.ts",
+      "sourceSha256": "03f08d3541152303a7b070f2e35e9080703180b1a3fc805e1f304d4ca2d0af56",
+      "forkSha256": "7463d479df57cebf25b607226f1ecb17036451f7d1e111d3858f3a6c2c0da880"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/independentOfficialFeeV5.ts",
+      "path": "strata/independentOfficialFeeV5.ts",
+      "sourceSha256": "75d78d20a6a97d3235fd3210a624e87ace55b83e4fc542f76cc5ca0160685305",
+      "forkSha256": "d3ba566977188e83f5365d642da0bff5e685f4f80a0761c9233df83b9ca9936a"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/kalshiMemberReadBudget.ts",
+      "path": "strata/kalshiMemberReadBudget.ts",
+      "sourceSha256": "e2c00bc2c5ed882565800a1dce84434f0dd0d45d411d2f178499254caa53fe72",
+      "forkSha256": "e2c00bc2c5ed882565800a1dce84434f0dd0d45d411d2f178499254caa53fe72"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/kalshiUserRead.ts",
+      "path": "strata/kalshiUserRead.ts",
+      "sourceSha256": "eb7896b0b693fb3169475dea4323c5354be66fe7319269f033c26a04ab9069ba",
+      "forkSha256": "4495a959bd4ea0224675ce29701aeb79cc1b6abe21b01f8ce30eb0fd77d263df"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/liveBrtiRelease.ts",
+      "path": "strata/liveBrtiRelease.ts",
+      "sourceSha256": "cad106bd65df7269ce163de9fd607cc9d9683022255348cdbb72b1cdd2af2ad7",
+      "forkSha256": "cad106bd65df7269ce163de9fd607cc9d9683022255348cdbb72b1cdd2af2ad7"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/marketEvidenceReadTiming.ts",
+      "path": "strata/marketEvidenceReadTiming.ts",
+      "sourceSha256": "8b314e9f6e335ffec5f98ff0020a70921c3a619b25b916b5523b42cef5bc4b4c",
+      "forkSha256": "8b314e9f6e335ffec5f98ff0020a70921c3a619b25b916b5523b42cef5bc4b4c"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/metadataCapture.ts",
+      "path": "strata/metadataCapture.ts",
+      "sourceSha256": "fc2717ea59d921ca4bd8fc5a04b3b6afff32c111b2c649a7dd77e4f1e6903802",
+      "forkSha256": "fc2717ea59d921ca4bd8fc5a04b3b6afff32c111b2c649a7dd77e4f1e6903802"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/monetaryFeeContract.ts",
+      "path": "strata/monetaryFeeContract.ts",
+      "sourceSha256": "bf927c151d144984339a10e6669c2fe5fb3b0bb735bdf376b1795f7640eceed2",
+      "forkSha256": "bf927c151d144984339a10e6669c2fe5fb3b0bb735bdf376b1795f7640eceed2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/officialFeeTableParity.ts",
+      "path": "strata/officialFeeTableParity.ts",
+      "sourceSha256": "c0bf0e2a2c7c48292946e19989d1ae6582a0ccc928347bac2ce0b36d8594c0ee",
+      "forkSha256": "c0bf0e2a2c7c48292946e19989d1ae6582a0ccc928347bac2ce0b36d8594c0ee"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/operatorAttestedFeeEligibility.ts",
+      "path": "strata/operatorAttestedFeeEligibility.ts",
+      "sourceSha256": "0fee7994d729836021a978d07698f0c27e0a62e955196e4474275b16c3f90a0d",
+      "forkSha256": "0fee7994d729836021a978d07698f0c27e0a62e955196e4474275b16c3f90a0d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/operatorFeeAuthorizationReadiness.ts",
+      "path": "strata/operatorFeeAuthorizationReadiness.ts",
+      "sourceSha256": "559c2fc3f638f1bd0e0f9ab8acf6ab56fa80fac46c4780551d4de10de8d3db25",
+      "forkSha256": "88c999e3bc5cec1c2e16c16817c4f92fbc5bd1b276a96253e45104a8c856faf8"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/operatorFeeCandidateRead.ts",
+      "path": "strata/operatorFeeCandidateRead.ts",
+      "sourceSha256": "4dcc25b0a48dcce0b0204223a84a53ec03f27d830a0ff4dfeccb884d05a0d012",
+      "forkSha256": "8b492da0e4bacb9f0fac6be2a63e5e73228899962d843bae9307d79ff628a771"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/operatorFeePolicyDecision.ts",
+      "path": "strata/operatorFeePolicyDecision.ts",
+      "sourceSha256": "987677da12f1615d219e6669b5123f3cf2fcec306081ffcd05d8ff72b76fde2f",
+      "forkSha256": "987677da12f1615d219e6669b5123f3cf2fcec306081ffcd05d8ff72b76fde2f"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/operatorFeeSourceAuthorization.ts",
+      "path": "strata/operatorFeeSourceAuthorization.ts",
+      "sourceSha256": "aa43ed56ed78e7342af2e60562c7c25d06046b7c2c71ea56c3ccf98f0cb3dc05",
+      "forkSha256": "aa43ed56ed78e7342af2e60562c7c25d06046b7c2c71ea56c3ccf98f0cb3dc05"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownedCashPrecision.ts",
+      "path": "strata/ownedCashPrecision.ts",
+      "sourceSha256": "7f32b536242d3030d4faff2074ff140547d17b5d6604b1104518ed955dd52ea2",
+      "forkSha256": "7f32b536242d3030d4faff2074ff140547d17b5d6604b1104518ed955dd52ea2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownedEntryMarketRead.ts",
+      "path": "strata/ownedEntryMarketRead.ts",
+      "sourceSha256": "72b6904f88b21f19227ade79696949688b7955026ae5dee4bee33d39eacac903",
+      "forkSha256": "152bc3838ddb30d84328cc13e9fedfeff127f5a5025afa0b4cc524063c2466e4"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownedFeedReadTiming.ts",
+      "path": "strata/ownedFeedReadTiming.ts",
+      "sourceSha256": "289c84a3c63523946d397f5b223dd18dbe00a547c95653a28895d768cc95544c",
+      "forkSha256": "289c84a3c63523946d397f5b223dd18dbe00a547c95653a28895d768cc95544c"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownedFeeFailureDiagnostic.ts",
+      "path": "strata/ownedFeeFailureDiagnostic.ts",
+      "sourceSha256": "95975b444d8662e7f010feb5b7a668593dfec09b9bce1549daa118f4202affa3",
+      "forkSha256": "95975b444d8662e7f010feb5b7a668593dfec09b9bce1549daa118f4202affa3"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownedHistoryCapacityDiagnostics.ts",
+      "path": "strata/ownedHistoryCapacityDiagnostics.ts",
+      "sourceSha256": "8de37c1aabe6eab0b324d79bb85c9571d967f75635ff6200d14da3c88a285cc8",
+      "forkSha256": "8de37c1aabe6eab0b324d79bb85c9571d967f75635ff6200d14da3c88a285cc8"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownedMarketFeeMetadata.ts",
+      "path": "strata/ownedMarketFeeMetadata.ts",
+      "sourceSha256": "1f1a75978419360a3556044b1526feb0c34ac94132837649bd401d65f07b5381",
+      "forkSha256": "1f1a75978419360a3556044b1526feb0c34ac94132837649bd401d65f07b5381"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownedProtectiveExitOutcome.ts",
+      "path": "strata/ownedProtectiveExitOutcome.ts",
+      "sourceSha256": "8d02f8797c79c8f6507a179465de18df66d523ca376d05128750e29f042bdea2",
+      "forkSha256": "8d02f8797c79c8f6507a179465de18df66d523ca376d05128750e29f042bdea2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownedProtectiveFinancialIntent.ts",
+      "path": "strata/ownedProtectiveFinancialIntent.ts",
+      "sourceSha256": "df0e37c04a05dad17cac44a377a6f7c2540d593b4306db6fbeb5e56eb60af5ea",
+      "forkSha256": "df0e37c04a05dad17cac44a377a6f7c2540d593b4306db6fbeb5e56eb60af5ea"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerArmScope.ts",
+      "path": "strata/ownerArmScope.ts",
+      "sourceSha256": "e026c147745fb12319f4e9a6cd042edd2db23935c450e1a63d23b0c18b8a1731",
+      "forkSha256": "040de6b7ec1a09b48eaba16a674a99d8c85e24420e82fd86ec21a67bfc9bd8b7"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerArmStore.ts",
+      "path": "strata/ownerArmStore.ts",
+      "sourceSha256": "7cb6665faceb2c63f83cce6ffd3db186cc3093c0d8ab19660ce7ffdb7a8615a4",
+      "forkSha256": "35dc7bcdcead544e6e94548e6dcea1da99e1e619a44e3731355dfa418310131e"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExit.ts",
+      "path": "strata/ownerFeeEmergencyExit.ts",
+      "sourceSha256": "c3f14d80d5f917df6c664f78fe14deac5b7c291edfae1471afcb16951694a5d4",
+      "forkSha256": "c3f14d80d5f917df6c664f78fe14deac5b7c291edfae1471afcb16951694a5d4"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitAuthenticatedRecovery.ts",
+      "path": "strata/ownerFeeEmergencyExitAuthenticatedRecovery.ts",
+      "sourceSha256": "719e9bb70d3f352a6ac8744515e3b1a1f3eb33193c3d8249feb7c831ecb32bf2",
+      "forkSha256": "719e9bb70d3f352a6ac8744515e3b1a1f3eb33193c3d8249feb7c831ecb32bf2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitMarket.ts",
+      "path": "strata/ownerFeeEmergencyExitMarket.ts",
+      "sourceSha256": "9ae420095708ff986cbc4d61e8085c7affabb537f263264d6a72cd84515f16c1",
+      "forkSha256": "9ae420095708ff986cbc4d61e8085c7affabb537f263264d6a72cd84515f16c1"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitRead.ts",
+      "path": "strata/ownerFeeEmergencyExitRead.ts",
+      "sourceSha256": "464bde79ea0e55a0ab474020d6496a6c0532f32cf944dfc2709049bab5647e18",
+      "forkSha256": "c274949d976a18ca4502ededaec0f2e9a840f0a6672815712cc922df51731b4d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitReconcile.ts",
+      "path": "strata/ownerFeeEmergencyExitReconcile.ts",
+      "sourceSha256": "16ad6cb5ef0309553775aad60a1c03dbed14dad5c5e8139ef1ffda688631364d",
+      "forkSha256": "16ad6cb5ef0309553775aad60a1c03dbed14dad5c5e8139ef1ffda688631364d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitReconciliationCommit.ts",
+      "path": "strata/ownerFeeEmergencyExitReconciliationCommit.ts",
+      "sourceSha256": "f9f0f19ab6099f41f78fefab12fac7dc26826812b14aff9a42538bffe335feb2",
+      "forkSha256": "f9f0f19ab6099f41f78fefab12fac7dc26826812b14aff9a42538bffe335feb2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitReserve.ts",
+      "path": "strata/ownerFeeEmergencyExitReserve.ts",
+      "sourceSha256": "6492679c18240ab54690c7c1beb22cfe13805bee377831adbfe0eb7f1902580e",
+      "forkSha256": "6a7caf6f21c0f7e9afc41779a6b01f199022ac0bd25c03b414357bbf7009232e"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitRestartRecovery.ts",
+      "path": "strata/ownerFeeEmergencyExitRestartRecovery.ts",
+      "sourceSha256": "84ade46b6ff93ca8274549960c5e4a9910c9ca323ffe431f94e7f46af734b72d",
+      "forkSha256": "84ade46b6ff93ca8274549960c5e4a9910c9ca323ffe431f94e7f46af734b72d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitSignedDispatch.ts",
+      "path": "strata/ownerFeeEmergencyExitSignedDispatch.ts",
+      "sourceSha256": "b6bbcf6c1fb7176dcd87819d5f07cdd465ffc3f74eac4596a451ab4c1f053e08",
+      "forkSha256": "3a137762be9a3adf66891fb4c9b1e8172af2fd24eef6833afa0ff66146b30320"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitUnknownCommit.ts",
+      "path": "strata/ownerFeeEmergencyExitUnknownCommit.ts",
+      "sourceSha256": "2126958f1ee149ff8fb81273011681d8e1c013b69a2d05f699e9609b83153662",
+      "forkSha256": "faa457c7a2e41c4bef2c00fe7ef631f6b31f2d3d8a23426dc96f8be4c5cdf485"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitWorkerRecovery.ts",
+      "path": "strata/ownerFeeEmergencyExitWorkerRecovery.ts",
+      "sourceSha256": "77b14cba884576a7add7c525e074fa205ac66a0246ef23178156edf236571346",
+      "forkSha256": "116446ec2029db4daf596ecf58fe211d86ef4b022198c779fea6e6567c832825"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeSourceStage.ts",
+      "path": "strata/ownerFeeSourceStage.ts",
+      "sourceSha256": "40a7a78d2222f4d1bddb4698c22ae6159add73bfd7adc4c191d200fa02b26080",
+      "forkSha256": "40a7a78d2222f4d1bddb4698c22ae6159add73bfd7adc4c191d200fa02b26080"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerFeeV3Authority.ts",
+      "path": "strata/ownerFeeV3Authority.ts",
+      "sourceSha256": "2bed4381b671fcb94a7a986b26bbe34e8772c0101aacb3d92a7ba52d8bac9e01",
+      "forkSha256": "546a013bdfd08fb7078567dfaa65160e80e1ac1e55095f37936336934ea5d77b"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerHoldToSettlement.ts",
+      "path": "strata/ownerHoldToSettlement.ts",
+      "sourceSha256": "8579926cb9bad6b193cae8a31ce19542b555e150701ec26cc2aca5cee1953bb2",
+      "forkSha256": "8579926cb9bad6b193cae8a31ce19542b555e150701ec26cc2aca5cee1953bb2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerPolicyReleaseRenewal.ts",
+      "path": "strata/ownerPolicyReleaseRenewal.ts",
+      "sourceSha256": "b6212bd675abf0f709b5f3b26d425cdc4990f1b60099d89dfe40feb9ad1a8bee",
+      "forkSha256": "bec4b4aaa22779fd1bbbfe4ff7432c81b321a06f6a215cd1aa17bcdeb9eca991"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerSelfReviewMode.ts",
+      "path": "strata/ownerSelfReviewMode.ts",
+      "sourceSha256": "7dcf869389336f757e4c2aa1a64b9215723dbb421c4529bbede8aed246fd68e9",
+      "forkSha256": "7dcf869389336f757e4c2aa1a64b9215723dbb421c4529bbede8aed246fd68e9"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerSelfServiceEligibility.ts",
+      "path": "strata/ownerSelfServiceEligibility.ts",
+      "sourceSha256": "105b293b9785be8b30d9ad10c8cdc0aa1d807b7a02d393adfdd273aae76c936a",
+      "forkSha256": "52523ba08bc06c950e65b96d92f1022638c0181792892a161141a3fd2781eef8"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerStandingFeeAuthorization.ts",
+      "path": "strata/ownerStandingFeeAuthorization.ts",
+      "sourceSha256": "b89170954159b1c3cd019897a41fd10b0e7b374b4127a8ebe558e0a1d23e1cd5",
+      "forkSha256": "7726e4148f87a2171cf4fe79f995d4d378d2838772c28a8a5a35061da3f3823e"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerUnknownRecoveryHeld.ts",
+      "path": "strata/ownerUnknownRecoveryHeld.ts",
+      "sourceSha256": "46daba00e2fe73f3922a8ecfab54b04d07fd532ba34b4a440bfec3fd28934f51",
+      "forkSha256": "7499bf36109746013667735254b8a3116acd74ed162742aacdfc82dcdde6462d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/ownerUnknownRecoveryPlan.ts",
+      "path": "strata/ownerUnknownRecoveryPlan.ts",
+      "sourceSha256": "603bc660d3e8041e608a66f3b79417da310aa9bedac10de158d615ac46e828ee",
+      "forkSha256": "603bc660d3e8041e608a66f3b79417da310aa9bedac10de158d615ac46e828ee"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/personalExchangeRead.ts",
+      "path": "strata/personalExchangeRead.ts",
+      "sourceSha256": "c7598fcbaa957d748c3beccc1d72b786908f6e404955590816df9c471086567d",
+      "forkSha256": "7ac458bcc8171ab8ca0c3980e8c82aa16959b58005e3f6cc255bd8dd238d9dab"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts",
+      "path": "strata/personalExecutionSupervisor.ts",
+      "sourceSha256": "128aab8e0c9132911c207b11ea2e65c8725cd0bd3dafdd842208d97ca8e651a8",
+      "forkSha256": "9da66984f411efcf181e5f19bfe3eb0ade9b67d1327e825f4072b4c8fff8e204"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/personalHistoryMappingDiagnostic.ts",
+      "path": "strata/personalHistoryMappingDiagnostic.ts",
+      "sourceSha256": "b7e181828fb3eb83f9464d6e84c5ddb34a1b1b602de4ed57db4080620bfd19e1",
+      "forkSha256": "b7e181828fb3eb83f9464d6e84c5ddb34a1b1b602de4ed57db4080620bfd19e1"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/personalMarketAdapter.ts",
+      "path": "strata/personalMarketAdapter.ts",
+      "sourceSha256": "50a3dc8281eac6c8cacd617ec372abb9b3f50b2702cbbde6723b16d799dcc4c0",
+      "forkSha256": "50a3dc8281eac6c8cacd617ec372abb9b3f50b2702cbbde6723b16d799dcc4c0"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/personalStartupAuthority.ts",
+      "path": "strata/personalStartupAuthority.ts",
+      "sourceSha256": "0f55790cc980595d2f8068c29208258233ca02cf0bbd9bee02c47ff485c279fe",
+      "forkSha256": "92d3448d4fb7a513ac8573dad630f04519a0968740af8f3e6b9878092dbdfff0"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/platformFeeUploadMode.ts",
+      "path": "strata/platformFeeUploadMode.ts",
+      "sourceSha256": "3b9f1f9fa314530ab38dfef380761a8539df2d8888f6b9ac4a3f1987059ec222",
+      "forkSha256": "3b9f1f9fa314530ab38dfef380761a8539df2d8888f6b9ac4a3f1987059ec222"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/platformUploadedFeeSchedule.ts",
+      "path": "strata/platformUploadedFeeSchedule.ts",
+      "sourceSha256": "ea4cd668950a2d0235e316d32cfd86b102c9fde9d85e46462b78e398c0097cc0",
+      "forkSha256": "f949500bb50aac1e58108ead78b95356d90f15a93b7e4865f098502dc2e0b3d6"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/preparedProtectiveExitRecovery.ts",
+      "path": "strata/preparedProtectiveExitRecovery.ts",
+      "sourceSha256": "6211e916ef5310863b16521e3d6046045f43ca9b30a1713ea3f1592f5bfd24dc",
+      "forkSha256": "ac5ec57ee91e3988912fa3963fc1aa222cb2604378010b96fdf8b39d4a835770"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/protectiveExitSourceFreshness.ts",
+      "path": "strata/protectiveExitSourceFreshness.ts",
+      "sourceSha256": "57c7be01133b460123f8551a7b21eec01ae61eb11ab5b390341f2f74bbf4cc04",
+      "forkSha256": "5cdbe76b833f8fdae8fe8978fb1d70fa1d91e761920190bcbcbf423d4c68ee52"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/protectiveExitStartupRelease.ts",
+      "path": "strata/protectiveExitStartupRelease.ts",
+      "sourceSha256": "6d50f957adb129e843c0452abfcd39a70fcddb9ca440086ff15693c5860982c3",
+      "forkSha256": "6d50f957adb129e843c0452abfcd39a70fcddb9ca440086ff15693c5860982c3"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/protectivePreparationDeadline.ts",
+      "path": "strata/protectivePreparationDeadline.ts",
+      "sourceSha256": "02790e428af755cfe7215b042a55ed3314c2ff8675bbe5f91c53c7eb4300efb4",
+      "forkSha256": "02790e428af755cfe7215b042a55ed3314c2ff8675bbe5f91c53c7eb4300efb4"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/protectiveRecoveryLiveness.ts",
+      "path": "strata/protectiveRecoveryLiveness.ts",
+      "sourceSha256": "de93a36d1297fd5e94a357b0c4b1770ee820ba80de2247e89c63e6a3dd59353d",
+      "forkSha256": "de93a36d1297fd5e94a357b0c4b1770ee820ba80de2247e89c63e6a3dd59353d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/protectiveTransactionReceipt.ts",
+      "path": "strata/protectiveTransactionReceipt.ts",
+      "sourceSha256": "3e1eb660192f914d9fb8582c101777de2289ccfef10e37354e1a2b0db051dca4",
+      "forkSha256": "3e1eb660192f914d9fb8582c101777de2289ccfef10e37354e1a2b0db051dca4"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/publicMetadataReadRateLimit.ts",
+      "path": "strata/publicMetadataReadRateLimit.ts",
+      "sourceSha256": "875ce88f84102d2285029aaa25f4f8982ec0518f49b397d3dd9a1a14aba64372",
+      "forkSha256": "845f77c22852ef95d07c0fb109f48427fa63b0bfcb625ea2e74ab43255de176c"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/reconciledFlatEntryEvidence.ts",
+      "path": "strata/reconciledFlatEntryEvidence.ts",
+      "sourceSha256": "c454674264b7b945333e88b56cff8fb45980d739e4a2b676c8419b6573f560e3",
+      "forkSha256": "b937d050c24ca273d6e3331bd55931a6afc6cef7f3714103bbe25a743daadd94"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/reviewedProtectiveExitFee.ts",
+      "path": "strata/reviewedProtectiveExitFee.ts",
+      "sourceSha256": "7330c3bda4ef7c61ed7c576a9488cc3e3233b8af762d43eba5beae71c1e3e072",
+      "forkSha256": "6519169991d6f910210c8335f11d5d46a9adc3736acac9ccd975c0bc92a61a14"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/runtimeAuthRelation.ts",
+      "path": "strata/runtimeAuthRelation.ts",
+      "sourceSha256": "f0b049e6eb17a69c1dc3cf967950aa3f45db96ce727c4c4bb6f17f9203adb16b",
+      "forkSha256": "f0b049e6eb17a69c1dc3cf967950aa3f45db96ce727c4c4bb6f17f9203adb16b"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/selectedAllInCashBudget.ts",
+      "path": "strata/selectedAllInCashBudget.ts",
+      "sourceSha256": "04786a79d389c61fcd05d93a296d2ab70827c3090c2c36f00454d936460522e9",
+      "forkSha256": "04786a79d389c61fcd05d93a296d2ab70827c3090c2c36f00454d936460522e9"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/sharedPresets.ts",
+      "path": "strata/sharedPresets.ts",
+      "sourceSha256": "75fa5a950ed0d3d28134f69063df216d58aff8b4e2ce963e3cd4e11c7c6714c0",
+      "forkSha256": "75fa5a950ed0d3d28134f69063df216d58aff8b4e2ce963e3cd4e11c7c6714c0"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/standingExecutionReview.ts",
+      "path": "strata/standingExecutionReview.ts",
+      "sourceSha256": "8a8da18018e97bb81f80c2f8db9a1dd385a2ce47697b75bcc64fc81ac3b51d75",
+      "forkSha256": "2e8cc957b83cfa0ea4451f5fe62b733a2c5f638d9b0f6572b932df6ba1684e47"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/stopExposure.ts",
+      "path": "strata/stopExposure.ts",
+      "sourceSha256": "b6dd50f3a9bf7cc4271b1bd6a4a82f3e1c6c858c8a4ea1a3c70d7277bc8686a5",
+      "forkSha256": "ba67b9fb728a55175f3d94d32084b8ca2a32877df128ca22d7bb0b8d63d87e4f"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/technicalReleaseEntryGate.ts",
+      "path": "strata/technicalReleaseEntryGate.ts",
+      "sourceSha256": "2907bfa60fe5ba9976cc9a36127793d1eb059f9b8f61e7fad12c0986c7c790a5",
+      "forkSha256": "2907bfa60fe5ba9976cc9a36127793d1eb059f9b8f61e7fad12c0986c7c790a5"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/transactionalWorkerHeartbeat.ts",
+      "path": "strata/transactionalWorkerHeartbeat.ts",
+      "sourceSha256": "c144ccfaf969438409c729a6f6835759cf6e5ebe1b3e68de681d82ede9d40e49",
+      "forkSha256": "c144ccfaf969438409c729a6f6835759cf6e5ebe1b3e68de681d82ede9d40e49"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/twoSourceFeeEvidence.ts",
+      "path": "strata/twoSourceFeeEvidence.ts",
+      "sourceSha256": "cb21595326ab1b653a1e6a7af8507f2ff168b9e502a3719d3519421f0300154d",
+      "forkSha256": "cb21595326ab1b653a1e6a7af8507f2ff168b9e502a3719d3519421f0300154d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/unknownEntryHeldFence.ts",
+      "path": "strata/unknownEntryHeldFence.ts",
+      "sourceSha256": "b5f0430278c9a36765c2e7036ecabfe9d278b02dd821f4704661912ba84ccecf",
+      "forkSha256": "8bd8197f2a0b4fac430c2cb5e9b7d78e0029f92452288e16b77cbc88ac251b81"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/unknownEntryRecoveryHold.ts",
+      "path": "strata/unknownEntryRecoveryHold.ts",
+      "sourceSha256": "241070e6a2b17738bdd0d24fe5ae9d09544d3a97579c62e38290634a1423a294",
+      "forkSha256": "241070e6a2b17738bdd0d24fe5ae9d09544d3a97579c62e38290634a1423a294"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/userExecutionScope.ts",
+      "path": "strata/userExecutionScope.ts",
+      "sourceSha256": "ebe2f39a767f2f1dd2312399512d6c944301cc3bb1e0fc0def39b48a87e78c65",
+      "forkSha256": "ebe2f39a767f2f1dd2312399512d6c944301cc3bb1e0fc0def39b48a87e78c65"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/v13MasterGate.ts",
+      "path": "strata/v13MasterGate.ts",
+      "sourceSha256": "efa2bf6fe9563c5dca199102c8588c74ddb0590b44a5be928639690e541d6c0f",
+      "forkSha256": "efa2bf6fe9563c5dca199102c8588c74ddb0590b44a5be928639690e541d6c0f"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/verifiedOfficialFeeSnapshotLease.ts",
+      "path": "strata/verifiedOfficialFeeSnapshotLease.ts",
+      "sourceSha256": "881beccd780a899bc53afbd04566f4e0839064fd00e47f902e9a47eb47429b41",
+      "forkSha256": "881beccd780a899bc53afbd04566f4e0839064fd00e47f902e9a47eb47429b41"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/walletV4FinalSignedAdmission.ts",
+      "path": "strata/walletV4FinalSignedAdmission.ts",
+      "sourceSha256": "40aa47d457ad1bce9dca5feb9302460fafb5a872be95fec9d3baf3e1555d3dc8",
+      "forkSha256": "c938579a567fcc01f1ce114b003840d5d808132314a74d72b42eec9b1e4b4e99"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/warrenExitDiagnostics.ts",
+      "path": "strata/warrenExitDiagnostics.ts",
+      "sourceSha256": "e0610d390493f07ff8888c747799dc1728c71cf6b2d7f8c3b7a07c4153a15059",
+      "forkSha256": "e0610d390493f07ff8888c747799dc1728c71cf6b2d7f8c3b7a07c4153a15059"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strata/workerUncertainOrderGate.ts",
+      "path": "strata/workerUncertainOrderGate.ts",
+      "sourceSha256": "ea8d5b93d803b3fdb7f1f38f32d52de959f0b6309bc289089395e2cb4dd5714c",
+      "forkSha256": "395a318efce7e3146a031cf3e6cfc14c2eb962cc6c8ac4399f087dfed2928e3b"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strategies/ownerApprovedPolicyRenewal.ts",
+      "path": "strategies/ownerApprovedPolicyRenewal.ts",
+      "sourceSha256": "7f0bc215c296fd8bd55ba0b7d61906eedd9fe6a674beea170e70c1908093cd99",
+      "forkSha256": "e8ef9540d67e14a36b11406e26c0b95dfe5a4c7f149a1973c94cca616e264df3"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strategies/ownerBotCatalog.ts",
+      "path": "strategies/ownerBotCatalog.ts",
+      "sourceSha256": "6dd699194a4e6ceaef574a288af377c72d6e03d229a2f61243ef7ef8dce9dd24",
+      "forkSha256": "ad280c179f39b800f9a39dca9efd6287ad44314cc8f37c498bf72d187668c924"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strategies/warrenBotIdentity.ts",
+      "path": "strategies/warrenBotIdentity.ts",
+      "sourceSha256": "b14f29e85bf441b7140a99ac83677244a93d86a30b7630488ae3ace98bb0be4d",
+      "forkSha256": "e7fdb64f6bece567e711fbf0c00bcd768d57e97ea0628233448ebd72e52ff467"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strategies/warrenBuffett.ts",
+      "path": "strategies/warrenBuffett.ts",
+      "sourceSha256": "86698587727497cef67a57c6acb878c46f35f99012fb32322d20c61f71a91f8b",
+      "forkSha256": "c98989ad127313851353aaff71e8ff875744cd05c760b9ae0081ed4051910e8e"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strategies/warrenBuffettSourceReference.ts",
+      "path": "strategies/warrenBuffettSourceReference.ts",
+      "sourceSha256": "15ab8bc56d09ad3bd04bf770b0c71799be9840d1d9750f2c14f60e7f52eeb118",
+      "forkSha256": "1ed1917c2e4515062d5e69299ec41426ecb42dbeb116dd80b961c9c514f94bf8"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strategies/warrenSettlementV2.ts",
+      "path": "strategies/warrenSettlementV2.ts",
+      "sourceSha256": "c0a75164087d04be46912ca43ef457dbc56e71506e23446d3f69a4c42b801a00",
+      "forkSha256": "fe6016cfce0b7a5b3f06dcc3f7222c96a496a0cc3e6617d13fecd9a415cc9839"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strategies/warrenV2EntryAssessment.ts",
+      "path": "strategies/warrenV2EntryAssessment.ts",
+      "sourceSha256": "3ca68e06e74ce5b7cf9e9c0d8a90ad22cd55c92437214c5423fbd068b89bedb4",
+      "forkSha256": "3ca68e06e74ce5b7cf9e9c0d8a90ad22cd55c92437214c5423fbd068b89bedb4"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/boundedAnalyticsQueue.ts",
+      "path": "v13-production/boundedAnalyticsQueue.ts",
+      "sourceSha256": "35c2d5899a597549817557d3bc8c268c077bb2ad9f8176b57f56ab006331b2f4",
+      "forkSha256": "35c2d5899a597549817557d3bc8c268c077bb2ad9f8176b57f56ab006331b2f4"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/consumer.ts",
+      "path": "v13-production/consumer.ts",
+      "sourceSha256": "b35b22f8ccbe492dde6605db43ce6250bcf2c86d15bd684a9c93e8024ee1e8f0",
+      "forkSha256": "4d7d742cc1e2eac2b573e9661cf1b66be847c14ea5cea55b910d0ebe021e2251"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/directBookDepthAudit.ts",
+      "path": "v13-production/directBookDepthAudit.ts",
+      "sourceSha256": "ce94098176b023f3d78928e56a9846d0ed51f436b5ae476a36776a2f561d0e7c",
+      "forkSha256": "ce94098176b023f3d78928e56a9846d0ed51f436b5ae476a36776a2f561d0e7c"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/directEntrySource.ts",
+      "path": "v13-production/directEntrySource.ts",
+      "sourceSha256": "fda8f669cf4a8ef788531d8eae60d34cc78057a87deb3efac4fa873c3d9babf8",
+      "forkSha256": "415c237817678eaa229d3f7806466832ffe51dc2eccd88c01b629b2c18d349f2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/directTargetReadiness.ts",
+      "path": "v13-production/directTargetReadiness.ts",
+      "sourceSha256": "a445142fa5bc6a2872974cf3906a5330c38fe76ccc3baed05eba77cfeb135541",
+      "forkSha256": "a445142fa5bc6a2872974cf3906a5330c38fe76ccc3baed05eba77cfeb135541"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/entryGateBlockAudit.ts",
+      "path": "v13-production/entryGateBlockAudit.ts",
+      "sourceSha256": "d5816c686fb4cf65bb8c82398334a0975011628c5fa7f28b47e7c027196de442",
+      "forkSha256": "d5816c686fb4cf65bb8c82398334a0975011628c5fa7f28b47e7c027196de442"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/entryPriceDiagnostics.ts",
+      "path": "v13-production/entryPriceDiagnostics.ts",
+      "sourceSha256": "5cd6397280b5091cf34cbdafed5c294528c5b8573bc89a0b1508b8a5aeac962e",
+      "forkSha256": "1df38cf1668de895b799ef0083ff2184d913bcedbf55f5a9f3af4d7d841643db"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/entryQuoteEvidence.ts",
+      "path": "v13-production/entryQuoteEvidence.ts",
+      "sourceSha256": "e07dfa9b4a7de18953b0f74d3ec2ccbce936eadd1a5b93e44eaf734c7b4b4258",
+      "forkSha256": "dfd557150321f4c653ba63f5deaf81b2fe73c7c24c183f5f74a5a5b78b9b1e7a"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/entryRefusalAudit.ts",
+      "path": "v13-production/entryRefusalAudit.ts",
+      "sourceSha256": "638af8ea419ecc2c9723320ccfa384a90ea95fc3675a9fb566ce13fdb3efed18",
+      "forkSha256": "638af8ea419ecc2c9723320ccfa384a90ea95fc3675a9fb566ce13fdb3efed18"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/entrySizingDiagnostics.ts",
+      "path": "v13-production/entrySizingDiagnostics.ts",
+      "sourceSha256": "7ca362d783170896f8d49dbf7278132b67b6bd6b2747ea45dd2a20e534c8a034",
+      "forkSha256": "93e036346851baf3ec540990b7efacae699ee268b4dce0d8d2e3a041e8d368d0"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/executionSubtimings.ts",
+      "path": "v13-production/executionSubtimings.ts",
+      "sourceSha256": "bc67b37bcf6b4d1fd40c2a01fc109a30598dbd28549a12e263335b93e202d93e",
+      "forkSha256": "bc67b37bcf6b4d1fd40c2a01fc109a30598dbd28549a12e263335b93e202d93e"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/executor.ts",
+      "path": "v13-production/executor.ts",
+      "sourceSha256": "587930b7f06fd913409ac6ee73fd74a021f7c8a5dacf86fec5e32e804882bb64",
+      "forkSha256": "536bf3d0131aee11998d8fdbad1fadd176f955b9c016584cd17a2532ec81d901"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/finalComparisonDiagnostics.ts",
+      "path": "v13-production/finalComparisonDiagnostics.ts",
+      "sourceSha256": "6c544116fa8e7affb0820d8756bdcfd9ed82f299bc0119109682c824ca2603ce",
+      "forkSha256": "d13e7df2199d02dbb1e378d2ff407c1427c055d850ee2e41e078bbb5e9f26e96"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/firstEntryReadScope.ts",
+      "path": "v13-production/firstEntryReadScope.ts",
+      "sourceSha256": "095b7c892269e0c41257be87e26183c60a6e69a57f44448a102f2247021d360b",
+      "forkSha256": "095b7c892269e0c41257be87e26183c60a6e69a57f44448a102f2247021d360b"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/fractionalExitFee.ts",
+      "path": "v13-production/fractionalExitFee.ts",
+      "sourceSha256": "59cc5fa1b4f7902791896e07c2131388d582a4dcf221a323e7d6dab15c6ba694",
+      "forkSha256": "3df84d9acb3e9498e085b8f450c20eb72c30d81697d8dd1412122240ef1b121d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/fractionalExitPlanner.ts",
+      "path": "v13-production/fractionalExitPlanner.ts",
+      "sourceSha256": "d157f6ecd4e1ece90e4b4afa4e503733064d4d7e1580974ecb573c5fd150644e",
+      "forkSha256": "06e0804026f9bd2f5657e04a73d2ad70f18133fa8168bcb3ae9849604c87fa5f"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/independentWorkerReplay.ts",
+      "path": "v13-production/independentWorkerReplay.ts",
+      "sourceSha256": "cddc75c3f9d5beeeb09e3567e1d4ffd25db7314ff141deaf33bbabe9908d5985",
+      "forkSha256": "cddc75c3f9d5beeeb09e3567e1d4ffd25db7314ff141deaf33bbabe9908d5985"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/ledger.ts",
+      "path": "v13-production/ledger.ts",
+      "sourceSha256": "7e26036025d8fc5b27b0659b9669d791b2d9c685ae16d651217041d70123c402",
+      "forkSha256": "34251dd12d9bb799a2a30c465b91129e8dc9f112c7bab8d1ed07911a1ddec3e7"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/liveDecisionAnalytics.ts",
+      "path": "v13-production/liveDecisionAnalytics.ts",
+      "sourceSha256": "17cdf67ae0c9a9e396ee0511524b9ef71cb3db74d7c07357ed3bcbe0ac1ea02f",
+      "forkSha256": "f48eb76eb6d6224cc24fe824126df294f5f9160ac7547f067c8b9b5ddb701e69"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/liveEntryContainment.ts",
+      "path": "v13-production/liveEntryContainment.ts",
+      "sourceSha256": "686bdd52865c4a55da8803492383dc4b510440278b36e901b1e492153da4006d",
+      "forkSha256": "686bdd52865c4a55da8803492383dc4b510440278b36e901b1e492153da4006d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/nativeTerminalZero.ts",
+      "path": "v13-production/nativeTerminalZero.ts",
+      "sourceSha256": "4c6f4c6ecce4604d77a34444771b513fefe08679da1f894b9f8b3e1496751363",
+      "forkSha256": "5b80dc73b4c8fb6814ee2ea58ed6775ca913f15b8e28db7825e4ec03b4a91a2f"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/ownedGateRead.ts",
+      "path": "v13-production/ownedGateRead.ts",
+      "sourceSha256": "02037d33bef7b254fbd0041f694f0e08bd39b548f8b71435088c93f1a143c60f",
+      "forkSha256": "02037d33bef7b254fbd0041f694f0e08bd39b548f8b71435088c93f1a143c60f"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/postAcknowledgment.ts",
+      "path": "v13-production/postAcknowledgment.ts",
+      "sourceSha256": "48ed7cf127c0d1aee07ac3220428f9c7e57680682cb6e425b5e5294e6f6d4df3",
+      "forkSha256": "48ed7cf127c0d1aee07ac3220428f9c7e57680682cb6e425b5e5294e6f6d4df3"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/prepareEntryCapacity.ts",
+      "path": "v13-production/prepareEntryCapacity.ts",
+      "sourceSha256": "69620724994884a18c47342934011530d2be64d37f1f3b8e3b5d7e4e7f0e17b6",
+      "forkSha256": "97eb0ba86068a284f9e68ecb49e1905ab363535d2038818aaf3ef2f815b950f0"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/prepareReadTiming.ts",
+      "path": "v13-production/prepareReadTiming.ts",
+      "sourceSha256": "ba9fb359d43188e507b197525a2f82b23a649d33f7cd138c57a4ae7120a7199e",
+      "forkSha256": "ba9fb359d43188e507b197525a2f82b23a649d33f7cd138c57a4ae7120a7199e"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/reconciliationEventDigests.ts",
+      "path": "v13-production/reconciliationEventDigests.ts",
+      "sourceSha256": "b08ecabd3305084c5c70a826e69fdf77c9dfd656f06c67271421643c6c393b9b",
+      "forkSha256": "b1b3aea8724f0081060dbd7c0862604019a8c13072fea7c6927d21524c68eb6f"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/reconciliationIntentPersistence.ts",
+      "path": "v13-production/reconciliationIntentPersistence.ts",
+      "sourceSha256": "e05af72e115012454fd974ddcd11d8b8d16668ab57de810ae508dd4a0b77a260",
+      "forkSha256": "3679d6ee2c5810b9ff3915c6bd9e706970f4479a15ab75d427d37a04cb7eb740"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/reconciliationObservation.ts",
+      "path": "v13-production/reconciliationObservation.ts",
+      "sourceSha256": "117fd52e036bb82cd08677ac60f116ec86ac93641666d318731e150b11d0d751",
+      "forkSha256": "22b13c6ba802377297b8cb5ee922b904d0d140e44c69f1eb675c19954ef8f99e"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/requestQuantity.ts",
+      "path": "v13-production/requestQuantity.ts",
+      "sourceSha256": "d57385c37514908bd2e2db431a870db7bfd0a4f1b6782e18e5b4d554ee29cb2d",
+      "forkSha256": "47dd48aeb11f8d01c62a74b527221aa6cd8bf9d86de988ad98e05182178a19a3"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/signalDecisionTrace.ts",
+      "path": "v13-production/signalDecisionTrace.ts",
+      "sourceSha256": "0db62a6386dfe5476b508f32654ab38255cb1f5654c9c1fd25defd5714c35ddd",
+      "forkSha256": "616d80e55c9a0c25ed95d972aa2946941b3b1803dc4a9e8bc02cbecb83fb695a"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/signalTraceSourceAge.ts",
+      "path": "v13-production/signalTraceSourceAge.ts",
+      "sourceSha256": "6f8f2e940b39dc30003a1baa4206018efe048c66451497b89418598f0e23b754",
+      "forkSha256": "6f8f2e940b39dc30003a1baa4206018efe048c66451497b89418598f0e23b754"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/sourceReference.ts",
+      "path": "v13-production/sourceReference.ts",
+      "sourceSha256": "f353920419b8a23db8f1f4bf0f76636dbfefec27d40987238ae232f2d36f9adb",
+      "forkSha256": "9dc03d4b49c2b8a530c52e8685ff656b1e773998a559d92b0bc5ca7e39330fa2"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/stageTiming.ts",
+      "path": "v13-production/stageTiming.ts",
+      "sourceSha256": "24503aeaa09a3dfd8574eec038f9f01899ee2fcfa0aa65b2b5d938b7e0b2f2ba",
+      "forkSha256": "55229cef98355c9e3e68f1ab2a6fdc53cf5660fbd1901754793e454b2f5f1387"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/telemetryWriterPool.ts",
+      "path": "v13-production/telemetryWriterPool.ts",
+      "sourceSha256": "b2794a858ce38d400059d17fc26864cd37ba7f5a7738054eff5858b717ff778d",
+      "forkSha256": "6b690823179dd5344862c0440a0a655a26ae6c0f12cfc89903177d4b5a8b162c"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/transactionConnectionFence.ts",
+      "path": "v13-production/transactionConnectionFence.ts",
+      "sourceSha256": "eeccc71d33cf039561a86b8c6e5f302028429c05f0beb96f90750c4cae55d725",
+      "forkSha256": "eeccc71d33cf039561a86b8c6e5f302028429c05f0beb96f90750c4cae55d725"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/transport.ts",
+      "path": "v13-production/transport.ts",
+      "sourceSha256": "2ee8d91557ba9bf29657f5f79d7f0bbfae2267041755c50220837def2fffdaca",
+      "forkSha256": "b2bb89b3e1daacea20b39980c1d7c38ab3b648933ce47acc43a5db13ca7c77e0"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/types.ts",
+      "path": "v13-production/types.ts",
+      "sourceSha256": "78b23a06ae8ce9524efe7ac4273db3a94c1335b517dca78db648ff1738af7f4e",
+      "forkSha256": "78b23a06ae8ce9524efe7ac4273db3a94c1335b517dca78db648ff1738af7f4e"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13-production/worker.ts",
+      "path": "v13-production/worker.ts",
+      "sourceSha256": "bd3b94f36f4e7792bf695f4470690bc397faa261e464071b3edd99b4ddb70b3a",
+      "forkSha256": "8a96b2d0d1876b6861482ce532e1736ed84e6beaed58db551fdcb5631f9dfc9d"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13ClassIocTerms.ts",
+      "path": "v13ClassIocTerms.ts",
+      "sourceSha256": "4fa44a1b3009d305a8cee1a1f9e3190a265a1a873f3bea7ff7b8e9fa8f5e9e7c",
+      "forkSha256": "85035795ec839576109fe23c989f893ed14c27fe7c33126057ff7e256f62dc80"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13EntryCashRisk.ts",
+      "path": "v13EntryCashRisk.ts",
+      "sourceSha256": "dbe8a701e503f2eeeeb6c08f0cf149f8322615048a900bbdc1dcf013f3a5212a",
+      "forkSha256": "ddc830a7544fc930713ec874b63a070842d25d34ad0edd25527bc93de06049e6"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13ExecutionPlanner.ts",
+      "path": "v13ExecutionPlanner.ts",
+      "sourceSha256": "e8d5292d32d7dd6884515c5a5dac9f88024a5ff6acbc1e63e1102be48195ba54",
+      "forkSha256": "e8d5292d32d7dd6884515c5a5dac9f88024a5ff6acbc1e63e1102be48195ba54"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13LiveMoneyEntryPreflight.ts",
+      "path": "v13LiveMoneyEntryPreflight.ts",
+      "sourceSha256": "e297c759abbd0dac622e06b603a5f5b442e6aefb0b8ea421218e772239292ed2",
+      "forkSha256": "a93464fccebdcf16857670da828aff76ec23ee4112c287c65516cde0176a09ca"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13LiveMoneyRisk.ts",
+      "path": "v13LiveMoneyRisk.ts",
+      "sourceSha256": "4667e70200e4286dfa945d37b2d646ab301066e86cb46f2a8573b22a2bf045c8",
+      "forkSha256": "21a9fe342337a349f50e774a0e7665faa7322d917baee0ac96450db6c55571dc"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/v13MoneyPolicyCodec.ts",
+      "path": "v13MoneyPolicyCodec.ts",
+      "sourceSha256": "e4c63c22e3a5409b27048e38ec9fe075061187c316373fcf940209b596995d8f",
+      "forkSha256": "e4c63c22e3a5409b27048e38ec9fe075061187c316373fcf940209b596995d8f"
+    },
+    {
+      "source": null,
+      "path": "strata/ownedRuntimeScope.ts",
+      "sourceSha256": null,
+      "forkSha256": "1b7547aeecdb98bc7ad9bddb6451fa2b39ca443d18e829f22e558850afdde832"
+    }
+  ],
+  "reviewedDeltas": [
+    "Owner-selected runtime rechecked before signer use and before lease claim."
+  ]
+}

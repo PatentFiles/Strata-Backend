@@ -626,10 +626,43 @@ jobs:
         working-directory: artifacts/api-server
         run: pnpm run test:v13-safety-all
 
+  warren-isolated-runtime:
+    needs: change-scope
+    if: needs.change-scope.outputs.runtime_changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [16, 17]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install isolated PostgreSQL binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-${{ matrix.postgres }}
+          echo "/usr/lib/postgresql/${{ matrix.postgres }}/bin" >> "$GITHUB_PATH"
+      - name: Pin Warren import boundaries, independent routing and unchanged baseline decisions
+        run: pnpm --filter @workspace/api-server test:warren-buffett
+      - name: Execute frozen Warren accounting, partial fills, no-send, unknown recovery and restart
+        working-directory: artifacts/api-server
+        run: |
+          for scenario in signed selection uncertainty partial no_send ambiguous cycle ledger; do
+            node scripts/run-v13-disposable-postgres.mjs --warren-runtime-isolation "$scenario"
+          done
+
   release-gate:
     name: Backend release gate
     if: always()
-    needs: [change-scope, static-and-unit, both-prefetch-safety]
+    needs: [change-scope, static-and-unit, both-prefetch-safety, warren-isolated-runtime]
     runs-on: ubuntu-24.04
     steps:
       - name: Require the exact candidate's applicable checks
@@ -638,14 +671,17 @@ jobs:
           RUNTIME_CHANGED: ${{ needs.change-scope.outputs.runtime_changed }}
           STATIC_RESULT: ${{ needs.static-and-unit.result }}
           NATIVE_RESULT: ${{ needs.both-prefetch-safety.result }}
+          WARREN_RESULT: ${{ needs.warren-isolated-runtime.result }}
         run: |
           test "$SCOPE_RESULT" = success
           if [ "$RUNTIME_CHANGED" = true ]; then
             test "$STATIC_RESULT" = success
             test "$NATIVE_RESULT" = success
+            test "$WARREN_RESULT" = success
           elif [ "$RUNTIME_CHANGED" = false ]; then
             test "$STATIC_RESULT" = skipped
             test "$NATIVE_RESULT" = skipped
+            test "$WARREN_RESULT" = skipped
           else
             exit 1
           fi

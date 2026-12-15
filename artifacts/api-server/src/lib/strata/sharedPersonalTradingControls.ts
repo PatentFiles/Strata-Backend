@@ -1,4 +1,7 @@
 import { pool } from "@workspace/db";
+import {createBotRuntimeRouter} from './botRuntimeRouting';
+import {CHAMPION_RUNTIME_BOT,WARREN_RUNTIME_BOT} from './ownedRuntimeScope';
+import {createProductionPersonalSession as createFrozenWarrenSession} from '../warren-runtime/v1/strata/personalExecutionSupervisor';
 import {selectDirectPrecisionSizing} from "./directPrecisionRollout";
 import {createDirectRoundingRegistry} from "./directRoundingRegistry";
 import { createProductionPersonalSession } from "./personalExecutionSupervisor";
@@ -39,8 +42,9 @@ const {
   acceptCoordinatedHeld: _acceptCoordinatedHeld,
   reclaimCoordinatedHeldIncumbent: _reclaimCoordinatedHeldIncumbent,
   recoverCoordinatedHeldTransfer: _recoverCoordinatedHeldTransfer,
-  ...ownerSession
+  ...championSession
 } = createProductionPersonalSession(pool, {
+  expectedBotId:CHAMPION_RUNTIME_BOT,
   overlapFinalAccountSnapshot:finalAccountSnapshotOverlap.enabled,
   boundedHistoryReads:boundedHistoryReads.enabled,
   directPrecisionSizing:scope=>selectDirectPrecisionSizing(scope,(owner,account)=>createDirectRoundingRegistry(pool,owner,Date.now,true)(account)),
@@ -50,7 +54,19 @@ const {
   overlapInitialMarketRead:overlapInitialMarketRead.enabled,
   bindCooperativeHeldIncumbent:process.env.STRATA_COOPERATIVE_HELD_INCUMBENT_ENABLED==="true",
 });
-export const personalTradingSession = ownerSession;
+// Independent workers, executor, protective sender, ledger implementation and
+// strategy constants. Only authenticated market input and account-wide custody
+// primitives remain shared. Feature configuration is separately named for Warren.
+const warrenSession=createFrozenWarrenSession(pool,{
+ expectedBotId:WARREN_RUNTIME_BOT,
+ publicMetadataPrefetch:process.env.STRATA_WARREN_PUBLIC_METADATA_PREFETCH_ENABLED==='true',
+ finalPublicMetadataPrefetch:process.env.STRATA_WARREN_FINAL_PUBLIC_METADATA_PREFETCH_ENABLED==='true',
+ earlyDirectPublicMetadataPrefetch:process.env.STRATA_WARREN_EARLY_DIRECT_PUBLIC_METADATA_PREFETCH_ENABLED==='true',
+ overlapInitialMarketRead:process.env.STRATA_WARREN_OVERLAP_INITIAL_MARKET_READ_ENABLED==='true',
+ overlapFinalAccountSnapshot:process.env.STRATA_WARREN_FINAL_ACCOUNT_SNAPSHOT_OVERLAP_ENABLED==='true',
+ boundedHistoryReads:process.env.STRATA_WARREN_BOUNDED_HISTORY_READS_ENABLED==='true',
+});
+export const personalTradingSession = createBotRuntimeRouter(pool,championSession,warrenSession);
 export const personalTradingControls = createDatabaseUserScopePort(pool, {
   session: personalTradingSession,
 });
