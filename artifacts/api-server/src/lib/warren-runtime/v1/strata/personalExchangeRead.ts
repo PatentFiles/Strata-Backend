@@ -103,12 +103,33 @@ export function readOwnerDischargeFeeds(ownerId:string,credentials:Parameters<ty
 
 /** Authenticated Exchange Index 2 reads. A truncated page is a blocker, not an empty account. */
 export type BoundedHistoryReadOptions = {mode:"bounded_history_reads_v1";signal?:AbortSignal;admission?:"per_request_recovery_v1"};
+/** Complete signed inventory, deliberately incapable of proving cash. Protective
+ * RESERVE/MARK assess reducing quantity and outstanding orders, not spendable
+ * cash. They must not consume the member's separate balance bucket for an unused
+ * field. Ledger preparation and reconciliation retain readOwnedKalshiFeeds. */
+export type OwnedKalshiInventoryRead=Omit<OwnedKalshiRead,'cashMicros'>;
+type ReadFailure={ok:false;reason:string};
+export async function readOwnedProtectiveInventory(
+  creds:{keyId:string;privateKey:string},nowMs:number,
+  get:typeof getScopedKalshiJson=getOwnedProductionKalshiJson,bounded?:BoundedHistoryReadOptions,
+):Promise<OwnedKalshiInventoryRead|ReadFailure>{
+  return readOwnedAccountView(creds,nowMs,get,bounded,false);
+}
 export async function readOwnedKalshiFeeds(
   creds: { keyId: string; privateKey: string },
   nowMs: number,
   get: typeof getScopedKalshiJson = getOwnedProductionKalshiJson,
   bounded?:BoundedHistoryReadOptions,
-): Promise<OwnedKalshiRead | { ok: false; reason: string }> {
+): Promise<OwnedKalshiRead | ReadFailure> {
+  const result=await readOwnedAccountView(creds,nowMs,get,bounded,true);
+  if(!result.ok)return result;
+  if(typeof result.cashMicros!=="string")return {ok:false,reason:"account_cash_observation_missing"};
+  return {...result,cashMicros:result.cashMicros};
+}
+async function readOwnedAccountView(
+  creds:{keyId:string;privateKey:string},nowMs:number,get:typeof getScopedKalshiJson,
+  bounded:BoundedHistoryReadOptions|undefined,includeCash:boolean,
+):Promise<(OwnedKalshiInventoryRead&{cashMicros?:string})|ReadFailure>{
   if(bounded&&(bounded.mode!=="bounded_history_reads_v1"||(bounded.admission!==undefined&&bounded.admission!=="per_request_recovery_v1")))return {ok:false,reason:"bounded_history_mode_invalid"};
   const controller=bounded?new AbortController():null;
   const signal=controller?(bounded?.signal?AbortSignal.any([controller.signal,bounded.signal]):controller.signal):undefined;
@@ -125,6 +146,8 @@ export async function readOwnedKalshiFeeds(
     return originalGet(...args);
   }) as typeof getScopedKalshiJson;
   try {
+  let cashMicros:string|undefined;
+  if(includeCash){
   let balance: unknown;
   try {
     balance = signal?await inBoundedHistoryReadLane(laneKey!,signal,()=>get(creds,BALANCE_PATH,"?subaccount=1&exchange_index=2"))
@@ -144,6 +167,8 @@ export async function readOwnedKalshiFeeds(
     primaryBalance: {},
   });
   if (!cash.ok) return cash;
+  cashMicros=cash.cashMicros;
+  }
   // Complete both fill feeds before starting either order feed. A fill
   // observed after an earlier order scan could otherwise appear orphaned.
   // This is not an atomic venue snapshot: missing/contradictory evidence still
@@ -197,7 +222,7 @@ export async function readOwnedKalshiFeeds(
   return {
     ok: true,
     observedAtMs: nowMs,
-    cashMicros: cash.cashMicros,
+    ...(cashMicros===undefined?{}:{cashMicros}),
     historicalCoverageComplete: !archivedOrders.unavailable && !archivedFills.unavailable,
     orders: mergedOrders,
     fills: mergedFills,
@@ -221,6 +246,11 @@ export function personalAccountSnapshot(
   const refused=(at:HistoryMappingStage,reason='personal_exchange_history_unreconciled') =>
     rememberHistoryMappingFailure({ok:false as const,reason},at,read);
   try {
+    // Inventory-only protective evidence is intentionally not a cash snapshot.
+    // Reject it at runtime as well as in TypeScript; never label absent cash
+    // as exact or let a cast turn an advisory read into ledger authority.
+    if(typeof read.cashMicros!=="string"||!/^\d+$/.test(read.cashMicros))
+      return refused('snapshot_shape','personal_exchange_cash_unverified');
     // An empty current feed is not proof that unavailable/unknown archival
     // history is empty. Diagnostics may retain such a read, but it cannot
     // become complete financial reconciliation or entry-authority evidence.

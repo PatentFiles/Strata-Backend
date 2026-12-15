@@ -1003,16 +1003,25 @@ export class ProductionExecutor {
     let intentHeldId=directHeldId;
     if(options?.refreshHeldBeforeIntent){
       requireProof(direct,"direct_held_intent_source_mismatch");
-      // Complete signed account reconciliation first, then obtain the exact
-      // SELL price and fees. Sample the held thesis only after that provider
-      // wait; its immutable evidence must remain fresh through the wire.
-      // The independently timestamped SELL quote and fee keep their own,
-      // unchanged checks below. No existing held receipt is refreshed.
-      await this.reconcile();
+      // The exact SELL book/fee read does not depend on cash reconciliation.
+      // Run those independent operations together, drain BOTH, and require
+      // reconciliation to commit before sampling a new held thesis. Each read
+      // keeps its original observation timestamp; the locked policy, reserve,
+      // cash, quote and fee checks below still validate the assembled result.
+      // Do not serialize public network waits AFTER the signed cash sample.
+      const concurrentMarket=direct.strategyId===WARREN_BOT;
+      let market:PromiseSettledResult<MarketEvidence>;
+      if(concurrentMarket){
+        const [reconciled,quoted]=await Promise.allSettled([
+          this.reconcile(),this.exchange.market(parent.market,parent.side,undefined,"EXIT"),
+        ]);
+        if(reconciled.status==="rejected")throw reconciled.reason;
+        market=quoted;
+      }else{
+        await this.reconcile();deadline?.check();
+        [market]=await Promise.allSettled([this.exchange.market(parent.market,parent.side,undefined,"EXIT")]);
+      }
       deadline?.check();
-      const [market]=await Promise.allSettled([
-        this.exchange.market(parent.market, parent.side, undefined, "EXIT"),
-      ]);
       if(market.status==="rejected"&&market.reason instanceof ProtectivePreparationInterrupted)throw market.reason;
       deadline?.check();
       const captureDb=deadline?boundedProtectiveHeldObservationDatabase(deadline,this.ledger.pool) as never:this.ledger.pool;
@@ -1034,7 +1043,9 @@ export class ProductionExecutor {
     return this.ledger.transaction(async (tx, a) => {
       deadline?.check();
       requireProof(a.owner_held_policy == null, "owner_hold_to_settlement");
-      await this.gate(tx, a, true);
+      // Same UNKNOWN discharge proof and current signed snapshot, with the
+      // existing bounded canonical-receipt projection rather than N round trips.
+      await this.gate(tx,a,true,null,false,true,undefined,direct?.strategyId===WARREN_BOT);
       const p = await this.ledger.policy(tx, a);
       requireProof(a.minimum_exit_micros === Math.round(minimumExitPrice * 1_000_000), "production_exit_floor_not_approved");
       requireProof(parent.terminal, "production_entry_not_terminal");
@@ -1085,6 +1096,10 @@ export class ProductionExecutor {
         timeInForce: "IOC", reduceOnly: true, clientOrderId: `v13p-${id}` };
       const decision = { book, plan: plan.plan, minimumExitPrice, policy: p, identity: identity(a), parentId,
         ownedEvaluation: { position: pos, source, ...(direct?{sourceDirectHeldId:source.id}:{sourcePaperEvaluationId:source.id}), decision: ownedDecision } };
+      // The worker made real, fully checked progress. Renew only a STILL-live
+      // exact Warren lease within this account transaction. This does not alter
+      // the sealed source age, fee observation, STOP or any final sender fence.
+      if(direct?.strategyId===WARREN_BOT)await direct.recordHeldPreparationProgress(tx,parentId);
       // Once this INSERT is entered, no cancellation hook or new check
       // touches the financial transaction or a possible COMMIT ambiguity.
       deadline?.check();

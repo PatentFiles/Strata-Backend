@@ -110,9 +110,11 @@ export async function markOwnedEmergencyExitUnknownForReview(
   let commitState:ProtectiveCommitState="NOT_ATTEMPTED";
   try{
     client=await (deps.db??(pool as unknown as DB)).connect();
-    await client.query("BEGIN");
-    await client.query("SET LOCAL lock_timeout='750ms'");
-    await client.query("SET LOCAL statement_timeout='5000ms'");
+    // Preserve statement order and both local limits without three network
+    // round trips. No financial transition starts before all tags are checked.
+    const setup:unknown=await client.query("BEGIN; SET LOCAL lock_timeout='750ms'; SET LOCAL statement_timeout='5000ms'");
+    if(!Array.isArray(setup)||setup.length!==3||setup[0]?.command!=="BEGIN"||
+      setup[1]?.command!=="SET"||setup[2]?.command!=="SET")throw Error("protective_mark_setup_unverified");
     // Same account-first order as reservation and reconciler cleanup. If
     // this marker wins, both rows become attempted and can never be expired.
     const accountLock=await client.query("SELECT id FROM public.v13_production_account WHERE id=$1 AND owner_user_id=$2::uuid FOR UPDATE",[accountId,ownerId]);
