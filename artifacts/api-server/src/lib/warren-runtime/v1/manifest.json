@@ -36,6 +36,14 @@
     {
       "path": "lib/db/src/poolConfig.ts",
       "baselineSha256": "49b992404767117b526a28a596eabf5489647ed016038014d49fccca2f52a56d"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/strata/kalshiMemberReadBudget.ts",
+      "baselineSha256": "e2c00bc2c5ed882565800a1dce84434f0dd0d45d411d2f178499254caa53fe72"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/strata/boundedHistoryReadLane.ts",
+      "baselineSha256": "3b645356d4c9168c8bd2904ecea31899f274d60164378ef54e76e28104fa89fd"
     }
   ],
   "externalPackages": [
@@ -302,7 +310,7 @@
       "source": "artifacts/api-server/src/lib/strata/boundedHistoryReadLane.ts",
       "path": "strata/boundedHistoryReadLane.ts",
       "sourceSha256": "3b645356d4c9168c8bd2904ecea31899f274d60164378ef54e76e28104fa89fd",
-      "forkSha256": "79a258b478853118b0aae4e3fb6dc92f3cfdfb83c39baad661a8bbe999204616"
+      "forkSha256": "071f9ddf8cbe3b0d02892adde96b65b6404427819225bc0cfaabe95d6ebd4a0c"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/boundedUnknownEntryReadRunner.ts",
@@ -572,7 +580,7 @@
       "source": "artifacts/api-server/src/lib/strata/kalshiMemberReadBudget.ts",
       "path": "strata/kalshiMemberReadBudget.ts",
       "sourceSha256": "e2c00bc2c5ed882565800a1dce84434f0dd0d45d411d2f178499254caa53fe72",
-      "forkSha256": "e2c00bc2c5ed882565800a1dce84434f0dd0d45d411d2f178499254caa53fe72"
+      "forkSha256": "3950f54e6bc87c7fbeee8f1362fb8fd7a1f475845aba4fc7a107821150536c0f"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/kalshiUserRead.ts",
@@ -722,7 +730,7 @@
       "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitRead.ts",
       "path": "strata/ownerFeeEmergencyExitRead.ts",
       "sourceSha256": "464bde79ea0e55a0ab474020d6496a6c0532f32cf944dfc2709049bab5647e18",
-      "forkSha256": "c274949d976a18ca4502ededaec0f2e9a840f0a6672815712cc922df51731b4d"
+      "forkSha256": "5e5b85b82fb232303710c6c86c53cb0bdb5d20a86be41bb193f42c2b6967f8ed"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitReconcile.ts",
@@ -752,13 +760,13 @@
       "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitSignedDispatch.ts",
       "path": "strata/ownerFeeEmergencyExitSignedDispatch.ts",
       "sourceSha256": "b6bbcf6c1fb7176dcd87819d5f07cdd465ffc3f74eac4596a451ab4c1f053e08",
-      "forkSha256": "3a137762be9a3adf66891fb4c9b1e8172af2fd24eef6833afa0ff66146b30320"
+      "forkSha256": "5c3034292452ef92b145209904409a0f9232a3227470ff38ea9e687414e598ab"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitUnknownCommit.ts",
       "path": "strata/ownerFeeEmergencyExitUnknownCommit.ts",
       "sourceSha256": "2126958f1ee149ff8fb81273011681d8e1c013b69a2d05f699e9609b83153662",
-      "forkSha256": "faa457c7a2e41c4bef2c00fe7ef631f6b31f2d3d8a23426dc96f8be4c5cdf485"
+      "forkSha256": "a9c5769cde9f3fe19d042f93414d62b22a591a893169fb5e8cd4b7427415b91f"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/ownerFeeEmergencyExitWorkerRecovery.ts",
@@ -824,7 +832,7 @@
       "source": "artifacts/api-server/src/lib/strata/personalExchangeRead.ts",
       "path": "strata/personalExchangeRead.ts",
       "sourceSha256": "c7598fcbaa957d748c3beccc1d72b786908f6e404955590816df9c471086567d",
-      "forkSha256": "7ac458bcc8171ab8ca0c3980e8c82aa16959b58005e3f6cc255bd8dd238d9dab"
+      "forkSha256": "14ef87fc8c14a00f9ba73997a4e88a3de52e99dd0bf824236304f7da0f9bde5b"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts",
@@ -884,7 +892,7 @@
       "source": "artifacts/api-server/src/lib/strata/protectivePreparationDeadline.ts",
       "path": "strata/protectivePreparationDeadline.ts",
       "sourceSha256": "02790e428af755cfe7215b042a55ed3314c2ff8675bbe5f91c53c7eb4300efb4",
-      "forkSha256": "02790e428af755cfe7215b042a55ed3314c2ff8675bbe5f91c53c7eb4300efb4"
+      "forkSha256": "7152eae16ce7c3d79d740613fdfac8bf443a7229a9d29743559ca7d2c61fd356"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/protectiveRecoveryLiveness.ts",
@@ -1076,7 +1084,7 @@
       "source": "artifacts/api-server/src/lib/v13-production/directEntrySource.ts",
       "path": "v13-production/directEntrySource.ts",
       "sourceSha256": "fda8f669cf4a8ef788531d8eae60d34cc78057a87deb3efac4fa873c3d9babf8",
-      "forkSha256": "415c237817678eaa229d3f7806466832ffe51dc2eccd88c01b629b2c18d349f2"
+      "forkSha256": "a1060bd5896d2acfc4f4116c705762191efd5580cd2c14690de6acdea11a2b9a"
     },
     {
       "source": "artifacts/api-server/src/lib/v13-production/directTargetReadiness.ts",
@@ -1124,7 +1132,7 @@
       "source": "artifacts/api-server/src/lib/v13-production/executor.ts",
       "path": "v13-production/executor.ts",
       "sourceSha256": "587930b7f06fd913409ac6ee73fd74a021f7c8a5dacf86fec5e32e804882bb64",
-      "forkSha256": "536bf3d0131aee11998d8fdbad1fadd176f955b9c016584cd17a2532ec81d901"
+      "forkSha256": "33706c7f94804caedf47ba5174183dce412f946ad029b34eb127f082bee99a42"
     },
     {
       "source": "artifacts/api-server/src/lib/v13-production/finalComparisonDiagnostics.ts",

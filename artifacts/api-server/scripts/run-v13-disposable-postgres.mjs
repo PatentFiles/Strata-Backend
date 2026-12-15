@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 // A new cluster/database and credential-stripped child exist only for this run.
 const api = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const warrenIsolation=process.argv[2]==='--warren-runtime-isolation';
-const warrenCases={ledger:'src/lib/v13-production/acceptance.test.ts',
+const warrenCases={latency:'src/lib/strata/warrenProtectiveLatency.postgres.test.ts',ledger:'src/lib/v13-production/acceptance.test.ts',
  partial:'src/lib/strata/heldSupervisorDispatch.postgres.test.ts',
  no_send:'src/lib/strata/heldSupervisorNoSend.postgres.test.ts',
  ambiguous:'src/lib/strata/heldSupervisorAmbiguous.postgres.test.ts',
@@ -17,7 +17,10 @@ const warrenCases={ledger:'src/lib/v13-production/acceptance.test.ts',
  selection:'src/lib/strategies/ownerBotSelection.postgres.test.ts',
  cycle:'src/lib/strata/economicDischargeFullCycle.postgres.test.ts',
  uncertainty:'src/lib/strata/workerUncertainOrderGate.postgres.test.ts'};
-if(warrenIsolation&&(!Object.hasOwn(warrenCases,process.argv[3])||process.argv.length!==4))throw Error('unknown_warren_isolation_case');
+const warrenLatencyModes=['durable','reviewed','slow','database','expiry'];
+if(warrenIsolation&&(!Object.hasOwn(warrenCases,process.argv[3])||
+ (process.argv[3]==='latency'?process.argv.length>5||!warrenLatencyModes.includes(process.argv[4]??'durable'):process.argv.length!==4)))
+ throw Error('unknown_warren_isolation_case');
 const rounding = process.argv[2] === "--rounding-authority";
 const provisioning=process.argv[2]==="src/direct-review/provision.postgres.test.ts";
 const ownerBrowser=process.argv[2]==="src/direct-review/ownerClient.test.ts";
@@ -91,6 +94,7 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
+if(warrenIsolation&&process.argv[3]==='latency')env.STRATA_DISPOSABLE_WARREN_LATENCY_CASE=process.argv[4]??'durable';
 if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
     'src/lib/strata/directNativeCombined.postgres.test.ts'].includes(process.argv[2])){
   const mode=process.argv[3];
