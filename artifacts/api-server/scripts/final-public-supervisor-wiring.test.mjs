@@ -27,6 +27,8 @@ const stubs={
  './protectiveExitStartupRelease':`export async function verifyProtectiveExitStartupRelease(){globalThis.fixture.startupReleaseCalls++;return {ok:true,reason:'offline_fixture_release'};}`,
  // Use the existing history port. Entering the eligibility path is forbidden here.
  './continuousExecutionAuthorization':`
+ // The wire module interpolates this SQL at import. These fixtures must never authorize a class entry.
+ export const CLASS_FIRST_ENTRY_STANDING='offline_forbidden_class_first_entry_standing';
  export async function readEntryStanding(db,owner,account,sha){
   const enrolled=await hasContinuousGrantHistory(db,owner,sha);
   return {enrolled,allowed:enrolled&&await checkContinuousEligibility(db,owner,sha)};
@@ -112,6 +114,7 @@ function fixture(value,{api=true,old='false',cooperative=false}={}){
  f.registerAccount=id=>{assert.ok(!f.accountRows.has(id));const row={...f.row,financial_account_id:'financial-'+id,provider_connection_id:'provider-'+id,vault_secret_id:'vault-'+id};f.accountRows.set(id,row);return row;};
  const ownedRow=(id,userId=owner)=>{assert.equal(userId,owner,'fixture owner must be explicit');assert.ok(f.accountRows.has(id),'unregistered fixture account '+id);return f.accountRows.get(id);};
  const query=async(sql,args=[])=>{
+  assert.doesNotMatch(typeof sql==='string'?sql:sql.text,/offline_forbidden_class_first_entry_standing/);
   f.sql.push({sql,args});
   if(sql.includes('-- personal-session:signer'))return {rows:[ownedRow(args[1],args[0])]};
   if(sql.includes("FROM live_execution_config WHERE id = 'singleton'"))return {rows:[{live_execution_enabled:true,manual_kill_switch:false}]};
