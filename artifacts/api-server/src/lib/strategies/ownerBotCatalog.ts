@@ -24,9 +24,13 @@ export function qualifiedWarrenRelease(sha=deployedGitSha(),env=process.env):boo
 export async function readRuntimeBotChoice(db:Q,owner:string,account:string,policyHash:string,sha:string):Promise<typeof CHAMPION_BOT|typeof WARREN_BOT>{
  if(!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
  const r=await db.query(`SELECT bot_id,bot_fingerprint,policy_hash,release_sha FROM private.strata_owner_bot_selection WHERE owner_user_id=$1::uuid AND execution_account_id=$2 LIMIT 2`,[owner,account]);
- if(!r.rows.length)return CHAMPION_BOT; // Historical owners remain on the immutable original champion.
- if(r.rows.length!==1)throw Error('bot_runtime_selection_ambiguous');
- const s=r.rows[0]!,hash=digest(String(s.bot_id));
+ return verifiedBotChoice(r.rows,owner,policyHash,sha);
+}
+export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,policyHash:string,sha:string):typeof CHAMPION_BOT|typeof WARREN_BOT{
+ if(!Array.isArray(rows)||!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
+ if(!rows.length)return CHAMPION_BOT; // Historical owners remain on the immutable original champion.
+ if(rows.length!==1)throw Error('bot_runtime_selection_ambiguous');
+ const s=rows[0]!,hash=digest(String(s.bot_id));
  if(!hash||s.bot_fingerprint!==hash||s.policy_hash!==policyHash||s.release_sha!==sha)throw Error('bot_runtime_selection_stale');
  if(s.bot_id===WARREN_BOT&&!qualifiedWarrenRelease(sha))throw Error('bot_warren_release_not_qualified');
  return s.bot_id as typeof CHAMPION_BOT|typeof WARREN_BOT;

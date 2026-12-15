@@ -2,7 +2,9 @@ import {beginFeeAuthorityTiming,withFeeAuthorityTimingPurpose} from "./feeAuthor
 import {probeCurrentKalshiFeeApi} from "./twoSourceFeeEvidence";
 import type {PrefetchedPublicMetadata} from "./committedPublicMetadata";
 import {annotateFeeFailure,getFeeFailureDiagnostics} from "./feeFailureDiagnostics";
-import {hasContinuousGrantHistory,checkContinuousEligibility} from './continuousExecutionAuthorization';
+import {classWireReads} from "../v13-production/firstEntryReadScope";
+import {CLASS_IOC_V2} from "../v13ClassIocTerms";
+import {CLASS_FIRST_ENTRY_STANDING,readEntryStanding} from './continuousExecutionAuthorization';
 import { pool,type PoolClient } from "@workspace/db";
 import { verifyMonetaryFeeContract } from "./monetaryFeeContract";
 import {
@@ -26,7 +28,7 @@ export function isReviewedApiFeeWireRefusal(error:unknown,clientOrderId:string):
 /** Recheck durable account/exchange signer and global controls while row locks
  * remain held through the single signed POST. Never trust worker startup state
  * as the last authorization when an operator can STOP or revoke credentials. */
-export const FINAL_REVIEWED_API_ACCOUNT_FENCE_SQL = `
+const accountFence=(classFirst:boolean)=>`
  SELECT a.id
  FROM v13_production_account a
  JOIN v13_live_money_policy p ON p.id=a.policy_id
@@ -41,6 +43,7 @@ export const FINAL_REVIEWED_API_ACCOUNT_FENCE_SQL = `
    AND c.financial_account_id=a.kalshi_connection_id
    AND c.key_fingerprint=a.key_fingerprint
  WHERE a.owner_user_id=$1::uuid AND a.id=$2
+   ${classFirst?`AND standing.enrolled AND standing.allowed AND p.entry_limit_source='${CLASS_IOC_V2}'`:""}
    AND a.subaccount=1 AND a.exchange_index=2
    AND a.commissioned=true AND a.execution_enabled=true
    AND a.kill_switch=false AND a.cash_precision_verified=true
@@ -72,7 +75,7 @@ export const FINAL_REVIEWED_API_ACCOUNT_FENCE_SQL = `
           AND oa.execution_account_id=a.id
           AND oa.release_commit_sha=$9 AND oa.revoked_at IS NULL
       )
-      AND ($10::boolean OR EXISTS (
+      AND (${classFirst?"standing.allowed":"$10::boolean"} OR EXISTS (
         SELECT 1 FROM private.strata_protective_exit_release x
         WHERE x.release_commit_sha=$9 AND x.state='approved'
           AND x.revoked_at IS NULL AND x.created_at<=now()
@@ -84,6 +87,17 @@ export const FINAL_REVIEWED_API_ACCOUNT_FENCE_SQL = `
    ))
  FOR SHARE OF a,p,live,c,lease
 `;
+export const FINAL_REVIEWED_API_ACCOUNT_FENCE_SQL=accountFence(false);
+// Isolated V2 first entries only. All history and eligibility locks are
+// obtained in the same transaction and before the dependent account fence.
+// The outer query checks cardinality; missing/revoked history cannot be
+// mistaken for an eligible grant. Native recross keeps sequential reads.
+const CLASS_WIRE_SQL=`WITH standing AS MATERIALIZED (
+ ${CLASS_FIRST_ENTRY_STANDING}
+) SELECT standing.enrolled,standing.allowed,account.id
+ FROM standing LEFT JOIN LATERAL (
+   ${accountFence(true)}
+ ) account ON true`;
 export function createGuardedReviewedApiFeeFetch(
  ownerUserId:string,executionAccountId:string,sourceUrl:string,transport:typeof fetch,
  expectedPolicyHash:string,expectedSignerFingerprint:string,
@@ -183,16 +197,25 @@ export function createGuardedReviewedApiFeeFetch(
     await client.query("SET LOCAL lock_timeout='1000ms'");
     await client.query("SET LOCAL statement_timeout='15000ms'");
    }
-   const standingMode=isEntry&&await withFeeAuthorityTimingPurpose("WIRE_FEE",()=>hasContinuousGrantHistory(client,ownerUserId,deployedSha!));
-   const standingAllowed=standingMode&&await withFeeAuthorityTimingPurpose("WIRE_FEE",()=>checkContinuousEligibility(client,ownerUserId,deployedSha!));
+   const combined=!!borrowed&&isEntry&&classWireReads(ownerUserId,executionAccountId,deployedSha!,expectedPolicyHash);
+   const standing=isEntry&&!combined?await withFeeAuthorityTimingPurpose("WIRE_FEE",()=>
+     readEntryStanding(client,ownerUserId,executionAccountId,deployedSha!)):null;
+   const standingMode=standing?.enrolled===true,standingAllowed=standing?.allowed===true;
    if(standingMode&&!standingAllowed)throw new Error('standing_final_fee_wire_authority_closed');
    let finalAccount:{rows:Record<string,unknown>[]};
    const accountDone=withFeeAuthorityTimingPurpose("WIRE_FEE",()=>beginFeeAuthorityTiming("final_account_fence_query"));let accountOk=false;
-   try{finalAccount=await client.query(FINAL_REVIEWED_API_ACCOUNT_FENCE_SQL,[
-    ownerUserId,executionAccountId,expectedSignerFingerprint,expectedPolicyHash,sourceUrl,
-    expectedFencingToken,expectedLeaseHolderId,isEntry,
-    isEntry?deployedSha:null,standingAllowed,
-   ]);accountOk=true;}finally{accountDone(accountOk?"fulfilled":"rejected");}
+   try{
+     const parameters=[ownerUserId,executionAccountId,expectedSignerFingerprint,expectedPolicyHash,sourceUrl,
+       expectedFencingToken,expectedLeaseHolderId,isEntry,isEntry?deployedSha:null];
+     if(combined){
+       finalAccount=await client.query(CLASS_WIRE_SQL,parameters);
+       const r=finalAccount.rows[0];
+       if(finalAccount.rows.length!==1||!r||typeof r.enrolled!=="boolean"||typeof r.allowed!=="boolean"||
+           !r.enrolled||!r.allowed)throw Error("standing_final_fee_wire_authority_closed");
+       if(r.id!==executionAccountId)throw Error("api_fee_final_entry_exit_release_owner_or_account_closed");
+     }else finalAccount=await client.query(FINAL_REVIEWED_API_ACCOUNT_FENCE_SQL,[...parameters,standingAllowed]);
+     accountOk=true;
+   }finally{accountDone(accountOk?"fulfilled":"rejected");}
    if(finalAccount.rows.length!==1)
     throw new Error(isEntry?
      "api_fee_final_entry_exit_release_owner_or_account_closed":

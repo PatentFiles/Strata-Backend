@@ -85,7 +85,7 @@ export async function withControlledStart<T extends {ok:boolean}>(worker:Pool,st
   assert.equal(calls,1);return actual;
 }
 
-export async function qualifyOwnerRun(setup:Pool,worker:Pool,owner:string,account:string,legacy:IssuerScope){
+export async function installControlledRun(setup:Pool,worker:Pool,owner:string,account:string,legacy:IssuerScope){
   const url=process.env.V13_DISPOSABLE_DATABASE_URL!;
   assert.ok(url===process.env.DATABASE_URL&&/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(url));
   assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED,"true");
@@ -98,6 +98,11 @@ export async function qualifyOwnerRun(setup:Pool,worker:Pool,owner:string,accoun
   assert.ok(original&&original.authorityExpiresAtMs!==null&&original.scopeGeneration===1);
   assert.equal(await createDirectRoundingRegistry(worker,owner,()=>Date.now()+7200001)(account),null);
   await setup.query(readFileSync("../../docs/qualification/direct-review-controlled-run.sql","utf8").replaceAll("\r\n","\n"));
+}
+export async function qualifyOwnerRun(setup:Pool,worker:Pool,owner:string,account:string,legacy:IssuerScope,installed=false){
+  if(!installed)await installControlledRun(setup,worker,owner,account,legacy);
+  const url=process.env.V13_DISPOSABLE_DATABASE_URL!;
+  const sha=legacy.binding.issuerRevision,scope={ownerId:owner,accountId:account,releaseSha:sha};
   const inventory=await worker.connect();
   try{
     await inventory.query("BEGIN READ ONLY");
@@ -219,6 +224,8 @@ export async function qualifyOwnerRun(setup:Pool,worker:Pool,owner:string,accoun
       DATABASE_URL:url,V13_DISPOSABLE_DATABASE_URL:url,STRATA_COMBINED_FIXTURE_SHA:sha,
       STRATA_OFFLINE_NATIVE_ZERO:process.env.STRATA_OFFLINE_NATIVE_ZERO,STRATA_OFFLINE_ORDERS_DISABLED:"true",
       STRATA_TEST_CONTROLLED_RUN:"true",STRATA_RESTRICTED_RUNTIME_AUTH:"true",
+      ...(process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA===sha?
+        {STRATA_DIRECT_CHAMPION_IOC_V2_SHA:sha,STRATA_DIRECT_FIRST_READ_BATCH_SHA:sha}:{}),
       STRATA_DISPOSABLE_CLAIM_LOSS:"true",STRATA_DISPOSABLE_RECEIPT:JSON.stringify(retainedDiagnostic),
       LIVE_EXECUTION_ENABLED:"false",V13_PRODUCTION_EXECUTION_ENABLED:"false",FORWARD_TEST_PRODUCTION_WORKER_ENABLED:"false"
     }});
@@ -280,6 +287,17 @@ export async function qualifyOwnerRun(setup:Pool,worker:Pool,owner:string,accoun
           WHERE role=$2 AND owner_user_id=$3`,[sha256("rotated"),role,owner]);
         assert.equal(await readDirectRun(c,scope),null);
       }finally{await c.query("ROLLBACK");c.release();}
+    }
+    if(process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA===sha){
+      const hasNew=(await worker.query(`SELECT p.entry_limit_source<>'SIGNAL_REFERENCE_OFFER' AS amended
+        FROM public.v13_production_account a JOIN public.v13_live_money_policy p ON p.id=a.policy_id
+        WHERE a.id=$1 AND a.owner_user_id=$2`,[account,owner])).rows[0]?.amended;
+      assert.equal(typeof hasNew,"boolean");
+      delete process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA;
+      try{assert.equal(!!await readDirectRun(worker,scope),!hasNew);}
+      finally{process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA=sha;}
+      assert.ok(await readDirectRun(worker,scope));
+      console.log("CLASS_PIN_ISOLATION_VERIFIED");
     }
     process.env.STRATA_LIVE_BRTI_SHA="0".repeat(40);
     assert.equal(await readDirectRun(worker,scope),null);

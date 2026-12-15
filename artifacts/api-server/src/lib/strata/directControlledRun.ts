@@ -1,3 +1,5 @@
+import {CLASS_IOC_V2} from "../v13ClassIocTerms";
+import {firstEntryReads} from "../v13-production/firstEntryReadScope";
 import type {ArmQuery,OwnerArmFence} from "./ownerArmContext";
 import {DIRECT_ROUNDING_EVIDENCE_VERSION,type DirectAccountRoundingIdentity} from "./directAccountRoundingEvidence";
 import {controlledRunRules,isDigest,isUser,matchesDiagnostic,policyDigest,retainedDiagnostic,sha256} from "./directRoundingReviewEvidence";
@@ -36,7 +38,40 @@ export async function requiresDirectRun(db:Reader,scope:RunScope):Promise<boolea
 // account FOR UPDATE until the one-use wire boundary. STOP and issuer writes
 // take that same lock first. Share-lock BOTH credential records here.
 // STARTING may select the strategy but cannot issue a signed worker receipt.
-const RUN_READ=`
+// A plan boundary on the two unlocked relations keeps PostgreSQL from
+// enumerating their permutations with the credential and ARM locks. No
+// policy, stake or authority rows are cached, aggregated or truncated.
+// No shadow table lookup on unmodified legacy installations. The pinned class policy
+// additionally pins both credential incarnations, immutable receipt and exact
+// policy hash on every worker authority read, in the original locked statement.
+const reviewedPricePolicy=()=>
+  process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA&&
+  process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA===process.env.RAILWAY_GIT_COMMIT_SHA?
+  `(p.entry_limit_source='SIGNAL_REFERENCE_OFFER' OR
+    (p.entry_limit_source='${CLASS_IOC_V2}' AND EXISTS (
+      SELECT 1 FROM private.strata_class_review_v2 cr
+      WHERE cr.account_id=a.id AND cr.owner_id=a.owner_user_id AND cr.release_sha=$3
+        AND cr.policy_id=p.id AND cr.policy_hash=p.policy_hash AND cr.predecessor=p.supersedes_policy_id
+        AND cr.evidence->>'rules'=$4 AND cr.evidence->>'documentation'=$5
+        AND EXISTS(SELECT 1 FROM private.strata_current_class_v2 live
+          WHERE live.policy_id=cr.policy_id AND live.decision=cr.decision)
+        AND cr.confirmed_at=p.approved_at AND cr.confirmed_at<=r.created_at
+        AND cr.evidence->>'feeDigest'=a.fee_artifact_digest AND cr.evidence->>'feeVersion'=p.fee_policy_version
+        AND cr.evidence->>'formula'=p.fee_formula_version AND cr.evidence->>'version'=p.entry_limit_source
+        AND cr.evidence->>'execution'=g.execution_fingerprint AND cr.evidence->>'verification'=g.verification_fingerprint
+        AND cr.evidence->>'executionId'=g.run_binding->>'executionId'
+        AND cr.evidence->>'verificationId'=g.run_binding->>'verificationId'
+        AND cr.evidence->>'executionAt'=g.run_binding->>'executionAt'
+        AND cr.evidence->>'verificationAt'=g.run_binding->>'verificationAt'
+        AND cr.evidence->>'provider'=g.run_binding->>'provider' AND cr.evidence->>'connection'=g.run_binding->>'connection'
+    )))`:"p.entry_limit_source='SIGNAL_REFERENCE_OFFER'";
+const policyMatch=()=>`p.id=a.policy_id AND p.execution_account_id=a.id
+   AND p.policy_hash=r.final_policy_hash AND p.state='APPROVED'
+   AND r.final_stake_cents=1500 AND p.capital_limit_cents BETWEEN 1 AND 4500
+   AND p.max_entry_stake_cents BETWEEN 1 AND 1500 AND p.max_entry_all_in_cents BETWEEN 1 AND 1500
+   AND p.max_quote_age_ms BETWEEN 1 AND 5000 AND ${reviewedPricePolicy()}`;
+const STAKE_MATCH=`st.execution_account_id=a.id AND st.configured_stake_cents=r.final_stake_cents`;
+const runRead=(bounded:boolean)=>`
  SELECT g.scope_generation::text AS generation,g.review_record_digest AS digest,g.run_binding AS run,
    g.execution_fingerprint AS execution,g.verification_fingerprint AS verification,
    floor(extract(epoch FROM g.issued_at)*1000)::text AS issued, e.provider_connection_id::text AS provider
@@ -48,12 +83,12 @@ const RUN_READ=`
    AND r.final_key_fingerprint=a.key_fingerprint AND r.final_fee_digest=a.fee_artifact_digest
    AND r.final_policy_hash=g.run_binding->>'policyHash' AND r.final_fee_digest=g.run_binding->>'feeDigest'
    AND r.final_stake_cents::text=g.run_binding->>'stakeCents'
- JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id
-   AND p.policy_hash=r.final_policy_hash AND p.state='APPROVED'
-   AND r.final_stake_cents=1500 AND p.capital_limit_cents BETWEEN 1 AND 4500
-   AND p.max_entry_stake_cents BETWEEN 1 AND 1500 AND p.max_entry_all_in_cents BETWEEN 1 AND 1500
-   AND p.max_quote_age_ms BETWEEN 1 AND 5000
- JOIN public.strata_configured_stake st ON st.execution_account_id=a.id AND st.configured_stake_cents=r.final_stake_cents
+ ${bounded?`JOIN LATERAL (
+   SELECT 1 FROM public.v13_live_money_policy p CROSS JOIN public.strata_configured_stake st
+   WHERE ${policyMatch()} AND ${STAKE_MATCH}
+   OFFSET 0
+ ) financial ON true`:`JOIN public.v13_live_money_policy p ON ${policyMatch()}
+ JOIN public.strata_configured_stake st ON ${STAKE_MATCH}`}
  JOIN private.kalshi_connection_credentials e ON e.owner_user_id=a.owner_user_id
    AND e.financial_account_id=a.kalshi_connection_id AND e.role='restricted_execution'
    AND e.key_fingerprint=a.key_fingerprint AND e.revoked_at IS NULL AND e.verified_at<=clock_timestamp()
@@ -102,7 +137,8 @@ const RUN_READ=`
 export async function readDirectRun(db:Reader,scope:RunScope,selection=false,now=Date.now):Promise<DirectAccountRoundingIdentity|null>{
   const {ownerId,accountId,releaseSha}=scope;
   if(!directRunPinned(releaseSha)||!isUser(ownerId))return null;
-  const {rows}=await db.query(RUN_READ,[accountId,ownerId,releaseSha,controlledRunRules,policyDigest,selection]);
+  const bounded=!selection&&firstEntryReads(ownerId,accountId,releaseSha);
+  const {rows}=await db.query(runRead(bounded),[accountId,ownerId,releaseSha,controlledRunRules,policyDigest,selection]);
   if(rows.length!==1||!directRunPinned(releaseSha))return null;
   const r=rows[0],run=r.run as Record<string,unknown>,issued=Number(r.issued),generation=Number(r.generation);
   if(!run||!isUser(run.requestId)||typeof run.epoch!=="string"||!/^[1-9][0-9]{0,18}$/.test(run.epoch)||

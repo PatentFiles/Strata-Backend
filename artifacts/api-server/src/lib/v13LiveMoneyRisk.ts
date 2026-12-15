@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { computeV13LiveMoneyPolicyHash } from "./v13MoneyPolicyCodec";
+import {matchesClassPolicy,type ClassExecutionCeiling} from "./v13ClassIocTerms";
 import {
   V13_CHAMPION_PARAMETER_HASH,
   V13_CHAMPION_PARAMETER_SET,
@@ -44,6 +45,7 @@ export type V13ApprovedLiveMoneyPolicy = {
 };
 
 export type V13LiveMoneyRiskInput = {
+  executionCeiling?: ClassExecutionCeiling;
   policy: V13ApprovedLiveMoneyPolicy;
   plannedGrossCents: number;
   /** Joint gross+fee+fragment rounding bound, never added to gross again. */
@@ -92,43 +94,7 @@ export function remainingLossBudgetAllowsEntry(
   return plannedAllInCents <= dailyRemaining && plannedAllInCents <= totalRemaining;
 }
 
-export function computeV13LiveMoneyPolicyHash(
-  policy: V13ApprovedLiveMoneyPolicy,
-): string {
-  const canonical = JSON.stringify({
-    id: policy.id,
-    version: policy.version,
-    supersedesPolicyId: policy.supersedesPolicyId,
-    state: policy.state,
-    strategyVersion: policy.strategyVersion,
-    strategyParameterSetId: policy.strategyParameterSetId,
-    strategyParameterHash: policy.strategyParameterHash,
-    // Preserve historical policy hashes byte-for-byte; v2 is explicitly bound.
-    ...(policy.entryPolicyVersion == null ? {} : { entryPolicyVersion: policy.entryPolicyVersion }),
-    championSelectionReviewId: policy.championSelectionReviewId,
-    championSelectionEvidenceHash: policy.championSelectionEvidenceHash,
-    championSelectedBy: policy.championSelectedBy,
-    championSelectedAt: policy.championSelectedAt?.toISOString() ?? null,
-    capitalLimitCents: policy.capitalLimitCents,
-    maxEntryStakeCents: policy.maxEntryStakeCents,
-    maxEntryAllInCents: policy.maxEntryAllInCents,
-    maxOpenPositions: policy.maxOpenPositions,
-    maxDailyLossCents: policy.maxDailyLossCents,
-    maxTotalLossCents: policy.maxTotalLossCents,
-    maxQuoteAgeMs: policy.maxQuoteAgeMs,
-    maxFeeEvidenceAgeMs: policy.maxFeeEvidenceAgeMs,
-    feePolicyVersion: policy.feePolicyVersion,
-    feeSourceUrl: policy.feeSourceUrl,
-    feeFormulaVersion: policy.feeFormulaVersion,
-    requireFullDepth: policy.requireFullDepth,
-    entryTimeInForce: policy.entryTimeInForce,
-    entryLimitSource: policy.entryLimitSource,
-    createdBy: policy.createdBy,
-    approvedBy: policy.approvedBy,
-    approvedAt: policy.approvedAt?.toISOString() ?? null,
-  });
-  return createHash("sha256").update(canonical).digest("hex");
-}
+export { computeV13LiveMoneyPolicyHash };
 
 /**
  * Pure final risk gate for a production-sized V13 IOC entry.
@@ -155,7 +121,8 @@ export function evaluateV13LiveMoneyRisk(
       p.strategyParameterSetId !== V13_CHAMPION_PARAMETER_SET.id ||
       p.strategyParameterHash !== V13_CHAMPION_PARAMETER_HASH ||
       p.entryTimeInForce !== "IOC" ||
-      p.entryLimitSource !== "SIGNAL_REFERENCE_OFFER" ||
+      (p.entryLimitSource === "SIGNAL_REFERENCE_OFFER" ? input.executionCeiling !== undefined :
+        !matchesClassPolicy(input.executionCeiling,p)) ||
       !p.requireFullDepth || !input.fullDepthProven ||
       !p.policyHash || !/^[0-9a-f]{64}$/.test(p.policyHash) ||
       !p.createdBy.trim() || !p.approvedBy?.trim() ||

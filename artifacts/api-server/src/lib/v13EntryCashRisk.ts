@@ -1,5 +1,7 @@
+import {matchesClassTerms,type ClassExecutionCeiling} from "./v13ClassIocTerms";
 import {prepareVerifiedEntryFeeRepricing,validEntryFeePriceGrid} from "./entryCashFeeRepricing";
 import {digest} from "./v13-production/types";
+import {V13_CHAMPION_PARAMETER_SET} from "@workspace/v13-strategy";
 import {planV13IocEntry,type V13IocEntryPlan,type V13DepthLevel,type V13ExecutionSignal,type V13ExecutionDirection} from './v13ExecutionPlanner';
 import type {V13VerifiedFeeEvidence} from './v13LiveMoneyEntryPreflight';
 import {directAccountRoundingIdentity,validDirectAccountRoundingEvidence,type DirectAccountRoundingEvidence} from './strata/directAccountRoundingEvidence';
@@ -65,10 +67,21 @@ export function entryCashProof(fee:V13VerifiedFeeEvidence,contracts:number,budge
   entryCashDebitMicros:String(cash),entryTradeFeeMicros:String(trade),exitLossMicros:String(exit),
   reservedEntryCashCents:cashCents,reservedExitFeeCents:exitCents,plannedAllInCents:cashCents+exitCents};
 }
+/** A legacy planner ceiling is never a qualification. Reject an offer
+ * outside the pinned Champion band instead of clipping an invalid source
+ * into a new decision. The account policy must match this same set/hash. */
+export function directChampionCeiling(signal:V13ExecutionSignal,offer:number):number|null {
+ const champion=V13_CHAMPION_PARAMETER_SET.parameters;
+ const cap=signal==="SCOUT"?champion.scoutMaxOffer:signal==="CONFIRM"?champion.confirmMaxOffer:null;
+ return cap!==null&&Number.isFinite(cap)&&Number.isFinite(offer)&&offer>0&&offer<=cap?offer:null;
+}
 export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V13ExecutionDirection;referenceOffer:number;
- maxStakeCents:number;bestAskDollars:string|null;askLevels:V13DepthLevel[];fee:V13VerifiedFeeEvidence;budgetCents:number;retainQualifiedReference?:boolean;holdPolicyHash?:string}):
+ maxStakeCents:number;bestAskDollars:string|null;askLevels:V13DepthLevel[];fee:V13VerifiedFeeEvidence;budgetCents:number;retainQualifiedReference?:boolean;holdPolicyHash?:string;sealQualifiedCeiling?:boolean;executionCeiling?:ClassExecutionCeiling}):
  {ok:true;plan:V13IocEntryPlan;cashRisk:V13EntryCashProof;feeEvidence:V13VerifiedFeeEvidence}|{ok:false;reason:string}{
- const {fee,budgetCents,holdPolicyHash}=input;
+ const {fee,budgetCents,holdPolicyHash,executionCeiling:c}=input;
+ if(c!==undefined&&(!input.sealQualifiedCeiling||!matchesClassTerms(c,input.signal,input.referenceOffer)||
+   c.policyHash!==holdPolicyHash||c.cashModel!==fee.cashRisk?.modelFingerprint))
+   return {ok:false,reason:"direct_class_scope_unproven"};
  const unit=entryCashProof(fee,1,Math.max(1,budgetCents),holdPolicyHash);
  if(!unit)return {ok:false,reason:'cash_risk_unproven'};
  if(fee.cashRisk!.side!==(input.direction==='UP'?'YES':'NO'))return {ok:false,reason:'cash_risk_side_mismatch'};
@@ -83,6 +96,48 @@ export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V1
  while(max>0&&ceil(cash*BigInt(max),10000n)+ceil(exit*BigInt(max),10000n)>BigInt(budgetCents))max--;
  if(max<1&&fee.cashRisk!.version!==DIRECT_ENTRY_CASH_RISK_VERSION)return {ok:false,reason:'no_whole_contract_affordable'};
  const direct=fee.cashRisk!.version===DIRECT_ENTRY_CASH_RISK_VERSION;
+ // The depth walk still uses only real asks. Its budget and terms are
+ // computed at the single immutable signal ceiling, even if no seller
+ // currently quotes that exact tick. Never add a synthetic depth level.
+ if(input.sealQualifiedCeiling===true){
+  const ceiling=c===undefined?directChampionCeiling(input.signal,input.referenceOffer):c.executionCeilingMicros/1e6;
+  if(ceiling===null||!direct||!reprice||!input.retainQualifiedReference||!holdPolicyHash||holdPolicyHash!==fee.cashRisk!.policyHash||
+     !Number.isSafeInteger(input.maxStakeCents)||input.maxStakeCents!==1500||budgetCents>1500||
+     !Number.isFinite(ceiling)||ceiling<=0||ceiling>=1||!Array.isArray(input.askLevels)||
+     !input.askLevels.length||input.askLevels.length>1000)
+    return {ok:false,reason:'direct_ceiling_scope_unproven'};
+  const ticks=Math.round(ceiling*10000),unitFee=reprice(1,ceiling);
+  if(!unitFee?.cashRisk||ticks<1||Math.abs(ceiling*10000-ticks)>1e-8)
+    return {ok:false,reason:'direct_ceiling_grid_unproven'};
+  // The verified Direct grid uses the prefix maximum of rounded joint
+  // debit per 0.01-contract fragment over ALL ticks <= ceiling. This
+  // covers arbitrary mixes, splits and partial fills, without rebates.
+  const per=BigInt(unitFee.cashRisk.entryCashDebitPerContractMicros);
+  const affordable=Math.min(Math.floor(input.maxStakeCents*100/ticks),
+     Number(BigInt(budgetCents)*10000n/per));
+  if(affordable<1)return {ok:false,reason:'no_whole_contract_affordable'};
+  const depth=planV13IocEntry({...input,maxContracts:affordable});
+  if(!depth.ok)return depth;
+  const contracts=depth.plan.contracts;
+  if(!input.bestAskDollars||!pinnedEntryDepthAvailable(input.bestAskDollars,input.askLevels,contracts,ticks*100))
+    return {ok:false,reason:'depth_unavailable_or_invalid'};
+  let hundredths=0n;
+  for(const level of input.askLevels){
+   const price=Number(level.priceDollars);
+   if(price>ceiling)continue;
+   if(!reprice(1,price))return {ok:false,reason:'direct_ceiling_grid_unproven'};
+   hundredths+=BigInt(Math.round(Number(level.availableContracts)*100));
+  }
+  const selected=reprice(contracts,ceiling);
+  const proof=selected&&entryCashProof(selected,contracts,budgetCents,holdPolicyHash);
+  const gross=Math.ceil(contracts*ticks/100);
+  if(!selected||!proof||!samePinnedCashModel(selected,fee)||proof.reservedExitFeeCents!==0||
+    proof.plannedAllInCents>budgetCents||gross>input.maxStakeCents||depth.plan.maximumPrice!==ceiling)
+    return {ok:false,reason:'direct_ceiling_risk_unproven'};
+  return {ok:true,plan:{...depth.plan,limitPrice:ceiling,visibleContractsAtLimit:Number(hundredths/100n),
+     worstCaseGrossCents:gross,worstCaseEntryCashDebitCents:proof.reservedEntryCashCents},
+     cashRisk:proof,feeEvidence:selected};
+ }
  const plan=planV13IocEntry({...input,...(direct?{maxContractsAtLimit:(price:string)=>{
   const selected=reprice?.(1,Number(price));if(!selected?.cashRisk)return null;
   const c=BigInt(selected.cashRisk.entryCashDebitPerContractMicros),e=holdPolicyHash===undefined?BigInt(selected.cashRisk.exitLossPerContractMicros):0n;

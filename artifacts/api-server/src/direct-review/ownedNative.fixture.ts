@@ -15,13 +15,13 @@ import {retainedDiagnostic,sha256} from "../lib/strata/directRoundingReviewEvide
 
 // No mock registry, issuer identity override or direct approval INSERT.
 // This client may talk only to a throwaway private HTTP listener on loopback.
-export async function issueDisposableOwnerDecision(setup:Pool,worker:Pool,owner:string,account:string,revision:string){
+export async function primeDisposableOwner(setup:Pool,worker:Pool,owner:string,account:string,revision:string){
   assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED,"true");
   const url=process.env.V13_DISPOSABLE_DATABASE_URL!;
   assert.ok(url===process.env.DATABASE_URL&&/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(url));
   assert.equal(retainedDiagnostic.deploymentId,"10000000-0000-4000-8000-000000000001");
   assert.equal(process.env.STRATA_COMBINED_FIXTURE_SHA,revision);
-  const slot=randomUUID(),source=sha256("fixture source");
+  const slot=randomUUID(),source=process.env.STRATA_FIXTURE_ISSUER_DIGEST??sha256("fixture source");
   const {scope}=configuration({NODE_ENV:"production",RAILWAY_PROJECT_ID:stagedService.projectId,
     RAILWAY_GIT_COMMIT_SHA:revision,RAILWAY_ENVIRONMENT_ID:stagedService.environmentId,
     RAILWAY_SERVICE_ID:stagedService.serviceId,STRATA_DIRECT_REVIEW_CUSTODY_ID:slot,
@@ -76,6 +76,10 @@ export async function issueDisposableOwnerDecision(setup:Pool,worker:Pool,owner:
     assert.equal(result.provenance,"OWNER_APPROVED");assert.equal(result.releaseAuthorized,false);
     assert.equal(result.tradingAuthorized,false);
   }finally{server.close();await once(server,"close");await db.end();}
+  return scope;
+}
+export async function issueDisposableOwnerDecision(setup:Pool,worker:Pool,owner:string,account:string,revision:string){
+  const scope=await primeDisposableOwner(setup,worker,owner,account,revision);
   if(process.env.STRATA_TEST_CONTROLLED_RUN==="true"){
     const {qualifyOwnerRun}=await import("./controlledNative.fixture");
     return qualifyOwnerRun(setup,worker,owner,account,scope);
