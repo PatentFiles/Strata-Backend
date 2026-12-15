@@ -62,7 +62,9 @@ WITH accounts AS MATERIALIZED (
  AND ($2::boolean OR a.owner_user_id=$1::uuid)
  AND ($3::text IS NULL OR a.id=$3)
 ), intents AS MATERIALIZED (
- SELECT i.*,a.display_name,a.owner_user_id
+ SELECT i.*,a.display_name,a.owner_user_id,
+  CASE WHEN i.kind='EXIT' THEN i.decision->'ownedEvaluation'->'source'
+    ELSE i.decision->'source' END AS history_source
  FROM public.v13_production_intent i JOIN accounts a ON a.id=i.account_id
  WHERE i.created_at BETWEEN $4::timestamptz AND $5::timestamptz
  AND ($15::text IS DISTINCT FROM 'LIVE_DECISION')
@@ -89,8 +91,24 @@ WITH accounts AS MATERIALIZED (
     ELSE 'PREPARED'
    END AS status,
    CASE WHEN obs.reason ~ '^[a-z][a-z0-9_]{0,127}$' THEN obs.reason
+    WHEN no_send.reason IS NOT NULL THEN 'protective_exit_'||no_send.reason
     WHEN i.state='BLOCKED' THEN 'ledger_blocked_reason_unrecorded' ELSE NULL END AS reason_code,
-   i.decision->'source'->>'reason' AS reason_detail,
+   CASE WHEN no_send.reason IS NOT NULL THEN
+     'Exit was not sent. '||CASE no_send.reason
+       WHEN 'final_evidence_expired' THEN 'Required evidence expired before transmission; a new observation is required.'
+       WHEN 'final_fence_no_exact_row_before_commit' THEN 'The final locked account/order checks no longer matched. The original order was not transmitted.'
+       WHEN 'final_fee_rejected' THEN 'Fresh fee evidence failed verification before transmission.'
+       WHEN 'final_fee_unavailable' THEN 'Fresh fee evidence was unavailable before transmission.' END
+     WHEN obs.reason='production_prepared_exit_expired' THEN
+       'Prepared exit was never submitted and its original market evidence expired. '||
+       CASE refusal.reason WHEN 'protective_exit_orderbook_changed_after_financial_preparation' THEN
+         'Original refusal: the order book moved below the sealed sell limit or lacked sufficient depth. '
+       WHEN 'protective_exit_unknown_marker_unverified' THEN
+         'Original refusal: the pre-send account/position marker could not be verified. '
+       WHEN 'warren_protective_progress_fence_changed' THEN
+         'Original refusal: the worker progress or account fence was no longer current. '
+       ELSE '' END||'The position remains open until a verified exit fill or settlement.'
+     ELSE COALESCE(i.decision->'source'->>'reason',i.decision->'ownedEvaluation'->'decision'->>'reason') END AS reason_detail,
    COALESCE(i.decision->'policy'->>'strategyVersion',pol.strategy_version) AS strategy_version,
    'LEDGER_INTENT'::text AS record_type,
    CASE WHEN i.exchange_order_id IS NOT NULL THEN 1 ELSE 0 END AS submitted_orders,
@@ -101,16 +119,18 @@ WITH accounts AS MATERIALIZED (
     'dispatchAt',i.dispatch_at,'postAcknowledgment',post.diagnostic,
     'sourceProvenance',CASE WHEN i.direct_source_id IS NOT NULL THEN 'INDEPENDENT_LIVE_SOURCE' ELSE 'HISTORICAL_LEDGER_INTENT' END,
     'side',i.side,'configuredStakeCents',i.decision->>'configuredStakeCents',
-    'botId',i.decision->'source'->>'bot_strategy_id',
+    'botId',COALESCE(i.decision->'source'->>'bot_strategy_id',parent.decision->'source'->>'bot_strategy_id'),
+    'botIdentityOrigin',CASE WHEN i.decision->'source'->>'bot_strategy_id' IS NOT NULL THEN 'intent'
+      WHEN parent.decision->'source'->>'bot_strategy_id' IS NOT NULL THEN 'parent_entry' END,
     'policyHash',i.policy_hash,'policyRevision',pol.version,
     'strategyParameterHash',pol.strategy_parameter_hash,
     'quotedEntryOffer',i.decision->'source'->>'entry_offer','orderLimitMicros',i.request->>'limitMicros',
-    'evaluationAt',i.decision->'source'->>'evaluated_at',
-    'btcPrice',i.decision->'source'->>'btc_price','target',i.decision->'source'->>'target',
-    'distance',i.decision->'source'->>'signed_buffer','velocity',i.decision->'source'->>'velocity',
-    'upOffer',i.decision->'source'->>'up_offer','downOffer',i.decision->'source'->>'down_offer',
-    'marketOpenMs',i.decision->'source'->>'market_open_ms','marketCloseMs',i.decision->'source'->>'market_close_ms',
-    'releaseSha',i.decision->'source'->'worker_pin'->>'releaseSha',
+    'evaluationAt',i.history_source->>'evaluated_at',
+    'btcPrice',i.history_source->>'btc_price','target',i.history_source->>'target',
+    'distance',i.history_source->>'signed_buffer','velocity',i.history_source->>'velocity',
+    'upOffer',i.history_source->>'up_offer','downOffer',i.history_source->>'down_offer',
+    'marketOpenMs',i.history_source->>'market_open_ms','marketCloseMs',i.history_source->>'market_close_ms',
+    'releaseSha',i.history_source->'worker_pin'->>'releaseSha',
     'filledHundredths',i.filled_hundredths::text,'executedEntryGrossMicros',ev.buy_gross::text,
     'entryFillPriceMicros',ev.buy_price::text,'exitFillPriceMicros',CASE WHEN i.kind='ENTRY' THEN linked.sell_price::text ELSE ev.sell_price::text END,
     'entryAt',ev.first_buy,'exitAt',CASE WHEN i.kind='ENTRY' THEN linked.last_exit ELSE ev.last_exit END,'settledAt',ev.last_settlement,
@@ -122,8 +142,26 @@ WITH accounts AS MATERIALIZED (
      AND linked.net_pnl=pos.realized_pnl_micros THEN linked.fees::text ELSE NULL END,
     'linkedExitEvents',COALESCE(linked.exit_events,'[]'::jsonb),
     'financialEvents',COALESCE(ev.events,'[]'::jsonb),'reasonObservationId',obs.id
-   ) AS details
+   ) || jsonb_build_object('originalRefusal',refusal.reason,'refusalObservedAt',refusal.observed_at,'exitTrigger',i.decision->'ownedEvaluation'->'decision'->>'positionExitReason',
+      'noSendReservationId',no_send.reservation_id,'noSendReason',no_send.reason) AS details
  FROM intents i
+ -- Attribution comes from the immutable opening intent for THIS position,
+ -- not the current selected bot or another account's same-market trade.
+ LEFT JOIN public.v13_production_intent parent ON i.kind='EXIT' AND parent.id=i.parent_id
+  AND parent.account_id=i.account_id AND parent.kind='ENTRY'
+  AND parent.market=i.market AND parent.side=i.side AND parent.created_at<=i.created_at
+ LEFT JOIN LATERAL (
+  SELECT o.payload->>'reason' AS reason,o.observed_at FROM public.v13_production_observation o
+  WHERE i.kind='EXIT' AND o.account_id=i.account_id AND o.kind='PROTECTIVE_EXIT_REFUSAL'
+   AND o.payload->>'id'=i.id AND o.payload->>'diagnosticOnly'='true'
+   AND o.payload->>'reason' ~ '^[a-z][a-z0-9_]{0,127}$'
+  ORDER BY o.observed_at,o.id LIMIT 1
+ ) refusal ON true
+ LEFT JOIN private.strata_protective_exit_local_no_send no_send ON i.kind='EXIT'
+  AND i.state='BLOCKED' AND i.terminal AND i.exchange_order_id IS NULL AND i.filled_hundredths=0
+  AND no_send.execution_account_id=i.account_id AND no_send.owner_user_id=i.owner_user_id AND no_send.client_order_id=i.client_order_id
+  AND no_send.market_ticker=i.market AND no_send.reducing_side=i.side
+  AND no_send.reason IN ('final_evidence_expired','final_fence_no_exact_row_before_commit','final_fee_rejected','final_fee_unavailable')
  LEFT JOIN public.v13_production_position pos ON pos.id=i.id AND pos.account_id=i.account_id
  LEFT JOIN LATERAL (
   SELECT p.version,p.strategy_version,p.strategy_parameter_hash FROM public.v13_live_money_policy p

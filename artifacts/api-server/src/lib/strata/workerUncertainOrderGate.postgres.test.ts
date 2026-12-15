@@ -98,3 +98,43 @@ test("transactional heartbeat retains STOP lock and rollback ownership; exact ow
   assert.deepEqual(await heartbeatLeaseInTransaction(holder,input),{ok:false,reason:"stale_worker_fence"});
  }finally{await holder.query("ROLLBACK");await other.query("ROLLBACK");holder.release();other.release();}
 });
+
+import {refreshWarrenProtectiveProgress} from './warrenProtectiveReadPipeline';
+test('native Warren progress heartbeat cannot resurrect expiry, cross owner scope, undo STOP or KILL',async()=>{
+ const scope={accountId:'warren-progress',ownerId:'11111111-1111-4111-8111-111111111111',
+  holderId:'warren-worker',fencingToken:77,fingerprint:'b'.repeat(64)};
+ // This unit fixture tests progress, not financial authorization. A DRAFT
+ // policy satisfies the real FK without inventing a live policy approval.
+ await pool.query(`INSERT INTO public.v13_live_money_policy(id,version,created_by)
+  VALUES('progress-policy',1,'isolated-test')`);
+ await pool.query(`INSERT INTO public.v13_production_account
+  (id,owner_user_id,policy_id,subaccount,exchange_index,key_fingerprint,commissioned,commissioning_digest,
+   minimum_exit_micros,execution_enabled,kill_switch,cash_micros,initial_cash_micros,reserved_micros)
+  VALUES($1,$2,'progress-policy',1,2,$3,true,$3,10000,true,false,25000000,25000000,0)`,
+  [scope.accountId,scope.ownerId,scope.fingerprint]);
+ await pool.query(`INSERT INTO public.live_execution_config(id,mode,live_execution_enabled,manual_kill_switch)
+  VALUES('singleton','V13_PRODUCTION',true,false) ON CONFLICT(id) DO UPDATE
+  SET live_execution_enabled=true,manual_kill_switch=false`);
+ await pool.query(`INSERT INTO private.kalshi_account_worker_lease VALUES
+  ($1,$2,$3,$4,'owned',false,true,$5,clock_timestamp()-interval '2 seconds')`,
+  [scope.accountId,scope.ownerId,scope.holderId,scope.fencingToken,scope.fingerprint]);
+ for(const wrong of [{ownerId:'22222222-2222-4222-8222-222222222222'},{fencingToken:78},{holderId:'foreign'},{fingerprint:'c'.repeat(64)}])
+  assert.deepEqual(await refreshWarrenProtectiveProgress(pool,{...scope,...wrong}),{ok:false});
+ assert.deepEqual(await refreshWarrenProtectiveProgress(pool,scope),{ok:true,armRequested:true});
+ await pool.query("UPDATE private.kalshi_account_worker_lease SET arm_requested=false WHERE execution_account_id=$1",[scope.accountId]);
+ assert.deepEqual(await refreshWarrenProtectiveProgress(pool,scope),{ok:true,armRequested:false});
+ const stopped=(await pool.query('SELECT arm_requested,fencing_token,holder_id FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1',[scope.accountId])).rows[0];
+ assert.deepEqual(stopped,{arm_requested:false,fencing_token:'77',holder_id:'warren-worker'});
+ for(const clock of ["clock_timestamp()-interval '6 seconds'","clock_timestamp()+interval '1 minute'"]){
+  await pool.query(`UPDATE private.kalshi_account_worker_lease SET heartbeat_at=${clock} WHERE execution_account_id=$1`,[scope.accountId]);
+  const before=(await pool.query('SELECT heartbeat_at FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1',[scope.accountId])).rows;
+  assert.deepEqual(await refreshWarrenProtectiveProgress(pool,scope),{ok:false});
+  assert.deepEqual((await pool.query('SELECT heartbeat_at FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1',[scope.accountId])).rows,before);
+ }
+ await pool.query("UPDATE private.kalshi_account_worker_lease SET heartbeat_at=clock_timestamp(),account_kill=true WHERE execution_account_id=$1",[scope.accountId]);
+ assert.deepEqual(await refreshWarrenProtectiveProgress(pool,scope),{ok:false});
+ await pool.query("UPDATE private.kalshi_account_worker_lease SET account_kill=false WHERE execution_account_id=$1",[scope.accountId]);
+ await pool.query("UPDATE public.v13_production_account SET kill_switch=true WHERE id=$1",[scope.accountId]);
+ assert.deepEqual(await refreshWarrenProtectiveProgress(pool,scope),{ok:false});
+ console.log('WARREN_EXIT_PROGRESS_GUARDS_PASS');
+});

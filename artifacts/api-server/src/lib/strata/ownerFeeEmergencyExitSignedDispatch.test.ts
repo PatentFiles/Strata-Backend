@@ -717,3 +717,49 @@ test("authentic expired BRTI custody is durably no-send; invalid custody and los
   await h.run();assert.equal(h.calls.post,0);
  }
 });
+import {startWarrenProtectiveRead,refreshWarrenProtectiveProgress,WARREN_PROTECTIVE_PROGRESS_SQL} from './warrenProtectiveReadPipeline';
+import {WARREN_BOT} from '../strategies/warrenBotIdentity';
+import {readFileSync} from 'node:fs';
+test('Warren final fee verification overlaps only independent read work and preserves original evidence',async()=>{
+ let start=0,finish!:()=>void;
+ const gate=new Promise<void>(r=>{finish=r;}),proof=Object.freeze({observedAtMs:1000,authorized:false});
+ const read=async()=>{start++;await gate;return proof;};
+ assert.equal(startWarrenProtectiveRead(V13_CHAMPION_PARAMETER_SET.id,true,read),undefined);
+ assert.equal(startWarrenProtectiveRead(undefined,true,read),undefined);
+ assert.equal(startWarrenProtectiveRead(WARREN_BOT,false,read),undefined);
+ assert.equal(start,0);
+ const pending=startWarrenProtectiveRead(WARREN_BOT,true,read)!;
+ await Promise.resolve();assert.equal(start,1);
+ // MARK can progress while the independent provider read is outstanding.
+ let marked=false;await Promise.resolve().then(()=>{marked=true;});assert.equal(marked,true);
+ finish();const result=await pending;assert.ok(result.ok);assert.equal(result.value,proof);
+ assert.equal(result.value.observedAtMs,1000);assert.equal(result.value.authorized,false);
+ const failure=new Error('synthetic unavailable');
+ assert.deepEqual(await startWarrenProtectiveRead(WARREN_BOT,true,async()=>{throw failure;}),{ok:false,error:failure});
+ const supervisor=readFileSync('src/lib/strata/personalExecutionSupervisor.ts','utf8');
+ assert.match(supervisor,/if\(directSource\?\.strategyId===WARREN_BOT\)\{[\s\S]*?refreshWarrenProtectiveProgress/);
+ assert.match(WARREN_PROTECTIVE_PROGRESS_SQL,/heartbeat_at>clock_timestamp\(\)-interval '5 seconds'/);
+ assert.doesNotMatch(WARREN_PROTECTIVE_PROGRESS_SQL,/SET\s+(?:arm_requested|fencing_token|execution_enabled)/i);
+});
+test('Warren progress heartbeat refuses malformed or missing receipts and preserves STOP',async()=>{
+ const scope={accountId:'a',ownerId:OWNER,holderId:'h',fencingToken:8,fingerprint:'f'};
+ for(const rows of [[],[{arm_requested:true},{arm_requested:true}],[{}],[{arm_requested:'true'}]])
+  assert.deepEqual(await refreshWarrenProtectiveProgress({query:async()=>({rows})},scope),{ok:false});
+ assert.deepEqual(await refreshWarrenProtectiveProgress({query:async(sql,args)=>{
+  assert.equal(sql,WARREN_PROTECTIVE_PROGRESS_SQL);assert.deepEqual(args,['a',OWNER,'h',8,'f']);
+  return {rows:[{arm_requested:false}]};}},scope),{ok:true,armRequested:false});
+ assert.deepEqual(await refreshWarrenProtectiveProgress({query:async()=>{throw Error('db down');}},scope),{ok:false});
+});
+import {recordWarrenExitRefusal} from './warrenProtectiveReadPipeline';
+test('Warren refusal diagnostics persist only allowlisted text and never mutate financial state',async()=>{
+ const calls:Array<{sql:string;args:unknown[]}>=[],db={query:async(sql:string,args:unknown[])=>{calls.push({sql,args});}};
+ const scope={ownerId:OWNER,accountId:'owner-account',intentId:'prepared-exit'};
+ await recordWarrenExitRefusal(db,scope,'upstream private payload');assert.equal(calls.length,0);
+ await recordWarrenExitRefusal(db,scope,'protective_exit_unknown_marker_unverified');
+ assert.equal(calls.length,1);assert.match(calls[0]!.sql,/INSERT INTO public.v13_production_observation/);
+ assert.match(calls[0]!.sql,/a.owner_user_id=\$3::uuid/);
+ assert.match(calls[0]!.sql,/i.kind='EXIT'/);assert.match(calls[0]!.sql,/diagnosticOnly/);
+ assert.doesNotMatch(calls[0]!.sql,/UPDATE|DELETE|PROVEN_NOT_POSTED/);
+ assert.deepEqual(calls[0]!.args,['prepared-exit','owner-account',OWNER,'protective_exit_unknown_marker_unverified']);
+ await recordWarrenExitRefusal({query:async()=>{throw Error('test connection unavailable');}},scope,'protective_exit_unknown_marker_unverified');
+});
