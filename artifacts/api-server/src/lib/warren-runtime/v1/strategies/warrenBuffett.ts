@@ -29,7 +29,7 @@ export type WarrenCandidate=Readonly<{
 }>;
 export type WarrenDecision=Readonly<{
  outcome:'PASS'|'ERROR'|'QUOTE_REQUIRED'|'QUALIFIED';reason:string;executionAuthority:'NONE';
- strategyId:typeof WARREN_BUFFETT_SPEC.id;candidate?:WarrenCandidate;referenceOffer?:number;
+ strategyId:typeof WARREN_BUFFETT_SPEC.id;candidate?:WarrenCandidate;referenceOffer?:number;quoteRefusal?:WarrenQuoteRefusal;
 }>;
 /** Reporting only. Preserve the actual delayed-cross candidate's side and quote.
  * A quote rejected for invalid evidence is an ERROR, not a strategy PASS.
@@ -46,6 +46,30 @@ const offer=(v:number)=>Number.isFinite(v)&&v>0&&v<1;
 const side=(buffer:number):Direction|null=>buffer>0?'UP':buffer<0?'DOWN':null;
 const answer=(outcome:WarrenDecision['outcome'],reason:string,extra:Partial<WarrenDecision>={}):WarrenDecision=>
  Object.freeze({outcome,reason,...extra,executionAuthority:'NONE',strategyId:WARREN_BUFFETT_SPEC.id});
+
+/** Exact diagnostic categories for EXISTING admission predicates. Never a new
+ * quote, timestamp refresh, retry, signal or execution permission. */
+export const WARREN_QUOTE_REFUSALS=Object.freeze([
+ 'source_expired','confirmation_window_expired','market_closed','market_mismatch',
+ 'quote_clock_invalid','quote_started_before_observation','quote_clock_reversed',
+ 'quote_after_evaluation','offer_out_of_bounds','crossed_or_inconsistent_book',
+] as const);
+export type WarrenQuoteRefusal=typeof WARREN_QUOTE_REFUSALS[number];
+export function warrenQuoteEvidenceRefusal(candidate:WarrenCandidate,quote:WarrenQuote,nowMs:number):WarrenQuoteRefusal|null{
+ const observation=candidate.observation;
+ const oldest=Math.min(observation.nowMs,observation.providerAtMs,observation.receivedAtMs,observation.marketObservedAtMs);
+ if(nowMs-oldest>WARREN_BUFFETT_SPEC.maximumSourceAgeMs)return 'source_expired';
+ if(nowMs>=candidate.crossing.expiresAtMs)return 'confirmation_window_expired';
+ if(nowMs>=observation.closeMs)return 'market_closed';
+ if(quote.market!==observation.market)return 'market_mismatch';
+ if(!time(quote.requestStartedAtMs)||!time(quote.receivedAtMs))return 'quote_clock_invalid';
+ if(quote.requestStartedAtMs<observation.nowMs)return 'quote_started_before_observation';
+ if(quote.receivedAtMs<quote.requestStartedAtMs)return 'quote_clock_reversed';
+ if(quote.receivedAtMs>nowMs)return 'quote_after_evaluation';
+ if(!offer(quote.upOffer)||!offer(quote.downOffer))return 'offer_out_of_bounds';
+ if(quote.upOffer+quote.downOffer<1-Number.EPSILON)return 'crossed_or_inconsistent_book';
+ return null;
+}
 
 export class WarrenBuffettResearch {
  private previous:WarrenObservation|null=null;
@@ -113,12 +137,9 @@ export class WarrenBuffettResearch {
   const observation=candidate.observation;
   if(!time(nowMs)||nowMs<this.lastClock){this.resetHistory();return answer('ERROR','clock_regression');}
   this.lastClock=nowMs;
-  const oldest=Math.min(observation.nowMs,observation.providerAtMs,observation.receivedAtMs,observation.marketObservedAtMs);
-  if(nowMs-oldest>WARREN_BUFFETT_SPEC.maximumSourceAgeMs||nowMs>=candidate.crossing.expiresAtMs||nowMs>=observation.closeMs||
-   quote.market!==observation.market||!time(quote.requestStartedAtMs)||!time(quote.receivedAtMs)||
-   quote.requestStartedAtMs<observation.nowMs||quote.receivedAtMs<quote.requestStartedAtMs||quote.receivedAtMs>nowMs||
-   !offer(quote.upOffer)||!offer(quote.downOffer)||quote.upOffer+quote.downOffer<1-Number.EPSILON){
-   this.candidate=null;return answer('ERROR','quote_or_source_evidence_invalid');
+  const quoteRefusal=warrenQuoteEvidenceRefusal(candidate,quote,nowMs);
+  if(quoteRefusal){
+   this.candidate=null;return answer('ERROR','quote_or_source_evidence_invalid',{quoteRefusal});
   }
   const referenceOffer=candidate.direction==='UP'?quote.upOffer:quote.downOffer;
   const ceiling=candidate.signal==='SCOUT'?WARREN_BUFFETT_SPEC.entryParameters.scoutMaxOffer:WARREN_BUFFETT_SPEC.entryParameters.confirmMaxOffer;

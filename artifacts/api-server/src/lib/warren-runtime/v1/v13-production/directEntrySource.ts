@@ -557,6 +557,17 @@ export class DirectEntrySource{
    const baseDecision=evaluateV13Strategy({...input,upOffer:up,downOffer:down});
    const warrenPriced=this.#warren&&warren?.candidate?this.#warren.price(warren.candidate,
     {market:market.ticker,requestStartedAtMs:quote.started,receivedAtMs:quote.completed,upOffer:up,downOffer:down},observed):null;
+   if(warren?.candidate&&warrenPriced?.quoteRefusal){
+    // Preserve original clocks so future exports identify the actual refusal.
+    // This adds no quote reads, retries or changes to admission.
+    facts.warrenQuoteRefusalCode=warrenPriced.quoteRefusal;
+    facts.warrenQuoteSourceAgeMs=observed-Math.min(warren.candidate.observation.nowMs,
+      warren.candidate.observation.providerAtMs,warren.candidate.observation.receivedAtMs,
+      warren.candidate.observation.marketObservedAtMs);
+    facts.warrenQuoteReadElapsedMs=quote.completed-quote.started;
+    facts.warrenQuoteStartOffsetMs=quote.started-warren.candidate.observation.nowMs;
+    facts.warrenConfirmationRemainingMs=warren.candidate.crossing.expiresAtMs-observed;
+   }
    const warrenOk=warrenPriced?.outcome==='QUALIFIED'&&warren?.candidate;
    const decision=this.#warren&&warren?.candidate?{...baseDecision,
     signal:warrenOk?warren.candidate.signal:'PASS' as const,

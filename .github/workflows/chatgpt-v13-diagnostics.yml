@@ -660,6 +660,7 @@ jobs:
         working-directory: artifacts/api-server
         run: |
           pnpm run test:warren-protective-read-boundary
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenQuoteRefusal.postgres.test.ts
           for scenario in signed selection uncertainty partial no_send ambiguous cycle ledger; do
             node scripts/run-v13-disposable-postgres.mjs --warren-runtime-isolation "$scenario"
           done

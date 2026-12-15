@@ -1,5 +1,6 @@
 import {isEntryRefusalAuditCode,normalizePrepareEntryPriceFacts,PREPARE_ENTRY_PRICE_REFUSAL} from "./entryRefusalAudit";
 import {isEntryGateBlockReason} from "./entryGateBlockAudit";
+import {WARREN_QUOTE_REFUSALS} from '../strategies/warrenBuffett';
 import {BoundedAnalyticsQueue} from "./boundedAnalyticsQueue";
 import {randomUUID} from "node:crypto";
 import {type Pool,type PoolClient} from "@workspace/db";
@@ -102,6 +103,13 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
     if(typeof v==="number"&&Number.isSafeInteger(v)&&v>=0)facts[k]=v;
     continue;
    }
+  }
+  if(k==='warrenQuoteRefusalCode'||['warrenQuoteSourceAgeMs','warrenQuoteReadElapsedMs','warrenQuoteStartOffsetMs','warrenConfirmationRemainingMs'].includes(k)){
+   if(input.botId!==WARREN_BOT||input.stage!=='OBSERVATION'||input.outcome!=='ERROR'||input.reasonCode!=='warren_quote_or_source_evidence_invalid')continue;
+   if(k==='warrenQuoteRefusalCode'){
+    if(typeof v==='string'&&(WARREN_QUOTE_REFUSALS as readonly string[]).includes(v))facts[k]=v;
+   }else if(typeof v==='number'&&Number.isSafeInteger(v)&&Math.abs(v)<=900000)facts[k]=v;
+   continue;
   }
   // V2 data is non-authoritative and belongs only to the selected Warren
   // worker, never C52/C53. Refusals use an explicit allowlist, not errors.
