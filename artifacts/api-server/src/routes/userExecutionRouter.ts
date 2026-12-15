@@ -1,3 +1,4 @@
+import {expiredReadyRouter} from "./expiredReadyRoute";
 import {previewDirectReview} from "../lib/strata/directRoundingReview";
 import {pool} from '@workspace/db';
 import {readOwnerBotCatalog,selectOwnedBot,prepareOwnerBotChange} from '../lib/strategies/ownerBotCatalog';
@@ -356,6 +357,7 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
     next();
   });
   router.use(requireUser);
+  router.use("/arm/expired-ready", expiredReadyRouter(pool, (owner,account) => personalTradingSession.isScheduled(owner,account)));
   // The retained Direct scope is visible only to its confirmed AAL2 owner.
   // The app and worker never receive an issuer connection or confirmation route.
   router.post("/rounding/direct/review", async (req, res) => {
