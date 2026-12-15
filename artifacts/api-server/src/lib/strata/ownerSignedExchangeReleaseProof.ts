@@ -1,3 +1,4 @@
+import {digest as maintenanceDigest} from "../v13-production/types";
 import {currentExpectedHistoryRequests} from './retainedZeroFillOrderEvidence';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {readNeverPostedReleaseHistory} from "./neverPostedReleaseHistory";
@@ -19,7 +20,13 @@ import {dedicatedSignerFingerprint} from "./commissioning";
 type Row=Record<string,unknown>;
 type Db={query(sql:string,params?:unknown[]):Promise<{rows:Row[]}>};
 export type MatchingCommissioningEvidence={account:Row;snapshot:Snapshot;feeds:OwnedKalshiRead;historyDigest:string;verifiedEconomicHistory?:true;initialFundingCandidate:boolean};
+export type MaintenanceFlatEvidence = {
+ accountId:string; ownerId:string; fingerprint:string; observedAtMs:number;
+ cashMicros:string; historyDigest:string; snapshotDigest:string;
+};
 type ProofDeps={
+ /** Internal read-only capture. Cannot collect commissioning evidence or authorize execution. */
+ captureMaintenanceFlat?:(e:MaintenanceFlatEvidence)=>void;
  db?:Db;now?:()=>number;
  material?:typeof loadedMaterial;read?:typeof readOwnedKalshiFeeds;
  map?:typeof personalAccountSnapshot;flat?:typeof migrationFlatHistoryCheck;
@@ -111,6 +118,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  if(!UUID.test(ownerId))return no("authenticated_execution_owner_required");
  const db=deps.db??pool as unknown as Db;
  const clock=deps.now??Date.now;
+ const collecting=Boolean(deps.captureCommissioningEvidence||deps.captureMaintenanceFlat);
  const originalCashProof=deps.allowStoppedUncommissioned===true&&
   typeof deps.captureCommissioningEvidence==="function";
  const accountSql=originalCashProof?OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL:OWNER_SIGNED_PROOF_ACCOUNT_SQL;
@@ -148,7 +156,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  try{creds=await (deps.material??loadedMaterial)(db as never,
   account as never);}catch{return no("restricted_signer_read_unavailable");}
  if(!creds)return no("restricted_signer_not_verified");
- if(deps.captureCommissioningEvidence&&dedicatedSignerFingerprint(creds.keyId,creds.privateKey)!==account.key_fingerprint)
+ if(collecting&&dedicatedSignerFingerprint(creds.keyId,creds.privateKey)!==account.key_fingerprint)
   return no("restricted_signer_not_verified");
  const started=clock();
  if(!Number.isSafeInteger(started)||started<=0)
@@ -156,7 +164,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  let read:Awaited<ReturnType<typeof readOwnedKalshiFeeds>>;
  try{
   const reader=deps.read??readOwnedKalshiFeeds;
-  read=deps.captureCommissioningEvidence&&history.economicDischarges?.length
+  read=collecting&&history.economicDischarges?.length
    ?await readOwnerDischargeFeeds(ownerId,creds,started,reader)
    :await reader(creds,started);
  }
@@ -190,7 +198,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  // Kalshi series multiplier alone is never a full issuer monetary authority.
  // Full formula, rounding, exceptions and owner fee authority are separate.
  let feeMetadata=false;
- if(!deps.captureCommissioningEvidence&&exchangeFlat&&cashMatch){
+ if(!collecting&&exchangeFlat&&cashMatch){
   try{
    const f=await (deps.feeProbe??probeCurrentKalshiFeeApi)();
    feeMetadata=f.ok===true;
@@ -198,15 +206,15 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  }
  let exit=false,ownerSha=false;
  try{
-  const v=deps.captureCommissioningEvidence?null:await (deps.v4??inspectWalletV4Readiness)(ownerId);
+  const v=collecting?null:await (deps.v4??inspectWalletV4Readiness)(ownerId);
   exit=v?.ok===true&&v.checks.protectiveExitRelease===true;
   ownerSha=v?.ok===true&&v.checks.ownerShaApproval===true;
  }catch{/* remain false; never grant permission */}
  // Final read is after ALL exchange/fee/readiness awaits. No locks span network.
  try{
-  if(history!.neverPosted.length>0||deps.captureCommissioningEvidence){
+  if(history!.neverPosted.length>0||collecting){
    const finalHistory=await readNeverPostedReleaseHistory(db,String(account.id),false,{expiredExitOwnerId:ownerId,
-    batchDischargeEvidence:Boolean(deps.captureCommissioningEvidence&&history!.economicDischarges?.length)});
+    batchDischargeEvidence:Boolean(collecting&&history!.economicDischarges?.length)});
    if(finalHistory.historyDigest!==history!.historyDigest)return no("financial_history_changed_during_signed_diagnostic",true);
   }
   const final=await db.query(accountSql,[ownerId]);
@@ -220,6 +228,13 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  if(deps.captureCommissioningEvidence&&exchangeFlat&&(cashMatch||initialFundingCandidate)&&
    account.execution_enabled===false&&account.kill_switch===true&&completed-started<=15000){
   deps.captureCommissioningEvidence({account:structuredClone(account),snapshot:structuredClone(mapped),feeds:structuredClone(read),historyDigest:history!.historyDigest,...(history!.economicDischarges?.length?{verifiedEconomicHistory:true as const}:{}),initialFundingCandidate:!cashMatch&&initialFundingCandidate});
+ }
+ if(deps.captureMaintenanceFlat && !originalCashProof && account.commissioned===true &&
+    account.blocked_reason===null && account.cash_precision_verified===true &&
+    read.historicalCoverageComplete===true && exchangeFlat && cashMatch && completed-started<=5000){
+  deps.captureMaintenanceFlat({accountId:String(account.id),ownerId:String(account.owner_id),
+   fingerprint:String(account.key_fingerprint),observedAtMs:started,cashMicros:read.cashMicros,
+   historyDigest:history!.historyDigest,snapshotDigest:maintenanceDigest(mapped)});
  }
  const blockedReasons:string[]=[];
  if(!exchangeFlat)blockedReasons.push(flat.ok?"exchange_flatness_unverified":flat.reason);
