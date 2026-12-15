@@ -5,7 +5,7 @@ import type {PostCommitProtectiveWindow} from "./ownedProtectiveFinancialIntent"
 import {economicExitNotDischarged} from "./economicExitDischargeScope";
 import {pool} from "@workspace/db";
 import {dedicatedSignerFingerprint} from "./commissioning";
-import {getOwnedProductionKalshiJson,readOwnedKalshiFeeds} from "./personalExchangeRead";
+import {getOwnedProductionKalshiJson,readOwnedKalshiFeeds,readOwnedProtectiveInventory} from "./personalExchangeRead";
 import {readExactEmergencyFeeEvidence} from "./ownerFeeEmergencyExitMarket";
 import {inspectEmergencyExitCandidate,type EmergencyExitOrder,
   type EmergencyExitDecision,type EmergencyExitEvidence} from "./ownerFeeEmergencyExit";
@@ -117,9 +117,10 @@ export async function inspectProtectiveAdvisoryAttempt(
 
  const proof=inspectOwnedEmergencyExitRead(ownerId,accountId,material,order,{
   ...(reserveDepth?{db:boundedProtectiveStandaloneSelect(reserveDepth.window,pool)}:{}),
-  // Each advisory stage still gets its own new signed balance and the complete
-  // same current/archive groups. Use the existing bounded per-credential lane.
-  readFeeds:(creds,observedAt)=>readOwnedKalshiFeeds(creds,observedAt,(...args)=>{
+  // Each stage gets distinct complete signed current/archive inventory. Cash
+  // is not an advisory predicate: the financial preparation and reconciliation
+  // own their separate fresh balance. Never fabricate a cash observation here.
+  readFeeds:(creds,observedAt)=>readOwnedProtectiveInventory(creds,observedAt,(...args)=>{
    args[5]=ownerId;return getOwnedProductionKalshiJson(...args);
   },{mode:"bounded_history_reads_v1",signal:reserveDepth
     ?AbortSignal.any([AbortSignal.timeout(3000),reserveDepth.window.signal])
@@ -142,7 +143,7 @@ export async function inspectProtectiveAdvisoryAttempt(
 export async function inspectOwnedEmergencyExitRead(
   ownerId:string,accountId:string,material:{keyId:string;privateKey:string},
   order:EmergencyExitOrder,
-  deps:{db?:DB;readFeeds?:typeof readOwnedKalshiFeeds;
+  deps:{db?:DB;readFeeds?:typeof readOwnedProtectiveInventory;
     readFees?:typeof readExactEmergencyFeeEvidence;
     signerFingerprint?:typeof dedicatedSignerFingerprint;now?:()=>number;requireCompleteHistory?:boolean}={},
 ):Promise<EmergencyExitDecision>{

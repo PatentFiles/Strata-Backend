@@ -618,9 +618,10 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
  if(!fee.ok||!fee.monetaryFeeAuthorized||fee.marketTicker!==order.ticker||
     (enforceFeeAuthority&&(typeof initialAuthority!=="string"||!SHA256.test(initialAuthority))))
   return fail("protective_exit_monetary_fees_unverified");
- // Start a third, independent public GET only. Consumption, the approved
- // monetary identity read and locked wire freshness still follow committed
- // marking. Neither advisory stage can adopt this capture and no result
+ // Start a third, independent provider capture. Read-only fee verification
+ // may overlap marking; its result is consumed only after confirmed marking
+ // and the independently locked final approval. Neither advisory stage can
+ // adopt this capture and no result
  // from either advisory stage is accepted as this independent final sample.
  let final:FinalProviderCapture|undefined;
  if(input.advisoryAttempt&&!ports.verifyFee&&(ownerDurable||!ownerV3)){
@@ -636,6 +637,15 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
    {fresh,reviewed:readExactEmergencyFeeEvidence(ticker)};
   void final.reviewed?.catch(()=>undefined);
  }
+ // This is a distinct FINAL provider capture, not RESERVE/MARK evidence.
+ // Its read-only fee verification may overlap MARK. The original source clock,
+ // initial authority fingerprint and locked final authorization still govern
+ // sending. Catch immediately and drain on EVERY return; never retry a marker.
+ const readFinalFee=async():Promise<Awaited<ReturnType<typeof checkFee>>>=>final?protectiveFeeReader(policy,ownerId,accountId,releaseSha,final).checkFee("ORDER_ENTRY",String(order.ticker)):
+   checkFee("ORDER_ENTRY",String(order.ticker));
+ const concurrentFinal=final?Promise.resolve().then(readFinalFee).then(
+   value=>({ok:true as const,value}),error=>({ok:false as const,error})):undefined;
+ try{
  let marker:Awaited<ReturnType<typeof markOwnedEmergencyExitUnknownForReview>>;
  try{marker=await (ports.mark??markOwnedEmergencyExitUnknownForReview)(
   ownerId,accountId,reservationId,material,order as EmergencyExitOrder,lease,
@@ -647,7 +657,10 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
  }
  // Before final fence refresh provider fees again; never transmit with stale terms.
  let current:Awaited<ReturnType<typeof checkFee>>;
- try{current=await (final?protectiveFeeReader(policy,ownerId,accountId,releaseSha,final).checkFee:checkFee)("ORDER_ENTRY",String(order.ticker));}
+ try{
+  if(concurrentFinal){const result=await concurrentFinal;if(!result.ok)throw result.error;current=result.value;}
+  else current=await readFinalFee();
+ }
  catch{
   // Production checkFee is exclusively the read-only reviewed-fee verifier;
   // hosted processes reject injected ports before any marker. This catch is
@@ -711,4 +724,5 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
  return {state:"RECONCILED",reason:"protective_exit_reconciled_read_only",
   clientOrderId:order.client_order_id,filledHundredths:result.filledHundredths,
   mayRetry:false,tradingAuthorized:false,postAttempted:true};
+ }finally{if(concurrentFinal)await concurrentFinal;}
 }

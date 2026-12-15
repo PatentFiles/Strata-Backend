@@ -134,7 +134,8 @@
     "test:warren-matched-replay": "node scripts/run-warren-matched-research.mjs test",
     "research:warren-replay": "node scripts/run-warren-matched-research.mjs replay",
     "test:owner-approved-policy-renewal": "esbuild src/lib/strategies/ownerApprovedPolicyRenewal.test.ts --bundle --platform=node --format=cjs --outfile=dist/owner-approved-policy-renewal.test.cjs && node --test dist/owner-approved-policy-renewal.test.cjs && node scripts/run-v13-disposable-postgres.mjs src/lib/strategies/ownerApprovedPolicyRenewal.postgres.test.ts",
-    "test:warren-runtime-isolation": "node --test scripts/warren-runtime-boundaries.test.mjs && esbuild src/lib/strata/botRuntimeRouting.test.ts --bundle --platform=node --format=cjs --outfile=dist/bot-runtime-routing.test.cjs && node --test dist/bot-runtime-routing.test.cjs"
+    "test:warren-runtime-isolation": "node --test scripts/warren-runtime-boundaries.test.mjs && esbuild src/lib/strata/botRuntimeRouting.test.ts --bundle --platform=node --format=cjs --outfile=dist/bot-runtime-routing.test.cjs && node --test dist/bot-runtime-routing.test.cjs",
+    "test:warren-protective-read-boundary": "node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenProtectiveReadBoundary.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1179.0",

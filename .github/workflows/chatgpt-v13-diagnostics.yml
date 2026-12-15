@@ -659,8 +659,12 @@ jobs:
       - name: Execute frozen Warren accounting, partial fills, no-send, unknown recovery and restart
         working-directory: artifacts/api-server
         run: |
+          pnpm run test:warren-protective-read-boundary
           for scenario in signed selection uncertainty partial no_send ambiguous cycle ledger; do
             node scripts/run-v13-disposable-postgres.mjs --warren-runtime-isolation "$scenario"
+          done
+          for latency in durable reviewed slow database expiry; do
+            node scripts/run-v13-disposable-postgres.mjs --warren-runtime-isolation latency "$latency"
           done
 
   release-gate:
