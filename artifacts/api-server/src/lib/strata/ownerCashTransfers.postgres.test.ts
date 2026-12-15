@@ -1,3 +1,4 @@
+import {prepareOwnerCashTransferLock,OWNER_CASH_TRANSFER_LOCK_CONFIRM} from './ownerCashTransferLock';
 import test from 'node:test';import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';import {randomUUID,generateKeyPairSync,verify,constants} from 'node:crypto';
 import {pool,type Pool} from '@workspace/db';
@@ -92,6 +93,43 @@ test('real-schema owner cash movement: floor, one-use sends, exact receipts, led
  assert.equal((await pool.query('SELECT current_user AS name')).rows[0].name,'cash_runtime_test');
  Object.assign(process.env,{STRATA_OWNER_CASH_TRANSFERS_V1_ENABLED:'true',STRATA_MANUAL_WITHDRAWALS_ENABLED:'true',STRATA_WITHDRAWAL_ROUTING_VERIFIED:'true',STRATA_OWNER_VARIABLE_TOPUP_POST_ENABLED:'true',STRATA_AUTOMATIC_WITHDRAWALS_ENABLED:'true',KALSHI_API_ENVIRONMENT:'production'});
  installTransport();
+ await t.test('owner funding lock is stopped-only, idempotent and preserves money, policy and foreign accounts',async()=>{
+  await seed();
+  const body={confirmation:OWNER_CASH_TRANSFER_LOCK_CONFIRM};
+  // Model the actual post-STOP state: released worker but execution eligibility
+  // is still enabled. This caused the disabled top-up control in production.
+  await setup.query(`UPDATE public.v13_production_account SET execution_enabled=true,kill_switch=false WHERE id=$1`,[account]);
+  await setup.query(`INSERT INTO private.kalshi_account_worker_lease
+   (execution_account_id,owner_user_id,financial_account_id,provider_connection_id,holder_id,fencing_token,
+    state,heartbeat_at,released_at,account_kill,arm_requested,credential_fingerprint,vault_secret_id)
+   SELECT a.id,a.owner_user_id,a.kalshi_connection_id,c.provider_connection_id,'funding-fixture',1,
+    'released',now(),now(),false,false,c.key_fingerprint,c.vault_secret_id
+   FROM public.v13_production_account a JOIN private.kalshi_connection_credentials c ON c.financial_account_id=a.kalshi_connection_id
+   WHERE a.id=$1`,[account]);
+  const before=await read();const foreignBefore=(await setup.query('SELECT * FROM public.v13_production_account WHERE id=$1',[foreign])).rows[0];
+  assert.equal((await prepareOwnerCashTransferLock(owner,{...body,accountId:foreign},pool as never)).ok,false);
+  assert.equal((await prepareOwnerCashTransferLock(owner,body,pool as never,()=>true)).ok,false,'scheduled protective task is never killed');
+  await setup.query("UPDATE private.kalshi_account_worker_lease SET state='owned',released_at=NULL,arm_requested=true WHERE execution_account_id=$1",[account]);
+  assert.equal((await prepareOwnerCashTransferLock(owner,body,pool as never)).reason,'funding_stop_required');
+  await setup.query("UPDATE private.kalshi_account_worker_lease SET state='released',released_at=now(),arm_requested=false WHERE execution_account_id=$1",[account]);
+  await setup.query("UPDATE public.v13_production_account SET blocked_reason='operator_review' WHERE id=$1",[account]);
+  assert.equal((await prepareOwnerCashTransferLock(owner,body,pool as never)).reason,'funding_hold_or_reserve_present');
+  await setup.query('UPDATE public.v13_production_account SET blocked_reason=NULL WHERE id=$1',[account]);
+  const [one,two]=await Promise.all([prepareOwnerCashTransferLock(owner,body,pool as never),prepareOwnerCashTransferLock(owner,body,pool as never)]);
+  assert.equal(one.ok,true,JSON.stringify(one));assert.equal(two.ok,true,JSON.stringify(two));
+  const after=await read();
+  for(const key of ['cash_micros','initial_cash_micros','net_funding_micros','reserved_micros','policy_id','fee_artifact_digest','minimum_exit_micros'])
+   assert.equal(after[key as keyof Account],before[key as keyof Account],key);
+  assert.equal(after.execution_enabled,false);assert.equal(after.kill_switch,true);
+  assert.equal(BigInt((after as Account&{owner_control_epoch:string}).owner_control_epoch),BigInt((before as Account&{owner_control_epoch:string}).owner_control_epoch)+1n);
+  assert.equal((await setup.query("SELECT count(*)::int n FROM public.v13_production_observation WHERE account_id=$1 AND kind='OWNER_CASH_TRANSFER_LOCK'",[account])).rows[0].n,1);
+  assert.deepEqual((await setup.query('SELECT * FROM public.v13_production_account WHERE id=$1',[foreign])).rows[0],foreignBefore);
+  assert.equal(postCount,0);assert.equal((await readOwnerTopupPrepareReadiness(pool as never,owner)).locallyEligible,true);
+  // The requested $75 is still ONLY prepared. Consent and a separate one-shot
+  // exchange submission are necessary; the lock alone moves nothing.
+  const plan=await prepareOwnerTopup(pool as never,owner,7500,{get});assert.equal(plan.ok,true,JSON.stringify(plan));
+  assert.equal(plan.totalAmountCents,7500);assert.equal(plan.transferAttempted,false);assert.equal(postCount,0);
+ });
  await t.test('owner-scoped funding preflight explains stops and preserves a zero-transfer boundary',async()=>{
  await seed();
  const ready=await readOwnerTopupPrepareReadiness(pool as never,owner);

@@ -20,10 +20,11 @@ const cooperativeHeldFlag="STRATA_COOPERATIVE_HELD_INCUMBENT_ENABLED";
 // and option forwarding are real; no worker, DB, provider or socket is started.
 const bundled=await build({entryPoints:[entry],bundle:true,write:false,platform:"node",format:"cjs",
   plugins:[{name:"offline-construction-dependencies",setup(b){
+    b.onResolve({filter:/warren-runtime\/v1\/strata\/personalExecutionSupervisor$/},()=>({path:'warren-supervisor',namespace:'offline'}));
     b.onResolve({filter:/^(?:@workspace\/db|\.\/personalExecutionSupervisor|\.\/userScopeDatabase)$/},args=>({path:args.path,namespace:"offline"}));
     b.onLoad({filter:/.*/,namespace:"offline"},args=>({loader:"js",contents:
       args.path==="@workspace/db" ? `export const pool=Object.freeze({offlinePool:true});` :
-      args.path==="./personalExecutionSupervisor" ? `
+      (args.path==="./personalExecutionSupervisor"||args.path==="warren-supervisor") ? `
         export function createProductionPersonalSession(pool,options={}) {
           globalThis.calls.push({kind:"supervisor",pool,options});
           return Object.freeze({session:true});
@@ -76,9 +77,14 @@ function construct(value,{extra={},throwDiagnostic=false}={}){
   return {run:()=>runInNewContext(source,context,{timeout:1000}),calls,values,module,diagnostics,envReads};
 }
 function verifySharedConstruction(c,enabled,finalEnabled=false,overlapEnabled=false,boundedEnabled=false,earlyDirectEnabled=false,initialMarketEnabled=false,cooperativeHeldEnabled=false){
-  assert.equal(c.calls.length,2);const [session,controls]=c.calls;
+  assert.equal(c.calls.length,3);const [session,warren,controls]=c.calls;
+  assert.equal(session.options.expectedBotId,'v13-champion-2-c52-confirm53');
+  assert.equal(warren.kind,'supervisor');assert.equal(warren.options.expectedBotId,'warren-buffett-delayed-cross-v1');
+  for(const key of ['publicMetadataPrefetch','finalPublicMetadataPrefetch','earlyDirectPublicMetadataPrefetch',
+    'overlapInitialMarketRead','overlapFinalAccountSnapshot','boundedHistoryReads'])assert.equal(warren.options[key],false);
+  assert.notEqual(session,warren);
   assert.equal(session.kind,"supervisor");assert.equal(session.options.publicMetadataPrefetch,enabled);
-  assert.deepEqual(Object.keys(session.options),["overlapFinalAccountSnapshot","boundedHistoryReads","directPrecisionSizing","publicMetadataPrefetch","finalPublicMetadataPrefetch","earlyDirectPublicMetadataPrefetch","overlapInitialMarketRead","bindCooperativeHeldIncumbent"]);
+  assert.deepEqual(Object.keys(session.options),["expectedBotId","overlapFinalAccountSnapshot","boundedHistoryReads","directPrecisionSizing","publicMetadataPrefetch","finalPublicMetadataPrefetch","earlyDirectPublicMetadataPrefetch","overlapInitialMarketRead","bindCooperativeHeldIncumbent"]);
   assert.equal(session.options.earlyDirectPublicMetadataPrefetch,earlyDirectEnabled);
   assert.equal(session.options.overlapInitialMarketRead,initialMarketEnabled);
   assert.equal(session.options.finalPublicMetadataPrefetch,finalEnabled);
@@ -89,7 +95,11 @@ function verifySharedConstruction(c,enabled,finalEnabled=false,overlapEnabled=fa
   assert.equal(controls.kind,"controls");assert.equal(controls.pool,session.pool);
   assert.equal(controls.options.session,c.module.exports.personalTradingSession);
   assert.equal(c.module.exports.personalTradingControls.session,c.module.exports.personalTradingSession);
-  assert.deepEqual(c.envReads,[flag,finalFlag,initialMarketFlag,earlyDirectFlag,overlapFlag,boundedFlag,cooperativeHeldFlag],"only the seven explicit independent rollout flags are read, exactly once each");
+  assert.deepEqual(c.envReads,[flag,finalFlag,initialMarketFlag,earlyDirectFlag,overlapFlag,boundedFlag,cooperativeHeldFlag,
+   'STRATA_WARREN_PUBLIC_METADATA_PREFETCH_ENABLED','STRATA_WARREN_FINAL_PUBLIC_METADATA_PREFETCH_ENABLED',
+   'STRATA_WARREN_EARLY_DIRECT_PUBLIC_METADATA_PREFETCH_ENABLED','STRATA_WARREN_OVERLAP_INITIAL_MARKET_READ_ENABLED',
+   'STRATA_WARREN_FINAL_ACCOUNT_SNAPSHOT_OVERLAP_ENABLED','STRATA_WARREN_BOUNDED_HISTORY_READS_ENABLED'],
+   "each engine reads only its explicit independent optimization flags");
 }
 
 test("unset and exact false retain OFF at the actual shared supervisor construction",()=>{
@@ -211,7 +221,7 @@ test("Direct precision remains independently deferred and refuses unverified sco
   ]){
     const c=construct(undefined,{extra});c.run();verifySharedConstruction(c,false);
     assert.equal(await c.calls[0].options.directPrecisionSizing(scope),false);
-    assert.equal(c.calls.length,2);
+    assert.equal(c.calls.length,3);
     assert.equal(c.diagnostics.length,0);
   }
 });

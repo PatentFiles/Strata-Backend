@@ -1,3 +1,4 @@
+import {prepareOwnerCashTransferLock} from '../lib/strata/ownerCashTransferLock';
 import {expiredReadyRouter} from "./expiredReadyRoute";
 import {previewDirectReview} from "../lib/strata/directRoundingReview";
 import {pool} from '@workspace/db';
@@ -482,6 +483,16 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
     if (!userId) return void res.status(401).json({ error: "Unauthorized" });
     if (!await migrated(res)) return;
     res.json(sanitizePublic(await port.settings(userId)));
+  });
+  // Owner-confirmed stopped-account cash lock. No transfer and no emergency
+  // worker halt: active/protective exposure must finish before this transition.
+  router.post('/cash/transfer-lock',async(req,res)=>{
+    const owner=subject(res);if(!owner)return void res.status(401).json({error:'Unauthorized'});
+    res.setHeader('Cache-Control','private, no-store');
+    if(Object.keys(req.query).length)return void res.status(400).json({error:'funding_lock_confirmation_required'});
+    const outcome=await prepareOwnerCashTransferLock(owner,req.body,pool,
+      (o,a)=>personalTradingSession.isScheduled(o,a));
+    res.status(outcome.ok?200:409).json(sanitizePublic(outcome));
   });
   router.get("/wallet", async (_req, res) => {
     const userId = subject(res);

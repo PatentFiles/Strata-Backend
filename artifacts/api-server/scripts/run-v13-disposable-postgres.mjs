@@ -8,6 +8,16 @@ import { fileURLToPath } from "node:url";
 // Never read ambient DATABASE_URL, Kalshi secrets, or runtime account settings.
 // A new cluster/database and credential-stripped child exist only for this run.
 const api = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const warrenIsolation=process.argv[2]==='--warren-runtime-isolation';
+const warrenCases={ledger:'src/lib/v13-production/acceptance.test.ts',
+ partial:'src/lib/strata/heldSupervisorDispatch.postgres.test.ts',
+ no_send:'src/lib/strata/heldSupervisorNoSend.postgres.test.ts',
+ ambiguous:'src/lib/strata/heldSupervisorAmbiguous.postgres.test.ts',
+ signed:'src/lib/strata/ownerFeeEmergencyExitSignedDispatch.test.ts',
+ selection:'src/lib/strategies/ownerBotSelection.postgres.test.ts',
+ cycle:'src/lib/strata/economicDischargeFullCycle.postgres.test.ts',
+ uncertainty:'src/lib/strata/workerUncertainOrderGate.postgres.test.ts'};
+if(warrenIsolation&&(!Object.hasOwn(warrenCases,process.argv[3])||process.argv.length!==4))throw Error('unknown_warren_isolation_case');
 const rounding = process.argv[2] === "--rounding-authority";
 const provisioning=process.argv[2]==="src/direct-review/provision.postgres.test.ts";
 const ownerBrowser=process.argv[2]==="src/direct-review/ownerClient.test.ts";
@@ -219,7 +229,7 @@ try {
     // Both workflow callers reserve additional setup and cleanup headroom.
     run(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["run", "test:v13-safety-all"], { timeout: 1_200_000 });
   } else {
-    const testFile = telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
+    const testFile = warrenIsolation?warrenCases[process.argv[3]]:telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
     if(ownerBrowser||provisioning||env.STRATA_COMBINED_FIXTURE_SHA||testFile==="src/direct-review/owner.postgres.test.ts"){
       if(env.STRATA_FIXTURE_CLASS_VARIANT||env.STRATA_FIXTURE_CLASS_RECROSS){
         const digest=process.env.STRATA_FIXTURE_ISSUER_DIGEST;
@@ -246,7 +256,8 @@ try {
       env.STRATA_OFFLINE_ORDERS_DISABLED="true";
       env.STRATA_RESTRICTED_RUNTIME_AUTH="true";
       run(process.execPath,["scripts/bundle-disposable-owner.mjs",join(root,"acceptance.cjs")]);
-    } else run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
+    } else if(warrenIsolation)run(process.execPath,['scripts/bundle-warren-runtime-tests.mjs',testFile,join(root,'acceptance.cjs')]);
+    else run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
       ["exec", "esbuild", testFile, "--bundle", "--platform=node", "--format=cjs",
     `--outfile=${root}/acceptance.cjs`, "--external:pg-native", "--external:pdfjs-dist",
     "--external:pdfjs-dist/*", "--external:pino", "--external:pino-pretty"]);

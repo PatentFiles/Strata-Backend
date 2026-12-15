@@ -1,3 +1,4 @@
+import {ownedRuntimeBot,type RuntimeBotId} from './ownedRuntimeScope';
 import {WARREN_BOT} from '../strategies/warrenBotIdentity';
 import {recordWarrenExitRefusal} from './warrenExitDiagnostics';
 import {ownerArmFence,assertOwnerArmFence,withoutOwnerArmFence} from './ownerArmContext';
@@ -497,6 +498,8 @@ export function createTradingSupervisor(open: (input: WorkerOpening, held?: Held
 export function createProductionPersonalSession(
   db: Pool | { query(text: string, params?: unknown[]): Promise<{ rows: Array<Record<string, unknown>> }> },
   options: {
+    /** Fixed by server composition; rechecked before signer use and lease claim. */
+    expectedBotId?:RuntimeBotId;
     kalshiGet?: typeof getScopedKalshiJson;
     verifyFee?: typeof verifyCurrentFeeArtifact;
     now?: () => number;
@@ -540,6 +543,8 @@ export function createProductionPersonalSession(
   const coordinated = staging?.coordinatorPublicKey && "connect" in db
     ? createCoordinatedHeldHandoff(db, staging.coordinatorPublicKey, staging.transport) : undefined;
   const supervisor = createTradingSupervisor(async (input, heldOpening) => {
+    if(options.expectedBotId&&await ownedRuntimeBot(db,input.userId,input.accountId)!==options.expectedBotId)
+      return {ok:false,reason:'bot_runtime_selection_changed'};
     const held = heldOpening?.handoff;
     if((input.action==="HELD_HANDOFF")!==!!held || (held && !staging))
       return {ok:false,reason:"held_bootstrap_capability_invalid"};
@@ -737,6 +742,11 @@ export function createProductionPersonalSession(
       cooperativeHeldReleaseQualified(startupSha) && "connect" in db ? createIncumbentHeldDrain() : null;
     const holderId = held?.holderId ?? drain?.holderId ?? `personal-${randomUUID()}`;
     if (!leaseIds) return { ok: false, reason: "worker_lease_unavailable" };
+    // Startup performs network reads. Recheck the owner-selected engine before
+    // acquiring a financial worker lease; never turn a changed selection into
+    // a worker running the other bot's implementation.
+    if(options.expectedBotId&&await ownedRuntimeBot(db,input.userId,input.accountId)!==options.expectedBotId)
+      return {ok:false,reason:'bot_runtime_selection_changed'};
     const claimed = held ? {ok:true as const,fencingToken:held.fencingToken} : await claimWorkerLease(db, {
       ...leaseIds, ownerUserId: input.userId, executionAccountId: input.accountId,
       holderId, fingerprint, now: new Date(observedAt).toISOString(),
