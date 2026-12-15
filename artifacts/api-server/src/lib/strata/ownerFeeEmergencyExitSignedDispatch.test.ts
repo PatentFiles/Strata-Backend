@@ -719,7 +719,7 @@ test("authentic expired BRTI custody is durably no-send; invalid custody and los
 });
 import {startWarrenProtectiveRead,refreshWarrenProtectiveProgress,WARREN_PROTECTIVE_PROGRESS_SQL} from './warrenProtectiveReadPipeline';
 import {WARREN_BOT} from '../strategies/warrenBotIdentity';
-import {readFileSync} from 'node:fs';
+import {readFileSync,existsSync} from 'node:fs';
 test('Warren final fee verification overlaps only independent read work and preserves original evidence',async()=>{
  let start=0,finish!:()=>void;
  const gate=new Promise<void>(r=>{finish=r;}),proof=Object.freeze({observedAtMs:1000,authorized:false});
@@ -736,7 +736,8 @@ test('Warren final fee verification overlaps only independent read work and pres
  assert.equal(result.value.observedAtMs,1000);assert.equal(result.value.authorized,false);
  const failure=new Error('synthetic unavailable');
  assert.deepEqual(await startWarrenProtectiveRead(WARREN_BOT,true,async()=>{throw failure;}),{ok:false,error:failure});
- const supervisor=readFileSync('src/lib/strata/personalExecutionSupervisor.ts','utf8');
+ const local='src/lib/strata/personalExecutionSupervisor.ts';
+ const supervisor=readFileSync(existsSync(local)?local:'artifacts/api-server/'+local,'utf8');
  assert.match(supervisor,/if\(directSource\?\.strategyId===WARREN_BOT\)\{[\s\S]*?refreshWarrenProtectiveProgress/);
  assert.match(WARREN_PROTECTIVE_PROGRESS_SQL,/heartbeat_at>clock_timestamp\(\)-interval '5 seconds'/);
  assert.doesNotMatch(WARREN_PROTECTIVE_PROGRESS_SQL,/SET\s+(?:arm_requested|fencing_token|execution_enabled)/i);
