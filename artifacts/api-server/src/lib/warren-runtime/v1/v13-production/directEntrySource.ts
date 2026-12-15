@@ -346,7 +346,7 @@ export class DirectEntrySource{
   await this.#assertDatabase(db);
   return db.query(this.#sourceSql(false),[id,this.#scope.accountId,this.#scope.ownerId]);
  }
- async #assertDatabase(db:Query,lockedFinalHeldCustody=false,entryId?:string){
+ async #assertDatabase(db:Query,lockedFinalHeldCustody=false,entryId?:string,heldReference?:{id:string;parentId:string}){
   if(this.#environment==="SIMULATION"){
    requireProof(simulationEnvironment(),"direct_entry_simulation_requires_disposable");
    const r=await db.query("SELECT current_database() AS db,host(inet_server_addr()) AS host");
@@ -380,6 +380,35 @@ export class DirectEntrySource{
    const params=[this.#scope.accountId,this.#scope.ownerId,pin.holderId,pin.fencingToken,pin.credentialFingerprint,
      ...(held?[held.financialAccountId,held.credentialId,held.feeDigest,
       held.providerConnectionId,held.vaultSecretId,held.policyHash]:[])];
+   if(heldReference){
+    requireProof(this.#selectedBot===WARREN_BOT&&!held&&entryId===undefined,"warren_held_custody_scope_invalid");
+    // One MVCC observation under the same lease/credential and immutable journal
+    // locks. All original owner, live-position, parent and source predicates
+    // remain; no JSON numeric coercion and no cached evidence. The account is
+    // already locked by financial PREPARE and FINAL. Producer readback is
+    // conservative if any of these exact objects has changed in the meantime.
+    const r=await db.query(`SELECT * FROM (WITH custody AS MATERIALIZED (${sql})
+     SELECT custody.execution_account_id AS verified_account,
+       position.position_id,position.position_account_id,position.position_market,
+       position.position_side,position.position_quantity,published.payload,published.digest
+     FROM custody
+     LEFT JOIN LATERAL (
+      SELECT p.id AS position_id,p.account_id AS position_account_id,p.market AS position_market,
+        p.side AS position_side,p.quantity_hundredths::text AS position_quantity
+      FROM public.v13_production_position p JOIN public.v13_production_account a ON a.id=p.account_id
+      JOIN public.v13_production_intent i ON i.id=p.id AND i.account_id=p.account_id
+      WHERE p.id=$7 AND p.account_id=custody.execution_account_id
+       AND a.owner_user_id IS NOT DISTINCT FROM $2::uuid
+       AND p.quantity_hundredths>0 AND i.kind='ENTRY' AND i.terminal IS TRUE
+     ) position ON true
+     LEFT JOIN LATERAL (
+      SELECT payload,digest FROM public.v13_production_observation
+      WHERE id=$6 AND account_id=custody.execution_account_id AND kind=$8 FOR SHARE
+     ) published ON position.position_id IS NOT NULL) AS warren_held_custody`,
+      [...params,heldReference.id,heldReference.parentId,"DIRECT_HELD_LIVE_V1"]);
+    requireProof(r.rows.length===1&&r.rows[0].verified_account===this.#scope.accountId,"direct_live_worker_lease_changed");
+    return r;
+   }
    if(entryId!==undefined){
     // Lock the worker and restricted credential before the correlated source
     // read. A missing source is still distinct from missing lease custody.
@@ -736,7 +765,17 @@ export class DirectEntrySource{
    signal?.throwIfAborted();
    if(!pos||!TICKER.test(pos.market)||!["YES","NO"].includes(pos.side)){this.#clearHeld();return null;}
    const cycle=this.#now(),deadline=AbortSignal.timeout(AGE);
-   const {btc,market}=await readForwardCycleFeeds(this.feeds,pos.market,signal,deadline,undefined,!!signal);
+   // The held ticker is already owner/position-bound. Read a NEW exact book
+   // alongside the NEW BRTI/market observation, rather than spending the BRTI
+   // lifetime waiting to start that book. Neither source clock is refreshed.
+   const siblings=new AbortController();
+   const heldSignal=AbortSignal.any([...(signal?[signal]:[]),deadline,siblings.signal]);
+   const parallel=this.#selectedBot===WARREN_BOT&&this.feeds.book?await (async()=>{
+    const pending=[readForwardCycleFeeds(this.feeds,pos.market,heldSignal,deadline,undefined,true),
+      joinAbortableProtectiveRead(heldSignal,()=>this.feeds.book!(pos.market,heldSignal))] as const;
+    try{return await Promise.all(pending);}catch(error){siblings.abort(error);await Promise.allSettled(pending);throw error;}
+   })():undefined;
+   const {btc,market}=parallel?parallel[0]:await readForwardCycleFeeds(this.feeds,pos.market,signal,deadline,undefined,!!signal);
    this.#observeBrti(btc.brti);
    signal?.throwIfAborted();
    const now=this.#now(),provider=btc.providerAt.getTime(),received=btc.receivedAt.getTime(),fetched=market.fetchedAt.getTime(),
@@ -761,7 +800,7 @@ export class DirectEntrySource{
    const velocity=observedVelocity(this.#heldPoints);
    requireProof(this.feeds.book,"direct_held_book_missing");
    const bookSignal=signal?AbortSignal.any([signal,deadline]):deadline;
-   const book=signal?await joinAbortableProtectiveRead(bookSignal,()=>this.feeds.book!(pos.market,bookSignal)):
+   const book=parallel?parallel[1]:signal?await joinAbortableProtectiveRead(bookSignal,()=>this.feeds.book!(pos.market,bookSignal)):
     await this.feeds.book(pos.market,bookSignal);
    const observed=this.#now();deadline.throwIfAborted();signal?.throwIfAborted();
    const quote=top(book,pos.market,cycle,observed,pos.side as "YES"|"NO"),oldest=Math.min(cycle,provider,received,fetched,quote.started);
@@ -796,6 +835,37 @@ export class DirectEntrySource{
    return result?id:null;
   }catch(e){this.#clearHeld();throw e;}finally{this.#running=false;}
  }
+ /** Genuine forward progress in the already-locked financial preparation.
+  * Caller owns the account transaction and has verified this held source. Lock
+  * the SAME live lease NOWAIT before sampling its age in a second statement:
+  * evaluating an UPDATE predicate before a lock wait could revive stale work.
+  * A failed preparation rolls this heartbeat back with its financial changes.
+  * No lease acquisition, fence/STOP change, or market/fee-clock extension. */
+ async recordHeldPreparationProgress(tx:Query,parentId:string):Promise<void>{
+  if(this.#environment!=="LIVE_OBSERVATION"||this.#selectedBot!==WARREN_BOT)return;
+  this.assertExecutorBinding("LIVE",this.#scope);
+  const pin=this.#scope.worker!,args=[this.#scope.accountId,this.#scope.ownerId,
+    pin.holderId,pin.fencingToken,pin.credentialFingerprint];
+  const locked=await tx.query("SELECT execution_account_id FROM private.kalshi_account_worker_lease "+
+   "WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND holder_id=$3 AND fencing_token=$4::bigint "+
+   "AND credential_fingerprint=$5 AND state='owned' AND account_kill=false FOR UPDATE NOWAIT",args);
+  requireProof(locked.rows.length===1&&locked.rows[0].execution_account_id===this.#scope.accountId,"warren_protective_progress_lease_changed");
+  const renewed=await tx.query(`UPDATE private.kalshi_account_worker_lease w SET heartbeat_at=clock_timestamp()
+   FROM public.v13_production_account a,public.live_execution_config g,
+        public.v13_production_position pos,public.v13_production_intent opening
+   WHERE w.execution_account_id=$1 AND w.owner_user_id=$2::uuid AND w.holder_id=$3
+    AND w.fencing_token=$4::bigint AND w.credential_fingerprint=$5 AND w.state='owned' AND NOT w.account_kill
+    AND w.heartbeat_at>clock_timestamp()-interval '5 seconds' AND w.heartbeat_at<=clock_timestamp()
+    AND a.id=w.execution_account_id AND a.owner_user_id=w.owner_user_id AND a.key_fingerprint=$5
+    AND a.commissioned AND a.execution_enabled AND NOT a.kill_switch AND a.subaccount=1 AND a.exchange_index=2
+    AND (to_jsonb(a)->>'owner_held_policy') IS NULL
+    AND g.id='singleton' AND g.live_execution_enabled AND NOT g.manual_kill_switch
+    AND pos.id=$6 AND pos.account_id=a.id AND pos.quantity_hundredths>0
+    AND opening.id=pos.id AND opening.account_id=a.id AND opening.kind='ENTRY' AND opening.terminal
+    AND opening.decision->'source'->>'bot_strategy_id'=$7
+   RETURNING w.execution_account_id`,[...args,parentId,WARREN_BOT]);
+  requireProof(renewed.rows.length===1&&renewed.rows[0].execution_account_id===this.#scope.accountId,"warren_protective_progress_expired_or_changed");
+ }
  async readHeldExact(db:Query,id:string,parentId:string,now:number):Promise<DirectHeldEvaluation|null>{
   return this.#readHeld(db,id,parentId,now,false);
  }
@@ -815,10 +885,14 @@ export class DirectEntrySource{
  async #readHeld(db:Query,id:string,parentId:string,now:number,allowExpired:boolean):Promise<DirectHeldEvaluation|null>{
   this.assertExecutorBinding(this.#environment==="SIMULATION"?"SIMULATION":"LIVE",this.#scope);
   if(!UUID.test(id)||!time(now)||(this.#transferredPosition&&parentId!==this.#transferredPosition.positionId))return null;
-  await this.#assertDatabase(db,allowExpired);
-  const pos=await this.#heldPosition(db,parentId);
+  const joined=this.#environment==="LIVE_OBSERVATION"&&this.#selectedBot===WARREN_BOT&&!this.#transferredPosition
+    ?await this.#assertDatabase(db,allowExpired,undefined,{id,parentId}):undefined;
+  if(!joined)await this.#assertDatabase(db,allowExpired);
+  const j=joined?.rows[0];
+  const pos=joined?(j?.position_id?{id:j.position_id,account_id:j.position_account_id,market:j.position_market,
+    side:j.position_side,quantity_hundredths:j.position_quantity}:null):await this.#heldPosition(db,parentId);
   if(!pos)return null;
-  const r=await db.query("SELECT payload,digest FROM public.v13_production_observation WHERE id=$1 AND account_id=$2 "+
+  const r=joined??await db.query("SELECT payload,digest FROM public.v13_production_observation WHERE id=$1 AND account_id=$2 "+
    "AND kind=$3 FOR SHARE",[id,this.#scope.accountId,this.#environment==="SIMULATION"?"DIRECT_HELD_SIMULATION_V1":"DIRECT_HELD_LIVE_V1"]);
   const row=r.rows[0],bytes=row?.payload?.bytes;
   if(r.rows.length!==1||typeof bytes!=="string"||Buffer.byteLength(bytes)>65536||sha(bytes)!==row.digest)return null;

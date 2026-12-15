@@ -61,3 +61,6 @@ configuration. Do not delete ledger records, change reserves by hand, or replay
 an uncertain order. This refactor does NOT certify the previously observed live
 BRTI protective-exit latency defect as fixed; that requires a separate measured,
 production-shaped qualification.
+
+The subsequent critical-path repair is specified and qualified separately in
+`warren-protective-latency-20261215.md`; it preserves this isolation boundary.

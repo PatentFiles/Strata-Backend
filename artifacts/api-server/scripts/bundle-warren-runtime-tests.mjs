@@ -4,7 +4,7 @@ import {resolve,dirname,relative,join} from 'node:path';
 const api=process.cwd(),repo=resolve(api,'../..'),fork=resolve(api,'src/lib/warren-runtime/v1');
 const manifest=JSON.parse(readFileSync(join(fork,'manifest.json'),'utf8'));
 const mapping=new Map(manifest.files.filter(f=>f.source).map(f=>[resolve(repo,f.source),resolve(fork,f.path)]));
-const allowed=new Set(['src/lib/v13-production/acceptance.test.ts','src/lib/strata/heldSupervisorDispatch.postgres.test.ts',
+const allowed=new Set(['src/lib/strata/warrenProtectiveLatency.postgres.test.ts','src/lib/v13-production/acceptance.test.ts','src/lib/strata/heldSupervisorDispatch.postgres.test.ts',
  'src/lib/strata/heldSupervisorNoSend.postgres.test.ts','src/lib/strata/heldSupervisorAmbiguous.postgres.test.ts',
  'src/lib/strata/ownerFeeEmergencyExitSignedDispatch.test.ts','src/lib/strategies/ownerBotSelection.postgres.test.ts',
  'src/lib/strata/economicDischargeFullCycle.postgres.test.ts','src/lib/strata/workerUncertainOrderGate.postgres.test.ts']);

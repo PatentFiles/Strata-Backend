@@ -66,9 +66,14 @@ export function boundedProtectiveMemberBudgetQuery(deadline:Deadline,db:Pool):Me
  * a canceled scope and an indeterminate audit COMMIT grants no capability. */
 export function boundedProtectiveHeldObservationDatabase(deadline:Deadline,db:Pool){
  const read=boundedProtectiveIndependentQuery(deadline,db,"ROLLBACK");
+ const standalone=boundedProtectiveStandaloneSelect(deadline,db);
  const audit=boundedProtectiveIndependentQuery(deadline,db,"COMMIT");
  return {query:(sql:string,args?:unknown[])=>{
-  if(/^\s*SELECT\s/i.test(sql))return read.query(sql,args);
+  // These observations were already separate transactions. An ordinary MVCC
+  // SELECT needs no BEGIN/config/ROLLBACK round trips; its dedicated connection
+  // is still destroyed on cancellation. Locking reads keep the bounded lease.
+  if(/^\s*SELECT\s/i.test(sql))return /\bFOR\s+(?:UPDATE|SHARE|KEY|NO\s+KEY)\b/i.test(sql)
+    ?read.query(sql,args):standalone.query(sql,args);
   if(sql==="INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest) VALUES($1,$2,$3,$4,$5)"&&args?.length===5&&args[2]==="DIRECT_HELD_LIVE_V1")
    return audit.query(sql,args);
   throw Error("protective_held_observation_sql_scope_unverified");
@@ -103,9 +108,14 @@ function boundedProtectiveIndependentQuery(deadline:Deadline,db:Pool,completion:
     deadline.check();
     // Fee SELECTs may use FOR SHARE (forbidden in PG READ ONLY), and only
     // the exact member quota statement in the separate port may commit.
-    await checked.query("BEGIN");
-    deadline.check();
-    await checked.query("SELECT set_config('statement_timeout',$1,true), set_config('idle_in_transaction_session_timeout',$1,true)",[String(deadline.remaining())]);
+    const remaining=deadline.remaining();
+    if(!Number.isSafeInteger(remaining)||remaining<1||remaining>PROTECTIVE_PREPARATION_TIMEOUT_MS)
+      throw Error("protective_read_deadline_invalid");
+    // Fixed commands and a validated integer, not caller-supplied SQL. Keep
+    // both server timeouts and verify every command tag before the actual read.
+    const setup:unknown=await checked.query(`BEGIN; SET LOCAL statement_timeout='${remaining}ms'; SET LOCAL idle_in_transaction_session_timeout='${remaining}ms'`);
+    if(!Array.isArray(setup)||setup.length!==3||setup[0]?.command!=="BEGIN"||
+      setup[1]?.command!=="SET"||setup[2]?.command!=="SET")throw Error("protective_read_setup_unverified");
     deadline.check();
     const rows=await checked.query(sql,args);
     deadline.check();
