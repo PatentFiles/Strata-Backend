@@ -1,4 +1,3 @@
-import {WARREN_BOT,WARREN_BOT_HASH} from '../strategies/warrenBotIdentity';
 import {logger as incidentLogger} from "../logger";
 import * as protectiveAdvisoryReadHooks from "./ownerFeeEmergencyExitRead";
 import {normalizeLiveDecision,writeLiveDecisionBatch} from '../v13-production/liveDecisionAnalytics';
@@ -738,7 +737,7 @@ export async function runHeldSupervisorDispatchScenario(scenario:'partial_then_f
  }
 }
 
-export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'|'terminal_zero_v2_crash'|'terminal_zero_v2_native_intent'|'terminal_zero_v2_newer_flat'|'terminal_zero_v2_native_reserve'|'native_terminal_zero'|'direct_native_combined',warrenPipeline=false,warrenReadDelayMs=0){
+export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "serial"|"overlap"|"candidate"|"final_only", durable=false, adverse?: "duplicate_latency"|"wire_expiry"|"protective_cycle"|"yes_1523"|"yes_1523_db"|"yes_1523_plan"|"yes_1523_work"|"yes_1523_lock"|"mismatch"|"revoked"|"wire_fee_deadline"|"post_exit_resume"|"post_exit_stop"|"post_commit_overlap"|"post_commit_moved"|"post_commit_timeout"|"post_commit_stop"|"post_commit_ab_candidate"|"post_commit_ab_serial"|"post_commit_fee_stale", sameRestOverlap=false,walletAccounting=false,successorRecovery=false,quoteSwing?: "mixed"|"partial"|"worse", incident:boolean|"no_52_45"=false, oneSidedHeld=false, stalledFee?:'deadline'|'STOP'|'KILL'|'cleanup'|'held_deadline',overnight=false,bufferReplay?:'unknown'|'stale'|'sizing'|'sizing52'|'terminal_zero_recross'|'terminal_zero_v2_prepare'|'terminal_zero_v2_crash'|'terminal_zero_v2_native_intent'|'terminal_zero_v2_newer_flat'|'terminal_zero_v2_native_reserve'|'native_terminal_zero'|'direct_native_combined'){
   assert.ok(!overnight||incident,"overnight requires the full synthetic incident boundary");
   const exactStages:string[]=[];
   const oldRecoveryDiagnostic=process.env.STRATA_PROTECTIVE_EXIT_RECOVERY_DIAGNOSTIC_ENABLED;
@@ -832,7 +831,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const baselineIndependentCapture=ProductionExecutor.prototype.captureIndependentEntry;
  let actualV2Executor:ProductionExecutor|undefined;
  let brtiSocket:ReturnType<typeof openDecisionBrtiConnection>|undefined,brtiTimer:ReturnType<typeof setInterval>|undefined;
- if(prepareV2Review||nativeZero||warrenPipeline)ProductionExecutor.prototype.captureIndependentEntry=function(...args){
+ if(prepareV2Review||nativeZero)ProductionExecutor.prototype.captureIndependentEntry=function(...args){
    actualV2Executor=this;reads++;return baselineIndependentCapture.apply(this,args);
  };
  let actualV2Witness:V2RecrossProducerWitness|undefined;
@@ -1203,16 +1202,6 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(h.get('KALSHI-ACCESS-KEY'),material.keyId);
     assert(verify('sha256',Buffer.from(ts+'POST'+path),{key:createPublicKey(material.privateKey),padding:constants.RSA_PKCS1_PSS_PADDING,saltLength:32},Buffer.from(h.get('KALSHI-ACCESS-SIGNATURE')!,'base64')));
     const b=JSON.parse(String(init?.body)),count=Math.round(Number(b.count)*100),id='venue-'+(submitted.length+1);
-    if(warrenPipeline&&b.reduce_only===true){
-     const receivedAt=Date.now();
-     const row=(await setup.query(`SELECT decision->'ownedEvaluation'->'source' source
-       FROM public.v13_production_intent WHERE account_id=$1 AND client_order_id=$2`,[account,b.client_order_id])).rows[0];
-     const source=row?.source,provider=source?.brti?.provider_at_ms??source?.brti?.providerAtMs;
-     assert.ok(source?.brti,'Warren exit must use a genuine fixture-publisher BRTI capability');
-     const age=receivedAt-Number(provider??source.original_oldest_ms);
-     assert.ok(age>=0&&age<=3000,JSON.stringify({age,brti:source.brti}));
-     console.log('WARREN_BRTI_EXIT_WIRE',JSON.stringify({readDelayMs:warrenReadDelayMs,ageMs:age,side:b.side,price:b.price,count:b.count,reduceOnly:b.reduce_only}));
-    }
     assert.equal(b.ticker,successor);assert.equal(b.subaccount,1);assert.equal(b.exchange_index,2);
     assert.equal(b.time_in_force,'immediate_or_cancel');assert(!submitted.some(x=>x.id===b.client_order_id));
     assert(Number.isSafeInteger(count)&&count>0);assert.equal(b.reduce_only,incident?submitted.length>0:submitted.length===1);
@@ -1281,9 +1270,6 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     return respond({order_id:id,client_order_id:b.client_order_id,fill_count:fp,remaining_count:(count/100-fill/100).toFixed(2),ts_ms:Date.now()},201);
    }
    assert.equal(method,'GET');
-   // Actual wall-clock latency on synthetic external reads only. No evidence
-   // time is rewritten and no freshness/lease/fee guard is relaxed.
-   if(warrenPipeline&&qty>0&&warrenReadDelayMs>0)await pause(warrenReadDelayMs);
    if(exitOverlap&&exitPreparedAt&&qty>0&&submitted.length===1&&activeExitClient===firstExitClient){
     if(ab)abRequests[path]=(abRequests[path]??0)+1;
     if(sealTransportScope.getStore()===firstExitClient&&path.endsWith('/orderbook')&&!depthAt){
@@ -1478,7 +1464,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    await setup.query(readFileSync('../../docs/qualification/terminal-zero-native-registration.sql','utf8').replaceAll("\r\n","\n"));
    Object.assign(process.env,{STRATA_NATIVE_ZERO_RECROSS_ENABLED:'true',STRATA_NATIVE_ZERO_RECROSS_SHA:sha});
   }
-  if(prepareV2Review||nativeZero||warrenPipeline){
+  if(prepareV2Review||nativeZero){
    Object.assign(process.env,{STRATA_LIVE_BRTI_ENABLED:'true',STRATA_LIVE_BRTI_SHA:sha,STRATA_CF_BRTI_SHADOW_ENABLED:'true',STRATA_CF_BRTI_5HZ_SHADOW_ENABLED:'true'});
    brtiSocket=openDecisionBrtiConnection();
    brtiSocket.observe({type:'subscribed',id:3,msg:{sid:9,channel:'cfbenchmarks_value_5hz'}},Date.now());
@@ -1537,14 +1523,6 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   }
   await seedCombinedStanding(setup,{owner,reviewer,grant,account,policyHash,sha});
   const retired=await recordEconomicRehearsalReceipt(setup,held);
-  if(warrenPipeline){
-   // Synthetic owner choice in this credential-stripped disposable cluster only.
-   Object.assign(process.env,{STRATA_WARREN_BUFFETT_LIVE_ENABLED:'true',STRATA_WARREN_BUFFETT_LIVE_SHA:sha});
-   await setup.query(readFileSync('../../lib/db/owner-self-release/009_owner_bot_selection.sql','utf8'));
-   await setup.query(`INSERT INTO private.strata_owner_bot_selection
-    (execution_account_id,owner_user_id,bot_id,bot_fingerprint,policy_hash,release_sha,request_id)
-    VALUES($1,$2,$3,$4,$5,$6,$7)`,[account,owner,WARREN_BOT,WARREN_BOT_HASH,policyHash,sha,randomUUID()]);
-  }
   if(walletAccounting){
    if(!successorRecovery)await runWalletAccountingAfterDischarge(setup,held,retired,false,setup);
    else{
@@ -2139,13 +2117,6 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   if(checkFirstABCleanup)void checkFirstABCleanup.catch(()=>undefined);
   const expected=incident&&!overnight?6:2;
   await until(async()=>submitted.length===expected&&Number((await setup.query("SELECT coalesce(sum(quantity_hundredths),0) AS qty FROM public.v13_production_position WHERE account_id=$1",[account])).rows[0].qty)===0,describe,incident?90000:undefined);
-  if(warrenPipeline){
-   const exits=(await setup.query(`SELECT state,terminal,filled_hundredths,exchange_order_id
-    FROM public.v13_production_intent WHERE account_id=$1 AND market=$2 AND kind='EXIT'`,[account,successor])).rows;
-   assert.equal(exits.length,1,'Warren normal and delayed paths must close without repeated prepared/expired attempts');
-   assert.equal(exits[0].state,'TERMINAL');assert.equal(exits[0].terminal,true);
-   assert.ok(Number(exits[0].filled_hundredths)>0&&exits[0].exchange_order_id);
-  }
   if(exitOverlap){
    assert.ok(exitPreparedAt&&depthAt>=exitPreparedAt&&balanceAt>=exitPreparedAt);
    assert.ok(depthAt>0&&depthFinishedAt>0&&advisoryGateDoneAt>0&&balanceAt>0&&

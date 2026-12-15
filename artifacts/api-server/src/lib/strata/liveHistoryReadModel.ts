@@ -105,8 +105,6 @@ WITH accounts AS MATERIALIZED (
          'Original refusal: the order book moved below the sealed sell limit or lacked sufficient depth. '
        WHEN 'protective_exit_unknown_marker_unverified' THEN
          'Original refusal: the pre-send account/position marker could not be verified. '
-       WHEN 'warren_protective_progress_fence_changed' THEN
-         'Original refusal: the worker progress or account fence was no longer current. '
        ELSE '' END||'The position remains open until a verified exit fill or settlement.'
      ELSE COALESCE(i.decision->'source'->>'reason',i.decision->'ownedEvaluation'->'decision'->>'reason') END AS reason_detail,
    COALESCE(i.decision->'policy'->>'strategyVersion',pol.strategy_version) AS strategy_version,

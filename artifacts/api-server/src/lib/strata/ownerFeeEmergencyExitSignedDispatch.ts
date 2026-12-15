@@ -1,4 +1,3 @@
-import {startWarrenProtectiveRead} from './warrenProtectiveReadPipeline';
 import {inspectEconomicProtectiveEvidence} from './economicExitProtectiveEvidence';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {captureDurableProtectiveFinalMetadata} from "./durableOwnerFeePolicy";
@@ -637,25 +636,18 @@ export async function dispatchReviewedProtectiveExitOnce(input:Input,ports:Ports
    {fresh,reviewed:readExactEmergencyFeeEvidence(ticker)};
   void final.reviewed?.catch(()=>undefined);
  }
- const readFinalFee=async()=>final?protectiveFeeReader(policy,ownerId,accountId,releaseSha,final).checkFee("ORDER_ENTRY",String(order.ticker)):
-   checkFee("ORDER_ENTRY",String(order.ticker));
- const overlappedFee=startWarrenProtectiveRead(input.directHeldSource?.strategyId,!!final,readFinalFee);
  let marker:Awaited<ReturnType<typeof markOwnedEmergencyExitUnknownForReview>>;
  try{marker=await (ports.mark??markOwnedEmergencyExitUnknownForReview)(
   ownerId,accountId,reservationId,material,order as EmergencyExitOrder,lease,
   undefined,input.advisoryAttempt);}
- catch{await overlappedFee;return fail("protective_exit_unknown_marker_unverified","UNKNOWN");}
+ catch{return fail("protective_exit_unknown_marker_unverified","UNKNOWN");}
  if(marker.unknownRecorded!==true||marker.clientOrderId!==order.client_order_id||
     marker.mayRetry!==false||marker.transportAuthorized!==false){
-  await overlappedFee; // Drain read-only work; it can never make a failed marker sendable.
   return fail("protective_exit_unknown_marker_unverified",marker.commitState==="UNKNOWN"?"UNKNOWN":"BLOCKED");
  }
  // Before final fence refresh provider fees again; never transmit with stale terms.
  let current:Awaited<ReturnType<typeof checkFee>>;
- try{
-  if(overlappedFee){const observed=await overlappedFee;if(!observed.ok)throw observed.error;current=observed.value;}
-  else current=await readFinalFee();
- }
+ try{current=await (final?protectiveFeeReader(policy,ownerId,accountId,releaseSha,final).checkFee:checkFee)("ORDER_ENTRY",String(order.ticker));}
  catch{
   // Production checkFee is exclusively the read-only reviewed-fee verifier;
   // hosted processes reject injected ports before any marker. This catch is

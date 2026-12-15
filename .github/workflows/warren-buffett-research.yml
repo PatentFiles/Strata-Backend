@@ -48,10 +48,3 @@ jobs:
         run: PATH="/usr/lib/postgresql/16/bin:$PATH" pnpm --filter @workspace/api-server test:warren-buffett-native
       - name: Verify full C52/C53 and Warren Buffett IOC/exit/restart safety on disposable PostgreSQL
         run: PATH="/usr/lib/postgresql/16/bin:$PATH" pnpm --filter @workspace/api-server test:v13-production-ledger
-      - name: Verify Warren BRTI protective pipeline with actual and delayed reads, without live orders
-        working-directory: artifacts/api-server
-        run: |
-          export PATH="/usr/lib/postgresql/16/bin:$PATH"
-          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenProtectivePipeline.postgres.test.ts
-          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenProtectivePipelineLatency.postgres.test.ts
-          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/workerUncertainOrderGate.postgres.test.ts
