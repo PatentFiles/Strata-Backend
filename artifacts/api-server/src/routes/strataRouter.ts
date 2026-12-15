@@ -1,3 +1,4 @@
+import { createOwnerMaintenanceRouter } from "./ownerMaintenance";
 import {createOwnerUnknownRecoveryRouter} from "./ownerUnknownRecoveryRouter";
 import type {OwnerUnknownRecoveryPort} from "../lib/strata/ownerUnknownRecoveryService";
 import { EmergencyStopMicroLiveBody } from "@workspace/api-zod";
@@ -161,6 +162,7 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
   // customer can read only their own execution records. No provider calls.
   router.use(createLiveHistoryRouter(access.requireUser));
   const userScope = deps.userScope ?? closedUserScopePort();
+  router.use("/me/maintenance", createOwnerMaintenanceRouter(access.requireUser));
   router.use("/me/unknown-accounting", createOwnerUnknownRecoveryRouter(access.requireUser, deps.unknownAccountingRecovery));
   router.use("/me/profit-withdrawals", createManualProfitWithdrawalRouter(access.requireUser));
   router.use("/me/release", createStoppedCashDiagnosticRouter(access.requireUser));
