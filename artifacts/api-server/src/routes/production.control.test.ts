@@ -275,7 +275,10 @@ test("entry loss recheck and kill switch stay in front of submit without a new o
   const dispatch = executor.slice(executor.indexOf("async dispatch"), executor.indexOf("async cancel"));
   const final = dispatch.slice(dispatch.indexOf("const final = async"));
   const entryRecheck = final.slice(final.indexOf("if (i.kind === \"ENTRY\")"));
-  const entryGate = /await observePrepareRead\(diagnostics\.prepareReads,'authority_gate',\(\)=>this\.gate\(tx,a,false,null,false,true,diagnostics\.prepareReads,direct\?\.environment==="LIVE_OBSERVATION"\)\)/;
+  // PREPARE must still perform the authority check for both schedules.
+  // The selector changes proof reads only, never the allowBlockedExit argument.
+  assert.match(prepareEntry, /const first=this\.batchFirstEntryProofs\(source,evaluationId\);/);
+  const entryGate = /await observePrepareRead\(diagnostics\.prepareReads,'authority_gate',\(\)=>this\.gate\(tx,a,false,null,false,true,diagnostics\.prepareReads,\s*first\?"first-entry":direct\?\.environment==="LIVE_OBSERVATION"\)\)/;
   assert.match(prepareEntry, entryGate);
   const gateIndex = prepareEntry.search(entryGate);
   assert.ok(gateIndex < prepareEntry.indexOf("production_evaluation_stale"));
@@ -287,7 +290,16 @@ test("entry loss recheck and kill switch stay in front of submit without a new o
   assert.equal(prepareExit.includes("qty / 100n"), false);
   assert.equal(prepareExit.includes("Math.ceil"), false);
   assert.match(prepareExit, /production_exit_not_owned/);
-  assert.match(dispatch, /gate\(tx, a, i\.kind === "EXIT", id\)/);
+  // Bind all three dispatch gates. An exit exemption must stay conditional
+  // on the actual intent kind, including the locked FINAL check.
+  const claimGate = 'await this.gate(tx,a,i.kind==="EXIT",null,false,true,undefined,this.batchIntent(i)?"first-entry":false)';
+  const lockedGate = 'await this.gate(tx,a,i.kind==="EXIT",id,false,true,undefined,batchEntry?"first-entry":false)';
+  const claimIndex = dispatch.indexOf(claimGate);
+  const lockIndex = dispatch.indexOf(lockedGate);
+  const finalIndex = dispatch.indexOf("const final = async");
+  assert.ok(claimIndex >= 0 && claimIndex < lockIndex && lockIndex < finalIndex);
+  assert.match(dispatch, /const batchEntry=this\.batchIntent\(i\);/);
+  assert.ok(final.indexOf(lockedGate) >= 0 && final.indexOf(lockedGate) < final.indexOf("remainingLossBudgetAllowsEntry"));
   assert.match(entryRecheck, /remainingLossBudgetAllowsEntry/);
   assert.match(entryRecheck, /live_money_entry_exceeds_remaining_loss_budget/);
   assert.equal(entryRecheck.includes("INSERT INTO"), false);

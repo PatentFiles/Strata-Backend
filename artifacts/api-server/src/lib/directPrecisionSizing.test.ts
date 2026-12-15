@@ -1,4 +1,6 @@
 import test from 'node:test';import assert from 'node:assert/strict';
+import {V13_CHAMPION_PARAMETER_SET} from "@workspace/v13-strategy";
+import {assertChampionSourceReference} from "./v13-production/sourceReference";
 import {DIRECT_ENTRY_CASH_RISK_VERSION,cashRiskModelFingerprint,cashRiskFeeFingerprint,planCashBoundEntry,validEntryCashRisk,samePinnedCashModel,entryFillFeeUpperMicros} from './v13EntryCashRisk';
 import {prepareDirectPrecisionBounds} from './directPrecisionCashBounds';
 import {DIRECT_ROUNDING_EVIDENCE_VERSION,type DirectAccountRoundingEvidence} from './strata/directAccountRoundingEvidence';
@@ -76,4 +78,117 @@ test('qualified NO reference uses exact direct-precision bound or falls back to 
  assert.equal(wide.plan.contracts,3);assert.ok(wide.cashRisk.plannedAllInCents>baseline.cashRisk.plannedAllInCents);
  const narrow=planCashBoundEntry({...input,retainQualifiedReference:true,budgetCents:baseline.cashRisk.plannedAllInCents});
  assert.ok(narrow.ok);assert.equal(narrow.plan.contracts,3);assert.equal(narrow.plan.limitPrice,.48);
+});
+
+test("fixed Direct FINAL separates the signal offer from the pinned limit and debit",async()=>{
+ const {pinnedEntryDepthAvailable}=await import('./v13EntryCashRisk');
+ for(const [side,referenceOffer,limit,count,allIn] of [
+   ["YES",.52,.52,27,1458],["NO",.49,.46,31,1488],
+ ] as const){
+   const fee=fixture(limit,side,count),ask=limit.toFixed(4);
+   const askLevels=[{priceDollars:ask,availableContracts:"100"}];
+   const r=planCashBoundEntry({signal:"SCOUT",direction:side==="NO"?"DOWN":"UP",referenceOffer,
+     maxStakeCents:1500,budgetCents:1500,bestAskDollars:ask,askLevels,fee,
+     retainQualifiedReference:true,holdPolicyHash:fee.cashRisk!.policyHash});
+   assert.ok(r.ok);if(!r.ok)continue;
+   assert.equal(r.plan.limitPrice,limit);assert.equal(r.plan.contracts,count);
+   assert.equal(r.cashRisk.plannedAllInCents,allIn);assert.equal(r.cashRisk.reservedExitFeeCents,0);
+   assert.equal(pinnedEntryDepthAvailable(ask,askLevels,count,r.cashRisk.limitMicros),true);
+   const worse=(limit+.01).toFixed(4);
+   assert.equal(pinnedEntryDepthAvailable(worse,[{priceDollars:worse,availableContracts:"100"}],
+     count,r.cashRisk.limitMicros),false);
+   assert.equal(samePinnedCashModel(r.feeEvidence,fixture(limit+.01,side,count)),false);
+ }
+});
+
+const ceilingLevels=[{priceDollars:"0.4500",availableContracts:"100.00"},
+ {priceDollars:"0.4600",availableContracts:"100.00"}];
+function ceilingInput(direction:"UP"|"DOWN",referenceOffer:number) {
+ const fee=fixture(.45,direction==="DOWN"?"NO":"YES",31);
+ return {fee,direction,signal:"SCOUT" as const,referenceOffer,feeEvidence:fee,
+  askLevels:structuredClone(ceilingLevels),bestAskDollars:"0.4500",maxStakeCents:1500,budgetCents:1500,
+  retainQualifiedReference:true,holdPolicyHash:fee.cashRisk!.policyHash};
+}
+test("single IOC keeps the immutable offer while sizing for the exact worst-case debit",()=>{
+ for(const [direction,offer,count,allIn] of [["DOWN",.49,29,1479],["UP",.52,27,1458]] as const){
+  const input=ceilingInput(direction,offer),saved=structuredClone(input);
+  const original=planCashBoundEntry(input);
+  const next=planCashBoundEntry({...input,sealQualifiedCeiling:true});
+  assert.ok(original.ok&&next.ok);
+  assert.deepEqual([original.plan.contracts,original.plan.limitPrice,original.cashRisk.plannedAllInCents],[31,.46,1488]);
+  assert.deepEqual([next.plan.contracts,next.plan.limitPrice,next.cashRisk.plannedAllInCents],[count,offer,allIn]);
+  assert.equal(next.plan.expectedGrossCents,count*45);assert.equal(next.plan.worstCaseGrossCents,Math.round(count*offer*100));
+  assert.equal(next.feeEvidence.verifiedAtMs,input.fee.verifiedAtMs);
+  assert.equal(next.cashRisk.holdPolicyHash,input.holdPolicyHash);assert.equal(next.cashRisk.reservedExitFeeCents,0);
+  assert.deepEqual(input,saved);
+  for(const cents of [45,46,47,48,49,50,51,52,53]){
+   const fresh=repriceVerifiedEntryFee(input.fee,grid,count,cents/100)!;
+   assert.equal(samePinnedCashModel(next.feeEvidence,fresh),cents<=Math.round(offer*100));
+   assert.equal(samePinnedCashModel(original.feeEvidence,fresh),cents<=46);
+  }
+ }
+});
+test("single IOC counts only real eligible depth and requires the approved model",()=>{
+ const input={...ceilingInput("DOWN",.49),sealQualifiedCeiling:true};
+ const tiny=[{priceDollars:"0.4500",availableContracts:"0.99"},{priceDollars:"0.5000",availableContracts:"100"}];
+ assert.equal(planCashBoundEntry({...input,askLevels:tiny}).ok,false);
+ const thin=planCashBoundEntry({...input,askLevels:[...tiny,{priceDollars:"0.4800",availableContracts:"1.01"}]});
+ assert.ok(thin.ok);assert.deepEqual([thin.plan.limitPrice,thin.plan.contracts,thin.plan.expectedGrossCents],[.49,2,94]);
+ for(const patch of [{referenceOffer:.49001},{maxStakeCents:1501},{budgetCents:1501},{budgetCents:50},
+  {referenceOffer:.44},{retainQualifiedReference:false},{holdPolicyHash:"b".repeat(64)},
+  {askLevels:[...input.askLevels,input.askLevels[0]!]}])assert.equal(planCashBoundEntry({...input,...patch}).ok,false);
+ const stale=structuredClone(input);stale.fee.cashRisk!.gridEvidence!.ranges[0]!.step="0.0100";
+ assert.equal(planCashBoundEntry(stale).ok,false);
+ const restricted=planCashBoundEntry({...input,budgetCents:101});
+ assert.ok(restricted.ok);assert.equal(restricted.plan.contracts,1);
+ assert.equal(planCashBoundEntry({...input,referenceOffer:.62}).ok,false);
+});
+test("single IOC fee bound covers mixed prices, minimum fragments and incomplete fills",()=>{
+ for(const [direction,reference] of [["DOWN",.49],["UP",.52]] as const){
+  const result=planCashBoundEntry({...ceilingInput(direction,reference),sealQualifiedCeiling:true});
+  assert.ok(result.ok);
+  const maxHundredths=result.plan.contracts*100;
+  const limitTick=Math.round(reference*10000);
+  const ceil=(n:bigint,d:bigint)=>(n+d-1n)/d;
+  for(const chunks of [[1],[3,99,1,7,120,53],[100,1,299,7,1301]]){
+   let debit=0n,units=0;
+   const prices=[limitTick,4500,4700,limitTick-100,Math.min(limitTick,5000),4800];
+   for(let i=0;units<maxHundredths;i++){
+    const size=Math.min(chunks[i%chunks.length]!,maxHundredths-units);
+    const p=BigInt(prices[i%prices.length]!),q=BigInt(size);
+    const trade=ceil(7n*q*p*(10000n-p),1000000n);
+    const amount=ceil(q*p+trade,100n)*100n;
+    const feeUpper=entryFillFeeUpperMicros(result.feeEvidence,q,Number(p)*100);
+    assert.ok(feeUpper!==null&&amount<=q*p+feeUpper);
+    debit+=amount;units+=size;
+    assert.ok(debit<=BigInt(result.cashRisk.entryCashDebitMicros));
+    assert.ok(debit<=15000000n);
+   }
+  }
+  assert.equal(entryFillFeeUpperMicros(result.feeEvidence,1n,limitTick*100+100),null);
+ }
+});
+
+test("single IOC fails closed at the exact Champion caps without borrowing legacy headroom",()=>{
+ const p=V13_CHAMPION_PARAMETER_SET.parameters;
+ assert.deepEqual([p.scoutMaxOffer,p.confirmMaxOffer],[.52,.53]);
+ for(const [signal,offer,move,count,cash] of [["SCOUT",.52,11,27,1458],["CONFIRM",.53,21,27,1485]] as const){
+  const input={...ceilingInput("UP",offer),signal,sealQualifiedCeiling:true};
+  const raw={market_ticker:"KXBTC15M-SYNTH",target:100000,btc_price:100000+move,previous_side:"DOWN",
+   signal,direction:"UP",velocity:5,up_offer:offer,down_offer:.46,entry_offer:offer};
+  assert.equal(assertChampionSourceReference(raw).entrySideOffer,offer);
+  const accepted=planCashBoundEntry(input);
+  assert.ok(accepted.ok);
+  assert.deepEqual([accepted.plan.limitPrice,accepted.plan.contracts,accepted.cashRisk.plannedAllInCents],
+   [offer,count,cash]);
+  const above=(Math.round(offer*100)+1)/100;
+  assert.throws(()=>assertChampionSourceReference({...raw,entry_offer:above,up_offer:above}));
+  assert.equal(planCashBoundEntry({...input,referenceOffer:above}).ok,false);
+  assert.equal(planCashBoundEntry({...input,referenceOffer:offer+.0001}).ok,false);
+  const higher=repriceVerifiedEntryFee(input.fee,grid,count,above)!;
+  assert.equal(samePinnedCashModel(accepted.feeEvidence,higher),false);
+  const lower=planCashBoundEntry({...input,referenceOffer:.49});
+  assert.ok(lower.ok);assert.equal(lower.plan.limitPrice,.49);
+  assert.equal(samePinnedCashModel(lower.feeEvidence,repriceVerifiedEntryFee(input.fee,grid,29,.50)!),false);
+ }
 });

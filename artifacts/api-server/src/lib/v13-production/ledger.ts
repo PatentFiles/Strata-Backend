@@ -1,6 +1,7 @@
+import { decodePolicy } from "../v13MoneyPolicyCodec";
 import {observePrepareRead,type PrepareReadCapture} from './prepareReadTiming';
 import {fundedCapitalBasis} from '../strata/cashTransferPolicy';
-import {readEconomicExitDischarges,assertNoEconomicExitContradiction,assertEconomicDischargeSettlements} from '../strata/economicExitDischargeScope';
+import {BOUNDED_ECONOMIC_CTE,ECONOMIC_RECEIPTS_JSON,economicExitFinalityEnabled,verifiedReceiptArray,readEconomicExitDischarges,assertNoEconomicExitContradiction,assertEconomicDischargeSettlements} from '../strata/economicExitDischargeScope';
 import {ReconciliationEventDigests} from "./reconciliationEventDigests";
 import {transactionConnectionFence} from "./transactionConnectionFence";
 import {reconciledIntentState,reconciliationIntentChanged} from "./reconciliationIntentPersistence";
@@ -52,12 +53,7 @@ export const identity = (a: Account): Identity => ({
   subaccount: Number(a.subaccount), exchangeIndex: Number(a.exchange_index), keyFingerprint: a.key_fingerprint,
 });
 
-export function decodePolicy(row: Record<string, unknown>): V13ApprovedLiveMoneyPolicy {
-  const decoded: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(row)) decoded[k.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase())] = v;
-  for (const k of ["approvedAt", "championSelectedAt"]) if (decoded[k]) decoded[k] = new Date(decoded[k] as string);
-  return decoded as V13ApprovedLiveMoneyPolicy;
-}
+export { decodePolicy };
 
 /** Server-owned callbacks only, never request JSON. The lock hook must pin the
  * exact held lease, policy, credential and independent financial writers using
@@ -103,6 +99,24 @@ export const FINAL_ACCOUNT_PROJECTION_SQL = `SELECT
 const SETTLEMENT_CASH_VISIBILITY_WINDOW_MS = 8_000;
 class SettlementCashVisibilityPending extends Error {
   constructor() { super("production_settlement_cash_visibility_pending"); }
+}
+
+type InitialIntentRead = {
+  id:string;
+  crossing?:string;
+  receive(rows:Intent[]):void;
+};
+// This is the existing BEGIN + account lock simple-query optimization plus
+// one independent lookup. Separate statements preserve READ COMMITTED after
+// waiting for the account. Never interpolate free text or a request object.
+function initialIntentSql(account:string,read:InitialIntentRead):string{
+  const {id,crossing}=read;
+  requireProof(typeof account==='string'&&typeof id==='string'&&/^[a-zA-Z0-9:_-]{1,128}$/.test(account)&&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id),"production_initial_intent_invalid");
+  const select=`SELECT * FROM v13_production_intent WHERE account_id='${account}' AND `;
+  if(crossing===undefined)return select+`id='${id}' FOR UPDATE`;
+  requireProof(typeof crossing==='string'&&/^KXBTC15M-[A-Z0-9-]{5,90}:first$/.test(crossing),"production_initial_crossing_invalid");
+  return select+`(direct_source_id='${id}' OR crossing_key='${crossing}')`;
 }
 
 export class ProductionLedger {
@@ -208,7 +222,7 @@ export class ProductionLedger {
     return { account, earliest };
   }
   async transaction<T>(body: (tx: PoolClient, account: Account) => Promise<T>,
-    options: { lockTimeoutMs?: number; prepareReads?:PrepareReadCapture } = {}): Promise<T> {
+    options: { lockTimeoutMs?: number; prepareReads?:PrepareReadCapture; initialIntent?:InitialIntentRead } = {}): Promise<T> {
     const tx = await observePrepareRead(options.prepareReads,'pool_checkout',()=>this.pool.connect());
     const connection=transactionConnectionFence(tx);
     const wireScope={active:true,check:null as (()=>void)|null,connection,independentEntry:null};
@@ -220,10 +234,18 @@ export class ProductionLedger {
       // the same ordered statements as one simple-query message for validated
       // identifier text only; all other inputs retain parameterized SQL.
       if(options.lockTimeoutMs===undefined&&typeof this.accountId==='string'&&/^[a-zA-Z0-9:_-]{1,128}$/.test(this.accountId)){
-        const results=await tx.query(`BEGIN; SELECT * FROM v13_production_account WHERE id='${this.accountId}' FOR UPDATE`);
-        requireProof(Array.isArray(results)&&results.length===2&&results[0].command==='BEGIN'&&results[1].command==='SELECT'&&Array.isArray(results[1].rows),
+        const read=options.initialIntent;
+        const lockedAccount=this.accountId;
+        const tail=read?"; "+initialIntentSql(lockedAccount,read):"";
+        const results=await tx.query(`BEGIN; SELECT * FROM v13_production_account WHERE id='${lockedAccount}' FOR UPDATE${tail}`);
+        requireProof(Array.isArray(results)&&results.length===(read?3:2)&&results[0].command==='BEGIN'&&results[1].command==='SELECT'&&Array.isArray(results[1].rows),
           "production_transaction_start_result_invalid");
         rows=results[1].rows;
+        if(read){
+          requireProof(rows.length===1&&rows[0].id===this.accountId&&results[2]?.command==="SELECT"&&Array.isArray(results[2].rows),
+            "production_transaction_initial_intent_invalid");
+          read.receive(results[2].rows);
+        }
       }else{
         await tx.query("BEGIN");
         if (options.lockTimeoutMs !== undefined) {
@@ -262,6 +284,51 @@ export class ProductionLedger {
       p.policyHash === computeV13LiveMoneyPolicyHash(p), "production_policy_revoked_changed_or_ambiguous");
     return p;
   }
+  /** One PREPARE policy boundary. Only the owned subclass knows how to
+   * validate a held receipt against its own freshly locked policy. */
+  async firstEntryPolicy(tx: PoolClient, a: Account): Promise<{p:V13ApprovedLiveMoneyPolicy;selection:Record<string,unknown>[]|null}> {
+    const p=await this.policy(tx,a);
+    if(a.owner_held_policy!=null)await this.verifyOwnerHeldPolicy(a,tx);
+    return {p,selection:null};
+  }
+  /** For a first, class-bound IOC only. As in initialIntentSql, send separate
+   * PostgreSQL statements in one Simple Query message. In particular a data
+   * modifying CTE would change the AFTER-trigger and statement snapshot
+   * boundaries. The transaction wrapper still owns COMMIT, rollback and the
+   * connection fence. Never accept caller-supplied SQL or generic literals. */
+  async persistFirstClassEntry(tx:PoolClient, a:Account, claim?:{id:string; at:Date}):Promise<void>{
+    const uuid=(v:unknown):v is string=>typeof v==="string"&&
+      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v);
+    const micros=(v:unknown):v is string=>typeof v==="string"&&/^[0-9]{1,19}$/.test(v);
+    requireProof(this.currentTransaction()===tx&&a.id===this.accountId&&
+      typeof a.id==="string"&&/^[a-zA-Z0-9:_-]{1,128}$/.test(a.id)&&
+      uuid(a.owner_user_id)&&a.blocked_reason===null&&micros(a.cash_micros)&&micros(a.reserved_micros),
+      "production_class_persist_scope_invalid");
+    const update=`UPDATE v13_production_account SET cash_micros='${a.cash_micros}',
+      reserved_micros='${a.reserved_micros}', blocked_reason=NULL, revision=revision+1 WHERE id='${a.id}'`;
+    if(claim){
+      const at=claim.at.toISOString();
+      requireProof(uuid(claim.id)&&typeof at==="string"&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(at),
+        "production_class_claim_invalid");
+      const result=await tx.query(`UPDATE v13_production_intent SET state='DISPATCHED',dispatch_at='${at}'
+        WHERE id='${claim.id}' AND account_id='${a.id}' AND state='PREPARED'; ${update}`);
+      requireProof(Array.isArray(result)&&result.length===2&&
+        result.every(r=>r.command==="UPDATE"&&r.rowCount===1),"production_class_claim_incomplete");
+      return;
+    }
+    // Reuse the exact conservation projection, including owned funding.
+    // Only the locked account and owner IDs above can enter its placeholders.
+    const [sql,args]=this.conservationRead(a);
+    requireProof(args[0]===a.id&&(args.length===1||(args.length===2&&args[1]===a.owner_user_id)),
+      "production_class_conservation_scope_invalid");
+    const read=sql.replace(/\$1\b/g,`'${a.id}'`).replace(/\$2\b/g,`'${a.owner_user_id}'`);
+    const result=await tx.query(update+"; "+read);
+    requireProof(Array.isArray(result)&&result.length===2&&result[0].command==="UPDATE"&&
+      result[0].rowCount===1&&result[1].command==="SELECT"&&result[1].rows.length===1,
+      "production_class_conservation_incomplete");
+    this.verifyConservation(a,result[1].rows[0]);
+  }
+
   async persist(tx: PoolClient, a: Account): Promise<void> {
     await tx.query(`UPDATE v13_production_account SET cash_micros=$2,reserved_micros=$3,
       blocked_reason=$4,revision=revision+1 WHERE id=$1`,
@@ -310,27 +377,50 @@ export class ProductionLedger {
     this.verifyConservation(a, totals);
   }
 
-  async finalAccountProof(tx: PoolClient, a: Account, snapshot: Snapshot, nowMs: number, projectDischargeProof=false): Promise<void> {
+  async finalAccountProof(tx: PoolClient, a: Account, snapshot: Snapshot, nowMs: number,
+    projectDischargeProof:boolean|"bounded-prepare"=false, onVerifiedBasis?:(basis:bigint)=>void): Promise<void> {
+    const scope=onVerifiedBasis?this.currentWireScopeToken():null;
+    if(onVerifiedBasis)requireProof(scope && tx===this.currentTransaction() && a.id===this.accountId &&
+      projectDischargeProof==="bounded-prepare" && economicExitFinalityEnabled(),
+      "production_final_position_basis_unverified");
     requireProof(canonical(snapshot.identity) === canonical(identity(a)) && snapshot.authenticated &&
       snapshot.complete && snapshot.cashExact && !snapshot.unexplainedCashActivity &&
       snapshot.observedAtMs <= nowMs && nowMs - snapshot.observedAtMs <= 15_000 &&
       money(snapshot.cashMicros) === money(a.cash_micros), "production_final_account_changed_or_unproven");
-    const discharges=await readEconomicExitDischarges(tx,a.id,true,projectDischargeProof);
-    assertNoEconomicExitContradiction(discharges,snapshot);
-    if(discharges.length){
-      requireProof(nowMs-snapshot.observedAtMs<=5000,"economic_discharge_final_snapshot_expired");
-      assertEconomicDischargeSettlements(discharges,snapshot);
-    }
     // One statement snapshot under the caller's existing account lock. Independent
     // aggregates avoid a history cross-product and project no decision payload.
     // Cast bigint values to text to preserve node-postgres int8 precision.
     const eventIds = [...snapshot.fills.map(f => `fill:${f.id}`),
       ...snapshot.settlements.map(s => `settlement:${s.id}`)];
-    const projection = (await tx.query<{
+    type Projection={
+      position_basis?:unknown;
       known: Array<Pick<Intent,"client_order_id"|"request"|"exchange_order_id"|"terminal"|"filled_hundredths"> & {created_at:string}>;
       events: Array<{event_id:string;digest:string}>;
       positions: Array<{market:string;side:string;quantity_hundredths:string}>;
-    }>(FINAL_ACCOUNT_PROJECTION_SQL,[a.id,eventIds])).rows[0];
+    };
+    let projection:Projection|undefined,discharges:Record<string,unknown>[];
+    if(projectDischargeProof==="bounded-prepare"&&economicExitFinalityEnabled()){
+      // One statement after the signed response. Do not reuse a pre-read
+      // proof. The subsequent full economic recheck remains independent.
+      // The same account FOR UPDATE serializes reservations, fills and
+      // settlements through the wire clock. Include ALL position rows, even
+      // zero quantities. This is independent of the nonzero venue projection.
+      const basis=onVerifiedBasis?`,(SELECT coalesce(sum(basis_micros),0)::text
+        FROM public.v13_production_position WHERE account_id=$1) AS position_basis`:"";
+      const {rows}=await tx.query<Projection&{receipts:unknown}>(`${BOUNDED_ECONOMIC_CTE}
+        SELECT facts.*,${ECONOMIC_RECEIPTS_JSON} AS receipts${basis} FROM (${FINAL_ACCOUNT_PROJECTION_SQL}) facts`,[a.id,eventIds]);
+      requireProof(rows.length===1,"production_final_account_changed_or_unproven");
+      projection=rows[0]!;
+      discharges=verifiedReceiptArray(a.id,rows[0].receipts);
+    }else{
+      discharges=await readEconomicExitDischarges(tx,a.id,true,projectDischargeProof);
+    }
+    assertNoEconomicExitContradiction(discharges,snapshot);
+    if(discharges.length){
+      requireProof(nowMs-snapshot.observedAtMs<=5000,"economic_discharge_final_snapshot_expired");
+      assertEconomicDischargeSettlements(discharges,snapshot);
+    }
+    if(!projection)projection=(await tx.query<Projection>(FINAL_ACCOUNT_PROJECTION_SQL,[a.id,eventIds])).rows[0];
     const known=projection.known.map(row=>({...row,
       created_at:typeof row.created_at==="string"?new Date(row.created_at):row.created_at}));
     requireProof(snapshot.historyFromMs <= Math.min(...known.map(i => i.created_at.getTime()), nowMs),
@@ -355,6 +445,13 @@ export class ProductionLedger {
       .map(p => ({ market: p.market, side: p.side, quantity_hundredths: String(money(p.quantityHundredths)) }))
       .sort((x, y) => x.market.localeCompare(y.market) || x.side.localeCompare(y.side));
     requireProof(canonical(pos) === canonical(actual), "production_final_position_changed");
+    if(onVerifiedBasis){
+      const basis=projection.position_basis;
+      requireProof(this.currentWireScopeToken()===scope && tx===this.currentTransaction() &&
+        typeof basis==="string" && /^(0|[1-9][0-9]*)$/.test(basis),
+        "production_final_position_basis_unverified");
+      onVerifiedBasis(money(basis));
+    }
   }
 
   /** Owned-account subclasses may recover coupled never-sent EXIT markers.

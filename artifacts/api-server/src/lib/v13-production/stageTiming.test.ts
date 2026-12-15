@@ -3,6 +3,29 @@ import assert from "node:assert/strict";
 import {beginExecutionStage,timedFinalFetch,type StageTiming,type TimingObserver} from "./stageTiming";
 import {createEntryWireClockFetch,isEntryWireClockRefusal} from "../strata/entryWireClock";
 const context={accountId:"account-test",mode:"LIVE" as const};
+test("FINAL source diagnostics are bounded to their own refusal and stage",async()=>{
+ const pre="production_final_source_changed_or_expired",wire="production_final_wire_source_expired";
+ const events:StageTiming[]=[];
+ for(const [stage,reason] of [["final_preparation",pre],["wire_source_admission",wire]] as const){
+   for(const value of ["brti_expired","brti_invalid","brti_missing","direct_read_unavailable","canonical_mismatch","arbitrary payload",{}]){
+     const end=beginExecutionStage(e=>{events.push(e);throw Error("observer");},stage,context);
+     end("rejected",{error:Error(reason),finalSourceGate:value as never});end("rejected");
+     await Promise.resolve();
+     assert.equal(events.length,1);
+     const event=events.pop()!;
+     assert.equal(event.reason,reason);
+     assert.equal(event.finalSourceGate,typeof value==="string"&&!value.includes(" ")?value:undefined);
+   }
+ }
+ for(const [stage,result,reason] of [["dispatch","proven_not_posted",pre],
+   ["final_preparation","completed",pre],["final_preparation","rejected",wire],
+   ["wire_source_admission","rejected",pre]] as const){
+   beginExecutionStage(e=>{events.push(e);},stage,context)(result,{error:Error(reason),finalSourceGate:"brti_invalid"});
+   await Promise.resolve();
+   assert.equal("finalSourceGate" in events.pop()!,false);
+ }
+});
+
 const orderId="v13p-11111111-1111-4111-8111-111111111111";
 const init={method:"POST",body:JSON.stringify({reduce_only:false,client_order_id:orderId})};
 const url="https://external-api.kalshi.com/trade-api/v2/portfolio/events/orders";

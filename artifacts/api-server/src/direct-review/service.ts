@@ -8,6 +8,7 @@ import {
 import {type IssuerScope} from "./config";
 import {OWNER_APPROVE_DIRECT,OWNER_REVOKE_DIRECT,ownerDecision,OWNER_APPROVE_RUN,OWNER_REVOKE_RUN,runDecision} from "./decision";
 import {mountOwnerApp} from "./ownerApp";
+import {priceEnabled,priceReview} from "./priceReview";
 import {checkIssuerRoles} from "./preflight";
 
 const noAuthority = {releaseAuthorized:false,tradingAuthorized:false} as const;
@@ -122,10 +123,11 @@ export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey,publish
   const app=express();
   app.disable("x-powered-by");
   app.use((_req,res,next)=>{res.setHeader("Cache-Control","private, no-store");next();});
-  if(publishableKey)mountOwnerApp(app,scope.binding.authIssuer,publishableKey);
+  const price=publishableKey&&priceEnabled(scope)?priceReview(db,scope):null;
+  if(publishableKey)mountOwnerApp(app,scope.binding.authIssuer,publishableKey,!!price);
   app.use(express.json({limit:"4kb",strict:true,inflate:false}));
   const origin=scope.binding.authIssuer.replace(/\/auth\/v1$/,"");
-  for (const action of ["preview","confirm","revoke"] as const) {
+  for (const action of ["preview","confirm","revoke",...(price?["policy/preview","policy/confirm","policy/revoke"]:[])]) {
     app.post("/rounding/direct/owner/"+action,async(req,res)=>{
       if (!req.is("application/json") || Object.keys(req.query).length)
         return void res.status(400).json(refused("invalid_direct_review_request"));
@@ -139,7 +141,8 @@ export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey,publish
             !Number.isSafeInteger(claims.exp*1000)) throw Error();
         session={subject:who.subject.toLowerCase(),expiresMs:claims.exp*1000};
       } catch { return void res.status(401).json(refused("verified_aal2_required")); }
-      const result=await review(db,scope,action,session,req.body);
+      const result=price&&action.startsWith("policy/")?await price(action,session,req.body):
+        await review(db,scope,action as Action,session,req.body);
       res.status(result.ok?200:result.reviewRecorded===null?503:403).json(result);
     });
   }

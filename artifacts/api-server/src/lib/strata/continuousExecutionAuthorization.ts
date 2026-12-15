@@ -1,3 +1,4 @@
+import {firstEntryReads} from "../v13-production/firstEntryReadScope";
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {assertOwnerArmFence} from './ownerArmContext';
 import {resolveOwnerSelfScope} from './ownerSelfServiceEligibility';
@@ -134,8 +135,8 @@ export async function revokeContinuousGrant(ownerId:string,raw:unknown,
  * owner consent itself has no timed expiry. No valid signed proof -> no ENTRY.
  * Use separately from existing hard STOP/KILL and per-order proof gates.
  */
-export const CONTINUOUS_ENTRY_AUTHORIZATION_SQL=`
- SELECT g.grant_id
+const eligibilitySql=(firstEntry:boolean,releaseSlot:"$2"|"$9"="$2")=>`
+ SELECT g.grant_id${releaseSlot==="$9"?",g.execution_account_id,g.policy_hash":""}
  FROM private.strata_continuous_execution_grants g
  JOIN private.strata_continuous_execution_technical_lease l
    ON l.grant_id=g.grant_id AND l.execution_account_id=g.execution_account_id
@@ -144,15 +145,19 @@ export const CONTINUOUS_ENTRY_AUTHORIZATION_SQL=`
      AND w.fencing_token=l.fencing_token
  JOIN private.strata_standing_execution_reviews r
    ON r.release_id=g.reviewed_release_id
- JOIN public.v13_production_account a
-   ON a.id=g.execution_account_id AND a.owner_user_id=g.owner_user_id
+ ${firstEntry?`JOIN LATERAL (
+   SELECT id,policy_id,commissioned,execution_enabled,kill_switch,blocked_reason
+   FROM public.v13_production_account
+   WHERE id=g.execution_account_id AND owner_user_id=g.owner_user_id OFFSET 0
+ ) a ON true`:`JOIN public.v13_production_account a
+   ON a.id=g.execution_account_id AND a.owner_user_id=g.owner_user_id`}
  JOIN public.v13_live_money_policy p
    ON p.id=a.policy_id AND p.execution_account_id=a.id
  JOIN private.strata_owner_sha_approvals oa
    ON oa.owner_user_id=g.owner_user_id
      AND oa.execution_account_id=g.execution_account_id
      AND oa.release_commit_sha=g.release_commit_sha
- WHERE g.owner_user_id=$1::uuid AND g.release_commit_sha=$2
+ WHERE g.owner_user_id=$1::uuid AND g.release_commit_sha=${releaseSlot}
    AND g.revoked_at IS NULL AND oa.revoked_at IS NULL
    AND g.policy_hash=p.policy_hash AND p.state='APPROVED'
    AND r.release_commit_sha=g.release_commit_sha AND r.state='approved'
@@ -167,6 +172,7 @@ export const CONTINUOUS_ENTRY_AUTHORIZATION_SQL=`
    AND w.heartbeat_at>now()-interval '15 seconds'
    AND l.observed_at<=now() AND l.expires_at>now()+interval '20 seconds'
  LIMIT 2 FOR SHARE OF g,oa,r,w,l,p`;
+export const CONTINUOUS_ENTRY_AUTHORIZATION_SQL=eligibilitySql(false);
 /** Read-only preliminary reuse; no human/technical expiry is extended. */
 export const CONTINUOUS_CURRENT_LEASE_SQL=CONTINUOUS_ENTRY_AUTHORIZATION_SQL.replace(
  "LIMIT 2 FOR SHARE OF g,oa,r,w,l,p",
@@ -354,6 +360,44 @@ export async function renewContinuousTechnicalLease(input:{
  finally{if(c){if(!committed)try{await c.query("ROLLBACK")}catch{};c.release()}}
 }
 
+const grantHistory=(releaseSlot:"$2"|"$9")=>`SELECT grant_id FROM private.strata_continuous_execution_grants
+   WHERE owner_user_id=$1::uuid AND release_commit_sha=${releaseSlot} FOR SHARE`;
+const GRANT_HISTORY_SQL=grantHistory("$2");
+// Take ALL of the same history locks before checking eligibility. Revoked
+// history still suppresses legacy authority. A database failure is never
+// interpreted as missing history. Every call is a fresh locked statement.
+const FIRST_ENTRY_STANDING=`WITH history AS MATERIALIZED (
+  SELECT count(*)>0 AS enrolled FROM (${GRANT_HISTORY_SQL}) locked
+ ) SELECT enrolled, CASE WHEN enrolled THEN (
+   SELECT count(*)=1 FROM (${eligibilitySql(true)}) eligible
+ ) ELSE false END AS allowed FROM history`;
+
+// Keep all matching rows in the count. A single other-account permission,
+// no grant, ambiguity, and any missing or revoked prerequisite all fail closed.
+export const CLASS_FIRST_ENTRY_STANDING=`WITH history AS MATERIALIZED (
+  SELECT count(*)>0 AS enrolled FROM (${grantHistory("$9")}) locked
+ ) SELECT enrolled, CASE WHEN enrolled THEN (
+   SELECT count(*)=1 AND bool_and(execution_account_id=$2 AND policy_hash=$4)
+   FROM (${eligibilitySql(true,"$9")}) eligible
+ ) ELSE false END AS allowed FROM history`;
+
+export async function readEntryStanding(db:Pick<Db,"query">,owner:string,account:string,sha:string){
+ if(!firstEntryReads(owner,account,sha)){
+   const enrolled=await hasContinuousGrantHistory(db,owner,sha);
+   return {enrolled,allowed:enrolled&&await checkContinuousEligibility(db,owner,sha)};
+ }
+ if(!UUID.test(owner)||!SHA.test(sha))throw Error("standing_scope_invalid");
+ const done=beginFeeAuthorityTiming("standing_eligibility_query");
+ let fulfilled=false;
+ try{
+   const {rows}=await db.query(FIRST_ENTRY_STANDING,[owner,sha]);
+   if(rows.length!==1||typeof rows[0]?.enrolled!=="boolean"||typeof rows[0]?.allowed!=="boolean"||
+     (!rows[0].enrolled&&rows[0].allowed))throw Error("standing_scope_invalid");
+   fulfilled=true;
+   return {enrolled:rows[0].enrolled,allowed:rows[0].allowed};
+ }finally{done(fulfilled?"fulfilled":"rejected");}
+}
+
 /** An opt-in (including a revoked opt-in) selects standing authority for this
  * scope. It must never fall back to a still-current legacy release. Missing
  * schema or database failure is unknown authority, not "no grant".
@@ -361,7 +405,6 @@ export async function renewContinuousTechnicalLease(input:{
 export async function hasContinuousGrantHistory(db:Pick<Db,"query">,ownerId:string,sha:string){
  if(!UUID.test(ownerId)||!SHA.test(sha))throw new Error("standing_scope_invalid");
  const done=beginFeeAuthorityTiming("standing_history_query");let fulfilled=false;
- try{const rows=await db.query(`SELECT grant_id FROM private.strata_continuous_execution_grants
-   WHERE owner_user_id=$1::uuid AND release_commit_sha=$2 FOR SHARE`,[ownerId,sha]);
+ try{const rows=await db.query(GRANT_HISTORY_SQL,[ownerId,sha]);
  fulfilled=true;return rows.rows.length>0;}finally{done(fulfilled?"fulfilled":"rejected");}
 }

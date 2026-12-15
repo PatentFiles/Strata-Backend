@@ -2,13 +2,13 @@
 import {createHash} from 'node:crypto';
 import {digest,type Request,type Fill,type Settlement,type Snapshot} from '../v13-production/types';
 import type {EconomicSettlementInput} from './ownerEconomicSettlementProof';
-export function economicSettlementFixture(now=1_700_000_100_000, successor=false):EconomicSettlementInput {
+export function economicSettlementFixture(now=1_700_000_100_000, successor=false,sequence=0):EconomicSettlementInput {
  const owner='11111111-1111-4111-8111-111111111111',account='fixture-economic';
- const parentId=successor?'22222222-2222-4222-8222-222222222223':'22222222-2222-4222-8222-222222222222';
- const exitId=successor?'33333333-3333-4333-8333-333333333334':'33333333-3333-4333-8333-333333333333';
- const reservationId=successor?'44444444-4444-4444-8444-444444444445':'44444444-4444-4444-8444-444444444444';
- const orderId=successor?'successor-order':'synthetic-order',fillId=successor?'successor-fill':'synthetic-fill';
- const request:Request={clientOrderId:`v13p-${parentId}`,market:successor?'KXBTC15M-SUCCESSOR':'KXBTC15M-SYNTHETIC',side:'NO',action:'BUY',reduceOnly:false,timeInForce:'IOC',contracts:3,limitMicros:510000};
+ const parentId=sequence?`77777777-7777-4777-8777-77777777770${sequence}`:successor?'22222222-2222-4222-8222-222222222223':'22222222-2222-4222-8222-222222222222';
+ const exitId=sequence?`77777777-7777-4777-8777-77777777771${sequence}`:successor?'33333333-3333-4333-8333-333333333334':'33333333-3333-4333-8333-333333333333';
+ const reservationId=sequence?`77777777-7777-4777-8777-77777777772${sequence}`:successor?'44444444-4444-4444-8444-444444444445':'44444444-4444-4444-8444-444444444444';
+ const orderId=sequence?'offline-order-'+sequence:successor?'successor-order':'synthetic-order',fillId=sequence?'offline-fill-'+sequence:successor?'successor-fill':'synthetic-fill';
+ const request:Request={clientOrderId:`v13p-${parentId}`,market:sequence?'KXBTC15M-EARLY'+sequence:successor?'KXBTC15M-SUCCESSOR':'KXBTC15M-SYNTHETIC',side:'NO',action:'BUY',reduceOnly:false,timeInForce:'IOC',contracts:3,limitMicros:510000};
  const exitRequest:Request={...request,clientOrderId:`v13p-${exitId}`,action:'SELL',reduceOnly:true,limitMicros:100000};
  const common={account_id:account,market:request.market,side:'NO',decision:{source:'synthetic'},policy_hash:'policy',fee_fingerprint:'fee',created_at:new Date(now-30000)};
  const parent={...common,id:parentId,kind:'ENTRY',state:'TERMINAL',terminal:true,parent_id:null,filled_hundredths:'300',reserved_micros:'3000000',exit_fee_micros:'3000000',exchange_order_id:orderId,client_order_id:request.clientOrderId,request,dispatch_at:new Date(now-25000),capability_digest:''};

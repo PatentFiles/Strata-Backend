@@ -25,7 +25,13 @@ const stubs={
  '../logger':`export const logger={info:(...v)=>globalThis.fixture.logs.push(v),warn:(...v)=>globalThis.fixture.logs.push(v),error:(...v)=>globalThis.fixture.logs.push(v)};`,
  '../kalshiAccountClient':`export class KalshiApiError extends Error{}; export function reviewedKalshiCents(){throw Error('offline_signed_conversion_forbidden');} export function readKalshiDedicatedPairEvidence(){throw Error('offline_provider_forbidden');} export const getScopedKalshiJson=(...args)=>globalThis.fixture.signedGet(...args);`,
  './protectiveExitStartupRelease':`export async function verifyProtectiveExitStartupRelease(){globalThis.fixture.startupReleaseCalls++;return {ok:true,reason:'offline_fixture_release'};}`,
- './continuousExecutionAuthorization':`export async function hasContinuousGrantHistory(){globalThis.fixture.standingHistoryCalls++;return globalThis.fixture.cooperative;} export async function checkContinuousBootstrap(){return globalThis.fixture.cooperative;} ${['checkContinuousEligibility','renewContinuousTechnicalLease'].map(forbidden).join('\n')}`,
+ // Use the existing history port. Entering the eligibility path is forbidden here.
+ './continuousExecutionAuthorization':`
+ export async function readEntryStanding(db,owner,account,sha){
+  const enrolled=await hasContinuousGrantHistory(db,owner,sha);
+  return {enrolled,allowed:enrolled&&await checkContinuousEligibility(db,owner,sha)};
+ }
+ export async function hasContinuousGrantHistory(){globalThis.fixture.standingHistoryCalls++;return globalThis.fixture.cooperative;} export async function checkContinuousBootstrap(){return globalThis.fixture.cooperative;} ${['checkContinuousEligibility','renewContinuousTechnicalLease'].map(forbidden).join('\n')}`,
  './apiFeeStandingDelegation':forbidden('renewStandingFeeObservationLease'),
  './ownerFeeSourceStage':`export function parseOwnerFeeSource(){return null;} ${forbidden('verifyOwnerFeeSourceStage')}`,
  './monetaryFeeContract':`export async function verifyMonetaryFeeContract(){globalThis.fixture.monetaryCalls++;return {ok:true,monetaryFeeAuthorized:true,sourceDigest:globalThis.fixture.digest,verifiedAt:new Date(globalThis.fixture.now).toISOString()};}`,
@@ -264,7 +270,9 @@ try{
  });
  await check('real WIRE_FEE consumes original guarded callback and reaches unchanged missing-clock refusal',async()=>{
   const f=await start(fixture('true')),p=phases(f),c=phaseContext();const before=f.calls.length;p.start('WIRE_FEE',c);await turns();assert.equal(f.calls.length-before,5);
+  const historyBefore=f.standingHistoryCalls;
   await assert.rejects(wire(f,c),/production_final_wire_clock_missing/);assert.equal(f.calls.length-before,5);
+  assert.equal(f.standingHistoryCalls,historyBefore+1,'WIRE_FEE must consult standing history');
   assert.equal(f.sql.filter(x=>x.sql?.includes('FOR SHARE OF a,p,live,c,lease')).length,1);
   assert.equal(f.sql.filter(x=>x.sql?.includes('-- api-fee:two-person-source-stage.')).length,2);
   p.finish(c.intentId,c.invocation);await f.stop();return {publicGets:5,finalAccountFenceQueries:1,realFeeReviewQueries:2,rawOrderTransportCalls:0,expectedRefusal:'production_final_wire_clock_missing',cleanup:await cleaned(f)};

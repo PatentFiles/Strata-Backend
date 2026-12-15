@@ -7,7 +7,12 @@ export const ownerClient=String.raw`"use strict";
   const base="/rounding/direct/owner/";
   let access="",view=null,busy=false,uncertain=false,timer=0;
   const status=text=>{el("status").textContent=text;};
+  const feeConsent="ACCEPT_CHAMPION_MAX_FEE_EVIDENCE_15000_TO_5000_MS_V1";
+  const feeAccepted=()=>!view?.feeConsent||el("feeAck")?.checked===true;
   const clear=()=>{
+    if(el("feeWindow")){el("feeWindow").hidden=true;el("feeAck").checked=false;}
+    el("title").textContent="Owner decision";el("revoke").textContent="Revoke my approval";
+    el("attest").textContent=" I have checked this account, its Direct membership and the rounding rules.";
     clearInterval(timer);view=null;el("review").hidden=true;el("evidence").textContent="";
     el("ack").checked=false;el("approve").disabled=el("revoke").disabled=true;
   };
@@ -63,10 +68,51 @@ export const ownerClient=String.raw`"use strict";
     const seconds=Math.floor((view.previewUntilMs-Date.now())/1000);
     if(seconds<=0){clear();status("Preview expired. Request a new preview and review it again.");return;}
     el("clock").textContent="This preview expires in "+seconds+" seconds.";
-    el("approve").disabled=el("revoke").disabled=!el("ack").checked||busy;
+    el("approve").disabled=el("revoke").disabled=!el("ack").checked||!feeAccepted()||busy;
   }
   el("account").oninput=clear;el("minutes").onchange=()=>{el("ack").checked=false;tick();};
   el("ack").onchange=tick;
+  if(el("feeAck"))el("feeAck").onchange=tick;
+  if(el("policy"))action("policy",async()=>{
+    clear();const accountId=el("account").value.trim();
+    const v=await request("policy/preview",{accountId});
+    if(v.reviewRecorded!==false||v.accountId!==accountId||el("account").value.trim()!==accountId||
+       v.reason!=="owner_policy_preview"||!Number.isSafeInteger(v.previewUntilMs)||
+       v.previewUntilMs>Date.now()+121000||v.previewUntilMs<=Date.now()||
+       !/^[a-f0-9]{40}$/.test(v.releaseSha)||!/^[a-f0-9]{64}$/.test(v.policyHash)||
+       v.entryVersion!=="DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1"||
+       v.terms.scoutCents!==52||v.terms.confirmCents!==53||v.terms.capitalCents!==4500||v.terms.entryCents!==1500||
+       !["durable","reviewed"].includes(v.feeMode)||!["approve","revoke","revoked"].includes(v.action)||
+       (v.action==="approve")!==!!v.confirmation||(v.action==="revoke")!==!!v.revocation)throw Error();
+    if(!Number.isSafeInteger(v.feeMs)||v.feeMs<1||v.feeMs>5000||
+       (v.previousFeeMs===15000
+         ? v.action!=="approve"||v.feeMs!==5000||v.feeConsent!==feeConsent
+         : v.previousFeeMs!==v.feeMs||v.feeConsent!==null))throw Error();
+    if(v.action==="revoked"){status("Champion pricing was revoked. HOLD remains in place.");return;}
+    view=v;el("review").hidden=false;el("duration").hidden=true;
+    el("approve").hidden=!v.confirmation;el("revoke").hidden=!v.revocation;
+    el("feeWindow").hidden=!v.feeConsent;
+    el("title").textContent="Champion pricing · V2";
+    el("approve").textContent="Approve Champion pricing";
+    el("revoke").textContent="Revoke Champion pricing";
+    el("attest").textContent=v.revocation?" I withdraw Champion pricing and retain HOLD.":" I approve this change to my price limits and retain HOLD.";
+    el("evidence").textContent=[
+      "Account "+accountId, "Release "+v.releaseSha, "Current policy "+v.policyHash,
+      "Champion parameters "+v.parameterHash,"Fee mode "+v.feeMode,
+      v.revocation?"Revocation blocks future entries. Existing exposure must still settle.":
+        "This replaces the signal price limit on this release. The observed offer still qualifies the signal.",
+      "One immediate-or-cancel order may pay up to 52¢ for SCOUT or 53¢ for CONFIRM. A 50¢ SCOUT may pay 52¢.",
+      "Size at the maximum price including fees. A cheaper ask may fill fewer contracts than before. Require full depth.",
+      "$15 all-in per entry · $45 capital · Hold to settlement",
+      "BRTI up to 3 seconds · Quote up to "+v.quoteMs+" ms · Fee evidence up to "+v.feeMs+" ms",
+      ...(v.feeConsent?["Current fee evidence limit 15,000 ms. Proposed limit 5,000 ms.",
+        "Older evidence will block entry. Your fee formula, fee source and cash limits stay the same."]:[]),
+      "One later attempt requires a new crossing and signed terminal zero fill. No retry after an uncertain outcome.",
+      "This policy persists across runs on this release until revoked or invalidated. Direct approval remains separate for each run."
+    ].join("\n");
+    status("Read the pricing change before deciding. This preview records nothing.");
+    tick();timer=setInterval(tick,250);
+  });
   action("preview",async()=>{
     clear();const accountId=el("account").value.trim();
     const v=await request("preview",{accountId});
@@ -98,8 +144,19 @@ export const ownerClient=String.raw`"use strict";
   });
   async function decide(revoke){
     const v=view;
-    if(!v||v.accountId!==el("account").value.trim()||!el("ack").checked||Date.now()>=v.previewUntilMs||
+    if(!v||v.accountId!==el("account").value.trim()||!el("ack").checked||!feeAccepted()||Date.now()>=v.previewUntilMs||
       (revoke?!v.revocation:!v.confirmation))throw Error();
+    if(v.reason==="owner_policy_preview"){
+      clear();uncertain=true;
+      const result=await request(revoke?"policy/revoke":"policy/confirm",{
+        accountId:v.accountId,previewDigest:v.previewDigest,confirmation:revoke?v.revocation:v.confirmation,
+        ...(v.feeConsent?{feeConsent:v.feeConsent}:{})});
+      if(result.reviewRecorded!==true||result.accountId!==v.accountId||result.reviewDigest!==v.previewDigest||
+        result.reason!==(revoke?"owner_policy_revoked":"owner_policy_recorded"))throw Error();
+      uncertain=false;
+      status((revoke?"Champion pricing revoked.":"Champion pricing approved.")+" HOLD retained. No release, run or trading authorized.");
+      return;
+    }
     const minutes=Number(el("minutes").value);
     const expiresAtMs=Math.min(v.evidenceValidUntilMs,Date.now()+minutes*60000);
     const body={accountId:v.accountId,previewDigest:v.previewDigest,diagnosticDigest:v.diagnosticDigest,

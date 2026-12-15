@@ -1,3 +1,4 @@
+import {matchesClassTerms,type ClassExecutionCeiling} from "../v13ClassIocTerms";
 import type {PoolClient} from "@workspace/db";
 import {decisionBrtiStatus,isCurrentDecisionBrti,type DecisionBrtiEvent} from "../brtiDecisionEvents";
 import {liveBrtiMode} from "../strata/liveBrtiRelease";
@@ -84,7 +85,8 @@ export class NativeTerminalZero {
   // Always invoked inside the executor's account lock. The same original IOC
   // must be present in BOTH complete signed snapshots and the final fresh read.
   async assertLocked(tx:PoolClient,a:Account,source:DirectEvaluation,policy:string,now:number,
-    claimed?:{id:string;reserved:string;state:"PREPARED"|"DISPATCHED";snapshot?:Snapshot}) {
+    claimed?:{id:string;reserved:string;state:"PREPARED"|"DISPATCHED";snapshot?:Snapshot},
+    ceiling?:ClassExecutionCeiling) {
     this.assertClock(source,now);
     const o=source.native_zero!,b=this.#before,c=this.#current;
     requireProof(b&&c&&policy===this.policyHash&&a.id===source.account_id&&a.owner_user_id===source.owner_user_id&&
@@ -128,6 +130,16 @@ export class NativeTerminalZero {
       original.brti&&original.brti.sourceTimestampMs<o.previous.sourceTimestampMs&&
       !original.price_retry_of&&!original.native_zero&&!original.bot_strategy_id&&
       canonical(original)===canonical(i.decision.source),"native_recross_original_source_invalid");
+    const initial=i.decision.executionCeiling as ClassExecutionCeiling|undefined;
+    if(initial!==undefined||ceiling!==undefined) {
+      // A distinct tick may have a different observed offer. It cannot change
+      // the authorized class, run, owner, release, fee model, or maximum.
+      requireProof(initial&&ceiling&&matchesClassTerms(initial,original.signal,original.entry_offer)&&
+        matchesClassTerms(ceiling,source.signal,source.entry_offer)&&initial.policyHash===policy&&
+        initial.executionCeilingMicros===i.request.limitMicros&&i.request.timeInForce==="IOC"&&
+        canonical({...initial,observedOffer:source.entry_offer})===canonical(ceiling),
+        "native_recross_class_authority_changed");
+    }
     for(const [proof,obs] of [[b,row.earlier],[c,row.latest]] as const) {
       const summary=reconciliationObservation(proof.snapshot);
       requireProof(obs.kind==="RECONCILIATION"&&obs.digest===digest(summary)&&canonical(obs.payload)===canonical(summary)&&

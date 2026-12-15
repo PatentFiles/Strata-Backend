@@ -4,7 +4,7 @@ import {isUser, policyDigest, retainedDiagnostic} from "../lib/strata/directRoun
 export const login = "strata_direct_review_service";
 export const writer = "strata_direct_review_writer";
 const fail = (): never => { throw Error("direct_review_configuration_refused"); };
-type Build = {revision: string | null; dirty: boolean | null; sourceSha256: string};
+type Build = {revision: string | null; dirty: boolean | null; tree?:string|null; provenance?:string; sourceSha256: string};
 
 export function configuration(env: NodeJS.ProcessEnv, build: Build | null, mode: string | undefined) {
   // No socket, pool or identity lookup unless explicitly invoked. Preflight
@@ -34,6 +34,9 @@ export function configuration(env: NodeJS.ProcessEnv, build: Build | null, mode:
     statement_timeout:5000,query_timeout:6500};
   const runMode = env.STRATA_DIRECT_OWNER_RUN_SHA !== undefined;
   if (runMode && env.STRATA_DIRECT_OWNER_RUN_SHA !== build.revision) return fail();
+  if (env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA!==undefined &&
+      (!runMode||env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA!==build.revision||
+       build.dirty!==false||build.provenance!=="git-at-build"||!/^[a-f0-9]{40}$/.test(build.tree??"")))return fail();
   const binding = Object.freeze({
     mode:"OWNER_ONLY" as const,projectId:env.RAILWAY_PROJECT_ID, environmentId:env.RAILWAY_ENVIRONMENT_ID,
     serviceId:env.RAILWAY_SERVICE_ID, issuerRevision:build.revision,

@@ -1,3 +1,4 @@
+import {matchesClassPolicy,type ClassExecutionCeiling} from "./v13ClassIocTerms";
 import {planCashBoundEntry,type V13EntryCashRisk,type V13EntryCashProof} from "./v13EntryCashRisk";
 import {
   V13_CHAMPION_PARAMETER_HASH,
@@ -56,6 +57,9 @@ export type V13LiveMoneyEntryPreflightInput = {
   holdPolicyHash?: string;
   /** Only server-owned direct live entry may pin an already qualified reference. */
   retainQualifiedReference?: boolean;
+  /** Internal exact-release first-Direct-entry opt-in. */
+  sealQualifiedCeiling?: boolean;
+  executionCeiling?: ClassExecutionCeiling;
 };
 
 export type V13LiveMoneyEntryPreflightResult =
@@ -120,7 +124,12 @@ export function preflightV13LiveMoneyEntry(
     ? Math.min(input.policy.maxEntryAllInCents,input.availableCashCents,input.capitalRemainingCents)
     : Math.min(input.policy.maxEntryAllInCents,input.availableCashCents,input.capitalRemainingCents,
         input.policy.maxDailyLossCents-input.realizedDailyLossCents,input.policy.maxTotalLossCents-input.realizedTotalLossCents);
+  if (input.executionCeiling !== undefined || input.policy.entryLimitSource !== "SIGNAL_REFERENCE_OFFER") {
+    if (!input.sealQualifiedCeiling || !matchesClassPolicy(input.executionCeiling,input.policy))
+      return {ok:false,reason:"live_money_class_authority_unproven"};
+  }
   const planInput={
+    executionCeiling:input.executionCeiling,
     signal: input.signal,
     direction: input.direction,
     referenceOffer: input.referenceOffer,
@@ -129,7 +138,11 @@ export function preflightV13LiveMoneyEntry(
     askLevels: input.askLevels,
     retainQualifiedReference: input.retainQualifiedReference,
   };
-  const plan=input.feeEvidence.cashRisk?planCashBoundEntry({...planInput,fee:input.feeEvidence,budgetCents,holdPolicyHash:input.holdPolicyHash}):planV13IocEntry(planInput);
+  if(input.sealQualifiedCeiling===true&&(!input.feeEvidence.cashRisk||!input.requireCashRisk||
+      input.noLossCap!==true||input.policy.capitalLimitCents!==4500||input.policy.maxEntryAllInCents!==1500||
+      input.policy.maxEntryStakeCents!==1500||configured!==1500))
+    return {ok:false,reason:"live_money_direct_ceiling_scope_unproven"};
+  const plan=input.feeEvidence.cashRisk?planCashBoundEntry({...planInput,sealQualifiedCeiling:input.sealQualifiedCeiling,fee:input.feeEvidence,budgetCents,holdPolicyHash:input.holdPolicyHash}):planV13IocEntry(planInput);
   const cashRisk:V13EntryCashProof|undefined=plan.ok&&"cashRisk" in plan?plan.cashRisk as V13EntryCashProof:undefined;
   if (!plan.ok) {
     return { ok: false, reason: `live_money_${plan.reason}` };
@@ -150,6 +163,7 @@ export function preflightV13LiveMoneyEntry(
   }
 
   const risk = evaluateV13LiveMoneyRisk({
+    executionCeiling:input.executionCeiling,
     policy: input.policy,
     plannedGrossCents: plan.plan.worstCaseGrossCents,
     reservedEntryFeeCents: cashRisk?Number((BigInt(cashRisk.entryTradeFeeMicros)+9999n)/10000n):fees.reservedEntryFeeCents,

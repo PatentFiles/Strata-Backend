@@ -26,7 +26,7 @@ const stubs={
  '../logger':`export const logger={info:(...v)=>globalThis.fixture.logs.push(v),warn:(...v)=>globalThis.fixture.logs.push(v),error:(...v)=>globalThis.fixture.logs.push(v)};`,
  '../kalshiAccountClient':`export class KalshiApiError extends Error{}; export function reviewedKalshiCents(){throw Error('offline_signed_conversion_forbidden');} export function readKalshiDedicatedPairEvidence(){throw Error('offline_provider_forbidden');} export const getScopedKalshiJson=(...args)=>globalThis.fixture.signedGet(...args);`,
  './protectiveExitStartupRelease':`export async function verifyProtectiveExitStartupRelease(){globalThis.fixture.startupReleaseCalls++;return {ok:true,reason:'offline_fixture_release'};}`,
- './continuousExecutionAuthorization':`export async function hasContinuousGrantHistory(){globalThis.fixture.standingHistoryCalls++;return false;} ${['checkContinuousBootstrap','checkContinuousEligibility','renewContinuousTechnicalLease'].map(forbidden).join('\n')}`,
+ './continuousExecutionAuthorization':`export async function hasContinuousGrantHistory(){globalThis.fixture.standingHistoryCalls++;return false;} ${['readEntryStanding','checkContinuousBootstrap','checkContinuousEligibility','renewContinuousTechnicalLease'].map(forbidden).join('\n')}`,
  './apiFeeStandingDelegation':forbidden('renewStandingFeeObservationLease'),
  './ownerFeeSourceStage':`export function parseOwnerFeeSource(){return null;} ${forbidden('verifyOwnerFeeSourceStage')}`,
  './monetaryFeeContract':`export async function verifyMonetaryFeeContract(){globalThis.fixture.monetaryCalls++;return {ok:true,monetaryFeeAuthorized:true,sourceDigest:globalThis.fixture.digest,verifiedAt:new Date(globalThis.fixture.now).toISOString()};}`,
