@@ -95,7 +95,9 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
 const generationFixture=process.argv[2]==="src/routes/sharedReactivation.postgres.test.ts";
-const schedulerOnly=process.argv[2]==="--managed-scheduler";
+const handoff=/^--managed-handoff-(success|disconnect|commit|expiry)$/.exec(process.argv[2]??"")?.[1];
+const schedulerOnly=!!handoff||process.argv[2]==="--managed-scheduler";
+if(handoff)env.STRATA_DISPOSABLE_HANDOFF=handoff;
 const managedRelease=schedulerOnly||process.argv[2]==="src/routes/managedRelease.postgres.test.ts";
 const sharedDisable=managedRelease||generationFixture||process.argv[2]==="src/routes/sharedDisable.postgres.test.ts";
 if(schedulerOnly){
@@ -243,7 +245,8 @@ try {
     env.STRATA_DATABASE_CA_CERT=readFileSync(cert,"utf8");
     appendFileSync(join(root,"data","postgresql.conf"),"\nssl = on\n");
     const hba=join(root,"data","pg_hba.conf");
-    writeFileSync(hba,"hostssl postgres strata_maintenance_observer 127.0.0.1/32 scram-sha-256\n"+
+    writeFileSync(hba,"hostssl postgres strata_inventory_uploader 127.0.0.1/32 scram-sha-256\nhost postgres strata_inventory_uploader 127.0.0.1/32 reject\n"+
+      "hostssl postgres strata_maintenance_observer 127.0.0.1/32 scram-sha-256\n"+
       "host postgres strata_maintenance_observer 127.0.0.1/32 reject\n"+readFileSync(hba,"utf8"));
   }
   run(executable(bin, "pg_ctl"), ["-D", join(root, "data"), "-l", join(root, "postgres.log"), "-o",
@@ -332,7 +335,7 @@ try {
       // Separate cold module graph, no flag and no observer connection.
       const normal={...env,STRATA_DISPOSABLE_DRAIN_OFF_PROBE:"true"};
       delete normal.STRATA_SHARED_DRAIN_ENABLED;
-      run(process.execPath,["--test",join(root,"acceptance.cjs")],{env:normal});
+      if(!handoff)run(process.execPath,["--test",join(root,"acceptance.cjs")],{env:normal});
       run(process.execPath,["--test",join(root,"acceptance.cjs")]);
     }else if(sharedDisable){
       run(process.execPath, ["--test", `${root}/acceptance.cjs`]);

@@ -32,6 +32,7 @@ export function startSharedDrainScheduler(){
  claimed=true;
  const observer=new Pool(config);
  let closed=false,done=false,active:Promise<void>|undefined;
+ let closeSession:(()=>void)|undefined;
  let lastDocument:string|undefined,reported=false;
  const seen=new Set<string>();
  const report=(status:string,id?:string,stage?:string)=>{
@@ -46,7 +47,7 @@ export function startSharedDrainScheduler(){
  async function poll(){
   let id:string|undefined;
   try{
-   const input=await readInventory();
+   const input=await readInventory(observer);
    if(!live()||input.document===lastDocument)return;
    lastDocument=input.document;
    reported=false;
@@ -55,7 +56,9 @@ export function startSharedDrainScheduler(){
    if(seen.has(id))return;
    check(seen.size<32,"drain_request_limit");
    seen.add(id);
-   const receipt=await collectSharedDrain(observer,input.document,bound);
+   const receipt=await collectSharedDrain(observer,input.document,bound,release=>{
+    if(closed)release();else closeSession=release;
+   });
    done=true;
    report("observation_committed",receipt.observationId);
   }catch(err){
@@ -85,6 +88,7 @@ export function startSharedDrainScheduler(){
   closed=true;
   clearInterval(timer);
   await active;
+  closeSession?.();
   await observer.end();
  }};
 }

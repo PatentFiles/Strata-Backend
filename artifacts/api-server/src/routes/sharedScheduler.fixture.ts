@@ -44,9 +44,20 @@ export async function verifyScheduler(t:TestContext,op:Pool,worker:Pool,db:URL,p
  const project=randomUUID(),environment=randomUUID(),service=randomUUID(),deployment=randomUUID(),replica=randomUUID();
  const tuple=[windowId,pair.bridge,pair.target,pair.bridgeTree,pair.targetTree];
  await install("shared-drain-trust");
+ const handoff=env.STRATA_DISPOSABLE_HANDOFF;
+ const previous=randomUUID(),oldSha="0".repeat(40),previousTarget="4".repeat(40);
+ const phase="SELECT private.strata_maintenance_phase_v1($1,$2,$3,$4)";
+ if(handoff){
+  await op.query(phase,[previous,"PIN",oldSha,previousTarget]);
+  await install("shared-inventory-inbox");
+  await install("shared-observer-guard");
+  await install("shared-pin-continuation");
+  env.STRATA_SHARED_INVENTORY_TRANSPORT="postgres";
+ }
+
  await op.query("ALTER ROLE strata_maintenance_observer LOGIN PASSWORD '"+disposableVerifier(password)+"'");
  await op.query("INSERT INTO private.strata_drain_plan_v1 (window_id,bridge_sha,target_sha,bridge_tree,target_tree) VALUES ($1,$2,$3,$4,$5)",tuple);
- await op.query("SELECT private.strata_maintenance_phase_v1($1,'PIN',$2,$3)",tuple.slice(0,3));
+ if(!handoff)await op.query("SELECT private.strata_maintenance_phase_v1($1,'PIN',$2,$3)",tuple.slice(0,3));
  const pin="INSERT INTO private.strata_drain_trust_v1 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)";
  const args=[...tuple,project,environment,service,fingerprint(spki).toString("hex")];
  await assert.rejects(worker.query(pin,args),/permission denied/);
@@ -129,21 +140,172 @@ export async function verifyScheduler(t:TestContext,op:Pool,worker:Pool,db:URL,p
   assert.equal(event.boot,sharedDrainBoot);assert.equal(event.executionAuthority,"NONE");
   return event;
  };
+ let lastEnvelope="";let upload:((data:string)=>Promise<unknown>)|undefined;
  const newFile=async(extra:Record<string,unknown>={},wrongKey=false)=>{
   const payload={version:"STRATA_DRAIN_INVENTORY_V1",id:randomUUID(),observedAtMs:Date.now(),...pair,
-   project,environment,service,deployment,replica,boot:sharedDrainBoot,windowId,generation:"1",
+   project,environment,service,deployment,replica,boot:sharedDrainBoot,windowId,generation:handoff?"2":"1",
    activeReplicas:[replica],processes:1,previousReplicasDrained:true,deploymentFrozen:true,...extra};
   const signature=sign(null,Buffer.from(canonical(payload)),wrongKey?untrusted.privateKey:signer.privateKey).toString("base64");
+  if(upload){lastEnvelope=JSON.stringify({payload,signature});await upload(lastEnvelope);return payload;}
   await fs.writeFile(path+".next",JSON.stringify({payload,signature}),{mode:0o600});
   await fs.rename(path+".next",path);
   return payload;
  };
  const observations=async()=>Number((await op.query("SELECT count(*) n FROM private.strata_drain_observation_v1")).rows[0].n);
  const scheduler=startSharedDrainScheduler();assert.ok(scheduler);
- t.after(()=>scheduler.close());
+ let closed=false;const stopScheduler=async()=>{if(!closed){closed=true;await scheduler.close();}};
+ t.after(stopScheduler);
  assert.equal((await eventsAfter(0)).status,"awaiting_signed_inventory");
  assert.throws(()=>startSharedDrainScheduler(),/drain_start_refused/);
  assert.equal((await eventsAfter(1)).status,"inventory_unavailable_or_refused");
+ if(handoff){
+  const {Pool:PgPool}=await import("pg");
+  const uploadPass=randomBytes(32).toString("hex");
+  assert.equal((await op.query("SELECT rolcanlogin FROM pg_roles WHERE rolname='strata_inventory_uploader'")).rows[0].rolcanlogin,false);
+  await op.query("ALTER ROLE strata_inventory_uploader LOGIN PASSWORD '"+disposableVerifier(uploadPass)+"'");
+  const send=new PgPool(poolConfig("postgresql://strata_inventory_uploader:"+uploadPass+"@localhost:"+db.port+"/postgres?sslmode=verify-full"));
+  t.after(()=>send.end());
+  if(handoff==="success"){
+   // A retired slot is fixture history only, never an active technical binding.
+   // The production constraints and installer's operator gate are unchanged.
+   const {execFileSync}=await import("node:child_process");
+   const id=randomUUID();
+   const plan=execFileSync(process.execPath,["scripts/direct-review-plan.mjs","binding",oldSha,
+     fingerprint(Buffer.from("local expired synthetic custody")).toString("hex"),id,
+     new Date(Date.now()+3600000).toISOString()],{encoding:"utf8",stdio:["ignore","pipe","pipe"]});
+   const fixture=JSON.parse(/\$binding\$(.*?)\$binding\$/.exec(plan)![1]!);
+   const seeded=await op.query(`INSERT INTO private.strata_direct_review_custody_v1(
+    id,service_binding,account_id,owner_user_id,financial_account_id,provider_connection_id,
+    execution_fingerprint,verification_fingerprint,configured_at,valid_until,revoked_at)
+    SELECT $1::uuid,$2::jsonb,a.id,a.owner_user_id,a.kalshi_connection_id,w.provider_connection_id,
+      a.key_fingerprint,v.key_fingerprint,now()-interval '2 hours',now()-interval '1 hour',now()-interval '1 hour'
+    FROM public.v13_production_account a JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id
+      JOIN private.kalshi_connection_credentials v ON v.owner_user_id=a.owner_user_id AND v.role='verification'
+    WHERE a.id='fixture-0'`,[id,fixture]);
+   assert.equal(seeded.rowCount,1);
+   await assert.rejects(install("champion-v2-install"),/drained_baseline_required/);
+  }
+  const move="SELECT private.strata_continue_pin_v1($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS g";
+  const next=[previous,oldSha,previousTarget,1,windowId,pair.target,pair.bridgeTree,pair.targetTree,args[8],pair.bridge];
+  const submit="INSERT INTO private.strata_inventory_inbox_v1(document) VALUES ($1)";
+  const insert=(data:string)=>send.query(submit,[data]);upload=insert;
+  const disable="SELECT private.strata_disable_shared_v1($1,$2,$3,$4,$5) AS generation";
+  const total=async()=> (await op.query(`SELECT
+    (SELECT count(*)::int FROM private.strata_disable_receipt_v1) receipts,
+    (SELECT count(*)::int FROM public.v13_production_account WHERE NOT execution_enabled AND kill_switch) off,
+    (SELECT count(*)::int FROM private.strata_owner_maintenance_v1) owners,
+    (SELECT count(*)::int FROM private.strata_owner_arm_attempt) arms,
+    (SELECT count(*)::int FROM public.v13_production_intent) intents,
+    (SELECT count(*)::int FROM private.strata_direct_rounding_authority) approvals,
+    (SELECT generation::int FROM private.strata_maintenance_serial_v1) generation,
+    (SELECT phase FROM private.strata_maintenance_window_v1 ORDER BY n DESC LIMIT 1) phase`)).rows[0];
+  const held={receipts:0,off:0,owners:0,arms:0,intents:0,approvals:0,generation:2,phase:"PIN"};
+  const claim="UPDATE private.kalshi_account_worker_lease SET arm_requested=true WHERE execution_account_id='fixture-0'";
+  const release=[windowId,"RELEASE",pair.bridge,pair.target];
+  await t.test("unused window can only continue under exact immutable trust; rollback and queued claims remain frozen",async()=>{
+   await assert.rejects(op.query(move,[...next.slice(0,9),previousTarget]),/continuation_/);
+   await assert.rejects(worker.query(move,next),/permission denied/);
+   await assert.rejects(op.query(move,next),/continuation_/);
+   await op.query(pin,args);
+   await assert.rejects(op.query(move,[...next.slice(0,8),"f".repeat(64),pair.bridge]),/continuation_/);
+   await assert.rejects(op.query(move,[...next.slice(0,3),2,...next.slice(4)]),/continuation_|shared_/);
+   await assert.rejects(op.query(move,[...next.slice(0,7),"c".repeat(40),args[8],pair.bridge]),/continuation_/);
+   await assert.rejects(worker.query(claim),/owner_maintenance_pinned/);
+   const c=await op.connect();
+   try{
+    if(handoff==="success"){
+     for(const drift of [
+      "ALTER TABLE private.strata_disable_receipt_v1 DISABLE TRIGGER commit_boot",
+      "ALTER TABLE private.strata_drain_observation_v1 DISABLE TRIGGER require_boot",
+      "ALTER TABLE private.strata_disable_receipt_v1 DISABLE TRIGGER require_boot",
+      "DROP TRIGGER maintenance_enable ON public.v13_production_account; CREATE TRIGGER maintenance_enable BEFORE UPDATE OF execution_enabled, kill_switch ON public.v13_production_account FOR EACH ROW WHEN (false) EXECUTE FUNCTION private.strata_pin_fence_v1()"
+     ]){
+      await c.query("BEGIN");await c.query(drift);
+      await assert.rejects(c.query(move,next),/continuation_prior_or_plan_changed/);
+      await c.query("ROLLBACK");
+     }
+    }
+    await c.query("BEGIN");await c.query(move,next);await c.query("ROLLBACK");
+    assert.deepEqual(await total(),{...held,generation:1});
+    await c.query("BEGIN");assert.equal(String((await c.query(move,next)).rows[0].g),"2");
+    const blocked=assert.rejects(worker.query(claim),/owner_maintenance_pinned/);
+    await sleep(25);
+    await c.query("COMMIT");await blocked;
+   }finally{c.release(true);}
+   assert.deepEqual(await total(),held);
+   await assert.rejects(op.query(move,next),/continuation_|shared_/);
+   await assert.rejects(op.query(phase,release),/continuation_/);
+   await assert.rejects(op.query(phase,[previous,"RELEASE",oldSha,previousTarget]),/maintenance_window_changed/);
+   await assert.rejects(worker.query(claim),/owner_maintenance_pinned/);
+   assert.deepEqual((await op.query("SELECT phase FROM private.strata_maintenance_window_v1 ORDER BY n")).rows,[{phase:"PIN"},{phase:"PIN"}]);
+  });
+  await t.test("upload-only login, verified TLS, exact generation and immutable messages; forged signature reaches no account",async()=>{
+   assert.equal((await send.query("SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()")).rows[0].ssl,true);
+   for(const q of ["SELECT * FROM private.strata_drain_observation_v1","SELECT * FROM private.strata_inventory_inbox_v1",
+    "SELECT * FROM public.v13_production_account","SELECT private.strata_drain_scope_v1()"])
+    await assert.rejects(send.query(q),/permission denied/);
+   await assert.rejects(send.query(disable,[windowId,pair.bridge,pair.target,2,randomUUID()]),/permission denied/);
+   await assert.rejects(worker.query(submit,["{}"]),/permission denied/);
+   for(const change of [{generation:"1"},{deploymentFrozen:false},{targetTree:pair.bridgeTree},{processes:2},
+    {windowId:previous},{observedAtMs:Date.now()-6000}])await assert.rejects(newFile(change),/inventory_upload_refused/);
+   const n=events.length;await newFile({},true);await sleep(370);
+   assert.equal((await eventsAfter(n)).status,"inventory_unavailable_or_refused");assert.equal(gets.size,0);assert.equal(await observations(),0);
+   await assert.rejects(insert(lastEnvelope),/duplicate key/);
+  });
+  await t.test("TLS delivery with independent operator: "+handoff,async()=>{
+   const n=events.length,payload=await newFile(),data=[windowId,pair.bridge,pair.target,2,payload.id];
+   const result=await eventsAfter(n);
+   assert.equal(result.status,"observation_committed",result.stage);
+   assert.equal(result.observationId,payload.id);
+   const observed=Date.now()-payload.observedAtMs;
+   assert.equal(gets.size,4);for(const seen of gets.values())assert.deepEqual(seen,paths);
+   assert.equal(other,0);assert.equal(unsigned,0);
+   assert.equal(await observations(),1);
+   await assert.rejects(op.query(disable,[...data.slice(0,3),1,payload.id]),/shared_/);
+   if(handoff==="success"){
+    assert.equal(String((await op.query(disable,data)).rows[0].generation),"3");
+    await assert.rejects(op.query(disable,data),/shared_/);
+    const disabled={...held,off:4,receipts:1,generation:3};
+    assert.deepEqual(await total(),disabled);
+    await assert.rejects(worker.query(claim),/owner_maintenance_pinned|shared_disable_claim/);
+    await install("champion-v2-install");
+    const {readFileSync}=await import("node:fs");
+    const pre=await worker.query(readFileSync("../../docs/qualification/champion-v2-worker-preflight.sql","utf8"));
+    const rows=(Array.isArray(pre)?pre:[pre]).flatMap(r=>r.rows);
+    assert.equal(rows.length,1);assert.deepEqual(Object.values(rows[0]),[true,true,true]);
+    assert.equal((await op.query("SELECT count(*)::int n FROM private.strata_class_review_v2")).rows[0].n,0);
+    info("CHAMPION_MIGRATION_PROOF",JSON.stringify({synthetic:true,checks:rows[0],decisions:0}));
+    const c=await op.connect();
+    try{
+     await c.query("BEGIN");await c.query("ALTER TABLE private.strata_disable_receipt_v1 DISABLE TRIGGER commit_boot");
+     await assert.rejects(c.query(phase,release),/continuation_guard_changed/);await c.query("ROLLBACK");
+     await c.query("BEGIN");await c.query("ALTER TABLE private.strata_boot_hold_v2 DISABLE TRIGGER retain; DELETE FROM private.strata_boot_hold_v2; ALTER TABLE private.strata_boot_hold_v2 ENABLE TRIGGER retain");
+     await assert.rejects(c.query(phase,release),/continuation_disable_required/);await c.query("ROLLBACK");
+    }finally{c.release(true);}
+    await op.query(phase,release);await op.query(phase,[windowId,"CLOSED",pair.bridge,pair.target]);
+    assert.deepEqual(await total(),{...disabled,generation:5,phase:"CLOSED"});
+    await assert.rejects(worker.query(claim),/shared_disable_claim/);
+   }else{
+    if(handoff==="commit"){
+     const c=await op.connect();
+     try{
+      await c.query("BEGIN");await c.query(disable,data);await stopScheduler();
+      await sleep(80);await assert.rejects(c.query("COMMIT"),/drain_boot_gone_or_expired/);
+     }finally{c.release(true);}
+    }else{
+     if(handoff==="expiry")await sleep(5050);
+     else {await stopScheduler();await sleep(80);}
+     await assert.rejects(op.query(disable,data),handoff==="expiry"?/shared_disable_observation_changed/:/drain_boot_gone_or_expired/);
+    }
+    assert.deepEqual(await total(),held);
+    await assert.rejects(worker.query(claim),/owner_maintenance_pinned/);
+   }
+   const elapsed=Date.now()-payload.observedAtMs;
+   if(handoff!=="expiry")assert.ok(elapsed<5000);
+   info("HANDOFF_PROOF",JSON.stringify({handoff,observed,elapsed,...await total(),verifiedSyntheticGets:28,externalRequests:0}));
+  });
+  return;
+ }
  await t.test("unsigned authority, mismatched scope, boot replay, expired and foreign inventory cannot trigger a GET",async()=>{
   const mismatches=[{bridge:pair.target},{bridgeTree:pair.targetTree},{targetTree:pair.bridgeTree},{project:randomUUID()},
    {environment:randomUUID()},{service:randomUUID()},{deployment:randomUUID()},{replica:randomUUID()},

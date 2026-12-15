@@ -113,6 +113,10 @@ if(env.STRATA_DISPOSABLE_DRAIN_OFF_PROBE==="true"){
   await root.query(`INSERT INTO private.strata_owner_bot_selection(execution_account_id,owner_user_id,
     bot_id,bot_fingerprint,policy_hash,release_sha,request_id) SELECT id,owner_user_id,$1,$2,repeat('a',64),$3,$4
     FROM public.v13_production_account WHERE id='fixture-1'`,[WARREN_BOT,WARREN_BOT_HASH,one.target,randomUUID()]);
+  // Mirror the platform operator's existing ability to inspect the calling
+  // TLS session from SECURITY DEFINER code. No observer, uploader or app
+  // receives this role. The installer itself never grants it.
+  if(env.STRATA_DISPOSABLE_HANDOFF)await root.query("GRANT pg_read_all_stats TO postgres");
  }finally{await root.end();}
  const op=connect("postgres"),worker=connect("maintenance_fixture"),observer=connect("strata_maintenance_observer");
  const first=connect(login(one)),second=connect(login(two));
@@ -136,6 +140,19 @@ if(env.STRATA_DISPOSABLE_DRAIN_OFF_PROBE==="true"){
  if(schedulerOnly){
   const {verifyScheduler}=await import("./sharedScheduler.fixture");
   await verifyScheduler(t,op,worker,db,one,install,publicKey);
+  if(env.STRATA_DISPOSABLE_HANDOFF==="success")await t.test("continued generation enrolls only the restricted successor, with no automatic enable",async()=>{
+   const {rows:[{id}]}=await op.query("SELECT next_window AS id FROM private.strata_pin_continuation_v1 WHERE singleton");
+   await install("shared-reactivation-managed");
+   const enroll="SELECT private.strata_enroll_successor_v2($1,$2,$3,$4,$5) AS generation";
+   const args=[id,one.bridge,one.target,one.targetTree,login(one)];
+   await assert.rejects(worker.query(enroll,args),/permission denied/);
+   await assert.rejects(op.query(enroll,[id,one.bridge,one.target,two.targetTree,login(one)]),fail);
+   assert.equal((await op.query(enroll,args)).rows[0].generation,"5");
+   await check(first,one,5,id);
+   await assert.rejects(op.query(enroll,args),fail);
+   for(const p of [worker,first,second])await assert.rejects(p.query(activate),fail);
+   assert.equal((await op.query("SELECT count(*)::int n FROM public.v13_production_account WHERE NOT kill_switch OR execution_enabled")).rows[0].n,0);
+  });
   assert.deepEqual(await accounting(),original);
   return;
  }
