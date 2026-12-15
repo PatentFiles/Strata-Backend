@@ -1,4 +1,6 @@
-import type { RequestHandler } from "express";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import type { Request, RequestHandler, Response } from "express";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 
 export interface SupabaseIdentity {
@@ -12,6 +14,40 @@ export interface SupabaseIdentity {
 export const PRODUCTION_CONTROL_ROLES = new Set(["DEVELOPER", "ADMIN"]);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Only successful JWT verification can associate an identity with a session.
+// Neither a profile role nor a structurally identical identity conveys it.
+type VerifiedSession = Readonly<{
+  owner: string;
+  issuer: string;
+  digest: string;
+  expires: number;
+  bearerDigest: string;
+}>;
+const verifiedSessions = new WeakMap<SupabaseIdentity, VerifiedSession>();
+type ArmSession = {
+  owner: string;
+  digest: string;
+  expires: number;
+  closed: boolean;
+  request: WeakRef<Request>;
+  response: WeakRef<Response>;
+};
+const armSession = new AsyncLocalStorage<ArmSession | undefined>();
+
+/** Call again before committing a session-bound decision. Background tasks
+ * cannot retain the bearer or use a completed HTTP request as authority. */
+export function authenticatedArmSession(owner: string): { digest: string; expires: number } {
+  const session = armSession.getStore();
+  const req = session?.request.deref();
+  const res = session?.response.deref();
+  if (!session || session.owner !== owner || Date.now() >= session.expires ||
+      session.closed || !req || !res || req.aborted || req.socket?.destroyed !== false ||
+      res.destroyed || res.writableEnded) {
+    throw new Error("owner_arm_current_session_required");
+  }
+  return { digest: session.digest, expires: session.expires };
+}
 
 export function supabaseIssuer(supabaseUrl: string): string {
   return `${supabaseUrl.replace(/\/+$/, "")}/auth/v1`;
@@ -39,7 +75,20 @@ export async function verifySupabaseAccessToken(
     throw new Error("invalid subject");
   }
   if (payload.aal !== "aal2") throw new Error("aal");
-  return { subject: payload.sub, issuer, audience: "authenticated", aal: "aal2" };
+  const identity: SupabaseIdentity = { subject: payload.sub, issuer, audience: "authenticated", aal: "aal2" };
+  // Preserve the legacy identity contract when session claims are absent.
+  if (payload.role === "authenticated" && typeof payload.session_id === "string" &&
+      UUID.test(payload.session_id) && typeof payload.exp === "number" &&
+      Number.isSafeInteger(payload.exp) && Number.isSafeInteger(payload.exp * 1000)) {
+    verifiedSessions.set(identity, {
+      owner: payload.sub,
+      issuer,
+      digest: createHash("sha256").update(JSON.stringify([payload.sub, issuer, payload.session_id])).digest("hex"),
+      expires: payload.exp * 1000,
+      bearerDigest: createHash("sha256").update(token).digest("hex"),
+    });
+  }
+  return identity;
 }
 
 function bearer(header: string | undefined): string | null {
@@ -78,7 +127,16 @@ export function createStrataAccess(deps: StrataAccessDeps): {
       return;
     }
     res.locals.strata = { subject: identity.subject, role };
-    next();
+    const verified = verifiedSessions.get(identity);
+    // Scope even a missing binding so a nested request cannot inherit another
+    // owner's session. Only the current verified bearer can supply context.
+    const session = verified && identity.subject === verified.owner && identity.issuer === verified.issuer &&
+      verified.bearerDigest === createHash("sha256").update(token).digest("hex")
+      ? { owner: verified.owner, digest: verified.digest, expires: verified.expires,
+          closed: false, request: new WeakRef(req), response: new WeakRef(res) }
+      : undefined;
+    if (session) res.once("close", () => { session.closed = true; });
+    armSession.run(session, () => next());
   };
 
   const requireDeveloper: RequestHandler = (req, res, next) => {

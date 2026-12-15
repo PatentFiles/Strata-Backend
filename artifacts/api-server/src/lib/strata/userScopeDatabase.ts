@@ -1,3 +1,6 @@
+import {sharedDrainOnly} from "./sharedMaintenanceMode";
+import {hasPreparedControl,reactivationEnabled} from './sharedReactivation.fixture';
+import {ownerArmFence} from './ownerArmContext';
 import {recoverOwnerStaleLease,OWNER_STALE_LEASE_CONFIRMATION} from './ownerStaleLeaseRecovery';
 import {runtimeAuthSql} from './runtimeAuthRelation';
 import { normalizePrimaryDisplayMoney, normalizeWalletDisplayMoney } from "./primaryDisplayMoney";
@@ -648,13 +651,22 @@ export function createDatabaseUserScopePort(
       });
     },
     async control(userId, action: ControlAction) {
+      if(sharedDrainOnly&&(action==="ARM"||action==="START"))return refused(userId,"shared_drain_only");
+      // This is also the legacy /control and automatic withdrawal resume port.
+      // Neither may mint readiness, borrow another owner or revive an old run.
+      const protectedControl=(action==="ARM"||action==="START")&&
+        (reactivationEnabled()||!!ownerArmFence()?.maintenance);
+      if(protectedControl&&(action!=="START"||!hasPreparedControl(userId)))
+        return refused(userId,"owner_prepared_start_required");
       if (!await migrationReady()) return refused(userId, "user_scope_not_migrated");
       const account = await ownedAccount(userId);
       if (!account) return refused(userId, "execution_account_missing");
       if (!account.commissioned) return refused(userId, "user_execution_account_not_commissioned", account);
+      if(protectedControl&&!hasPreparedControl(userId,account.id))
+        return refused(userId,"owner_prepared_start_required",account);
       // Human STOP/DISARM/KILL overrides any previously scheduled automatic
       // restart. Never let the withdrawal worker undo a deliberate stop.
-      if (process.env.STRATA_AUTOMATIC_WITHDRAWALS_ENABLED === "true" || process.env.STRATA_OWNER_CASH_TRANSFERS_V1_ENABLED === "true" &&
+      if ((process.env.STRATA_AUTOMATIC_WITHDRAWALS_ENABLED === "true" || process.env.STRATA_OWNER_CASH_TRANSFERS_V1_ENABLED === "true") &&
           (action === "STOP" || action === "DISARM" || action === "KILL")) {
         await db.query(
           "UPDATE private.strata_auto_withdrawal_maintenance SET operator_interrupted=true,last_reason='manual_stop_or_kill',changed_at=now() WHERE owner_user_id=$1::uuid AND execution_account_id=$2 AND state NOT IN ('completed','blocked')",
@@ -779,6 +791,8 @@ export function createDatabaseUserScopePort(
           }),
         };
       }
+      if(protectedControl&&!hasPreparedControl(userId,account.id))
+        return refused(userId,"owner_prepared_start_required",account);
       const scheduled = await options.session.start({ userId, accountId: account.id, action });
       if (!scheduled.workerStarted || options.session.isScheduled(userId, account.id) !== true) {
         return refused(userId, scheduled.reason || "worker_not_scheduled", account);
