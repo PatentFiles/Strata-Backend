@@ -1,3 +1,4 @@
+import {possibleEarlyCredit, SETTLEMENT_CASH_VISIBILITY_WINDOW_MS} from "./settlementCashVisibility";
 import { decodePolicy } from "../v13MoneyPolicyCodec";
 import {observePrepareRead,type PrepareReadCapture} from './prepareReadTiming';
 import {fundedCapitalBasis} from '../strata/cashTransferPolicy';
@@ -96,7 +97,6 @@ export const FINAL_ACCOUNT_PROJECTION_SQL = `SELECT
 // A complete signed settlement can become visible before its payout reaches
 // the separate balance endpoint. Only the normal poll may retry and the
 // settlement timestamp, not the number of polls, bounds the grace period.
-const SETTLEMENT_CASH_VISIBILITY_WINDOW_MS = 8_000;
 class SettlementCashVisibilityPending extends Error {
   constructor() { super("production_settlement_cash_visibility_pending"); }
 }
@@ -118,6 +118,13 @@ function initialIntentSql(account:string,read:InitialIntentRead):string{
   requireProof(typeof crossing==='string'&&/^KXBTC15M-[A-Z0-9-]{5,90}:first$/.test(crossing),"production_initial_crossing_invalid");
   return select+`(direct_source_id='${id}' OR crossing_key='${crossing}')`;
 }
+
+// Diagnostic only. No balances, timestamps, market, owner or order identifiers.
+// This is set only after the existing transient settlement exception was denied.
+type CashMismatchStage = "not_owner_hold" | "existing_freeze" | "open_position" |
+  "new_fill" | "no_new_settlement" | "multiple_settlements" | "invalid_time" |
+  "future_settlement" | "settlement_window_elapsed" | "not_a_credit" |
+  "cash_above_open" | "cash_below_open" | "intent_finality_missing";
 
 export class ProductionLedger {
   private readonly context = new AsyncLocalStorage<PoolClient>();
@@ -340,10 +347,11 @@ export class ProductionLedger {
       VALUES($1,$2,$3,$4,$5)`, [observationId, this.accountId, kind, JSON.stringify(value), digest(value)]);
     return observationId;
   }
-  async freeze(reason: string): Promise<void> {
+  async freeze(reason: string, cashMismatchStage?: CashMismatchStage): Promise<void> {
     await this.transaction(async (tx, a) => {
       a.blocked_reason = reason;
-      await this.observe(tx, "BLOCK", { reason });
+      await this.observe(tx, "BLOCK", reason === "production_external_cash_mismatch" && cashMismatchStage
+        ? { reason, cashMismatchStage } : { reason });
       await this.persist(tx, a);
     });
   }
@@ -547,6 +555,7 @@ export class ProductionLedger {
 
   private async reconcileInternal(snapshot: Snapshot, expectedRevision: string, nowMs: number,
     held?: HeldReconciliationGuard & {check():number}): Promise<ReconciliationReceipt> {
+    let cashMismatchStage: CashMismatchStage | undefined;
     try {
       // transaction() returns only after COMMIT succeeds; a rejected/uncertain
       // commit never exposes a durable reconciliation pointer.
@@ -560,7 +569,7 @@ export class ProductionLedger {
         assertNoEconomicExitContradiction(economicDischarges,snapshot);
         const financiallyDischarged=new Set(economicDischarges.map(d=>String(d.exit_intent_id)));
         const originalFreeze = a.blocked_reason;
-        const openingCash = money(a.cash_micros);
+        const openingCash = money(a.cash_micros), openingReserve = a.reserved_micros;
         let newFillCount = 0;
         const newSettlements: Snapshot["settlements"] = [];
         const block = (reason: string, overwrite = true) => {
@@ -792,6 +801,37 @@ export class ProductionLedger {
               money(a.cash_micros) > openingCash) {
             throw new SettlementCashVisibilityPending();
           }
+          // The reverse ordering has no settlement timestamp yet. Only the
+          // already committed, still-open full position's sealed close can
+          // anchor it. A discrepancy never causes another GET on this tick.
+          if (!held && a.owner_held_policy != null && originalFreeze === null &&
+              a.blocked_reason === null && positions.length === 1 && newFillCount === 0 &&
+              newSettlements.length === 0 && money(openingReserve) === 0n && intents.every(i =>
+                !reconciliationIntentChanged(priorIntentStates.get(i.id)!, i) &&
+                (i.terminal || (i.kind === "EXIT" && financiallyDischarged.has(i.id) && money(i.reserved_micros) === 0n)))) {
+            const owned = terminalEntries.filter(i => {
+              const pos = terminalPositions.get(i.id);
+              return pos && money(pos.quantity_hundredths) > 0n;
+            });
+            if (owned.length === 1 && possibleEarlyCredit(a, snapshot, nowMs, openingCash, owned[0]!, positions[0]!))
+              throw new SettlementCashVisibilityPending();
+          }
+          // Never retry or clear a mismatch. Capture one coarse category for
+          // the existing BLOCK receipt after rollback, with no extra SQL.
+          // If the other pending conditions hold, intent finality failed.
+          if (!held) cashMismatchStage =
+            a.owner_held_policy == null ? "not_owner_hold" :
+            originalFreeze !== null || a.blocked_reason !== null ? "existing_freeze" :
+            positions.length !== 0 ? "open_position" :
+            newFillCount !== 0 ? "new_fill" :
+            newSettlements.length === 0 ? "no_new_settlement" :
+            !settlement ? "multiple_settlements" :
+            !Number.isSafeInteger(settlement.occurredAtMs) ? "invalid_time" :
+            settlement.occurredAtMs > nowMs ? "future_settlement" :
+            nowMs - settlement.occurredAtMs >= SETTLEMENT_CASH_VISIBILITY_WINDOW_MS ? "settlement_window_elapsed" :
+            money(a.cash_micros) <= openingCash ? "not_a_credit" :
+            money(snapshot.cashMicros) > openingCash ? "cash_above_open" :
+            money(snapshot.cashMicros) < openingCash ? "cash_below_open" : "intent_finality_missing";
           throw new Error("production_external_cash_mismatch");
         }
         // A crash (or failed audit receipt) between reservation and dispatch
@@ -845,7 +885,7 @@ export class ProductionLedger {
           ...(a.owner_held_policy != null && positions.length > 0 ? {holdOwnedPositionToSettlement:true as const} : {})};
       });
     } catch (error) {
-      if (!held && !(error instanceof OwnerHeldPolicyScopeChanged) && !(error instanceof SettlementCashVisibilityPending) && (error as Error).message !== "production_observation_raced") await this.freeze((error as Error).message);
+      if (!held && !(error instanceof OwnerHeldPolicyScopeChanged) && !(error instanceof SettlementCashVisibilityPending) && (error as Error).message !== "production_observation_raced") await this.freeze((error as Error).message, cashMismatchStage);
       throw error;
     }
   }
