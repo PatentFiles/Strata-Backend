@@ -63,6 +63,12 @@ jobs:
           node scripts/run-v13-disposable-postgres.mjs src/direct-review/provision.postgres.test.ts "$(git rev-parse HEAD)" controlled-run
           node scripts/run-v13-disposable-postgres.mjs src/direct-review/ownerClient.test.ts controlled-run
 
+      - name: Verify fixture timer boundaries and independent bot release pins
+        working-directory: artifacts/api-server
+        run: |
+          pnpm exec esbuild src/lib/strata/fixtureElapsedWait.test.ts src/lib/warrenDirectFeatureIsolation.test.ts --bundle --platform=node --format=cjs --outdir=dist/release-boundaries --out-extension:.js=.cjs
+          node --test dist/release-boundaries/*.cjs
+
       - name: Build and pin exact private pricing issuer
         working-directory: artifacts/api-server
         run: |

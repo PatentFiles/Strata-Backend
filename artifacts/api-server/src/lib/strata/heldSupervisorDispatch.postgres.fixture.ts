@@ -1,3 +1,4 @@
+import {waitForFixtureElapsed} from './fixtureElapsedWait.fixture';
 import {WARREN_BOT,WARREN_BOT_HASH} from '../strategies/warrenBotIdentity';
 import {logger as incidentLogger} from "../logger";
 import * as protectiveAdvisoryReadHooks from "./ownerFeeEmergencyExitRead";
@@ -1176,7 +1177,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const modelDelay=delayFee||["incident","fixed","slow","off"].includes(latency??"")||(ceilingReplay&&latency==="price");
  const sinceTick=()=>Date.now()-providerAt;
  const mark=(name:string)=>{if(providerAt)times[name]??=sinceTick();};
- const delay=async(from:number,ms:number)=>{const remaining=ms-(Date.now()-from);if(remaining>0)await pause(remaining);};
+ const delay=waitForFixtureElapsed;
  if(latency){
    ProductionLedger.prototype.assertFinalWireClock=function(){
      mark("feeFence");
