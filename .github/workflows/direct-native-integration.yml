@@ -11,7 +11,7 @@ permissions:
 jobs:
   combined:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +54,6 @@ jobs:
         working-directory: artifacts/api-server
         run: node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directNativeCombined.postgres.test.ts ${{ matrix.fee }} "$(git rev-parse HEAD)" controlled-run
       - name: Install isolated private owner browser test
-        if: matrix.fee == 'reviewed'
         working-directory: artifacts/api-server
         run: pnpm exec playwright install --with-deps chromium
       - name: Qualify exact issuer upgrade and authenticated owner browser
@@ -63,3 +62,27 @@ jobs:
         run: |
           node scripts/run-v13-disposable-postgres.mjs src/direct-review/provision.postgres.test.ts "$(git rev-parse HEAD)" controlled-run
           node scripts/run-v13-disposable-postgres.mjs src/direct-review/ownerClient.test.ts controlled-run
+
+      - name: Build and pin exact private pricing issuer
+        working-directory: artifacts/api-server
+        run: |
+          node scripts/build-direct-review.mjs --private-owner > /tmp/strata-private-issuer.json
+          node --input-type=module -e 'import {readFileSync} from "node:fs"; import assert from "node:assert/strict"; const m=JSON.parse(readFileSync("/tmp/strata-private-issuer.json","utf8")); assert.equal(m.target,"private-owner"); assert.equal(m.dirty,false); assert.match(m.sourceDigest,/^[a-f0-9]{64}$/); console.log("STRATA_FIXTURE_ISSUER_DIGEST="+m.sourceDigest);' >> "$GITHUB_ENV"
+          echo "STRATA_TEST_CHROME=$(node -e 'console.log(require("playwright").chromium.executablePath())')" >> "$GITHUB_ENV"
+      - name: Qualify unchanged Champion class ceilings through real owner browser and signed fixture wire
+        working-directory: artifacts/api-server
+        run: |
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directNativeCombined.postgres.test.ts ${{ matrix.fee }} "$(git rev-parse HEAD)" controlled-run brti-incident class-50-52
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directNativeCombined.postgres.test.ts ${{ matrix.fee }} "$(git rev-parse HEAD)" controlled-run brti-price class-50R-52
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directNativeCombined.postgres.test.ts ${{ matrix.fee }} "$(git rev-parse HEAD)" controlled-run class-recross
+      - name: Qualify historical-fee successor and stale or revoked source rejection
+        if: matrix.fee == 'durable'
+        working-directory: artifacts/api-server
+        run: |
+          for scenario in 15000 stale-market no-consent wrong-hash revoked changed; do
+            node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directNativeCombined.postgres.test.ts durable "$(git rev-parse HEAD)" controlled-run fee-window "$scenario"
+          done
+      - name: Refuse stale wire evidence without changing the deadline
+        if: matrix.fee == 'reviewed'
+        working-directory: artifacts/api-server
+        run: node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directNativeCombined.postgres.test.ts reviewed "$(git rev-parse HEAD)" controlled-run brti-late class-49-47-double
