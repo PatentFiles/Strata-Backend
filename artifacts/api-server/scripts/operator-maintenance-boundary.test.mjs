@@ -47,3 +47,22 @@ test('BRTI image worker probe refuses missing scope before network and isolates 
   for(const text of ['worker_probe_write_transport_denied','worker_probe_other_provider_denied','worker_probe_database_denied','worker_probe_order_dispatch_denied','fixtureAccount:true','customerAccountStarted:false','ProductionWorker','source.capture'])assert.ok(source.includes(text),text);
  }finally{rmSync(root,{recursive:true,force:true});}
 });
+test('operator pricing preparation is not an API capability and denies unscoped use',()=>{
+ const root=mkdtempSync(join(tmpdir(),'strata-operator-pricing-'));
+ try{
+  const outfile=join(root,'operator.cjs');
+  buildSync({entryPoints:['src/operatorStoppedPricingPreparationMain.ts'],bundle:true,platform:'node',format:'cjs',outfile,
+   external:['pg-native','pdfjs-dist','pdfjs-dist/*','pino','pino-pretty'],logLevel:'silent'});
+  const env={};for(const k of ['PATH','Path','SystemRoot','WINDIR','TEMP','TMP'])if(process.env[k])env[k]=process.env[k];
+  const result=spawnSync(process.execPath,[outfile],{env,encoding:'utf8',timeout:10000});
+  assert.equal(result.status,1);assert.match(result.stderr,/operator_stopped_pricing_refused/);
+  const cli=readFileSync('src/operatorStoppedPricingPreparationMain.ts','utf8');
+  assert.match(cli,/operator_preparation_http_write_denied/);
+  assert.match(cli,/operator_preparation_execution_must_be_off/);
+  assert.doesNotMatch(readFileSync('src/index.ts','utf8'),/operatorStoppedPricingPreparation/);
+  const core=readFileSync('src/lib/strata/operatorStoppedPricingPreparation.ts','utf8');
+  assert.match(core,/OPERATOR_DISABLE_ONLY_NOT_OWNER_CONSENT/);
+  assert.match(core,/execution_enabled=false,kill_switch=true/);
+  assert.doesNotMatch(core,/SET cash_micros|SET policy_id|SET owner_held_policy|kill_switch=false|execution_enabled=true/);
+ }finally{rmSync(root,{recursive:true,force:true});}
+});

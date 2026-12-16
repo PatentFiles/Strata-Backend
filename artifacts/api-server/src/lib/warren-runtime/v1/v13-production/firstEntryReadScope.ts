@@ -11,7 +11,7 @@ export function firstEntryReads(owner:string,account:string,sha:string){
  const current=reads.getStore();
  return !!current?.active&&current.owner===owner&&current.account===account&&current.sha===sha&&
    /^[a-f0-9]{40}$/.test(sha)&&process.env.RAILWAY_GIT_COMMIT_SHA===sha&&
-   process.env.STRATA_DIRECT_FIRST_READ_BATCH_SHA===sha;
+   process.env.STRATA_WARREN_DIRECT_FIRST_READ_BATCH_SHA===sha;
 }
 
 // This hint can select only the stronger locked read. Authority is proven
@@ -19,5 +19,5 @@ export function firstEntryReads(owner:string,account:string,sha:string){
 export function classWireReads(owner:string,account:string,sha:string,policy:string) {
  return firstEntryReads(owner,account,sha)&&reads.getStore()?.classPolicy===policy&&
   /^[0-9a-f]{64}$/.test(policy)&&
-  process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA===sha;
+  process.env.STRATA_WARREN_DIRECT_CHAMPION_IOC_V2_SHA===sha;
 }
