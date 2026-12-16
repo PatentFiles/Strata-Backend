@@ -3,7 +3,7 @@ import type {Pool,PoolClient} from "pg";
 import {decodeJwt,type JWTVerifyGetKey} from "jose";
 import {verifySupabaseAccessToken} from "../lib/strata/supabaseAuth";
 import {
-  isAccount,isDigest,isUser,matchesDiagnostic,policyDigest,retainedDiagnostic,roundingPolicy,controlledRunRules,
+  isAccount,isDigest,isUser,sha256,matchesDiagnostic,policyDigest,retainedDiagnostic,roundingPolicy,controlledRunRules,
 } from "../lib/strata/directRoundingReviewEvidence";
 import {type IssuerScope} from "./config";
 import {OWNER_APPROVE_DIRECT,OWNER_REVOKE_DIRECT,ownerDecision,OWNER_APPROVE_RUN,OWNER_REVOKE_RUN,runDecision} from "./decision";
@@ -16,7 +16,7 @@ const refused = (reason:string) => ({ok:false as const,reason,reviewRecorded:fal
 const fields = (v:unknown, names:string[]): v is Record<string,unknown> =>
   !!v && typeof v==="object" && !Array.isArray(v) && Object.keys(v).length===names.length &&
   names.every(k=>Object.hasOwn(v,k));
-type Session = {subject:string; expiresMs:number};
+type Session = {subject:string; expiresMs:number; sessionBinding?:string};
 type Action = "preflight"|"preview"|"confirm"|"revoke";
 
 async function gate(c:PoolClient, scope:IssuerScope, actor:string|null, account:string|null, decision:string|null) {
@@ -140,6 +140,9 @@ export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey,publish
         if (who.issuer!==scope.binding.authIssuer || claims.role!=="authenticated" || !claims.exp ||
             !Number.isSafeInteger(claims.exp*1000)) throw Error();
         session={subject:who.subject.toLowerCase(),expiresMs:claims.exp*1000};
+        // Match the verified Supabase session binding, retained only in memory.
+        if(action.startsWith("policy/")&&isUser(claims.session_id))
+          session.sessionBinding=sha256(JSON.stringify([who.subject,who.issuer,claims.session_id]));
       } catch { return void res.status(401).json(refused("verified_aal2_required")); }
       const result=price&&action.startsWith("policy/")?await price(action,session,req.body):
         await review(db,scope,action as Action,session,req.body);

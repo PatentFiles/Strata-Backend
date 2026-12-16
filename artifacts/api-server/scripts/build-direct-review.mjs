@@ -14,6 +14,7 @@ const paths = ["artifacts/api-server/src/direct-review","artifacts/api-server/sr
   "artifacts/api-server/scripts/build-direct-review.mjs","scripts/build-metadata.mjs",
   "artifacts/api-server/package.json","pnpm-lock.yaml","docs/qualification/direct-rounding-custody.sql",
   "docs/qualification/direct-review-controlled-run.sql","docs/qualification/champion-v2-install.sql",
+  "docs/qualification/champion-v2-successor.sql",
   "artifacts/api-server/src/lib/v13MoneyPolicyCodec.ts",
   "artifacts/api-server/railway.direct-review.json"];
 const metadata = captureBuildMetadata(root,paths);

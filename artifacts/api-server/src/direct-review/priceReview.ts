@@ -9,12 +9,14 @@ const ceiling="DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1"
 const approve="APPROVE_CHAMPION_CEILING_V2_WITH_HOLD";
 const feeConsent="ACCEPT_CHAMPION_MAX_FEE_EVIDENCE_15000_TO_5000_MS_V1";
 const modelConsent="BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1";
+const successorConsent="APPROVE_SAME_CHAMPION_TERMS_FOR_NEW_RELEASE_V1";
 const revoke="REVOKE_CHAMPION_CEILING_V2_KEEP_HOLD";
 const denied={ok:false,reason:"owner_policy_unavailable",reviewRecorded:false,releaseAuthorized:false,tradingAuthorized:false};
 const terms={scoutCents:52,confirmCents:53,entryCents:1500,capitalCents:4500};
 type Policy=ReturnType<typeof decodePolicy>;
-type Session={subject:string;expiresMs:number};
-type Preview={owner:string;account:string;p:Policy;nonce:string;issued:string;until:number;action:"approve"|"revoke"};
+type Session={subject:string;expiresMs:number;sessionBinding?:string};
+type Preview={owner:string;account:string;p:Policy;nonce:string;issued:string;until:number;action:"approve"|"revoke";
+  successor?:{sessionBinding:string;release:string}};
 
 export function priceEnabled(scope:IssuerScope) {
   const sha=scope.binding.issuerRevision;
@@ -57,7 +59,7 @@ export function priceReview(db:Pool,scope:IssuerScope) {
   return async (path:string,session:Session,body:unknown)=>{
     const write=path!=="policy/preview",withdraw=path==="policy/revoke";
     const req=body as Record<string,unknown>;
-    if(!priceEnabled(scope)||!req||typeof req!=="object"||Array.isArray(req)||!isAccount(req.accountId)
+    if(!["policy/preview","policy/confirm","policy/revoke"].includes(path)||!priceEnabled(scope)||!req||typeof req!=="object"||Array.isArray(req)||!isAccount(req.accountId)
        ||(!write&&Object.keys(req).length!==1)||session.expiresMs<=Date.now())return denied;
     const account=req.accountId,owner=session.subject,sha=scope.binding.issuerRevision;
     for(const [k,v] of pending)if(v.until<=Date.now())pending.delete(k);
@@ -68,7 +70,9 @@ export function priceReview(db:Pool,scope:IssuerScope) {
         ||req.confirmation!==(withdraw?revoke:approve))return denied;
       const expected=!withdraw&&cached.p.maxFeeEvidenceAgeMs===15000?feeConsent:null;
       const bind=!withdraw&&cached.p.feePolicyVersion==="owner_attested_historical_terms_v1";
-      if(Object.keys(req).length!==3+Number(!!expected)+Number(bind)||
+      if(Object.keys(req).length!==3+Number(!!expected)+Number(bind)+Number(!!cached.successor)||
+         (cached.successor?withdraw||cached.successor.release!==sha||cached.successor.sessionBinding!==session.sessionBinding||
+           req.successorConsent!==successorConsent:"successorConsent" in req)||
          (bind?req.modelConsent!==modelConsent:"modelConsent" in req)||
          (expected?req.feeConsent!==expected:"feeConsent" in req))return denied;
       pending.delete(digest as string);
@@ -91,13 +95,14 @@ export function priceReview(db:Pool,scope:IssuerScope) {
       const until=Math.min(cached?.until??now.getTime()+120000,e.evidenceValidUntilMs,session.expiresMs);
       if(!(until>Math.max(Date.now(),now.getTime())))return denied;
       const next=cached&&!withdraw?{...cached.p,id:"class-v2-"+sha+"-"+digest,version:cached.p.version+1,
-        maxFeeEvidenceAgeMs:feeTerms(cached.p,true).feeMs,
+        maxFeeEvidenceAgeMs:feeTerms(cached.p,!cached.successor).feeMs,
         feeSourceUrl:cached.p.feePolicyVersion==="owner_attested_historical_terms_v1"
           ?"strata-durable-owner-fee://"+nonce:cached.p.feeSourceUrl,
         supersedesPolicyId:cached.p.id,entryLimitSource:ceiling as typeof ceiling,approvedAt:now}:null;
       const nextHash=next?computeV13LiveMoneyPolicyHash(next):null;
       const input={action:cached?.action??"preview",issued,nonce,rules:controlledRunRules,documentation:policyDigest,sha,
          ...(write?{digest,confirmation:req.confirmation,nextHash,confirmedAt:now.toISOString(),
+           ...(cached?.successor?{successorConsent}:{}),
            ...(req.modelConsent!==undefined?{modelConsent:req.modelConsent}:{}),
            ...(req.feeConsent!==undefined?{feeConsent:req.feeConsent}:{})}:{})};
       const value=(await c.query("SELECT private.strata_champion_policy_gate_v2($1,$2,$3,$4,$5) AS v",
@@ -105,16 +110,31 @@ export function priceReview(db:Pool,scope:IssuerScope) {
       if(!value||!isDigest(value.digest)||Date.now()>=until||!priceEnabled(scope))return denied;
       if(!cached) {
         const p=decodePolicy(value.policy);
-        const feeMode=validate(p,account,owner,value.fee,value.action==="approve");
-        const window=feeTerms(p,value.action==="approve");
+        // Derive the transition from the server-read policy. The client cannot
+        // choose a source release, edit the policy, or downgrade to first approval.
+        const successor=value.action==="approve"&&p.entryLimitSource===ceiling;
+        const legacy=value.action==="approve"&&!successor;
+        const feeMode=validate(p,account,owner,value.fee,legacy);
+        const window=feeTerms(p,legacy);
+        let successorScope:Preview["successor"];
+        if(successor){
+          if(!isDigest(session.sessionBinding)||value.successorConsent!==successorConsent||
+             typeof value.previousRelease!=="string"||!/^[a-f0-9]{40}$/.test(value.previousRelease)||
+             value.previousRelease===sha||!/^class-v2-[a-f0-9]{40}-[a-f0-9]{64}$/.test(p.id)||
+             p.id.slice(9,49)!==value.previousRelease||!Number.isSafeInteger(p.version)||p.version<2||
+             !p.supersedesPolicyId||p.supersedesPolicyId===p.id||p.strategyVersion!=="V1.3")return denied;
+          successorScope={sessionBinding:session.sessionBinding,release:sha};
+        }else if("previousRelease" in value||"successorConsent" in value)return denied;
         if(value.modelConsent!==(feeMode==="durable"&&value.action==="approve"?modelConsent:null)||
            value.previousFeeMs!==window.previousFeeMs||value.feeMs!==window.feeMs||
            value.feeConsent!==window.feeConsent)return denied;
         if(!["approve","revoke","revoked"].includes(value.action)||pending.size>=128)return denied;
-        if(value.action!=="revoked")pending.set(value.digest,{owner,account,p,nonce,issued,until,action:value.action});
+        if(value.action!=="revoked")pending.set(value.digest,{owner,account,p,nonce,issued,until,action:value.action,
+          ...(successorScope?{successor:successorScope}:{})});
         return {...denied,ok:true,reason:"owner_policy_preview",accountId:account,action:value.action,
           previewUntilMs:until,previewDigest:value.digest,feeMode,policyHash:p.policyHash,releaseSha:sha,
           entryVersion:ceiling,terms,modelConsent:value.modelConsent,quoteMs:p.maxQuoteAgeMs,...window,parameterHash:p.strategyParameterHash,
+          ...(successor?{previousRelease:value.previousRelease,successorConsent}:{}),
           ...(value.action==="approve"?{confirmation:approve}:value.action==="revoke"?{revocation:revoke}:{})};
       }
       if(value.digest!==digest||value.id!==(next?.id??cached.p.id)||

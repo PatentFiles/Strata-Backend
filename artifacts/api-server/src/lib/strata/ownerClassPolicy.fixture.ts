@@ -11,7 +11,7 @@ import {preflight,reviewApp} from "../../direct-review/service";
 import {checkIssuerRoles} from "../../direct-review/preflight";
 import {checkPriceIssuer} from "../../direct-review/pricePreflight";
 import {readDirectRun} from "./directControlledRun";
-import {controlledRunRules,policyDigest,retainedDiagnostic} from "./directRoundingReviewEvidence";
+import {controlledRunRules,policyDigest,retainedDiagnostic,sha256} from "./directRoundingReviewEvidence";
 import {CLASS_IOC_V2} from "../v13ClassIocTerms";
 
 const key="sb_publishable_disposabletestonly0001";
@@ -22,7 +22,7 @@ const windowCase=process.env.STRATA_FIXTURE_FEE_WINDOW;
 const endpoint="/rounding/direct/owner/";
 const path=endpoint+"policy/";
 
-async function browserDecision(origin:string,auth:string,low:string,high:string,account:string,sha:string,durable:boolean,previous:number){
+async function browserDecision(origin:string,auth:string,low:string,high:string,account:string,sha:string,durable:boolean,previous:number,previousSha?:string){
   assert.ok(process.env.STRATA_TEST_CHROME);
   const {chromium}=require("playwright"),factor=randomUUID(),challenge=randomUUID();
   const browser=await chromium.launch({headless:true,executablePath:process.env.STRATA_TEST_CHROME,
@@ -60,6 +60,10 @@ async function browserDecision(origin:string,auth:string,low:string,high:string,
     const text=await page.textContent("#evidence");
     for(const phrase of [account,sha,"50¢ SCOUT may pay 52¢","53¢","$15","$45",durable?"durable":"reviewed","Hold to settlement"])
       assert.ok(text.includes(phrase),"class_missing_term");
+    if(previousSha){
+      assert.ok(text.includes("Previous release "+previousSha)&&text.includes("New release "+sha));
+      assert.ok((await page.textContent("#attest")).includes("replacing my previous pricing approval"));
+    }
     if(durable){
       assert.ok(text.includes("The historical document may be out of date."));
       assert.ok((await page.textContent("#attest")).includes("bind the same historical fee document"));
@@ -77,7 +81,7 @@ async function browserDecision(origin:string,auth:string,low:string,high:string,
       assert.ok(text.includes("Fee evidence up to "+previous+" ms"));
       assert.equal(await page.isVisible("#feeAck"),false);
     }
-    await page.getByText("Approve Champion pricing",{exact:true}).click();
+    await page.getByText(previousSha?"Approve Champion pricing for this release":"Approve Champion pricing",{exact:true}).click();
     await page.getByText(/Champion pricing approved/).waitFor();
     assert.deepEqual(received,["preview","confirm"]);assert.deepEqual([logins,verified,invalid],[1,1,0]);
     assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0);
@@ -92,8 +96,15 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
   assert.equal(retainedDiagnostic.deploymentId,"10000000-0000-4000-8000-000000000001");
   assert.equal(sha,process.env.STRATA_COMBINED_FIXTURE_SHA);assert.equal(legacy.binding.issuerSourceDigest,process.env.STRATA_FIXTURE_ISSUER_DIGEST);
   assert.equal(process.env.RAILWAY_GIT_COMMIT_SHA,sha);
+  const successorProfile=process.env.STRATA_FIXTURE_POLICY_SUCCESSOR==="true";
+  if(successorProfile){
+    assert.equal(windowCase,"5000");
+    for(const flag of ["LIVE_EXECUTION_ENABLED","V13_PRODUCTION_EXECUTION_ENABLED","FORWARD_TEST_PRODUCTION_WORKER_ENABLED"])
+      assert.equal(process.env[flag],"false");
+    console.log("CLASS_SUCCESSOR_SYNTHETIC_ISSUER_ONLY");
+  }
   const dsn=new URL(url);dsn.username="strata_direct_review_service";
-  const scope={...legacy,runMode:true};
+  let scope={...legacy,runMode:true};
   const original=async()=> (await db.query(`SELECT a.policy_id,a.owner_held_policy, p.entry_limit_source, p.policy_hash, p.max_fee_evidence_age_ms AS fee_ms,
     (SELECT prosrc FROM pg_proc WHERE oid='public.strata_check_owner_held_policy()'::regprocedure) AS guard,
     (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='public.v13_live_money_policy'::regclass
@@ -164,7 +175,8 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
   assert.equal((await worker.query(`SELECT 1 FROM private.strata_class_review_v2`)).rowCount,0);
   const keys=await generateKeyPair("RS256"),foreign=await generateKeyPair("RS256");
   const jwks=createLocalJWKSet({keys:[{...await exportJWK(keys.publicKey),alg:"RS256",use:"sig"}]});
-  const jwt=(subject=owner,aal="aal2",signer=keys.privateKey,exp="4m")=>new SignJWT({role:"authenticated",aal})
+  const jwt=(subject=owner,aal="aal2",signer=keys.privateKey,exp="4m",session=successorProfile)=>new SignJWT({role:"authenticated",aal,
+    ...(session?{session_id:randomUUID()}:{})})
     .setProtectedHeader({alg:"RS256"}).setSubject(subject).setAudience("authenticated").setIssuer(scope.binding.authIssuer)
     .setIssuedAt().setExpirationTime(exp).sign(signer);
   const high=await jwt(),low=await jwt(owner,"aal1");
@@ -176,7 +188,7 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
         await probe.query("BEGIN READ ONLY");
         assert.ok(await checkPriceIssuer(probe),"class_issuer_inventory");
         assert.ok(await checkIssuerRoles(probe,true),"class_issuer_isolation");
-        const input={action:"preview",issued:new Date(Date.now()-121000).toISOString(),nonce:randomUUID(),sha,
+        const input={action:"preview",issued:new Date(Date.now()-121000).toISOString(),nonce:randomUUID(),sha:scope.binding.issuerRevision,
           rules:controlledRunRules,documentation:policyDigest};
         const r=await probe.query("SELECT private.strata_champion_policy_gate_v2($1,$2,$3,$4,$5) AS v",
           [scope.custodyId,scope.binding,owner,account,input]);
@@ -198,7 +210,7 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
       const preview=async()=>{
         const r=await post("preview",{accountId:account});
         assert.equal(r.code,200,"class_preview_refused");assert.equal(r.reviewRecorded,false);
-        assert.equal(r.releaseSha,sha);assert.equal(r.feeMode,durable?"durable":"reviewed");
+        assert.equal(r.releaseSha,scope.binding.issuerRevision);assert.equal(r.feeMode,durable?"durable":"reviewed");
         assert.equal(r.releaseAuthorized,false);assert.equal(r.tradingAuthorized,false);
         return r;
       };
@@ -297,6 +309,15 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
     assert.equal((await original()).policy_hash,old.policy_hash);
     if(durable)assert.deepEqual((await db.query(`SELECT approved_policy_hash,entry_revoked FROM private.strata_durable_owner_fee_model
       JOIN private.strata_durable_owner_fee_state USING(model_id)`)).rows,[{approved_policy_hash:old.policy_hash,entry_revoked:false}]);
+    if(successorProfile){
+      // Use a short synthetic custody interval *before* the first class
+      // approval, so the successor can observe real PG-clock expiry.
+      const shortened=await db.query(`UPDATE private.strata_direct_review_custody_v1
+        SET valid_until=clock_timestamp()+$2::int*interval '1 second'
+        WHERE id=$1 AND revoked_at IS NULL AND NOT EXISTS(SELECT FROM private.strata_class_review_v2)`,
+        [scope.custodyId,process.env.STRATA_TEST_CHROME?12:4]);
+      assert.equal(shortened.rowCount,1);
+    }
     if(process.env.STRATA_TEST_CHROME)await browserDecision(app.origin,scope.binding.authIssuer,low,high,account,sha,durable,old.fee_ms);
     else{
       const v=await app.preview(),second=await app.preview(),invoke=()=>app.post("confirm",payload(v));
@@ -331,7 +352,7 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
         AND a.owner_held_policy->>'policyHash'=p.policy_hash AND a.owner_held_policy->>'name'='HOLD_TO_SETTLEMENT_V1'
       WHERE c.account_id=$1 AND c.owner_id=$2 AND c.release_sha=$3 AND c.evidence->>'source'=$4`,
       [account,owner,sha,legacy.binding.issuerSourceDigest]);
-    assert.equal(receipts.rowCount,1);const row=receipts.rows[0];
+    assert.equal(receipts.rowCount,1);let row=receipts.rows[0];
     assert.deepEqual([row.predecessor_ms,row.previous_ms,row.successor_ms,row.approved_ms,row.window_opt_in,row.unchanged],
       [old.fee_ms,old.fee_ms,expected,expected,old.fee_ms===15000?consent:null,true]);
     assert.deepEqual(await otherSnapshot(),otherBefore);
@@ -358,6 +379,168 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
     await assert.rejects(db.query("UPDATE public.v13_production_account SET owner_held_policy=NULL WHERE id=$1",[account]),/owner_held_policy_immutable/);
     assert.equal((await worker.query("SELECT 1 FROM private.strata_current_class_v2")).rowCount,1);
     console.log("CLASS_HOLD_INSTALL_DOWN_REINSTALL_RESTART_REVOKED_PREDECESSOR_VERIFIED");
+    if(successorProfile){
+      // The original approval above is the only source of the predecessor. All
+      // following data is confined to this synthetic, loopback-only cluster.
+      const previous=row,priorSlot=scope.custodyId,newSlot=randomUUID();
+      const nextSha=sha256("synthetic successor of "+sha).slice(0,40);
+      const nextBinding={...scope.binding,issuerRevision:nextSha,
+        issuerSourceDigest:sha256("synthetic successor of "+scope.binding.issuerSourceDigest)};
+      const successorConsent="APPROVE_SAME_CHAMPION_TERMS_FOR_NEW_RELEASE_V1";
+      const retained=async()=>(await db.query(`SELECT to_jsonb(c) AS receipt,
+          (SELECT jsonb_agg(to_jsonb(d) ORDER BY d.scope_generation) FROM private.strata_direct_rounding_authority d WHERE d.account_id=c.account_id) AS direct,
+          (SELECT jsonb_agg(to_jsonb(d) ORDER BY d.scope_generation) FROM private.strata_direct_rounding_review_audit d WHERE d.account_id=c.account_id) AS audits,
+          (SELECT to_jsonb(a)-ARRAY['policy_id','owner_held_policy'] FROM public.v13_production_account a WHERE a.id=c.account_id) AS account,
+          (SELECT to_jsonb(w) FROM private.kalshi_account_worker_lease w WHERE w.execution_account_id=c.account_id) AS lease
+        FROM private.strata_class_review_v2 c WHERE c.policy_id=$1 AND c.release_sha=$2`,
+        [previous.policy_id,sha])).rows[0];
+      await db.query(`INSERT INTO private.kalshi_account_worker_lease(execution_account_id,owner_user_id,
+         financial_account_id,provider_connection_id,vault_secret_id,holder_id,fencing_token,state,
+         credential_fingerprint,heartbeat_at,released_at)
+        SELECT $1,owner_user_id,financial_account_id,provider_connection_id,vault_secret_id,
+          'offline-released',1,'released',key_fingerprint,clock_timestamp(),clock_timestamp()
+        FROM private.kalshi_connection_credentials WHERE owner_user_id=$2 AND role='restricted_execution' AND revoked_at IS NULL
+        ON CONFLICT(execution_account_id) DO NOTHING`,[account,owner]);
+      const baseline=await retained();
+      assert.equal(baseline.lease.state,"released");assert.equal(baseline.lease.arm_requested,false);
+      assert.equal(baseline.account.execution_enabled,false);assert.equal(baseline.account.kill_switch,true);
+      assert.equal(baseline.receipt.evidence.custody,priorSlot);
+      // Expiry uses the database clock. Never rewrite a class receipt, a past
+      // confirmation time or a credential to make the evidence look current.
+      await db.query("SELECT pg_sleep(greatest(0,extract(epoch FROM valid_until-clock_timestamp()))+0.01) FROM private.strata_direct_review_custody_v1 WHERE id=$1",[priorSlot]);
+      assert.equal((await app.post("preview",args)).code,403,"expired slot");
+      const switched=await db.query(`WITH retired AS (
+        UPDATE private.strata_direct_review_custody_v1 SET revoked_at=clock_timestamp()
+        WHERE id=$1 AND account_id=$2 AND owner_user_id=$3 AND revoked_at IS NULL AND valid_until<=clock_timestamp()
+        RETURNING *)
+        INSERT INTO private.strata_direct_review_custody_v1(id,service_binding,account_id,owner_user_id,financial_account_id,
+          provider_connection_id,execution_fingerprint,verification_fingerprint,configured_at,valid_until)
+        SELECT $4,$5,account_id,owner_user_id,financial_account_id,provider_connection_id,execution_fingerprint,
+          verification_fingerprint,revoked_at,revoked_at+interval '1 hour' FROM retired`,
+        [priorSlot,account,owner,newSlot,nextBinding]);
+      assert.equal(switched.rowCount,1);
+      assert.equal((await db.query(`SELECT 1 FROM private.strata_direct_review_custody_v1 a
+        JOIN private.strata_direct_review_custody_v1 b ON a.revoked_at=b.configured_at AND a.valid_until<=b.configured_at
+        JOIN private.strata_class_review_v2 c ON c.evidence->>'custody'=a.id::text
+          AND c.confirmed_at>=a.configured_at AND c.confirmed_at<a.valid_until
+        WHERE a.id=$1 AND b.id=$2 AND a.service_binding-ARRAY['issuerRevision','issuerSourceDigest']
+          =b.service_binding-ARRAY['issuerRevision','issuerSourceDigest']
+          AND a.execution_fingerprint=b.execution_fingerprint AND a.verification_fingerprint=b.verification_fingerprint`,
+        [priorSlot,newSlot])).rowCount,1);
+      await app.close();scope={...scope,custodyId:newSlot,binding:nextBinding};
+      process.env.RAILWAY_GIT_COMMIT_SHA=process.env.STRATA_DIRECT_OWNER_RUN_SHA=process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA=nextSha;
+      app=await launch();
+      assert.equal((await app.post("preview",args)).code,403,"original gate must refuse a new release");
+      console.log("CLASS_TECHNICAL_RENEWAL_ALONE_DENIED");
+      // Restore the actual stopped financial view in this disposable schema.
+      // No maintenance window, PIN or account preference is installed.
+      const flat=readFileSync("../../docs/qualification/owner-maintenance.sql","utf8");
+      const v=flat.indexOf("CREATE VIEW private.strata_maintenance_flat_v1 ");
+      const end=flat.indexOf("REVOKE ALL ON private.strata_maintenance_flat_v1 ",v);
+      assert.ok(v>=0&&end>v);
+      if(!(await db.query("SELECT to_regclass('private.strata_maintenance_flat_v1') AS relation")).rows[0].relation)
+        await db.query(flat.slice(v,end)+"REVOKE ALL ON private.strata_maintenance_flat_v1 FROM PUBLIC;");
+      const ready=async()=>{
+        const probes=await worker.query(sql("successor-preflight")) as unknown as {rows:{successor_ready:boolean}[]}[];
+        return probes.flatMap(r=>r.rows).map(r=>r.successor_ready);
+      };
+      const upgrade=sql("successor");
+      assert.deepEqual(await ready(),[false]);
+      const unsafe=await db.connect();
+      try{
+        await unsafe.query("BEGIN");
+        await unsafe.query("UPDATE private.kalshi_account_worker_lease SET arm_requested=true WHERE execution_account_id=$1",[account]);
+        await assert.rejects(unsafe.query(upgrade),/stopped_scope_required/);
+      }finally{await unsafe.query("ROLLBACK");unsafe.release();}
+      assert.deepEqual(await ready(),[false]);
+      await db.query(upgrade);await db.query(upgrade);
+      assert.deepEqual(await ready(),[true]);
+      console.log("SUCCESSOR_ACTIVE_ARM_REFUSED_EXACT_PAIR_VERIFIED");
+      assert.deepEqual(await retained(),baseline);
+      assert.equal((await original()).policy_id,previous.policy_id);
+      const checks=await worker.query(sql("worker-preflight")) as unknown as {rows:object[]}[];
+      assert.deepEqual(checks.flatMap(x=>x.rows),[{worker_cannot_issue:true,receipt_read_only:true,policy_gate_pinned:true}]);
+      await assert.rejects(worker.query("SELECT private.strata_champion_policy_gate_v2(NULL,NULL,NULL,NULL,NULL)"),{code:"42501"});
+      await app.close();app=await launch();
+      const first=await app.preview();
+      assert.equal(first.action,"approve");assert.equal(first.previousRelease,sha);assert.equal(first.releaseSha,nextSha);
+      assert.equal(first.successorConsent,successorConsent);assert.equal(first.policyHash,previous.policy_hash);
+      assert.equal(first.modelConsent,begin.modelConsent);assert.equal(first.feeConsent,null);
+      assert.equal(first.feeMs,expected);assert.equal(first.previousFeeMs,expected);
+      const packet={...payload(first),successorConsent};
+      const missingSession=await jwt(owner,"aal2",keys.privateKey,"4m",false);
+      assert.equal((await app.post("preview",args,missingSession)).code,403);
+      for(const tok of [await jwt(),missingSession,wrong])assert.equal((await app.post("confirm",packet,tok)).code,403);
+      for(const invalid of [payload(first),{...packet,successorConsent:"ACCEPT"},{...packet,previousRelease:sha},
+          {...packet,accountId:otherAccount},{...packet,feeConsent:consent},{...packet,previewDigest:"0".repeat(64)}])
+        assert.equal((await app.post("confirm",invalid)).code,403);
+      if(durable){
+        const {modelConsent:_,...missing}=packet;
+        assert.equal((await app.post("confirm",missing)).code,403);
+      }
+      const before=await original();
+      // A late failure on the final account write must roll back the new
+      // receipt, old policy retirement, HOLD replacement and fee state.
+      await db.query("ALTER TABLE public.v13_production_account ADD CONSTRAINT refuse_successor CHECK (policy_id NOT LIKE 'class-v2-"+nextSha+"-%')");
+      try{assert.equal((await app.post("confirm",packet)).code,403);}
+      finally{await db.query("ALTER TABLE public.v13_production_account DROP CONSTRAINT refuse_successor");}
+      assert.deepEqual(await retained(),baseline);assert.deepEqual(await original(),before);
+      assert.equal((await db.query("SELECT 1 FROM private.strata_class_review_v2")).rowCount,1);
+      if(durable)assert.deepEqual((await db.query(`SELECT m.approved_policy_hash FROM private.strata_durable_owner_fee_model m
+        JOIN private.strata_durable_owner_fee_state s USING(model_id) WHERE NOT s.entry_revoked`)).rows,
+        [{approved_policy_hash:previous.policy_hash}]);
+      const fresh=await app.preview(),competing=await app.preview();
+      const send=(v:any)=>app.post("confirm",{...payload(v),successorConsent});
+      if(process.env.STRATA_TEST_CHROME)
+        await browserDecision(app.origin,scope.binding.authIssuer,low,high,account,nextSha,durable,expected,sha);
+      else{
+        const both=await Promise.all([send(fresh),send(competing)]);
+        assert.deepEqual(both.map(v=>v.code).sort(),[200,403]);
+        const success=both.find(v=>v.code===200);
+        assert.equal(success.reviewRecorded,true);assert.equal(success.releaseAuthorized,false);assert.equal(success.tradingAuthorized,false);
+      }
+      for(const v of [fresh,competing])assert.equal((await send(v)).code,403);
+      await app.close();app=await launch();
+      const reread=await app.preview();assert.equal(reread.action,"revoke");assert.equal(reread.successorConsent,undefined);
+      assert.equal((await app.post("revoke",{...payload(reread),successorConsent})).code,403);
+      const amended=await db.query(`SELECT c.*,p.fee_source_url,p.version AS policy_version
+        FROM private.strata_class_review_v2 c
+        JOIN public.v13_live_money_policy p ON p.id=c.policy_id AND p.state='APPROVED' AND p.policy_hash=c.policy_hash
+        JOIN public.v13_live_money_policy prior ON prior.id=c.predecessor AND prior.state='REVOKED'
+          AND p.supersedes_policy_id=prior.id AND p.version=prior.version+1 AND c.previous_hash=prior.policy_hash
+          AND p.entry_limit_source=prior.entry_limit_source AND p.fee_policy_version=prior.fee_policy_version
+          AND p.max_fee_evidence_age_ms=prior.max_fee_evidence_age_ms
+        WHERE c.owner_id=$1 AND c.account_id=$2 AND c.release_sha=$3 AND c.predecessor=$4
+          AND c.decision=encode(sha256(convert_to(c.evidence::text,'UTF8')),'hex')`,
+        [owner,account,nextSha,previous.policy_id]);
+      assert.equal(amended.rowCount,1);row=amended.rows[0];
+      assert.equal(row.policy_hash,reread.policyHash);assert.notEqual(row.policy_hash,previous.policy_hash);
+      const evidence=row.evidence;
+      assert.equal(evidence.previousDecision,baseline.receipt.decision);
+      assert.equal(evidence.successorConsent,successorConsent);assert.equal(evidence.previousRelease,sha);
+      assert.equal(evidence.custody,newSlot);assert.equal(evidence.source,nextBinding.issuerSourceDigest);
+      for(const name of ["execution","verification","executionId","verificationId","executionAt","verificationAt",
+        "provider","connection","diagnostic","rules","documentation","feeDigest","feeVersion","formula",
+        "champion","parameters","brtiMs","quoteMs","feeMs","scoutMicros","confirmMicros","entryCents","capitalCents","hold"])
+        assert.equal(evidence[name],baseline.receipt.evidence[name],name);
+      if(durable){
+        assert.equal(evidence.previousModel,baseline.receipt.evidence.successorModel);
+        assert.equal(evidence.modelConsent,begin.modelConsent);
+        assert.equal(row.fee_source_url,"strata-durable-owner-fee://"+evidence.successorModel);
+        const models=await db.query(`SELECT 1 FROM private.strata_durable_owner_fee_model m
+          JOIN private.strata_durable_owner_fee_state s USING(model_id)
+          WHERE NOT s.entry_revoked AND m.approved_policy_hash=$1 AND m.model_id=$2 AND m.execution_account_id=$3
+          AND m.owner_user_id=$4 AND m.release_commit_sha=$5 AND m.official_source_digest=$6`,
+          [row.policy_hash,evidence.successorModel,account,owner,sha,evidence.feeDigest]);
+        assert.equal(models.rowCount,1);
+      }else assert.equal(evidence.modelConsent,undefined);
+      assert.equal((await db.query("SELECT 1 FROM private.strata_durable_fee_release_authorization")).rowCount,0);
+      assert.deepEqual(await retained(),baseline);assert.deepEqual(await otherSnapshot(),otherBefore);
+      assert.deepEqual((await original()).owner_held_policy,{name:"HOLD_TO_SETTLEMENT_V1",ownerId:owner,
+        accountId:account,policyId:row.policy_id,policyHash:row.policy_hash});
+      assert.equal((await db.query("SELECT 1 FROM private.strata_class_review_v2")).rowCount,2);
+      console.log("CLASS_SECOND_EXPLICIT_RELEASE_AAL2_ROLLBACK_AND_DUPLICATE_VERIFIED",durable?"durable":"reviewed");
+    }
     const withdraw=async()=>{
       // During recross, the account is no longer in installer maintenance.
       // Revoking pricing must leave the approved policy and live controls intact.
@@ -374,7 +557,7 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
       const before=await readRevocationState();
       assert.equal(before.entry_limit_source,CLASS_IOC_V2);
       if(windowCase){assert.equal(before.kill_switch,true);assert.equal(before.execution_enabled,false);}
-      const restarted=await launch(),s={ownerId:owner,accountId:account,releaseSha:sha};
+      const restarted=await launch(),s={ownerId:owner,accountId:account,releaseSha:scope.binding.issuerRevision};
       try{
         if(windowCase)assert.equal(await readDirectRun(worker,s),null);
         else assert.ok(await readDirectRun(worker,s));
@@ -394,7 +577,8 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
             if(!waiting)await new Promise(r=>setTimeout(r,10));
           }
           assert.ok(waiting,"class_revoke_not_serialized");
-          if(windowCase)assert.equal((await locked.query("SELECT 1 FROM private.strata_current_class_v2")).rowCount,1);
+          if(successorProfile)assert.equal((await locked.query("SELECT 1 FROM private.strata_current_class_v2 WHERE policy_id=$1",[row.policy_id])).rowCount,1);
+          else if(windowCase)assert.equal((await locked.query("SELECT 1 FROM private.strata_current_class_v2")).rowCount,1);
           else assert.ok(await readDirectRun(locked,s));
         }finally{await locked.query("ROLLBACK");locked.release();}
         const confirmed=await response;
@@ -403,14 +587,22 @@ export async function exercisePolicyAmendment(db:Pool,worker:Pool,owner:string,a
         assert.equal(await readDirectRun(worker,s),null);
         assert.equal((await restarted.preview()).action,"revoked");
         assert.equal((await worker.query("SELECT 1 FROM private.strata_class_revocation_v2")).rowCount,1);
-        assert.equal((await worker.query("SELECT 1 FROM private.strata_current_class_v2")).rowCount,0);
+        if(successorProfile){
+          // The predecessor's historical receipt remains, but its policy was
+          // superseded. No approved class policy can pass the worker join.
+          assert.equal((await worker.query(`SELECT 1 FROM private.strata_current_class_v2 c
+            JOIN public.v13_live_money_policy p ON p.id=c.policy_id AND p.state='APPROVED'`)).rowCount,0);
+        }else assert.equal((await worker.query("SELECT 1 FROM private.strata_current_class_v2")).rowCount,0);
         assert.deepEqual(await otherSnapshot(),otherBefore);
         const after=await readRevocationState();
         assert.deepEqual(after,before);
         assert.equal(after.fee_ms,expected);assert.equal(after.policy_hash,row.policy_hash);
         assert.equal(after.owner_held_policy.name,"HOLD_TO_SETTLEMENT_V1");
         console.log("CLASS_REVOCATION_DENIES_WORKER_VERIFIED");
-      }finally{await restarted.close();}
+      }finally{
+        await restarted.close();
+        if(successorProfile)process.env.RAILWAY_GIT_COMMIT_SHA=process.env.STRATA_DIRECT_OWNER_RUN_SHA=process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA=sha;
+      }
     };
     return {id:row.policy_id as string,hash:row.policy_hash as string,withdraw};
   }finally{await app.close();}

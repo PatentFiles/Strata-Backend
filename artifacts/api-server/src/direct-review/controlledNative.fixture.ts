@@ -95,7 +95,13 @@ export async function installControlledRun(setup:Pool,worker:Pool,owner:string,a
   assert.equal(sha,process.env.STRATA_COMBINED_FIXTURE_SHA);
   assert.equal(await requiresDirectRun(worker,scope),false);
   const original=await createDirectRoundingRegistry(worker,owner)(account);
-  assert.ok(original&&original.authorityExpiresAtMs!==null&&original.scopeGeneration===1);
+  if(process.env.STRATA_FIXTURE_POLICY_SUCCESSOR==="true"){
+    assert.equal(process.env.STRATA_FIXTURE_FEE_WINDOW,"5000");
+    assert.equal(original,null);
+    assert.deepEqual((await setup.query(`SELECT state,review_provenance FROM private.strata_direct_rounding_authority
+      WHERE account_id=$1 ORDER BY scope_generation`,[account])).rows,[
+       {state:"REVOKED",review_provenance:"OWNER_APPROVED"},{state:"REVOKED",review_provenance:"OWNER_REVOKED"}]);
+  }else assert.ok(original&&original.authorityExpiresAtMs!==null&&original.scopeGeneration===1);
   assert.equal(await createDirectRoundingRegistry(worker,owner,()=>Date.now()+7200001)(account),null);
   await setup.query(readFileSync("../../docs/qualification/direct-review-controlled-run.sql","utf8").replaceAll("\r\n","\n"));
 }
