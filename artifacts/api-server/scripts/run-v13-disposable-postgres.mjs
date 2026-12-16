@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 // A new cluster/database and credential-stripped child exist only for this run.
 const api = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const warrenIsolation=process.argv[2]==='--warren-runtime-isolation';
-const warrenCases={committed_refusal:'src/lib/strategies/warrenCommittedRefusal.test.ts',settlement:'src/lib/strata/ownerHoldToSettlement.postgres.test.ts',price_retry:'src/lib/strata/warrenPriceRetryFullCycle.postgres.test.ts',latency:'src/lib/strata/warrenProtectiveLatency.postgres.test.ts',ledger:'src/lib/v13-production/acceptance.test.ts',
+const warrenCases={continuous:'src/lib/v13-production/workerContinuousScheduler.test.ts',committed_refusal:'src/lib/strategies/warrenCommittedRefusal.test.ts',settlement:'src/lib/strata/ownerHoldToSettlement.postgres.test.ts',price_retry:'src/lib/strata/warrenPriceRetryFullCycle.postgres.test.ts',latency:'src/lib/strata/warrenProtectiveLatency.postgres.test.ts',ledger:'src/lib/v13-production/acceptance.test.ts',
  partial:'src/lib/strata/heldSupervisorDispatch.postgres.test.ts',
  no_send:'src/lib/strata/heldSupervisorNoSend.postgres.test.ts',
  ambiguous:'src/lib/strata/heldSupervisorAmbiguous.postgres.test.ts',

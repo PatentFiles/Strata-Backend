@@ -83,6 +83,8 @@ jobs:
           /usr/lib/postgresql/16/bin/initdb --version
           /usr/lib/postgresql/16/bin/pg_ctl --version
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - name: Pin-free Railway release and enabled-feature continuity
+        run: node --test scripts/railway-release.test.mjs
       - name: Audit remediation regression checks (offline)
         run: pnpm --filter @workspace/api-server run test:audit-remediation
       - name: Typecheck workspace
@@ -674,7 +676,8 @@ jobs:
           pnpm run test:warren-protective-read-boundary
           node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenQuoteRefusal.postgres.test.ts
           node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenIncidentSource.postgres.test.ts
-          for scenario in signed selection uncertainty partial no_send ambiguous cycle ledger settlement price_retry committed_refusal; do
+          node scripts/run-v13-disposable-postgres.mjs src/lib/v13-production/workerContinuousScheduler.test.ts
+          for scenario in signed selection uncertainty partial no_send ambiguous cycle ledger settlement price_retry committed_refusal continuous; do
             node scripts/run-v13-disposable-postgres.mjs --warren-runtime-isolation "$scenario"
           done
           for latency in durable reviewed slow database expiry; do
