@@ -1,0 +1,75 @@
+name: No deployment maintenance
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  guard:
+    name: No deployment-maintenance workflow
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node --test scripts/no-deployment-maintenance.test.mjs
+      - run: node scripts/no-deployment-maintenance.mjs
+      - name: Verify retired settings are inert before slow integration suites
+        working-directory: artifacts/api-server
+        run: node --test scripts/public-metadata-prefetch-config.test.mjs scripts/warren-runtime-boundaries.test.mjs
+  retirement:
+    name: Retired maintenance database safety
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: python3 scripts/ci_native_apt_sources.py
+      - name: Install PostgreSQL 17
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl --fail --silent --show-error -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $VERSION_CODENAME-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-17
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+      - working-directory: artifacts/api-server
+        run: |
+          node scripts/run-v13-disposable-postgres.mjs src/routes/retiredMaintenance.postgres.test.ts
+          node scripts/run-v13-disposable-postgres.mjs src/routes/retiredMaintenanceManaged.postgres.test.ts
+  notice:
+    needs: guard
+    if: always() && needs.guard.result == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      # Never check out or execute contributor source in this notification job.
+      - name: Post policy notice to the contributing agent PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          case "$PR_NUMBER" in ''|*[!0-9]*) exit 1;; esac
+          gh pr comment "$PR_NUMBER" --body "Brady and all Strata contributors: this PR failed the required no-deployment-maintenance check. Cross-account maintenance freezes and per-owner maintenance confirmations are retired and must not be reintroduced. Inspect the check output; scanner errors also fail closed. Preserve authentication, normal START/STOP/KILL, reconciliation and order-risk controls. This is a repository policy notice, not a private ChatGPT message."

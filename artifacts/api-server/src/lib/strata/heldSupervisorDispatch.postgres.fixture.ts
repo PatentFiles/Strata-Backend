@@ -892,8 +892,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const baselineIndependentCapture=ProductionExecutor.prototype.captureIndependentEntry;
  let actualV2Executor:ProductionExecutor|undefined;
  let brtiSocket:ReturnType<typeof openDecisionBrtiConnection>|undefined,brtiTimer:ReturnType<typeof setInterval>|undefined;
- if(prepareV2Review||nativeZero||warrenPipeline)ProductionExecutor.prototype.captureIndependentEntry=function(...args){
-   actualV2Executor=this;reads++;return baselineIndependentCapture.apply(this,args);
+ let completedWarrenEntryObservations=0;
+ if(prepareV2Review||nativeZero||warrenPipeline)ProductionExecutor.prototype.captureIndependentEntry=async function(...args){
+   actualV2Executor=this;reads++;
+   const result=await baselineIndependentCapture.apply(this,args);
+   if(warrenPipeline)completedWarrenEntryObservations++;
+   return result;
  };
  let actualV2Witness:V2RecrossProducerWitness|undefined;
  if(inspectTerminalZero)DirectEntrySource.prototype.capture=function(db,signal,afterCommit){
@@ -2075,7 +2079,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     await (await import('../../direct-review/controlledNative.fixture')).withControlledStart(nativeRuntime!,startWorker):await startWorker();
   assert.equal(started.workerStarted,true,JSON.stringify({started,httpErrors}));
   const profile=()=>({firstExitClient,activeExitClient,wireExitClient,depthArgumentSignalSeen,depthSignalSeen,signedSignalSeen,exitPrepareCount,exitPreparedAt,depthAt,depthFinishedAt,balanceAt,advisoryGateAt,advisoryGateDoneAt,advisoryGateResult,reservePublicAt,reservePublicDoneAt,markFeeAt,markFeeDone,originalOldest,exitWireAge});
-  const describe=async()=>({submitted,httpErrors,cash,qty,reads,...(exitOverlap?{protectiveFirstAttempt:profile()}:{}),
+  const describe=async()=>({submitted,httpErrors,cash,qty,reads,completedWarrenEntryObservations,...(exitOverlap?{protectiveFirstAttempt:profile()}:{}),
    account:(await setup.query("SELECT blocked_reason,cash_micros,reserved_micros FROM public.v13_production_account WHERE id=$1",[account])).rows,
    decisions:(await setup.query("SELECT stage,outcome,reason_code FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at DESC LIMIT 8",[account])).rows,
    intents:(await setup.query('SELECT state,kind FROM public.v13_production_intent WHERE account_id=$1',[account])).rows});
@@ -2096,7 +2100,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
         await horizon!.refreshed(),describe);
     }
   }
-  await until(async()=>reads>=1,describe);await pause(250);entryBookReads=0;btc=ceilingReplay?(isNo?99989:confirm?100021:100011):priceBufferReplay?100011:(quoteSwing||noIncident)?99990:profiled&&!second?99980:100020;
+  // The Warren latency case measures EXIT work after a real entry. Do not
+  // cross the synthetic venue before the worker has actually consumed its
+  // below-target baseline: an invocation counter alone races slower CI reads.
+  // Both observations use the original live fixture clock and 5Hz feed.
+  await until(async()=>warrenPipeline?completedWarrenEntryObservations>=2:reads>=1,describe);
+  await pause(250);entryBookReads=0;btc=ceilingReplay?(isNo?99989:confirm?100021:100011):priceBufferReplay?100011:(quoteSwing||noIncident)?99990:profiled&&!second?99980:100020;
   if(nativeZero){
     const entries=async()=>(await setup.query(`SELECT i.*,s.evidence_bytes,s.evidence_sha256,s.entry_generation,
         p.quantity_hundredths,p.basis_micros,a.reserved_micros AS account_reserve,a.owner_held_policy

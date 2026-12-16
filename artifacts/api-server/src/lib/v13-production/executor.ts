@@ -1,4 +1,3 @@
-import {admitWorkerRelease,reactivationEnabled,type WorkerRelease} from "../strata/sharedReactivation.fixture";
 import {withFirstEntryReads} from "./firstEntryReadScope";
 import {NativeTerminalZero,nativeKey,nativeRecrossSelected} from "./nativeTerminalZero";
 import type {ProtectiveSealFreshness} from "../strata/ownedProtectiveFinancialIntent";
@@ -117,18 +116,6 @@ export function isLockedExactPreparedExit(row:Intent&{marker_exists:boolean},
 }
 
 export class ProductionExecutor {
-  #workerRelease?:WorkerRelease;
-  bindWorkerRelease(release:WorkerRelease):void {
-    requireProof(!this.#workerRelease&&Object.isFrozen(release)&&release.account===this.ledger.accountId&&
-      release.owner===this.accountOwnerUserId,"maintenance_worker_scope_changed");
-    this.#workerRelease=release;
-  }
-  private admitEntryGeneration(tx:PoolClient,step:"PREPARE"|"DISPATCH"|"FINAL",id:string){
-    const release=this.#workerRelease;
-    requireProof(release&&release.account===this.ledger.accountId&&release.owner===this.accountOwnerUserId&&
-      tx===this.ledger.currentTransaction(),"maintenance_worker_scope_changed");
-    return admitWorkerRelease(tx,release,step,id,step==="FINAL"?this.ledger.currentWireScopeToken():null);
-  }
   static #fences = new WeakSet<() => Promise<void>>();
   static readonly #seenFirstReadErrors = new WeakSet<object>();
   static readonly #ambiguousFirstReadErrors = new WeakSet<object>();
@@ -904,8 +891,6 @@ export class ProductionExecutor {
       requireProof(pf.ok, pf.ok ? "" : pf.reason);
       if(pf.cashRisk)requireProof(book.fee.cashRisk&&book.fee.cashRisk.marketTicker===source.market_ticker&&book.fee.cashRisk.side===side&&
         book.fee.cashRisk.policyHash===p.policyHash,"production_cash_risk_identity_invalid");
-      const id = speculative?.intentId??randomUUID(), clientOrderId = `v13p-${id}`;
-      if(this.#workerRelease||reactivationEnabled())await this.admitEntryGeneration(tx,"PREPARE",id);
       if(pending){
         requireProof(this.#nativeZero&&direct&&this.authorizeFinalEntry&&invocationActive?.()&&
           holdPolicyHash===p.policyHash&&p.capitalLimitCents===4500&&p.maxEntryAllInCents===1500&&
@@ -916,6 +901,7 @@ export class ProductionExecutor {
         await direct.registerNative(tx,pending,this.now());
         requireProof(invocationActive?.(),"native_recross_worker_stopped");
       }
+      const id = speculative?.intentId??randomUUID(), clientOrderId = `v13p-${id}`;
       const request: Request = { market: source.market_ticker, side, action: "BUY", contracts: pf.plan.contracts,
         limitMicros: Math.round(pf.plan.limitPrice * 1_000_000), timeInForce: "IOC", reduceOnly: false, clientOrderId };
       const preparedBook=pf.selectedFeeEvidence?{...book,fee:pf.selectedFeeEvidence}:book;
@@ -1189,8 +1175,6 @@ export class ProductionExecutor {
         await this.#nativeZero.assertLocked(tx,a,staged,i.policy_hash,this.now(),
           {id:i.id,reserved:i.reserved_micros,state:"PREPARED"},i.decision.executionCeiling as ClassExecutionCeiling|undefined);
       }
-      if(i.kind==="ENTRY"&&(this.#workerRelease||reactivationEnabled()))
-        await this.admitEntryGeneration(tx,"DISPATCH",id);
       if(prepared?.first&&prepared.classPolicy&&prepared.classPolicy===i.policy_hash&&
         i.decision.executionCeiling&&this.batchIntent(i)&&!staged?.native_zero){
         await this.ledger.persistFirstClassEntry(tx,a,{id,at:new Date(this.now())});
@@ -1553,7 +1537,6 @@ export class ProductionExecutor {
             // Fee transports perform additional asynchronous verification.
             // Recheck the already pinned evidence synchronously at the actual
             // HTTP send, without repeating network proof or extending its age.
-            if(this.#workerRelease||reactivationEnabled())await this.admitEntryGeneration(tx,"FINAL",id);
             this.ledger.setFinalWireClock(()=>{
               checkCeiling(true);
               const now=this.now(),age=now-new Date(source.evaluated_at).getTime();

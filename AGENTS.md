@@ -42,3 +42,18 @@ main merges. Distinguish recovery software release from live activation.
 
 ## Manual platform fee publication (supersedes recurring PDF retrieval)
 In the explicit manual upload mode the platform administrator publishes the applicable official fee schedule, retaining original bytes, effective date, digest and uploader attestation. An upload is NOT a fresh issuer capture. No routine PDF downloads are required for approved durable terms. Preserve exact current market API checks, account-bound owner consent, changed-document invalidation, order and accounting safeguards. Only supported monetary rules may be accepted. Never claim issuer freshness or silently expand existing owner financial consent.
+
+## No cross-account deployment-maintenance workflow
+Owner directive, December 15, 2026: do not reintroduce deployment maintenance
+freezes, per-owner maintenance confirmations, controller-signing enrollment,
+or PIN/RELEASE gates to normal bot operation. Brady, Dre, Rob and other users
+do not approve someone else's routine deployment. Use ordinary stopped,
+reconciled, tested release checks.
+The required No deployment-maintenance workflow check and build guard
+reject the known retired paths and post a policy notice in the failing PR.
+
+This does NOT remove authentication, tenant isolation, deliberate START,
+STOP/KILL, reconciliation, funding serialization, duplicate-order protection,
+price/fee freshness or risk limits. Do not forge owner decisions or silently
+expand financial terms. Keep Warren and Champion independently configured.
+The retired sources and SQL are historical audit/test material, not runbooks.
