@@ -13,7 +13,7 @@ import {createCurrentMarketSingleFlight} from "../currentMarketSingleFlight";
 import {createPublicBookReader,type ReadonlyResearchBook} from "../forwardTestOrderbookDepth";
 import {emitDirectEntryRolloverGap,publishHeldRolloverDiagnostics} from "../rolloverStrikeDiagnostics";
 import {joinAbortableProtectiveRead} from "../strata/protectivePreparationDeadline";
-import {ExactMarketExpiredDuringRead,readForwardCycleFeeds,type ForwardReadFailure} from "../forwardFeedReadScope";
+import {ExactMarketExpiredDuringRead,PublicFeedThrottleError,readForwardCycleFeeds,type ForwardReadFailure} from "../forwardFeedReadScope";
 import {assertAuthorizedEntrySourceReference} from "./sourceReference";
 import {WarrenBuffettResearch,warrenQuoteAudit,type WarrenCandidate} from "../strategies/warrenBuffett";
 import {readKalshiBrtiShadowStatus} from "../../../kalshiBrtiShadowStream";
@@ -23,6 +23,16 @@ import {canonical,requireProof} from "./types";
 import {enqueueLiveDecision,liveAnalyticsFailure,type LiveDecisionPolicy,type LiveDecisionInput} from "./liveDecisionAnalytics";
 
 const AGE=5000;
+export type DirectSourceReadRefusal =
+ 'invalid_request'|'source_not_found'|'stored_evidence_invalid'|'producer_seal_invalid'|
+ 'brti_missing'|'brti_invalid'|'brti_expired'|'price_retry_unverified'|
+ 'identity_or_qualification_invalid'|'original_source_expired'|'confirmation_window_expired'|
+ 'quote_or_crossing_invalid';
+/** A valid but one-sided snapshot offers no executable two-sided entry quote.
+ * This is NOT permission to synthesize a missing price or reuse another book. */
+class EmptyEntryBook extends Error {
+ constructor(){super('direct_entry_book_depth_invalid');}
+}
 const TICKER=/^KXBTC15M-[A-Z0-9-]{5,90}$/;
 const HASH=/^[a-f0-9]{64}$/;
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -103,8 +113,8 @@ function top(book:ReadonlyResearchBook,market:string,cycle:number,now:number,hel
   cycle<=book.requestStartedAtMs&&book.requestStartedAtMs<=book.receivedAtMs&&book.receivedAtMs<=book.bodyCompletedAtMs&&
   book.bodyCompletedAtMs<=now&&now-book.requestStartedAtMs<=AGE&&typeof book.rawResponseDigest==="string"&&HASH.test(book.rawResponseDigest),
   "direct_entry_book_provenance_invalid");
- const bid=(levels:ReadonlyResearchBook["yesBids"],required:boolean)=>{
-  requireProof(Array.isArray(levels)&&(!required||levels.length>0)&&levels.length<=1000,"direct_entry_book_depth_invalid");
+ const bid=(levels:ReadonlyResearchBook["yesBids"])=>{
+  requireProof(Array.isArray(levels)&&levels.length<=1000,"direct_entry_book_depth_invalid");
   const seen=new Set<number>();let best=0;
   for(const l of levels){
    requireProof(Number.isSafeInteger(l.priceTicks)&&l.priceTicks>0&&l.priceTicks<10000&&
@@ -114,8 +124,14 @@ function top(book:ReadonlyResearchBook,market:string,cycle:number,now:number,hel
   }
   return best;
  };
- const yesBid=bid(book.yesBids,heldSide!=="NO"),noBid=bid(book.noBids,heldSide!=="YES");
+ const yesBid=bid(book.yesBids),noBid=bid(book.noBids);
  requireProof(yesBid+noBid<=10000,"direct_entry_book_crossed");
+ // Validate BOTH arrays before classifying empty liquidity. Malformed levels
+ // on the other side must still fail, not disappear behind an empty-array PASS.
+ if(!heldSide&&(book.yesBids.length===0||book.noBids.length===0))throw new EmptyEntryBook();
+ // Protective exits retain the required same-side depth guard unchanged.
+ requireProof(!heldSide||(heldSide==="YES"?book.yesBids.length>0:book.noBids.length>0),
+  "direct_entry_book_depth_invalid");
  return {timestampAuthority:"LOCAL_RECEIPT_ONLY",started:book.requestStartedAtMs,headers:book.receivedAtMs,
   completed:book.bodyCompletedAtMs,digest:book.rawResponseDigest,
   normalizedBookDigest:sha(canonical({ticker:book.ticker,yes:[...book.yesBids].sort((a,b)=>b.priceTicks-a.priceTicks),
@@ -203,6 +219,9 @@ export class DirectEntrySource{
  #heldPrior:(Prior&{positionId:string})|null=null;#heldPoints:Point[]=[];
  #transferredPosition:TransferredPosition|null=null;
  #usesBrti=false;#lastBrti:DecisionBrtiEvent|undefined;
+ // Per-worker operational cooldown only. Reconciliation/protective management
+ // runs outside capture(); no old price or order permission is retained here.
+ #marketCooldown:{until:number;throttle:PublicFeedThrottleError}|null=null;
  #observeBrti(event:DecisionBrtiEvent|undefined){
   if(!this.#usesBrti)return;
   requireProof(event&&isCurrentDecisionBrti(event),"brti_decision_unavailable");
@@ -437,6 +456,21 @@ export class DirectEntrySource{
   let failureStage="database_scope";
   let feedFailure:ForwardReadFailure|undefined;
   try{
+   signal?.throwIfAborted();
+   const hold=this.#marketCooldown;
+   if(hold){
+    const remaining=Math.ceil(hold.until-performance.now());
+    if(remaining>0){
+     audit.outcome="PASS";audit.reasonCode="warren_feed_cooldown";
+     audit.reasonDetail="Waiting for the original Kalshi rate-limit cooldown; no quote or order attempted.";
+     Object.assign(facts,{failureStage:"feed_read",failureFeedSource:"market",failureFeedCause:"none",
+      failureFeedBtcPending:false,failureFeedMarketPending:false,failureFeedProvider:hold.throttle.provider,
+      failureFeedEndpoint:hold.throttle.endpoint,failureFeedThrottlePhase:"local_cooldown",
+      failureFeedCooldownRemainingMs:remaining});
+     return null;
+    }
+    this.#marketCooldown=null;
+   }
    await this.#assertDatabase(db);
    const cycle=this.#now(),deadline=AbortSignal.timeout(AGE);
    failureStage="feed_read";
@@ -585,6 +619,10 @@ export class DirectEntrySource{
     // Record the actual delayed-cross side, even on a price refusal.
     facts.candidateOffer=diagnostic.candidateOffer;
     audit.outcome=diagnostic.outcome;audit.reasonCode=diagnostic.reasonCode;
+    if(diagnostic.reasonCode==="warren_confirmation_window_expired")
+     audit.reasonDetail="The original confirmation window elapsed during the fresh quote read; no order submitted.";
+    if(diagnostic.reasonCode==="warren_market_closed")
+     audit.reasonDetail="The market closed during the fresh quote read; no order submitted.";
    }else{
     audit.outcome="PASS";audit.reasonCode=decision.signal==="PASS"?"strategy_pass":"strategy_trigger_not_qualified";
    }
@@ -661,10 +699,11 @@ export class DirectEntrySource{
     try{afterCommit(hint);}catch{/* optional scheduling cannot change the observation */}
    }
    failureStage="source_readback";
-   const exact=await this.readExact(db,id,committedAt);
+   let readbackRefusal:DirectSourceReadRefusal|undefined;
+   const exact=await this.readExact(db,id,committedAt,undefined,false,r=>{readbackRefusal=r;});
    audit.outcome=exact?"QUALIFIED":"BLOCKED";
    audit.reasonCode=exact?"qualifying_live_trigger":"direct_source_readback_unverified";
-   if(!exact)audit.reasonDetail="The source did not pass exact readback.";
+   if(!exact)audit.reasonDetail="direct_entry_source_"+(readbackRefusal??"unverified");
    return exact?id:null;
   }catch(e){
    audit.outcome="ERROR";audit.reasonCode=e instanceof ExactMarketExpiredDuringRead
@@ -676,7 +715,24 @@ export class DirectEntrySource{
      failureFeedEndpoint:feedFailure.throttle.endpoint,failureFeedThrottlePhase:feedFailure.throttle.phase,
      failureFeedCooldownRemainingMs:feedFailure.throttle.remainingMs}:{}),
    }:{} )});
-   this.#prior=null;this.#points=[];this.#warren?.invalidate();this.#warrenSettlementV2?.reset();throw e;
+   this.#prior=null;this.#points=[];this.#warren?.invalidate();this.#warrenSettlementV2?.reset();
+   if(this.#selectedBot===WARREN_BOT&&e instanceof EmptyEntryBook){
+    audit.outcome="PASS";audit.reasonCode="warren_entry_liquidity_unavailable";
+    audit.reasonDetail="A fresh book had no bids on one side; no executable entry quote or order.";return null;
+   }
+   if(this.#selectedBot===WARREN_BOT&&e instanceof PublicFeedThrottleError&&e.provider==="kalshi"&&
+     Number.isSafeInteger(e.remainingMs)&&e.remainingMs>=0){
+    this.#marketCooldown={until:performance.now()+e.remainingMs,throttle:e};
+    // The initial 429 stays visible. Known backoff is PASS/waiting, not ten
+    // separate exchange failures. Retry-After/fallback budgets remain intact.
+    audit.outcome=e.phase==="provider_429"?"ERROR":"PASS";
+    audit.reasonCode=e.phase==="provider_429"?"warren_feed_rate_limited":"warren_feed_cooldown";
+    audit.reasonDetail=e.phase==="provider_429"?
+     "Kalshi rejected a public market-data read with HTTP 429; original cooldown respected.":
+     "Waiting for the original Kalshi rate-limit cooldown; no quote or order attempted.";
+    return null;
+   }
+   throw e;
   }finally{
    this.#running=false;
    if(this.#environment==="LIVE_OBSERVATION"&&this.#scope.ownerId&&this.#scope.worker)
@@ -710,26 +766,33 @@ export class DirectEntrySource{
     "native_recross_durable_source_mismatch");
  }
  async readExact(db:Query,id:string,now:number,
-  onBrtiRefusal?:(reason:"brti_missing"|"brti_invalid"|"brti_expired")=>void,withCustody=false):Promise<DirectEvaluation|null>{
-  if(!UUID.test(id)||!time(now))return null;
+  onBrtiRefusal?:(reason:"brti_missing"|"brti_invalid"|"brti_expired")=>void,withCustody=false,
+  onRefusal?:(reason:DirectSourceReadRefusal)=>void):Promise<DirectEvaluation|null>{
+  // Reporting callbacks cannot grant authority, alter evidence or interrupt validation.
+  const refuse=(reason:DirectSourceReadRefusal):null=>{try{onRefusal?.(reason);}catch{}return null;};
+  if(!UUID.test(id)||!time(now))return refuse("invalid_request");
   const r=await this.#readSource(db,id,withCustody);
-  if(r.rows.length!==1)return null;
+  if(r.rows.length!==1)return refuse("source_not_found");
   const row=r.rows[0],bytes=row.evidence_bytes;
-  if(typeof bytes!=="string"||Buffer.byteLength(bytes)>65536||row.evidence_sha256!==sha(bytes))return null;
+  if(typeof bytes!=="string"||Buffer.byteLength(bytes)>65536||row.evidence_sha256!==sha(bytes))return refuse("stored_evidence_invalid");
   try{
    const receipt=JSON.parse(bytes) as Receipt,{producerSeal,...unsigned}=receipt;
-   if(typeof producerSeal!=="string"||!HASH.test(producerSeal)||!timingSafeEqual(Buffer.from(producerSeal,"hex"),Buffer.from(this.#seal(JSON.stringify(unsigned)),"hex")))return null;
+   if(typeof producerSeal!=="string"||!HASH.test(producerSeal)||!timingSafeEqual(Buffer.from(producerSeal,"hex"),Buffer.from(this.#seal(JSON.stringify(unsigned)),"hex")))return refuse("producer_seal_invalid");
    const s=receipt.source;
-   if(s.price_retry_of&&(!UUID.test(s.price_retry_of)||!this.priceRetryPermitted()||receipt.priceRetryProtocol!=="PRICE_REFUSAL_V1"))return null;
+   if(s.price_retry_of&&(!UUID.test(s.price_retry_of)||!this.priceRetryPermitted()||receipt.priceRetryProtocol!=="PRICE_REFUSAL_V1"))return refuse("price_retry_unverified");
    if(this.#usesBrti){
     // Take one publisher sample, exactly as isCurrentDecisionBrti does.
     // Re-querying after the abort could misclassify a gap as an expiry.
     const status=s.brti?decisionBrtiStatus(s.brti):"missing";
     if(status!=="current"){
      onBrtiRefusal?.(status==="expired"?"brti_expired":status==="invalid"?"brti_invalid":"brti_missing");
-     return null;
+     return refuse(status==="expired"?"brti_expired":status==="invalid"?"brti_invalid":"brti_missing");
     }
    }
+   if(time(receipt.oldest)&&time(receipt.observed)&&time(receipt.closesAt)&&
+     (now-receipt.oldest>AGE||now>=receipt.closesAt))return refuse("original_source_expired");
+   if(s.bot_strategy_id===WARREN_BOT&&s.warren_crossing&&time(s.warren_crossing.expiresAtMs)&&
+     now>=s.warren_crossing.expiresAtMs)return refuse("confirmation_window_expired");
    if(JSON.stringify(receipt)!==bytes||receipt.version!==1||receipt.environment!==this.#environment||
     receipt.account!==this.#scope.accountId||receipt.owner!==this.#scope.ownerId||row.owner_id!==this.#scope.ownerId||
     receipt.evaluation!==id||s.id!==id||s.execution_environment!==this.#environment||
@@ -748,11 +811,16 @@ export class DirectEntrySource{
     s.original_oldest_ms!==receipt.oldest||s.market_close_ms!==receipt.closesAt||s.market_open_ms>receipt.oldest||s.entry_policy_version!==V13_ENTRY_POLICY_VERSION||
     s.strategy_parameter_hash!==V13_CHAMPION_PARAMETER_HASH||s.strategy_parameter_set_id!==V13_CHAMPION_PARAMETER_SET.id||
     (this.#selectedBot===WARREN_BOT?(s.bot_strategy_id!==WARREN_BOT||s.bot_spec_hash!==WARREN_BOT_HASH):s.bot_strategy_id!==undefined)||
-    !s.qualifying_trigger||(!s.fresh_cross&&this.#selectedBot!==WARREN_BOT)||!s.crossing_consumed||s.position_was_open||s.feed_freshness!=="current")return null;
+    !s.qualifying_trigger||(!s.fresh_cross&&this.#selectedBot!==WARREN_BOT)||!s.crossing_consumed||s.position_was_open||s.feed_freshness!=="current")return refuse("identity_or_qualification_invalid");
    assertDirectEntryQuoteEvidence(s,now);
    DirectEntrySource.#validatedDigests.set(s,row.evidence_sha256);
    return Object.freeze(s);
-  }catch{return null;}
+  }catch(error){
+   // readExact never upgrades a rejected source into order authority.
+   if(error instanceof Error&&error.message==="direct_entry_original_source_expired")
+    return refuse("original_source_expired");
+   return refuse("quote_or_crossing_invalid");
+  }
  }
  async #heldPosition(db:Query,id:string){
   const r=await db.query(

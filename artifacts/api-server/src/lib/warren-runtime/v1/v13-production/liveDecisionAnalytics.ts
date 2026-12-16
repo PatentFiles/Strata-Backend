@@ -86,11 +86,14 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
   }
   if(k==="bookYesBidLevelCount"||k==="bookNoBidLevelCount"||k==="bookMsToClose"){
    const isClock=k==="bookMsToClose",min=isClock?-900000:0,max=isClock?900000:1001;
-   if(input.stage==="OBSERVATION"&&input.outcome==="ERROR"&&input.reasonCode==="direct_entry_book_depth_invalid"&&
+   if(input.stage==="OBSERVATION"&&(
+     input.outcome==="ERROR"&&input.reasonCode==="direct_entry_book_depth_invalid"||
+     input.botId===WARREN_BOT&&input.outcome==="PASS"&&input.reasonCode==="warren_entry_liquidity_unavailable")&&
      (v===null||typeof v==="number"&&Number.isSafeInteger(v)&&v>=min&&v<=max))facts[k]=v;
    continue;
   }
-  if(input.stage==="OBSERVATION"&&input.outcome==="ERROR"){
+  if(input.stage==="OBSERVATION"&&(input.outcome==="ERROR"||
+    input.botId===WARREN_BOT&&input.outcome==="PASS"&&input.reasonCode==="warren_feed_cooldown")){
    if(Object.hasOwn(failureFactEnums,k)){
     if(typeof v==="string"&&failureFactEnums[k]!.includes(v))facts[k]=v;
     continue;
@@ -105,7 +108,9 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
    }
   }
   if(k==='warrenQuoteRefusalCode'||['warrenQuoteSourceAgeMs','warrenQuoteReadElapsedMs','warrenQuoteStartOffsetMs','warrenConfirmationRemainingMs'].includes(k)){
-   if(input.botId!==WARREN_BOT||input.stage!=='OBSERVATION'||input.outcome!=='ERROR'||input.reasonCode!=='warren_quote_or_source_evidence_invalid')continue;
+   if(input.botId!==WARREN_BOT||input.stage!=='OBSERVATION'||! (
+     input.outcome==='ERROR'&&input.reasonCode==='warren_quote_or_source_evidence_invalid'||
+     input.outcome==='PASS'&&['warren_confirmation_window_expired','warren_market_closed'].includes(input.reasonCode)))continue;
    if(k==='warrenQuoteRefusalCode'){
     if(typeof v==='string'&&(WARREN_QUOTE_REFUSALS as readonly string[]).includes(v))facts[k]=v;
    }else if(typeof v==='number'&&Number.isSafeInteger(v)&&Math.abs(v)<=900000)facts[k]=v;
