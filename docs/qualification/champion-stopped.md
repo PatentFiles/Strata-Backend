@@ -1,0 +1,15 @@
+# Champion V2 on stopped accounts
+
+This is a single-use operator data correction for a reviewed deployment. A released worker can have execution saved on. The original installer correctly refuses that pair. This option turns execution off and advances the revision and control epoch exactly once for each inspected, released, idle account with that pair. The platform operator must be authorized to disable those settings. The operation does not infer an owner STOP, confer a grant, amend financial consent, or restart a worker. It adds no runtime switch, scheduler, service, account enrollment or ongoing deployment workflow.
+
+## Operator procedure
+
+1. Confirm the protected revision, target, recovery backup, operator authority and stopped release window. Keep new starts and submission off. Confirm the current financial and exchange readbacks as described in [the release checks](champion-v2-disposable.md). An empty local position alone cannot attest to a venue balance. Do not use KILL, ARM or a funding operation to prepare an account.
+2. Use the managed PostgreSQL 17 installer session to run `champion-stopped-inventory.sql` read-only. Check the scope and affected count. Keep its digest private. If no correction is necessary, use the original installation process. An ineligible result requires investigation. Never change a row manually to obtain a passing result.
+3. From the exact reviewed checkout, render locally using `node docs/qualification/champion-stopped-plan.mjs "$INVENTORY" "$AFFECTED"`. The renderer has no database client. Review and checksum its complete output in a private location. Use only the authorized migration runner and one fresh session. Do not split the transaction. The original project, principal, timeout, lock and financial checks remain intact. The pre-write checks run after locks and before advancing any epoch. An expired current READY is still a refusal.
+4. Check the single private receipt in `private.strata_champion_repair_v1`, its inventory hash, installer hash, counts and before/after digests. Confirm the two saved bits, released leases and unchanged financial records, no new grants or decisions, then run the restricted worker and issuer preflights. Retain the audit record. A lost commit response requires readback first. Never automatically retry with a new inventory.
+5. On error roll back and disconnect. Before any owner decision the original `champion-v2-preconsent-down.sql` can remove the schema. It retains this receipt and leaves trading off. After a decision keep history and use the existing forward recovery process. No operator action restores a saved enabled state. Only an authenticated owner can accept changed pricing and fee terms, prepare, approve their run and start.
+
+## Isolated regression
+
+Run `node artifacts/api-server/scripts/run-v13-disposable-postgres.mjs src/routes/championStoppedRepair.postgres.test.ts` with PostgreSQL 17 tools first on PATH and non-loopback egress blocked. The runner creates a dedicated temporary cluster, verifies a one-use cluster marker, uses synthetic data and stops and deletes the cluster on exit. Never point the test at a shared database.
