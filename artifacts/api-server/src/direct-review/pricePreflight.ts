@@ -40,7 +40,11 @@ export async function checkPriceIssuer(c:PoolClient) {
  SELECT * FROM pg_proc WHERE oid=to_regprocedure($2) AND prosecdef AND proowner=(SELECT oid FROM w)
  AND prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
  AND proconfig @> ARRAY['search_path=pg_catalog','row_security=on'] AND cardinality(proconfig)=2
- AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='ddf87e5c00dece1eb8d3935c318f6ed64000bfb300418b8a5cd99108405c8ac3'
+ AND (encode(sha256(convert_to(prosrc,'UTF8')),'hex'),
+       (SELECT encode(sha256(convert_to(q.prosrc,'UTF8')),'hex') FROM pg_proc q
+          WHERE q.oid='private.strata_review_policy_guard()'::regprocedure AND NOT q.prosecdef)) IN
+    (('ddf87e5c00dece1eb8d3935c318f6ed64000bfb300418b8a5cd99108405c8ac3','594e25a237d8901b70cf052985899e89bdecb3e2475fe437298b8f9d54fe2c52'),
+     ('5452061ee7d6ff89670ca33f5834ea88ef4e5fd2c22a8f86e7408d9d5eec3f35','e626c471992fb168d72c17f0d529b625b5557bc69066655d25d4f124919ad3fc'))
  ), receipts AS (
  SELECT oid FROM pg_class WHERE oid IN ('private.strata_class_review_v2'::regclass,
    'private.strata_class_revocation_v2'::regclass) AND relrowsecurity
@@ -127,9 +131,11 @@ export async function checkPriceIssuer(c:PoolClient) {
     OR has_column_privilege(w.oid,e.oid,a.attnum,'INSERT')<>(a.attname=ANY(string_to_array(e.ins,',')))))
  AND (SELECT count(*) FROM pg_trigger t JOIN pg_proc f ON t.tgfoid=f.oid JOIN pg_class c ON c.oid=t.tgrelid
    JOIN pg_namespace n ON n.oid=c.relnamespace WHERE t.tgenabled='O' AND NOT f.prosecdef AND
+    (f.proname<>'strata_review_policy_guard' OR (f.oid='private.strata_review_policy_guard()'::regprocedure AND t.tgtype=23 AND t.tgqual IS NULL)) AND
     (n.nspname,c.relname,f.proname,encode(sha256(convert_to(f.prosrc,'UTF8')),'hex')) IN
     (('public','v13_production_account','strata_check_owner_held_policy','bbb7c5349ac8827414f19a5c4329415b3bc41b5bf5d4dbbc7413561491511264'),
      ('public','v13_live_money_policy','strata_review_policy_guard','594e25a237d8901b70cf052985899e89bdecb3e2475fe437298b8f9d54fe2c52'),
+     ('public','v13_live_money_policy','strata_review_policy_guard','e626c471992fb168d72c17f0d529b625b5557bc69066655d25d4f124919ad3fc'),
      ('private','strata_class_review_v2','strata_immutable_class_receipt','3e468b675d2ddb58b45eff20c2f7e681418ee174f4a36a2dd4fc7f9e1b7f3caa'),
      ('private','strata_class_revocation_v2','strata_immutable_class_receipt','3e468b675d2ddb58b45eff20c2f7e681418ee174f4a36a2dd4fc7f9e1b7f3caa')))=5 AS ok`,
  [JSON.stringify(permissions.map(([rel,rd,upd,ins])=>({rel,rd,upd,ins}))),priceGate]);

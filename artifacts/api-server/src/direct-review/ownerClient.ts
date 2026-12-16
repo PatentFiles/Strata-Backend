@@ -8,6 +8,7 @@ export const ownerClient=String.raw`"use strict";
   let access="",view=null,busy=false,uncertain=false,timer=0;
   const status=text=>{el("status").textContent=text;};
   const feeConsent="ACCEPT_CHAMPION_MAX_FEE_EVIDENCE_15000_TO_5000_MS_V1";
+  const successorConsent="APPROVE_SAME_CHAMPION_TERMS_FOR_NEW_RELEASE_V1";
   const feeAccepted=()=>!view?.feeConsent||el("feeAck")?.checked===true;
   const clear=()=>{
     if(el("feeWindow")){el("feeWindow").hidden=true;el("feeAck").checked=false;}
@@ -87,6 +88,13 @@ export const ownerClient=String.raw`"use strict";
        v.terms.scoutCents!==52||v.terms.confirmCents!==53||v.terms.capitalCents!==4500||v.terms.entryCents!==1500||
        !["durable","reviewed"].includes(v.feeMode)||!["approve","revoke","revoked"].includes(v.action)||
        (v.action==="approve")!==!!v.confirmation||(v.action==="revoke")!==!!v.revocation)throw Error();
+    const successor="previousRelease" in v||"successorConsent" in v;
+    if(successor&&(v.action!=="approve"||v.confirmation!=="APPROVE_CHAMPION_CEILING_V2_WITH_HOLD"||
+       v.successorConsent!==successorConsent||typeof v.previousRelease!=="string"||
+       typeof v.releaseSha!=="string"||!/^[a-f0-9]{40}$/.test(v.previousRelease)||v.previousRelease===v.releaseSha||
+       !/^[a-f0-9]{64}$/.test(v.previewDigest)||v.previousFeeMs!==v.feeMs||v.feeConsent!==null||
+       !Number.isSafeInteger(v.quoteMs)||v.quoteMs<1||v.quoteMs>5000||
+       v.parameterHash!=="314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161"))throw Error();
     if(v.modelConsent!==(v.feeMode==="durable"&&v.action==="approve"?
       "BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1":null))throw Error();
     if(!Number.isSafeInteger(v.feeMs)||v.feeMs<1||v.feeMs>5000||
@@ -97,15 +105,21 @@ export const ownerClient=String.raw`"use strict";
     view=v;el("review").hidden=false;el("duration").hidden=true;
     el("approve").hidden=!v.confirmation;el("revoke").hidden=!v.revocation;
     el("feeWindow").hidden=!v.feeConsent;
-    el("title").textContent="Champion pricing · V2";
-    el("approve").textContent="Approve Champion pricing";
+    el("title").textContent=successor?"Champion pricing for a new release":"Champion pricing · V2";
+    el("approve").textContent=successor?"Approve Champion pricing for this release":"Approve Champion pricing";
     el("revoke").textContent="Revoke Champion pricing";
-    el("attest").textContent=v.revocation?" I withdraw Champion pricing and retain HOLD.":v.modelConsent?
+    el("attest").textContent=successor?
+      " I approve replacing my previous pricing approval for the new release shown above. I retain the same limits and HOLD"+
+        (v.modelConsent?" and bind the same historical fee document to the new policy.":"."):
+      v.revocation?" I withdraw Champion pricing and retain HOLD.":v.modelConsent?
       " I approve these price limits, retain HOLD and bind the same historical fee document to the new policy.":
       " I approve this change to my price limits and retain HOLD.";
     el("evidence").textContent=[
-      "Account "+accountId, "Release "+v.releaseSha, "Current policy "+v.policyHash,
+      "Account "+accountId,
+      ...(successor?["Previous release "+v.previousRelease,"New release "+v.releaseSha]:["Release "+v.releaseSha]),
+      "Current policy "+v.policyHash,
       "Champion parameters "+v.parameterHash,"Fee mode "+v.feeMode,
+      successor?"Your previous pricing approval will be replaced. Champion thresholds, fee terms, cash limits and HOLD stay unchanged. The observed offer still qualifies the signal.":
       v.revocation?"Revocation blocks future entries. Existing exposure must still settle.":
         "This replaces the signal price limit on this release. The observed offer still qualifies the signal.",
       "One immediate-or-cancel order may pay up to 52¢ for SCOUT or 53¢ for CONFIRM. A 50¢ SCOUT may pay 52¢.",
@@ -118,7 +132,8 @@ export const ownerClient=String.raw`"use strict";
       "One later attempt requires a new crossing and signed terminal zero fill. No retry after an uncertain outcome.",
       "This policy persists across runs on this release until revoked or invalidated. Direct approval remains separate for each run."
     ].join("\n");
-    status("Read the pricing change before deciding. This preview records nothing.");
+    status(successor?"Check both releases before deciding. This preview records nothing.":
+      "Read the pricing change before deciding. This preview records nothing.");
     tick();timer=setInterval(tick,250);
   });
   action("preview",async()=>{
@@ -158,6 +173,7 @@ export const ownerClient=String.raw`"use strict";
       clear();uncertain=true;
       const result=await request(revoke?"policy/revoke":"policy/confirm",{
         accountId:v.accountId,previewDigest:v.previewDigest,confirmation:revoke?v.revocation:v.confirmation,
+        ...(v.successorConsent?{successorConsent:v.successorConsent}:{}),
         ...(v.modelConsent?{modelConsent:v.modelConsent}:{}),
         ...(v.feeConsent?{feeConsent:v.feeConsent}:{})});
       if(result.reviewRecorded!==true||result.accountId!==v.accountId||result.reviewDigest!==v.previewDigest||

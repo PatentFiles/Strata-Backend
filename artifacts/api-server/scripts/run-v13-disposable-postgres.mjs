@@ -154,7 +154,9 @@ if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
           throw Error("unexpected baseline comparison");
         env.STRATA_DISPOSABLE_BRTI_BASELINE="true";
       }
-    }else if(process.argv[5]==="controlled-run"&&process.argv[6]==="fee-window"&&process.argv.length===8){
+    }else if(process.argv[5]==="controlled-run"&&process.argv[6]==="fee-window"&&
+       (process.argv.length===8||(process.argv.length===9&&process.argv[7]==="5000"&&process.argv[8]==="successor"))){
+      if(process.argv[8]==="successor")env.STRATA_FIXTURE_POLICY_SUCCESSOR="true";
       if(!["15000","5000","3500","10000","no-consent","wrong-hash","revoked","changed","stale-market"].includes(process.argv[7]))throw Error("unknown fee-window predecessor");
       env.STRATA_FIXTURE_FEE_WINDOW=process.argv[7];
       // Use the existing hard-fenced class setup, terminating before a run or worker claim.
