@@ -93,7 +93,14 @@ export class ProductionWorker {
     /** Trusted owner-scoped IOC exit, never obtained from user requests. */
     readonly dispatchProtectiveExit?: ProtectiveExitDispatch,
     readonly signalTrace: SignalTracePort|null=null,
-    readonly independentPaperCutover=requireIndependentPaperCutover()) {}
+    readonly independentPaperCutover=requireIndependentPaperCutover()) {
+    // Reporting has no execution authority. A broken logger/telemetry sink
+    // must not terminate reconciliation, kill a healthy scheduler, or turn a
+    // recoverable read failure into an unhandled rejection. Safety decisions
+    // still use the original error and all STOP/fence/UNKNOWN paths below.
+    const sink=report;
+    this.report=error=>{try{sink(error);}catch{/* Optional diagnostics only. */}};
+  }
   private entryGateBlockReason(tickLifecycle:number):EntryGateBlockReason{
     if(this.lifecycle!==tickLifecycle)return "worker_lifecycle_changed";
     try {

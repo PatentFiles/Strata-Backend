@@ -24,12 +24,12 @@ unrelated freezes or bypass the kill switch. START remains a deliberate owner
 action; final order authority requires the existing locked fee/risk/lease
 and one-use wire checks. Preserve protective exits.
 
-The public path is gated by platform-wide STRATA_PUBLIC_SELF_SERVICE_ENABLED
-and STRATA_PUBLIC_SELF_SERVICE_QUALIFIED_SHA matching the actual Railway
-deployed Git SHA. Do not set these to enable live execution before exact
-release qualification. The historical pilot configuration is not consulted
-when public mode is requested. No customer-specific environment variable is
-permitted in the public path.
+The public path uses the explicit platform-wide STRATA_PUBLIC_SELF_SERVICE_ENABLED
+switch. Production follows tested protected main. Repository-owned build/start
+commands verify the actual image and derive legacy release-identity fields from
+that image; never maintain a deployment SHA allowlist or copy an old release pin.
+This compatibility wiring does not enable disabled features or create owner
+consent. No customer-specific deployment variable is permitted in the public path.
 
 ## Strategy and release
 Preserve the verified V13/BTC15M strategy, champion, signal timing, entry/exit,
@@ -57,3 +57,12 @@ STOP/KILL, reconciliation, funding serialization, duplicate-order protection,
 price/fee freshness or risk limits. Do not forge owner decisions or silently
 expand financial terms. Keep Warren and Champion independently configured.
 The retired sources and SQL are historical audit/test material, not runbooks.
+
+## No fixed deployment SHA pins
+Owner directive, December 16, 2026: routine production releases must not depend
+on literal Git revisions/tree hashes in Railway settings, manually maintained
+STRATA_*_SHA allowlists, all-account maintenance freezes, or a new approval
+merely because software was deployed. Use the repository railway-build and
+railway-launch entry points. Preserve actual build provenance, existing owner
+financial terms, credential isolation, current worker fences, price/fee
+freshness, reconciliation, STOP/KILL and per-order idempotency.

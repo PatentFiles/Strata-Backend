@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 // A new cluster/database and credential-stripped child exist only for this run.
 const api = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const warrenIsolation=process.argv[2]==='--warren-runtime-isolation';
-const warrenCases={committed_refusal:'src/lib/strategies/warrenCommittedRefusal.test.ts',settlement:'src/lib/strata/ownerHoldToSettlement.postgres.test.ts',price_retry:'src/lib/strata/warrenPriceRetryFullCycle.postgres.test.ts',latency:'src/lib/strata/warrenProtectiveLatency.postgres.test.ts',ledger:'src/lib/v13-production/acceptance.test.ts',
+const warrenCases={continuous:'src/lib/v13-production/workerContinuousScheduler.test.ts',committed_refusal:'src/lib/strategies/warrenCommittedRefusal.test.ts',settlement:'src/lib/strata/ownerHoldToSettlement.postgres.test.ts',price_retry:'src/lib/strata/warrenPriceRetryFullCycle.postgres.test.ts',latency:'src/lib/strata/warrenProtectiveLatency.postgres.test.ts',ledger:'src/lib/v13-production/acceptance.test.ts',
  partial:'src/lib/strata/heldSupervisorDispatch.postgres.test.ts',
  no_send:'src/lib/strata/heldSupervisorNoSend.postgres.test.ts',
  ambiguous:'src/lib/strata/heldSupervisorAmbiguous.postgres.test.ts',
@@ -24,6 +24,7 @@ if(warrenIsolation&&(!Object.hasOwn(warrenCases,process.argv[3])||
  throw Error('unknown_warren_isolation_case');
 const rounding = process.argv[2] === "--rounding-authority";
 const provisioning=process.argv[2]==="src/direct-review/provision.postgres.test.ts";
+const savedClass=process.argv[2]==='src/direct-review/savedClassRun.postgres.test.ts';
 const ownerBrowser=process.argv[2]==="src/direct-review/ownerClient.test.ts";
 const directReview = ownerBrowser||provisioning||["src/routes/directRoundingReview.postgres.test.ts",
   "src/direct-review/trust.postgres.test.ts","src/direct-review/owner.postgres.test.ts"].includes(process.argv[2]);
@@ -291,7 +292,7 @@ try {
     run(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["run", "test:v13-safety-all"], { timeout: 1_200_000 });
   } else {
     const testFile = schedulerOnly?"src/routes/managedRelease.postgres.test.ts":warrenIsolation?warrenCases[process.argv[3]]:telemetryFkIsolation ? "src/lib/v13-production/telemetryWriterPool.postgres.test.ts" : telemetryArchive ? "src/lib/telemetryArchive/archiveIntegration.postgres.test.ts" : liveHistory ? "src/lib/strata/liveHistoryReadModel.postgres.test.ts" : stoppedCashDiagnostic ? "src/lib/strata/stoppedCashDiagnosticLoader.postgres.test.ts" : auditCursor ? "src/lib/v13-production/signalAuditCursor.postgres.test.ts" : renewal ? "src/lib/strata/ownerNeverPostedReleaseRenewal.postgres.test.ts" : restore ? "src/lib/strata/ownerShaRestore.postgres.test.ts" : recovery ? (process.argv[2] === "--settled-cash-recovery" ? "src/lib/strata/ownerSettledCashFreezeRecovery.postgres.test.ts" : "src/lib/strata/ownerTransientFreezeRecovery.postgres.test.ts") : process.argv[2] ?? "src/lib/v13-production/acceptance.test.ts";
-    if(ownerBrowser||provisioning||env.STRATA_COMBINED_FIXTURE_SHA||testFile==="src/direct-review/owner.postgres.test.ts"){
+    if(savedClass||ownerBrowser||provisioning||env.STRATA_COMBINED_FIXTURE_SHA||testFile==="src/direct-review/owner.postgres.test.ts"){
       if(env.STRATA_FIXTURE_CLASS_VARIANT||env.STRATA_FIXTURE_CLASS_RECROSS){
         const digest=process.env.STRATA_FIXTURE_ISSUER_DIGEST;
         if(!/^[a-f0-9]{64}$/.test(digest??""))throw Error("exact private issuer source digest required");
@@ -314,6 +315,7 @@ try {
         if(process.argv[4]==="controlled-run")env.STRATA_TEST_CONTROLLED_RUN="true";
         if(!/^[a-f0-9]{40}$/.test(env.STRATA_DISPOSABLE_REVISION??""))throw Error("revision required");
       }
+      if(savedClass)env.STRATA_SAVED_CLASS_NATIVE_TEST="true";
       env.STRATA_OFFLINE_ORDERS_DISABLED="true";
       env.STRATA_RESTRICTED_RUNTIME_AUTH="true";
       run(process.execPath,["scripts/bundle-disposable-owner.mjs",join(root,"acceptance.cjs")]);

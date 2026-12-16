@@ -50,7 +50,10 @@ export function matchesClassTerms(c: ClassExecutionCeiling, signal: V13Execution
 export function matchesClassPolicy(c: ClassExecutionCeiling | undefined, p: V13ApprovedLiveMoneyPolicy): boolean {
   return !!c && matchesClassTerms(c, c.signal, c.observedOffer) && p.state === "APPROVED" &&
     p.version >= 2 && !!p.supersedesPolicyId && p.supersedesPolicyId !== p.id &&
-    /^class-v2-[0-9a-f]{40}-[0-9a-f]{64}$/.test(p.id) && p.id.slice(9,49) === c.releaseSha &&
+    // The ID retains the original approval's provenance. Deployment identity
+    // belongs to the current execution evidence, not the saved financial terms.
+    // The locked registry independently verifies the original policy receipt.
+    /^class-v2-[0-9a-f]{40}-[0-9a-f]{64}$/.test(p.id) &&
     p.entryLimitSource === CLASS_IOC_V2 && p.entryPolicyVersion === V13_ENTRY_POLICY_VERSION &&
     p.strategyVersion === "V1.3" && p.strategyParameterSetId === c.parameterSetId &&
     p.strategyParameterHash === c.parameterHash && p.entryTimeInForce === "IOC" && p.requireFullDepth &&

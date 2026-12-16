@@ -19,6 +19,7 @@ import type {OwnerArmFence} from "../lib/strata/ownerArmContext";
 import {beginOwnerArm,finishOwnerArm,beginPreparedStart,finishPreparedStart,armTransaction} from "../lib/strata/ownerArmStore";
 import {cancelOwnerArmInTransaction,withOwnerArmFence} from "../lib/strata/ownerArmContext";
 import {readDirectRun,requiresDirectRun} from "../lib/strata/directControlledRun";
+import {CLASS_IOC_V2} from "../lib/v13ClassIocTerms";
 import {controlledRunRules,retainedDiagnostic,sha256} from "../lib/strata/directRoundingReviewEvidence";
 
 // The child receives only the disposable URL and synthetic receipt commitments.
@@ -322,7 +323,27 @@ export async function qualifyOwnerRun(setup:Pool,worker:Pool,owner:string,accoun
     const after=await start(await prepare(),5);
     await compete(stop);assert.equal(await readDirectRun(worker,scope),null);
     const next=await prepare();
-    await assert.rejects(beginPreparedStart(owner,next,sha,worker),/direct_owner_approval_required_for_this_run/);
+    const savedClass=(await worker.query(`SELECT p.entry_limit_source FROM public.v13_production_account a
+      JOIN public.v13_live_money_policy p ON p.id=a.policy_id WHERE a.id=$1`,[account])).rows[0]?.entry_limit_source===CLASS_IOC_V2;
+    if(savedClass){
+      // An explicit new START can reuse unchanged saved monetary terms. It
+      // must not manufacture another issuer decision, claim a worker, or send.
+      const decisions=async()=>(await worker.query(`SELECT to_jsonb(g) AS record
+        FROM private.strata_direct_rounding_authority g WHERE account_id=$1 ORDER BY scope_generation`,[account])).rows;
+      const before=await decisions();
+      const selected=await beginPreparedStart(owner,next,sha,worker);
+      assert.equal(selected.requestId,next);assert.notEqual(selected.epoch,after.controlEpoch);
+      const continuing=await readDirectRun(worker,scope,true);
+      assert.ok(continuing&&continuing.authorityExpiresAtMs===null&&continuing.runId===next&&continuing.scopeGeneration===after.scopeGeneration);
+      assert.equal(continuing.ownerDecisionDigest,after.ownerDecisionDigest);
+      assert.equal(await readDirectRun(worker,scope),null,'new START without its owned lease is not trading permission');
+      assert.deepEqual(await decisions(),before,'saved consent remains byte-for-byte unchanged');
+      await stop();
+      console.log('SAVED_CLASS_EXPLICIT_RESTART_WITHOUT_REAPPROVAL_VERIFIED');
+    }else{
+      // Historical non-class single-run approval still cannot be borrowed.
+      await assert.rejects(beginPreparedStart(owner,next,sha,worker),/direct_owner_approval_required_for_this_run/);
+    }
     const competing=await prepare();
     await assert.rejects(beginPreparedStart(owner,next,sha,worker),/not_current/);
     await record(competing,6);
