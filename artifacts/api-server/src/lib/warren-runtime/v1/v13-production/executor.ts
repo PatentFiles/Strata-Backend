@@ -667,8 +667,12 @@ export class ProductionExecutor {
     const direct=this.#directSource;
     if(direct)this.assertDirectBinding(direct);
     const pending=direct&&this.#nativeZero?direct.pendingNative(evaluationId,this.now()):null;
-    const source = direct?(pending??await direct.readExact(this.ledger.pool,evaluationId,this.now())):
+    let sourceRefusal:import("./directEntrySource").DirectSourceReadRefusal|undefined;
+    const source = direct?(pending??await direct.readExact(this.ledger.pool,evaluationId,this.now(),
+      undefined,false,reason=>{sourceRefusal=reason;})):
       (await this.ledger.pool.query("SELECT * FROM forward_test_evaluations WHERE id=$1", [evaluationId])).rows[0];
+    if(!source&&direct?.strategyId===WARREN_BOT)
+      throw new Error("direct_entry_source_"+(sourceRefusal??"unverified"));
     requireProof(source && source.evaluation_source === (direct?(direct.environment==="SIMULATION"?"direct_simulation_v1":"direct_live_v1"):"paper") &&
       source.strategy_parameter_set_id === V13_CHAMPION_PARAMETER_SET.id &&
       source.strategy_parameter_hash === V13_CHAMPION_PARAMETER_HASH &&

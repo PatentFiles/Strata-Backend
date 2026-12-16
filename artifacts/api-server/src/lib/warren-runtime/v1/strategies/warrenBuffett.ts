@@ -36,6 +36,11 @@ export type WarrenDecision=Readonly<{
  * Never use these diagnostic fields to admit an order or reopen a market. */
 export function warrenQuoteAudit(candidate:WarrenCandidate,priced:WarrenDecision|null,upOffer:number,downOffer:number){
  const candidateOffer=candidate.direction==='UP'?upOffer:downOffer;
+ // A normally elapsed strategy window is not malformed exchange evidence.
+ // Keep the original refusal and diagnostic clocks; do not admit or retry it.
+ const expiry=priced?.quoteRefusal;
+ if(expiry==='confirmation_window_expired'||expiry==='market_closed')
+  return {candidateOffer,outcome:'PASS' as const,reasonCode:'warren_'+expiry};
  const reason=priced?.reason??'qualification_refused';
  const outcome=priced?.outcome==='ERROR'||!priced?'ERROR' as const:'PASS' as const;
  return {candidateOffer,outcome,reasonCode:priced?.outcome==='QUALIFIED'?'strategy_trigger_not_qualified':'warren_'+reason};
