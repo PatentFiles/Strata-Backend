@@ -890,7 +890,7 @@ export class ProductionExecutor {
         // mutation. Commit only an immutable no-order receipt; never send or
         // retry transport here. A later capture needs a genuinely fresh cross.
         const recorded=await direct.recordPriceRefusal(tx,source as DirectEvaluation,p.policyHash!,book.bestAskDollars);
-        if(recorded)return {priceRefusalRecorded:true as const};
+        if(recorded)return {priceRefusalRecorded:true as const,sourceId:source.id};
       }
       requireProof(pf.ok, pf.ok ? "" : pf.reason);
       if(pf.cashRisk)requireProof(book.fee.cashRisk&&book.fee.cashRisk.marketTicker===source.market_ticker&&book.fee.cashRisk.side===side&&
@@ -960,7 +960,11 @@ export class ProductionExecutor {
     try {
     const prepared = await prepare();
     if(prepared !== null){
-      if(typeof prepared!=="string")throw Error("live_money_best_ask_above_signal_ceiling");
+      if(typeof prepared!=="string"){
+        // prepare() returns after COMMIT, never on an uncertain transaction.
+        direct?.resumeAfterCommittedPriceRefusal(prepared.sourceId);
+        throw Error("live_money_best_ask_above_signal_ceiling");
+      }
       return prepared;
     }
     subtimings.mark("market_evidence");
@@ -971,7 +975,10 @@ export class ProductionExecutor {
     if(readPending)requireProof(invocationOpen(),"production_prepare_invocation_closed");
     const retried = await prepare();
     requireProof(retried !== null, "production_source_feed_stale_or_changed");
-    if(typeof retried!=="string")throw Error("live_money_best_ask_above_signal_ceiling");
+    if(typeof retried!=="string"){
+      direct?.resumeAfterCommittedPriceRefusal(retried.sourceId);
+      throw Error("live_money_best_ask_above_signal_ceiling");
+    }
     return retried;
     } finally {
       // No detached fee/market work after refusals; all order locks are released.

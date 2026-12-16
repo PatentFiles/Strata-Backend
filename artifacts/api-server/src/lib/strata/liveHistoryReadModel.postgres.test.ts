@@ -452,3 +452,29 @@ test('summary covering index stays private and does not change projected records
  const after=await readLiveHistory(admin,{scope:'all',from:before.from,to:before.to});assert.deepEqual(after,before);
  const p=await pool.query("SELECT has_table_privilege('authenticated','private.strata_live_decision_log_v1','SELECT') AS allowed");assert.equal(p.rows[0].allowed,false);
 });
+
+
+test('legacy Champion attribution requires exact sealed parameter identity, never present-day selection',async()=>{
+ const market='KXBTC15M-SEALED-IDENTITY',ids=['legacy-champion','explicit-warren','wrong-hash','unknown-explicit'];
+ const source={strategy_parameter_set_id:'v13-champion-2-c52-confirm53',strategy_parameter_hash:V13_CHAMPION_PARAMETER_HASH};
+ try{
+  for(const [id,extra] of [[ids[0],{}],[ids[1],{bot_strategy_id:WARREN_BOT}],
+    [ids[2],{strategy_parameter_hash:'0'.repeat(64)}],[ids[3],{bot_strategy_id:'unknown-future-bot'}]] as const){
+   await pool.query(`INSERT INTO public.v13_production_intent(id,account_id,market,side,kind,state,terminal,created_at,filled_hundredths,decision,request)
+    VALUES($1,'account-a',$2,'YES','ENTRY','TERMINAL',true,$3,0,$4,'{}')`,
+    [id,market,new Date(now-1000),{source:{...source,...extra}}]);
+  }
+  const query={market,from:new Date(now-2000).toISOString(),to:new Date(now+1000).toISOString()};
+  const page=await readLiveHistory(owner,query),row=(id:string)=>page.rows.find(r=>r.row_id==='intent:'+id)!;
+  assert.equal(row(ids[0]).bot_id,source.strategy_parameter_set_id);
+  assert.equal(row(ids[0]).bot_source,'RECORDED_INTENT');
+  assert.equal(row(ids[0]).details.botIdentityOrigin,'intent_parameters');
+  assert.equal(row(ids[1]).bot_id,WARREN_BOT);
+  assert.equal(row(ids[2]).bot_id,null);assert.equal(row(ids[3]).bot_id,null);
+  const exported:Record<string,unknown>[]=[];let cursor:string|undefined,scanned=0;
+  do{const batch=await readLiveHistoryExportBatch(owner,{...query,recordType:'LEDGER_INTENT',limit:'1000',cursor});
+   exported.push(...batch.rows);cursor=batch.nextCursor??undefined;assert.ok(++scanned<10);
+  }while(cursor);
+  assert.deepEqual(exported.find(r=>r.row_id==='intent:'+ids[0]),row(ids[0]));
+ }finally{await pool.query('DELETE FROM public.v13_production_intent WHERE id=ANY($1::text[])',[ids]);}
+});

@@ -84,7 +84,17 @@ export class WarrenBuffettResearch {
  private lastClock=0;
  private serial=0;
  private emittedMarket:string|null=null;
+ private emittedCandidate:WarrenCandidate|null=null;
  invalidate():void {this.resetHistory();}
+ /** Called only after PREPARE commits its immutable no-intent price-refusal
+  * receipt. Object identity rejects fabricated/replayed acknowledgments. Reset
+  * history so another observation pair and a NEW cross are required. Native
+  * source-generation and intent uniqueness remain the execution authority. */
+ resumeAfterCommittedPriceRefusal(candidate:WarrenCandidate):boolean {
+  if(candidate!==this.emittedCandidate||candidate.observation.market!==this.emittedMarket)return false;
+  this.resetHistory();this.emittedMarket=null;this.emittedCandidate=null;
+  return true;
+ }
  /** Research ablation only: forget the pending crossing without changing the
   * receipt-time velocity window or the prior BTC sample. Live callers never
   * invoke this; the established retain-on-momentum-loss default is unchanged. */
@@ -152,7 +162,7 @@ export class WarrenBuffettResearch {
   // The crossing can still qualify on another independent BTC observation.
   this.candidate=null;
   if(referenceOffer>ceiling)return answer('PASS','market_already_repriced');
-  this.emittedMarket=observation.market;this.cross=null;
+  this.emittedMarket=observation.market;this.emittedCandidate=candidate;this.cross=null;
   return answer('QUALIFIED','research_signal_only',{candidate,referenceOffer});
  }
 }
