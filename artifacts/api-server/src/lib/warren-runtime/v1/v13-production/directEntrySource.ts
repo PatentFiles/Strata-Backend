@@ -215,6 +215,8 @@ export class DirectEntrySource{
  #warrenSettlementV2:WarrenSettlementTracker|null=null;
  get strategyId():string{return this.#selectedBot;}
  #priceRetryStorage=false;
+ #warrenQualified:{sourceId:string;candidate:WarrenCandidate}|null=null;
+ #warrenRefusedMarket:string|null=null;
  #lastReadyMarket:string|null=null;
  #heldPrior:(Prior&{positionId:string})|null=null;#heldPoints:Point[]=[];
  #transferredPosition:TransferredPosition|null=null;
@@ -312,6 +314,18 @@ export class DirectEntrySource{
   const result=await tx.query('INSERT INTO private.strata_direct_price_refusal(source_id,account_id,crossing_key,owner_user_id,source_sha256,release_sha,policy_hash,reference_micros,best_ask_micros,reason) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING RETURNING source_id',
    [source.id,this.#scope.accountId,source.crossing_key,this.#scope.ownerId,sourceSha256,this.#scope.worker.releaseSha,policyHash,reference,ask,'live_money_best_ask_above_signal_ceiling']);
   return result.rows.length===1;
+ }
+ /** PREPARE calls this only after its no-order receipt transaction commits.
+  * Failed/ambiguous commits cannot release the latch. The old source stays
+  * retired; native admission still caps sources at two and financial intents
+  * at one. This never submits an order or reuses the rejected crossing. */
+ resumeAfterCommittedPriceRefusal(sourceId:string):boolean {
+  const qualified=this.#warrenQualified;
+  if(!this.priceRetryPermitted()||!this.#warren||!qualified||qualified.sourceId!==sourceId)return false;
+  if(!this.#warren.resumeAfterCommittedPriceRefusal(qualified.candidate))return false;
+  this.#warrenRefusedMarket=qualified.candidate.observation.market;
+  this.#warrenQualified=null;
+  return true;
  }
  /** This exercise cannot be reached from Railway startup or a LIVE worker. */
  static isolatedRetryRehearsal(scope:DirectScope,feeds:ForwardTestFeeds,clock:()=>number){
@@ -490,6 +504,14 @@ export class DirectEntrySource{
     finite(btc.price)&&btc.price>0&&time(provider)&&time(received)&&
     provider<=received&&cycle<=received&&cycle<=fetched&&[cycle,provider,received,fetched].every(x=>time(x)&&x<=now&&now-x<=AGE),
     "direct_entry_market_or_feed_invalid");
+   if(this.#warrenRefusedMarket===market.ticker&&!this.priceRetryPermitted()){
+    // Do not consume another local candidate while replacement admission is
+    // disabled. Fresh observations resume only after the exact pin is valid.
+    this.#prior=null;this.#points=[];this.#warren?.invalidate();
+    audit.outcome='PASS';audit.reasonCode='warren_price_refusal_recovery_disabled';
+    audit.reasonDetail='Fresh-cross recovery is disabled; no quote or order attempted.';
+    return null;
+   }
    const targetReadiness=directTargetReadiness({target:market.target,status:market.targetStatus,openMs:open,nowMs:now,previouslyReady:this.#lastReadyMarket===market.ticker});
    facts.targetReadiness=targetReadiness;
    if(targetReadiness==='waiting'){
@@ -687,6 +709,9 @@ export class DirectEntrySource{
     audit.reasonDetail="Existing immutable entry-source claim prevented a duplicate crossing.";
     return null;
    }
+   this.#warrenRefusedMarket=null;
+   // Only this exact committed first-generation source can release the latch.
+   this.#warrenQualified=warrenOk&&!priceRetryOf?{sourceId:id,candidate:warren.candidate}:null;
    audit.sourceId=id;
    const committedAt=this.#now();
    if(afterCommit&&this.#environment==='LIVE_OBSERVATION'){

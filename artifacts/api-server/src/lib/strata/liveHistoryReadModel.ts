@@ -1,5 +1,17 @@
 import {pool,type Pool} from "@workspace/db";
 import {attributeHistoryPage} from './historyBotAttribution';
+import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET} from '@workspace/v13-strategy';
+
+// Legacy Champion sources omit bot_strategy_id but seal their exact parameter
+// identity. Explicit bot identity always wins, including unknown identities.
+// These are internal SQL expressions, never caller-supplied SQL or current bot
+// selections. Warren records must not inherit Champion attribution from base rules.
+const recordedBotSql=(source:string)=>`CASE WHEN ${source} ? 'bot_strategy_id'
+ THEN ${source}->>'bot_strategy_id'
+ WHEN ${source}->>'strategy_parameter_set_id'='${V13_CHAMPION_PARAMETER_SET.id}'
+  AND ${source}->>'strategy_parameter_hash'='${V13_CHAMPION_PARAMETER_HASH}'
+ THEN '${V13_CHAMPION_PARAMETER_SET.id}' END`;
+
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DAY=86400000;
@@ -128,9 +140,11 @@ WITH accounts AS MATERIALIZED (
     'dispatchAt',i.dispatch_at,'postAcknowledgment',post.diagnostic,
     'sourceProvenance',CASE WHEN i.direct_source_id IS NOT NULL THEN 'INDEPENDENT_LIVE_SOURCE' ELSE 'HISTORICAL_LEDGER_INTENT' END,
     'side',i.side,'configuredStakeCents',i.decision->>'configuredStakeCents',
-    'botId',COALESCE(i.decision->'source'->>'bot_strategy_id',parent.decision->'source'->>'bot_strategy_id'),
+    'botId',COALESCE(${recordedBotSql("(i.decision->'source')")},${recordedBotSql("(parent.decision->'source')")}),
     'botIdentityOrigin',CASE WHEN i.decision->'source'->>'bot_strategy_id' IS NOT NULL THEN 'intent'
-      WHEN parent.decision->'source'->>'bot_strategy_id' IS NOT NULL THEN 'parent_entry' END,
+      WHEN ${recordedBotSql("(i.decision->'source')")} IS NOT NULL THEN 'intent_parameters'
+      WHEN parent.decision->'source'->>'bot_strategy_id' IS NOT NULL THEN 'parent_entry'
+      WHEN ${recordedBotSql("(parent.decision->'source')")} IS NOT NULL THEN 'parent_entry_parameters' END,
     'policyHash',i.policy_hash,'policyRevision',pol.version,
     'strategyParameterHash',pol.strategy_parameter_hash,
     'quotedEntryOffer',i.decision->'source'->>'entry_offer','orderLimitMicros',i.request->>'limitMicros',

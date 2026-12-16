@@ -156,8 +156,10 @@ test("owner-scoped hold-to-settlement on the worker and signed ledger",async t=>
     .setIssuer(issuer+"/auth/v1").setAudience("authenticated").setExpirationTime("5m").sign(signer);
   const identify=(token:string)=>verifySupabaseAccessToken(token,{supabaseUrl:issuer,keys:jwks});
   const authenticated=(await identify(await jwt(owner))).subject,foreign=(await identify(await jwt(other))).subject;
-  await t.test("settlement visibility skew rolls back, reconciles once, and reaches the next same-worker entry evaluation",async()=>{
-    const f=await fixture(authenticated,"YES"),session=f.open();
+  // Settlement endpoint visibility is independent of the chosen exit policy.
+  for (const enroll of [true,false]) {
+  await t.test((enroll?"HOLD":"standard exit policy")+": settlement visibility skew rolls back, reconciles once, and reaches the next same-worker entry evaluation",async()=>{
+    const f=await fixture(authenticated,"YES",enroll),session=f.open();
     let observations=0,entryOpen=true;
     const open=now()-10000;
     session.executor.bindIndependentLiveSource(DirectEntrySource.isolatedSimulation({accountId:f.id,ownerId:authenticated},{
@@ -168,7 +170,8 @@ test("owner-scoped hold-to-settlement on the worker and signed ledger",async t=>
     },now));
     // Real evaluation with synthetic noncrossing quotes; transports remain disabled.
     const worker=new ProductionWorker(session.executor,2500,()=>{},()=>entryOpen);
-    await worker.tick(); assert.equal(observations,0);
+    if(enroll)await worker.tick();else await session.executor.reconcile();
+    assert.equal(observations,0);
     const before=await f.financial();
     f.settle("YES");f.observeCash("24.0000");
     for(let i=0;i<2;i++){
@@ -189,10 +192,12 @@ test("owner-scoped hold-to-settlement on the worker and signed ledger",async t=>
     assert.equal(session.exchange.submitAttempts,0);assert.equal(f.tally().wire,0);
   });
   await pool.query("TRUNCATE v13_production_account,v13_live_money_policy,forward_test_evaluations CASCADE");
-  for(const [caseName,cash,age] of [["unexplained mismatch","24.0100",0],["expired skew","24.0000",8100],["existing freeze","24.0000",0]] as const){
-    await t.test(caseName+" freezes without accounting writes",async()=>{
-      const f=await fixture(authenticated,"YES"),s=f.open();
-      await f.tick(s);const before=await f.financial();
+  }
+  for (const enroll of [true,false]) {
+  for(const [caseName,cash,age] of [["unexplained mismatch","24.0100",0],["expired skew","24.0000",8100],["future settlement","24.0000",-10000],["existing freeze","24.0000",0]] as const){
+    await t.test((enroll?"HOLD":"standard exit policy")+": "+caseName+" freezes without accounting writes",async()=>{
+      const f=await fixture(authenticated,"YES",enroll),s=f.open();
+      await s.executor.reconcile();const before=await f.financial();
       if(caseName==="existing freeze")await s.executor.ledger.freeze("production_external_cash_mismatch");
       f.settle("YES",now()-age);f.observeCash(cash);
       await assert.rejects(s.worker.tick(),/production_external_cash_mismatch/);
@@ -201,6 +206,7 @@ test("owner-scoped hold-to-settlement on the worker and signed ledger",async t=>
       assert.equal(s.exchange.submitAttempts,0);assert.equal(f.tally().wire,0);
     });
     await pool.query("TRUNCATE v13_production_account,v13_live_money_policy,forward_test_evaluations CASCADE");
+  }
   }
   await t.test("historical EXIT only defers with verified economic discharge",async()=>{
     // Stub only the independent SQL canonical predicate. This fixture

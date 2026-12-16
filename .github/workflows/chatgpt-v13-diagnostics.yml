@@ -674,7 +674,7 @@ jobs:
           pnpm run test:warren-protective-read-boundary
           node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenQuoteRefusal.postgres.test.ts
           node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenIncidentSource.postgres.test.ts
-          for scenario in signed selection uncertainty partial no_send ambiguous cycle ledger; do
+          for scenario in signed selection uncertainty partial no_send ambiguous cycle ledger settlement price_retry committed_refusal; do
             node scripts/run-v13-disposable-postgres.mjs --warren-runtime-isolation "$scenario"
           done
           for latency in durable reviewed slow database expiry; do

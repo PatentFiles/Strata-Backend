@@ -838,7 +838,7 @@
       "source": "artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts",
       "path": "strata/personalExecutionSupervisor.ts",
       "sourceSha256": "128aab8e0c9132911c207b11ea2e65c8725cd0bd3dafdd842208d97ca8e651a8",
-      "forkSha256": "9da66984f411efcf181e5f19bfe3eb0ade9b67d1327e825f4072b4c8fff8e204"
+      "forkSha256": "bb35236c4a33a259cca0bc06fac3fae0c2683ec97870dc9df24e07fdad1f85c1"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/personalHistoryMappingDiagnostic.ts",
@@ -1042,7 +1042,7 @@
       "source": "artifacts/api-server/src/lib/strategies/warrenBuffett.ts",
       "path": "strategies/warrenBuffett.ts",
       "sourceSha256": "86698587727497cef67a57c6acb878c46f35f99012fb32322d20c61f71a91f8b",
-      "forkSha256": "45877fe7a5bb4dc2088ae538f95a6f12f157ddf16c8b26fe24f72e46971c9591"
+      "forkSha256": "5a5ce7b023ea874fbf808e1c5dc1e3c6cf7d63185aec4afb7f7b754e4fb3cf60"
     },
     {
       "source": "artifacts/api-server/src/lib/strategies/warrenBuffettSourceReference.ts",
@@ -1084,7 +1084,7 @@
       "source": "artifacts/api-server/src/lib/v13-production/directEntrySource.ts",
       "path": "v13-production/directEntrySource.ts",
       "sourceSha256": "fda8f669cf4a8ef788531d8eae60d34cc78057a87deb3efac4fa873c3d9babf8",
-      "forkSha256": "bf7064ab0c259cdae84af6943ee27eea143c99e4234cfbe933ee540841160072"
+      "forkSha256": "0a1a79600b21a02f58e575b004ceac7be456dc9df61db8a7f5e2dcc7a41ef662"
     },
     {
       "source": "artifacts/api-server/src/lib/v13-production/directTargetReadiness.ts",
@@ -1132,7 +1132,7 @@
       "source": "artifacts/api-server/src/lib/v13-production/executor.ts",
       "path": "v13-production/executor.ts",
       "sourceSha256": "587930b7f06fd913409ac6ee73fd74a021f7c8a5dacf86fec5e32e804882bb64",
-      "forkSha256": "dc44ce9ad4a2cf4f6c98b7d7e8b105dbf245083f7b22b473680bc43c3c0dc389"
+      "forkSha256": "eb901493337b21ad02c2adc6e732ea06e0501b49cee350979a636009de75a984"
     },
     {
       "source": "artifacts/api-server/src/lib/v13-production/finalComparisonDiagnostics.ts",
@@ -1168,7 +1168,7 @@
       "source": "artifacts/api-server/src/lib/v13-production/ledger.ts",
       "path": "v13-production/ledger.ts",
       "sourceSha256": "7e26036025d8fc5b27b0659b9669d791b2d9c685ae16d651217041d70123c402",
-      "forkSha256": "34251dd12d9bb799a2a30c465b91129e8dc9f112c7bab8d1ed07911a1ddec3e7"
+      "forkSha256": "f62493968e56cc1e12fe32791e92fbc75333fbecc52fd6f1b7e2d27e1e7c44e6"
     },
     {
       "source": "artifacts/api-server/src/lib/v13-production/liveDecisionAnalytics.ts",

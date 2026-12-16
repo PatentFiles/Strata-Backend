@@ -1408,7 +1408,9 @@ export function createProductionPersonalSession(
          state.armRequested===true&&!state.globalKill&&!state.accountKill&&state.presentedToken===claimed.fencingToken)
         protectiveExitPending=false;
       technicalRelease.completeReconciliation(eligible&&flat,
-        eligible?flatDiagnostic.reason:"technical_release_not_current");
+        // Expose a failed account proof instead of masking it as a release issue.
+        // Admission is still exactly eligible && flat.
+        !flat?flatDiagnostic.reason:"technical_release_not_current");
       return technicalRenewal?{technicalRenewal}:undefined;
     };
     session.executor.authorizeFinalEntry=async tx=>{

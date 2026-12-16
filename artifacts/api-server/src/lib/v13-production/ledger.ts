@@ -778,7 +778,9 @@ export class ProductionLedger {
           // authority comes from mixed evidence. Existing holds, unknown
           // orders, missing positions, unrelated cash changes and older
           // discrepancies still follow the ordinary hard-freeze path.
-          if (!held && a.owner_held_policy != null && originalFreeze === null &&
+          // Endpoint visibility lag does not depend on the exit strategy. This
+          // bounded rollback grants no entry authority and never clears a hold.
+          if (!held && originalFreeze === null &&
               a.blocked_reason === null && positions.length === 0 && newFillCount === 0 &&
               intents.every(i =>
                 (i.terminal && priorIntentStates.get(i.id)?.terminal === true) ||
