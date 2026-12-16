@@ -9,7 +9,7 @@ import {stagedService} from "./stagedService";
 import {configuration} from "./config";
 import {preflight,reviewApp} from "./service";
 import {checkIssuerRoles} from "./preflight";
-import {OWNER_APPROVE_DIRECT} from "./decision";
+import {OWNER_APPROVE_DIRECT,OWNER_REVOKE_DIRECT} from "./decision";
 import {createDirectRoundingRegistry} from "../lib/strata/directRoundingRegistry";
 import {retainedDiagnostic,sha256} from "../lib/strata/directRoundingReviewEvidence";
 
@@ -75,6 +75,17 @@ export async function primeDisposableOwner(setup:Pool,worker:Pool,owner:string,a
       diagnosticDigest:v.diagnosticDigest,expiresAtMs:Date.now()+60000});
     assert.equal(result.provenance,"OWNER_APPROVED");assert.equal(result.releaseAuthorized,false);
     assert.equal(result.tradingAuthorized,false);
+    if(process.env.STRATA_FIXTURE_POLICY_SUCCESSOR==="true"){
+      // Preserve real historical and revoked synthetic receipts. A live
+      // legacy grant must never be carried into a successor rehearsal.
+      assert.equal(process.env.STRATA_FIXTURE_FEE_WINDOW,"5000");
+      const revoke=await post("preview",{accountId:account});
+      const closed=await post("revoke",{accountId:account,confirmation:OWNER_REVOKE_DIRECT,
+        previewDigest:revoke.previewDigest,documentationPolicyDigest:revoke.documentationPolicyDigest,
+        diagnosticDigest:revoke.diagnosticDigest});
+      assert.equal(closed.provenance,"OWNER_REVOKED");assert.equal(closed.tradingAuthorized,false);
+      assert.equal(await createDirectRoundingRegistry(worker,owner)(account),null);
+    }
   }finally{server.close();await once(server,"close");await db.end();}
   return scope;
 }
