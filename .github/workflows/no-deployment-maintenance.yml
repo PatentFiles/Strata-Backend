@@ -23,6 +23,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node --test scripts/no-deployment-maintenance.test.mjs
       - run: node scripts/no-deployment-maintenance.mjs
+      - name: Verify retired settings are inert before slow integration suites
+        working-directory: artifacts/api-server
+        run: node --test scripts/public-metadata-prefetch-config.test.mjs scripts/warren-runtime-boundaries.test.mjs
   retirement:
     name: Retired maintenance database safety
     runs-on: ubuntu-24.04
