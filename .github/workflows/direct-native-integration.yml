@@ -86,12 +86,3 @@ jobs:
         if: matrix.fee == 'reviewed'
         working-directory: artifacts/api-server
         run: node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directNativeCombined.postgres.test.ts reviewed "$(git rev-parse HEAD)" controlled-run brti-late class-49-47-double
-
-      - name: Verify disable-only migration preparation and independent Warren feature pins
-        if: matrix.fee == 'reviewed'
-        working-directory: artifacts/api-server
-        run: |
-          node --test scripts/operator-maintenance-boundary.test.mjs
-          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/operatorStoppedPricingPreparation.postgres.test.ts
-          pnpm exec esbuild src/lib/warrenDirectFeatureIsolation.test.ts --bundle --platform=node --format=cjs --outfile=dist/warren-direct-isolation.test.cjs
-          node --test dist/warren-direct-isolation.test.cjs

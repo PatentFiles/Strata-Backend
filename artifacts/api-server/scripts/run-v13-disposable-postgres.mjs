@@ -108,7 +108,7 @@ if(generationFixture){
   // Synthetic identities belong only to the disposable test bundle.
   env.STRATA_SHARED_REACTIVATION_SHA=env.RAILWAY_GIT_COMMIT_SHA="2".repeat(40);
 }
-if(sharedDisable||process.argv[2]==="src/lib/strata/operatorStoppedPricingPreparation.postgres.test.ts"){
+if(sharedDisable){
   if(process.argv.length!==3)throw Error("unexpected_shared_disable_arguments");
   env.STRATA_OFFLINE_ORDERS_DISABLED=env.STRATA_RESTRICTED_RUNTIME_AUTH="true";
   env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED="false";
