@@ -107,7 +107,7 @@ export async function checkPriceIssuer(c:PoolClient) {
       -- reports it even with the schema closed. Never accept a direct
       -- grant, a lookalike view or any path into the extension schema.
       c.relkind='v' AND n.nspname='extensions' AND c.relname IN ('pg_stat_statements','pg_stat_statements_info')
-      AND n.nspowner='postgres'::regrole AND c.relowner=n.nspowner
+      AND EXISTS(SELECT FROM pg_roles o WHERE o.rolname='postgres' AND o.oid=n.nspowner AND o.oid=c.relowner)
       AND NOT has_schema_privilege(w.oid,n.oid,'USAGE,CREATE')
       AND NOT has_any_column_privilege(w.oid,c.oid,'INSERT,UPDATE,REFERENCES')
       AND EXISTS(SELECT FROM pg_depend d JOIN pg_extension x ON x.oid=d.refobjid
