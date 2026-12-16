@@ -239,6 +239,34 @@ export async function verifyScheduler(t:TestContext,op:Pool,worker:Pool,db:URL,p
    await assert.rejects(worker.query(claim),/owner_maintenance_pinned/);
    assert.deepEqual((await op.query("SELECT phase FROM private.strata_maintenance_window_v1 ORDER BY n")).rows,[{phase:"PIN"},{phase:"PIN"}]);
   });
+  if(handoff==="relay"||handoff==="relay-uncertain"){
+   const {testRelay}=await import(join(process.cwd(),"scripts","inventory-relay.fixture.mjs"));
+   const n=events.length;
+   const payload=await testRelay(t,{
+    scope:{...pair,project,environment,service,deployment,replica,boot:sharedDrainBoot,windowId,generation:"2"},
+    signer,canonical,pool:send,operator:op,port:db.port,
+    count:async()=>Number((await op.query("SELECT count(*) n FROM private.strata_inventory_inbox_v1")).rows[0].n)
+   });
+   await t.test("relay through signed scheduler and separate operator under original deadline",async()=>{
+    const result=await eventsAfter(n);
+    assert.equal(result.status,"observation_committed",result.stage);
+    assert.equal(result.observationId,payload.id);
+    const observed=Date.now()-payload.observedAtMs;
+    assert.equal(gets.size,4);for(const seen of gets.values())assert.deepEqual(seen,paths);
+    assert.equal(other,0);assert.equal(unsigned,0);assert.equal(await observations(),1);
+    assert.deepEqual(await total(),held);
+    const data=[windowId,pair.bridge,pair.target,2,payload.id];
+    assert.equal(String((await op.query(disable,data)).rows[0].generation),"3");
+    const elapsed=Date.now()-payload.observedAtMs;
+    assert.ok(elapsed<5000);
+    await assert.rejects(op.query(disable,data),/shared_/);
+    await assert.rejects(worker.query(claim),/owner_maintenance_pinned|shared_disable_claim/);
+    assert.deepEqual(await total(),{...held,off:4,receipts:1,generation:3});
+    info("RELAY_PROOF",JSON.stringify({handoff,syntheticProvider:true,providerDelayMs:1200,observed,elapsed,...await total(),
+     verifiedSyntheticGets:28,externalRequests:0,executionAuthority:"NONE"}));
+   });
+   return;
+  }
   await t.test("upload-only login, verified TLS, exact generation and immutable messages; forged signature reaches no account",async()=>{
    assert.equal((await send.query("SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()")).rows[0].ssl,true);
    for(const q of ["SELECT * FROM private.strata_drain_observation_v1","SELECT * FROM private.strata_inventory_inbox_v1",

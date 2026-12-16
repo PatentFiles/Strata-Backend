@@ -95,7 +95,7 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
 const generationFixture=process.argv[2]==="src/routes/sharedReactivation.postgres.test.ts";
-const handoff=/^--managed-handoff-(success|disconnect|commit|expiry)$/.exec(process.argv[2]??"")?.[1];
+const handoff=/^--managed-handoff-(success|disconnect|commit|expiry|relay|relay-uncertain)$/.exec(process.argv[2]??"")?.[1];
 const schedulerOnly=!!handoff||process.argv[2]==="--managed-scheduler";
 if(handoff)env.STRATA_DISPOSABLE_HANDOFF=handoff;
 const managedRelease=schedulerOnly||process.argv[2]==="src/routes/managedRelease.postgres.test.ts";
