@@ -6,8 +6,8 @@ import type {TestContext} from "node:test";
 import type {Pool} from "pg";
 import {matchesDiagnostic,sha256} from "../lib/strata/directRoundingReviewEvidence";
 
-// Called before PIN in the synthetic maintenance harness. No password, issuer
-// credential or role change. All fixture records and fixture DDL roll back.
+// Runs only in the isolated managed-PG fixture. No passwords or real decisions.
+// All fixture records and fixture DDL roll back.
 export async function runCustodyTests(t:TestContext,setup:Pool,worker:Pool){
   const url=process.env.V13_DISPOSABLE_DATABASE_URL!;
   assert.equal(process.env.NODE_ENV,"test");
@@ -44,6 +44,9 @@ export async function runCustodyTests(t:TestContext,setup:Pool,worker:Pool){
       await verify(denied,"maintenance_fixture");
       await denied.query("SELECT set_config('strata.direct_review_account',$1,false)",[account]);
       await assert.rejects(denied.query(plan("renew",sha,source,next,until,old,sha256("old"),expired)),
+        /owner_binding_input_refused/);
+      await denied.query("ROLLBACK");
+      await assert.rejects(denied.query(plan("rebind",sha,source,next,until,old,sha256("old"),until)),
         /owner_binding_input_refused/);
     }finally{denied.release(true);}
     await c.query("BEGIN");
@@ -168,6 +171,66 @@ export async function runCustodyTests(t:TestContext,setup:Pool,worker:Pool){
       await deny(renew.replace(next,randomUUID()),/custody_predecessor_retired/);
       assert.deepEqual(await snapshot(),after);
       assert.deepEqual(await history(),retained);
+    });
+    // The new path is post-install and pre-consent only. Install the actual
+    // schema inside our outer rollback, with every disposable account idle.
+    await c.query("UPDATE public.v13_production_account SET execution_enabled=false,kill_switch=true WHERE execution_enabled");
+    await c.query("SET CONSTRAINTS ALL IMMEDIATE");
+    const installer=readFileSync("../../docs/qualification/champion-v2-install.sql","utf8").replaceAll("\r\n","\n");
+    const body=inner(installer.replace(/^BEGIN ISOLATION LEVEL READ COMMITTED;$/m,"BEGIN;"));
+    assert.doesNotMatch(body,/^(BEGIN[^\n]*;|COMMIT;)$/m);
+    await c.query(body);
+    const fixed=randomUUID(),revision="3".repeat(40),corrected=sha256("corrected build");
+    const predecessor=(await c.query(`SELECT encode(sha256(convert_to(service_binding::text,'UTF8')),'hex') AS hash
+      FROM private.strata_direct_review_custody_v1 WHERE id=$1`,[next])).rows[0].hash as string;
+    const render=(newUntil:string)=>plan("rebind",revision,corrected,fixed,newUntil,next,predecessor,until);
+    const complete=render(until);
+    assert.equal(complete.match(/^BEGIN;$/gm)?.length,1);
+    assert.equal(complete.match(/^COMMIT;$/gm)?.length,1);
+    assert.doesNotMatch(complete.replace(/--[^\n]*/g,""),/\b(?:GRANT|REVOKE|ALTER|DELETE|TRUNCATE)\b/i);
+    const rebind=synthetic(inner(complete)),prior=await snapshot();
+    const again=await history();
+    await t.test("rebind refuses deadline or identity drift, conflicting controls and outstanding work",async()=>{
+      assert.throws(()=>render(utc(7200000)));
+      assert.throws(()=>render(utc(1800000)));
+      assert.throws(()=>plan("renew",revision,corrected,fixed,until,next,predecessor,until));
+      await deny(rebind.replace(until,utc(7200000)),/custody_rebind_input_refused/);
+      await deny(rebind.replaceAll(until,expired),/owner_binding_input_refused/);
+      await deny(rebind.replace(predecessor,sha256("different")),/custody_predecessor_drift/);
+      await deny(rebind.replace(revision,sha),/custody_predecessor_drift/);
+      await deny(rebind.replace(corrected,source),/custody_predecessor_drift/);
+      await deny(rebind.replace(previous.serviceId,randomUUID()),/custody_predecessor_drift/);
+      await deny(`UPDATE private.strata_direct_review_custody_v1 SET revoked_at=clock_timestamp() WHERE id='${next}';`+
+        rebind,/custody_predecessor_retired/);
+      await deny("UPDATE public.v13_production_account SET execution_enabled=true,kill_switch=false WHERE id='fixture-0';"+
+        rebind,/custody_rebind_not_stopped/);
+      await deny(`UPDATE public.v13_production_account SET owner_control_epoch=owner_control_epoch+1 WHERE id='fixture-0';
+        INSERT INTO private.strata_owner_arm_attempt(request_id,owner_user_id,execution_account_id,
+        control_epoch,scope_digest,release_commit_sha,state,stage,reason,expires_at)
+        SELECT gen_random_uuid(),owner_user_id,id,owner_control_epoch,repeat('e',64),repeat('3',40),
+          'PREPARING','preparing','fixture',clock_timestamp()+interval '1 minute'
+          FROM public.v13_production_account WHERE id='fixture-0';`+rebind,/custody_rebind_not_stopped/);
+      assert.deepEqual(await snapshot(),prior);
+    });
+    await t.test("unused active slot changes build once, retaining original deadline and all owner history",async()=>{
+      await deny(`ALTER TABLE private.strata_direct_review_custody_v1 ADD CONSTRAINT reject_rebind
+        CHECK (id<>'${fixed}'::uuid);`+rebind,/reject_rebind/);
+      assert.deepEqual(await snapshot(),prior);
+      await c.query(rebind);
+      const after=await snapshot();
+      assert.equal(after.length,3);
+      assert.deepEqual(after[0],prior[0]);
+      assert.deepEqual(after[1].immutable,prior[1].immutable);
+      assert.equal(after[2].id,fixed);
+      assert.equal(after[2].revoked_at,null);
+      assert.equal(new Date(after[2].immutable.configured_at).getTime(),after[1].revoked_at.getTime());
+      assert.deepEqual(after[2].immutable,{...prior[1].immutable,id:fixed,configured_at:after[2].immutable.configured_at,
+        service_binding:{...prior[1].immutable.service_binding,issuerRevision:revision,issuerSourceDigest:corrected}});
+      await c.query(rebind);
+      await deny(rebind.replace(fixed,randomUUID()),/custody_predecessor_retired/);
+      await deny(rebind.replace(corrected,sha256("changed build")),/owner_binding_drift/);
+      assert.deepEqual(await snapshot(),after);
+      assert.deepEqual(await history(),again);
     });
   }finally{try{await c.query("ROLLBACK");}finally{c.release();}}
 }
