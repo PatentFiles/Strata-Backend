@@ -33,8 +33,8 @@ test('only exact committed-refusal candidate releases latch; old crossing and qu
  assert.equal(strategy.resumeAfterCommittedPriceRefusal(first),true);
  assert.equal(strategy.resumeAfterCommittedPriceRefusal(first),false);
  assert.equal(strategy.price(first,{market:first.observation.market,requestStartedAtMs:start+800,receivedAtMs:start+810,upOffer:.51,downOffer:.5},start+810).reason,'candidate_custody_unverified');
- assert.equal(strategy.observe(observation(1000,10)).reason,'continuous_crossing_history_required');
- assert.equal(strategy.observe(observation(1200,11)).reason,'no_pending_cross');
- qualify(strategy,5000);
+ assert.equal(strategy.observe(observation(1000,-4)).reason,'continuous_crossing_history_required');
+ assert.equal(strategy.observe(observation(1200,-3)).reason,'no_pending_cross');
+ qualify(strategy,2000);
  assert.equal(strategy.resumeAfterCommittedPriceRefusal(first),false);
 });
