@@ -328,7 +328,7 @@ export async function qualifyOwnerRun(setup:Pool,worker:Pool,owner:string,accoun
       const selected=await beginPreparedStart(owner,next,sha,worker);
       assert.equal(selected.requestId,next);assert.notEqual(selected.epoch,after.controlEpoch);
       const continuing=await readDirectRun(worker,scope,true);
-      assert.ok(continuing&&continuing.runId===next&&continuing.scopeGeneration===after.scopeGeneration);
+      assert.ok(continuing&&continuing.authorityExpiresAtMs===null&&continuing.runId===next&&continuing.scopeGeneration===after.scopeGeneration);
       assert.equal(continuing.ownerDecisionDigest,after.ownerDecisionDigest);
       assert.equal(await readDirectRun(worker,scope),null,'new START without its owned lease is not trading permission');
       assert.deepEqual(await decisions(),before,'saved consent remains byte-for-byte unchanged');
