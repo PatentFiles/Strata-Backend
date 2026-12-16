@@ -33,7 +33,7 @@ test('managed PG17 retires every installed unused maintenance component without 
  'leases',(SELECT jsonb_agg(to_jsonb(w) ORDER BY execution_account_id) FROM private.kalshi_account_worker_lease w),
  'policies',(SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM public.v13_live_money_policy p),
  'windows',(SELECT jsonb_agg(to_jsonb(m) ORDER BY n) FROM private.strata_maintenance_window_v1 m)) AS value`);
- const migration=readFileSync('../../supabase/migrations/20261216060417_retire_unused_maintenance_workflow.sql','utf8');
+ const migration=readFileSync('../../docs/qualification/20261216060417_retire_unused_maintenance_workflow.sql','utf8');
  await op.query(migration);
  const after=await op.query(`SELECT jsonb_build_object(
  'accounts',(SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM public.v13_production_account a),

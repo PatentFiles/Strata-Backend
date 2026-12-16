@@ -39,3 +39,5 @@ transaction rolls back. A lost result requires reading the retirement receipt
 before retrying. Roll back application code only if compatible with the
 retired schema; reintroducing this workflow requires a separately reviewed
 architecture change, not an automatic down migration.
+
+The versioned operator SQL is docs/qualification/20261216060417_retire_unused_maintenance_workflow.sql. It targets the already-installed optional maintenance schema; it is not part of automatic fresh-database bootstrap. Record its SHA-256 and the managed migration receipt before any retry.

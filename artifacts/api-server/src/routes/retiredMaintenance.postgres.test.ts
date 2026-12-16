@@ -5,7 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {maintenanceSchema} from './maintenanceSchema.fixture';
 test('unused maintenance retires atomically without changing finances or ordinary safety',async t=>{
  const {setup,worker,owners}=await maintenanceSchema(t,3);
- const migration=readFileSync('../../supabase/migrations/20261216060417_retire_unused_maintenance_workflow.sql','utf8');
+ const migration=readFileSync('../../docs/qualification/20261216060417_retire_unused_maintenance_workflow.sql','utf8');
  const absent=async()=>assert.equal((await setup.query("SELECT to_regclass('private.strata_maintenance_retirement_v1') r")).rows[0].r,null);
  const state=async()=> (await setup.query(`SELECT jsonb_build_object(
  'accounts',(SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM public.v13_production_account a),
