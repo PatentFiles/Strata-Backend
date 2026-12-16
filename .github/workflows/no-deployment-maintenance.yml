@@ -49,7 +49,9 @@ jobs:
           sudo apt-get install -y postgresql-17
           echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
       - working-directory: artifacts/api-server
-        run: node scripts/run-v13-disposable-postgres.mjs src/routes/retiredMaintenance.postgres.test.ts
+        run: |
+          node scripts/run-v13-disposable-postgres.mjs src/routes/retiredMaintenance.postgres.test.ts
+          node scripts/run-v13-disposable-postgres.mjs src/routes/retiredMaintenanceManaged.postgres.test.ts
   notice:
     needs: guard
     if: always() && needs.guard.result == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
