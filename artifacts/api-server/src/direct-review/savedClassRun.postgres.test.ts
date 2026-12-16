@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {Pool} from 'pg';
 import {pool} from '@workspace/db';
+import {V13_ENTRY_POLICY_VERSION} from '@workspace/v13-strategy';
 import {readDirectRun,requireDirectRunForStart} from '../lib/strata/directControlledRun';
-import {CLASS_IOC_V2,matchesClassPolicy,type ClassExecutionCeiling} from '../lib/v13ClassIocTerms';
+import {CLASS_IOC_V2,CLASS_HASH,CLASS_SET,matchesClassPolicy,type ClassExecutionCeiling} from '../lib/v13ClassIocTerms';
 import {controlledRunRules,policyDigest,retainedDiagnostic,sha256} from '../lib/strata/directRoundingReviewEvidence';
 
 const url=process.env.V13_DISPOSABLE_DATABASE_URL;
@@ -101,6 +102,23 @@ test('unchanged saved class terms survive a new release only with a fresh curren
    assert.deepEqual(await originalRecords(),originalRecordsBefore,'no new consent or policy is manufactured');
    assert.equal(await read(false),null,'STARTING is not live-order authority');
    await assert.rejects(runtime!.query('UPDATE private.strata_direct_rounding_authority SET state=state'),{code:'42501'});
+  });
+  await t.test('saved class ceilings retain their original policy ID across deployment, never change monetary terms',()=>{
+   const terms={version:CLASS_IOC_V2,signal:'SCOUT',observedOffer:.51,executionCeilingMicros:520000,
+    scoutMicros:520000,confirmMicros:530000,parameterSetId:CLASS_SET,parameterHash:CLASS_HASH,
+    ownerId:owner,accountId:account,policyId:policy,policyHash:hash,releaseSha:newSha,
+    runId:current,controlEpoch:'2',generation:1,rulesDigest:controlledRunRules,ownerDecisionDigest:decision,cashModel:'fixture'} as ClassExecutionCeiling;
+   const saved={id:policy,state:'APPROVED',version:2,supersedesPolicyId:'original-policy',
+    entryLimitSource:CLASS_IOC_V2,entryPolicyVersion:V13_ENTRY_POLICY_VERSION,strategyVersion:'V1.3',
+    strategyParameterSetId:CLASS_SET,strategyParameterHash:CLASS_HASH,entryTimeInForce:'IOC',requireFullDepth:true,
+    createdBy:owner,approvedBy:owner,championSelectedBy:owner,policyHash:hash,
+    capitalLimitCents:4500,maxEntryStakeCents:1500,maxEntryAllInCents:1500,maxOpenPositions:1,
+    maxQuoteAgeMs:5000,maxFeeEvidenceAgeMs:5000} as Parameters<typeof matchesClassPolicy>[1];
+   assert.ok(matchesClassPolicy(terms,saved));
+   for(const change of [{policyHash:'changed'},{approvedBy:foreign},{maxEntryStakeCents:1600},
+    {capitalLimitCents:5000},{maxOpenPositions:2},{maxQuoteAgeMs:5001},{entryLimitSource:'SIGNAL_REFERENCE_OFFER'}])
+    assert.equal(matchesClassPolicy(terms,{...saved,...change}),false);
+   assert.equal(matchesClassPolicy({...terms,executionCeilingMicros:530000},saved),false);
   });
   await t.test('wrong owner, account, release and request cannot borrow saved permission',async()=>{
    assert.equal(await read(true,{...scope,ownerId:foreign}),null);

@@ -79,3 +79,18 @@ consent, rewriting a policy or extending technical/private-issuer custody.
 The private review service is not required for this routine saved-policy restart.
 The native restricted-role regression exercises both accepted continuity and
 its financial/identity/lifecycle denials. No production database writes occur.
+
+## Saved C52/C53 terms are not software-release permissions
+
+The saved class policy keeps its original approval ID, policy hash, fee source,
+stake, credential incarnations and revocation status. A new authenticated
+owner START has its own current epoch and worker lease. It can use unchanged
+saved terms after a software update without repeating the historical private
+issuer approval. The old immutable START claim and class review must exist;
+missing, tampered, revoked or changed terms still cannot authorize execution.
+No grant, consent, policy or historical financial row is rewritten.
+
+Native read-only-runtime tests cover both the saved approval path and refusal
+of foreign scope, STOP/KILL, changed stake/fee/policy, revoked credentials,
+missing or tampered original claims, stale leases and absent current START.
+The current execution ceiling still must match the saved 52/53-cent terms.
