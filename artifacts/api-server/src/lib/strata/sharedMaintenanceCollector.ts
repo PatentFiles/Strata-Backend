@@ -1,4 +1,5 @@
 import {pool,type Pool,type PoolClient} from "@workspace/db";
+import {readSignedEnvelope} from "./sharedInventoryInbox";
 import {sharedDrainOnly,sharedDrainBoot} from "./sharedMaintenanceMode";
 import {createHash,createPublicKey,randomInt,verify,type KeyObject} from "node:crypto";
 import {open} from "node:fs/promises";
@@ -22,7 +23,8 @@ type Scope={windowId:string; generation:string};
 type Inventory={key:KeyObject; document:string};
 type Dependencies={
  identity:()=>Deployment;
- inventory:(binding:Deployment & Scope)=>Promise<Inventory>;
+ inventory:(binding:Deployment & Scope,client:PoolClient)=>Promise<Inventory>;
+ keepSession?:(close:()=>void)=>void;
  scheduled:(owner:string,account:string)=>boolean;
  read?:typeof readOwnedKalshiFeeds;
  beforeInsert?:()=>Promise<void>;
@@ -58,7 +60,7 @@ export function verifiedDrainBoot(){
  check(sha.test(b.targetTree)&&sha.test(b.target)&&b.bridge!==b.target&&
    [b.project,b.environment,b.service,b.deployment,b.replica].every(x=>uuid.test(x)),"drain_identity_unavailable");
  const key=inventoryKey();
- return digest({b,spki:key.export({format:"der",type:"spki"}).toString("base64")});
+ return digest({b,transport:useInbox(),spki:key.export({format:"der",type:"spki"}).toString("base64")});
 }
 function inventoryKey(){
  try{
@@ -69,9 +71,19 @@ function inventoryKey(){
   return key;
  }catch{throw new MaintenanceRefusal("drain_inventory_key_invalid");}
 }
-export async function readInventory():Promise<Inventory>{
+function useInbox(){
+ const mode=process.env.STRATA_SHARED_INVENTORY_TRANSPORT;
+ check(mode===undefined||mode==="postgres","drain_transport_invalid");
+ return mode==="postgres";
+}
+export async function readInventory(conn:Pool|PoolClient):Promise<Inventory>{
  try{
   const key=inventoryKey();
+  if(useInbox()){
+   const b=deployment();
+   check(b.boot,"drain_boot_unverified");
+   return {key,document:await readSignedEnvelope(conn,{...b,boot:b.boot})};
+  }
   const handle=await open("/run/strata/shared-drain-inventory.json",constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try{
    const st=await handle.stat();
@@ -214,7 +226,10 @@ async function collectBound(observer:Pool,worker:PoolClient,deps:Dependencies){
    release.bridge!==release.target&&[release.project,release.environment,release.service,release.deployment,release.replica]
     .every(v=>uuid.test(v)),"drain_identity_unavailable");
  const client=await observer.connect().catch(()=>{throw new MaintenanceRefusal("drain_role_connection_unavailable");});
- let transaction=false,committing=false,discard=false;
+ let transaction=false,committing=false,discard=false,retained=false;
+ let lost=false;
+ const disconnect=()=>{lost=true;};
+ client.on("error",disconnect);
  let pendingId="";
  try{
   await client.query("BEGIN READ ONLY");
@@ -229,14 +244,14 @@ async function collectBound(observer:Pool,worker:PoolClient,deps:Dependencies){
   const scopeDigest=await databaseSeal(client);
   check((await client.query("COMMIT")).command==="COMMIT","drain_database_unverified");
   transaction=false;
-  const raw=await deps.inventory(binding);
+  const raw=await deps.inventory(binding,client);
   const inventory=verifyInventory(raw,binding);
   if(release.boot)await trust(client,worker,binding,raw.key);
   pendingId=inventory.id;
   const start=performance.now(),wall=Date.now();
   function guard(){
    const now=Date.now();
-   check(inventory.at<=wall&&now>=wall&&now-inventory.at<=5000&&performance.now()-start+wall-inventory.at<=5000,
+   check(!lost&&inventory.at<=wall&&now>=wall&&now-inventory.at<=5000&&performance.now()-start+wall-inventory.at<=5000,
      "drain_evidence_expired");
    check(digest(deps.identity())===digest(release),"drain_identity_changed");
    stopped();
@@ -273,6 +288,12 @@ async function collectBound(observer:Pool,worker:PoolClient,deps:Dependencies){
   // keeps those locks until commit. Recheck through the inherited worker
   // reader while held. The observer has no application-table read rights.
   await sameDatabase(client,worker);
+  if(release.boot&&useInbox()){
+   check(deps.keepSession,"drain_scheduler_required");
+   // A session advisory lock cannot pass to another pool user, even on failure.
+   discard=true;
+   await client.query("SELECT private.strata_hold_boot_v2($1,$2)",[inventory.id,raw.document]);
+  }
   const inserted=await client.query(`INSERT INTO private.strata_drain_observation_v1
    (id,window_id,bridge_sha,target_sha,bridge_tree,target_tree,generation,account_count,
     oldest_observation,observed_digest,scope_digest) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
@@ -284,12 +305,28 @@ async function collectBound(observer:Pool,worker:PoolClient,deps:Dependencies){
     const fresh=await loadScope(worker,o.evidence.ownerId,w);
     check(fresh.scope===o.scope,"drain_scope_changed");
   }));
-  const final=await deps.inventory(binding);
+  const final=await deps.inventory(binding,client);
   check(verifyInventory(final,binding).seal===inventory.seal,"drain_inventory_changed");
   if(release.boot)await trust(client,worker,binding,final.key);
   guard();
   committing=true;
   check((await client.query("COMMIT")).command==="COMMIT","drain_observation_refused");
+  if(release.boot&&useInbox()){
+   guard();
+   check(deps.keepSession,"drain_scheduler_required");
+   retained=true;
+   const close=()=>{
+    if(!retained)return;
+    retained=false;
+    clearTimeout(timer);
+    client.off("error",disconnect);
+    client.release(true);
+   };
+   const left=5000-Math.max(Date.now()-inventory.at,performance.now()-start+wall-inventory.at);
+   const timer=setTimeout(close,Math.max(0,Math.floor(left)));
+   timer.unref();
+   deps.keepSession(close);
+  }
   return {observationId:inventory.id,generation:binding.generation,accountCount,
     observedDigest,oldestObservationMs:inventory.at,executionAuthority:"NONE" as const};
  }catch(error){
@@ -300,10 +337,10 @@ async function collectBound(observer:Pool,worker:PoolClient,deps:Dependencies){
   if(transaction)try{await client.query("ROLLBACK");}catch{discard=true;}
   if(error instanceof MaintenanceRefusal)throw error;
   throw new MaintenanceRefusal("drain_observation_refused");
- }finally{client.release(discard);}
+ }finally{if(!retained){client.off("error",disconnect);client.release(discard||lost);}}
 }
 
-// Filter invalid files before opening a connection. The real generation
+// Filter invalid documents before reading any account. The real generation
 // and window come only from PostgreSQL in collectBound.
 export function checkBootInventory(input:Inventory){
  const {payload}=JSON.parse(input.document);
@@ -315,9 +352,9 @@ export function checkBootInventory(input:Inventory){
  return signature.id;
 }
 
-// Only the boot scheduler may trigger a read. Its file snapshot is checked
-// again on disk before the first venue read and at the locked final check.
-export async function collectSharedDrain(observer:Pool,document?:string,live?:()=>boolean){
+// Only the boot scheduler may trigger a read. Its signed snapshot is checked
+// again at its source before the first venue read and at the locked final check.
+export async function collectSharedDrain(observer:Pool,document?:string,live?:()=>boolean,keepSession?:(close:()=>void)=>void){
  const build=deployment();
  check(document&&live?.()===true,"drain_scheduler_required");
  const {personalTradingSession}=await import("./sharedPersonalTradingControls");
@@ -326,8 +363,8 @@ export async function collectSharedDrain(observer:Pool,document?:string,live?:()
    check(live?.()===true&&digest(deployment())===digest(build),"drain_scheduler_closed");
    return build;
   };
-  return await collect(observer,pool,{identity,inventory:async()=>{
-     const active=await readInventory();
+  return await collect(observer,pool,{identity,keepSession,inventory:async(_binding,client)=>{
+     const active=await readInventory(client);
      check(active.document===document,"drain_inventory_changed");
      return active;
    },scheduled:(owner,id)=>personalTradingSession.isScheduled(owner,id)});
