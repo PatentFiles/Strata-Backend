@@ -97,21 +97,47 @@ test("private owner page with a simulated Supabase MFA provider and real SQL gat
     assert.equal(await page.inputValue("#password"),"");assert.equal(await page.inputValue("#code"),"");
   });
   await t.test("preview is read-only and expiry clears the checkbox without issuing",async()=>{
-    await page.fill("#account",account);await page.click("#preview");await page.waitForSelector("#review");
+    // The issuer deliberately binds previews to real two-minute DB bins.
+    // Avoid entering the last few milliseconds for the long browser sequence.
+    const remainder=Number((await admin.query("SELECT floor(extract(epoch FROM (date_bin(interval '2 minutes',clock_timestamp(),'2000-01-01 00:00:00+00'::timestamptz)+interval '2 minutes'-clock_timestamp()))*1000)::bigint AS remaining")).rows[0].remaining);
+    if(remainder<5000)await new Promise(resolve=>setTimeout(resolve,remainder+25));
+    await page.fill("#account",account);
+    const firstPreview=page.waitForResponse((r:any)=>r.url()===base+"preview"&&r.request().method()==="POST");
+    await page.click("#preview");const firstResponse=await firstPreview;
+    const firstBody=await firstResponse.json();assert.equal(firstResponse.status(),200);assert.equal(firstBody.ok,true);
+    const previewDeadline=firstBody.previewUntilMs;
+    await page.waitForSelector("#review");
     assert.equal(await page.isEnabled("#approve"),false);assert.equal(await counts(),0);
+    // Exercise the final valid half-second using only this isolated browser's
+    // clock. The original SQL deadline and confirmation checks remain untouched.
+    // Use the original preview response; no timestamp or SQL proof is rewritten.
+    await page.evaluate((deadline:number)=>{
+      (globalThis as any).oldNow=Date.now;
+      Date.now=()=>deadline-500;
+    },previewDeadline);
+    await page.waitForTimeout(300);
+    assert.equal(await page.isVisible("#review"),true,"valid preview must not disappear before its exact deadline");
+    assert.match(await page.textContent("#clock"),/expires in 1 seconds/);
+    assert.equal(approvals,0);assert.equal(await counts(),0);
+    await page.evaluate("Date.now=globalThis.oldNow;delete globalThis.oldNow");
+
     await page.check("#ack");
     // Advance only the isolated browser clock. The server still uses the DB clock.
-    await page.evaluate("globalThis.oldNow=Date.now;Date.now=()=>globalThis.oldNow()+121000");
+    await page.evaluate((deadline:number)=>{(globalThis as any).oldNow=Date.now;Date.now=()=>deadline;},previewDeadline);
     await page.getByText(/Preview expired/).waitFor();assert.equal(await page.isVisible("#review"),false);
     assert.equal(approvals,0);assert.equal(await counts(),0);
     await page.evaluate("Date.now=globalThis.oldNow;delete globalThis.oldNow");
   });
   await t.test("fresh preview, explicit owner decision, separate withdrawal and local sign-out",async()=>{
     const fresh=async()=>{
-      await page.click("#preview");await page.waitForSelector("#review");
-      if(Number((await page.textContent("#clock")).match(/\d+/)?.[0])<3){
-        await page.getByText(/Preview expired/).waitFor();await page.click("#preview");await page.waitForSelector("#review");
-      }
+      // Wait for a genuinely new server window when near a bucket edge; do
+      // not extend a preview, rewrite clocks or retry an approval request.
+      const left=Number((await admin.query("SELECT floor(extract(epoch FROM (date_bin(interval '2 minutes',clock_timestamp(),'2000-01-01 00:00:00+00'::timestamptz)+interval '2 minutes'-clock_timestamp()))*1000)::bigint AS remaining")).rows[0].remaining);
+      if(left<5000)await new Promise(resolve=>setTimeout(resolve,left+25));
+      const response=page.waitForResponse((r:any)=>r.url()===base+"preview"&&r.request().method()==="POST");
+      await page.click("#preview");const r=await response,v=await r.json();
+      assert.equal(r.status(),200,JSON.stringify({reason:v.reason,recorded:v.reviewRecorded}));
+      assert.equal(v.ok,true);await page.waitForSelector("#review");
       assert.equal(await page.isChecked("#ack"),false);await page.check("#ack");
     };
     await fresh();
