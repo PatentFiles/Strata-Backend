@@ -1,4 +1,3 @@
-import {checkArmGeneration,reactivationEnabled,verifyArmReview,type Review} from './sharedReactivation.fixture';
 import {orderedOwnerReads} from './economicRecoveryReadBatch';
 import {AsyncLocalStorage} from 'node:async_hooks';
 
@@ -13,10 +12,9 @@ export type OwnerArmFence = Readonly<{
   epoch: string;
   sha: string;
   phase: 'PREPARING' | 'STARTING';
-  maintenance?: Review;
 }>;
 export type ArmQuery = {
-  query(sql: string, values?: unknown[]): Promise<{rows: Record<string, unknown>[];command?:string}>;
+  query(sql: string, values?: unknown[]): Promise<{rows: Record<string, unknown>[]}>;
 };
 const context = new AsyncLocalStorage<OwnerArmFence>();
 export const ownerArmFence = () => context.getStore();
@@ -32,12 +30,6 @@ export async function assertOwnerArmFence(db: ArmQuery, owner: string, batch = f
   const fence = context.getStore();
   if (!fence) return;
   if (fence.ownerId !== owner) throw Error('owner_arm_scope_changed');
-  // PREPARING writes (including activation) need an admission on THIS
-  // transaction. STARTING has two distinct admissions, at claim and audit.
-  if (fence.maintenance || reactivationEnabled()) {
-    if (fence.phase==='PREPARING') await checkArmGeneration(db,fence);
-    else verifyArmReview(owner,fence.sha,fence.maintenance);
-  }
   const reads = await orderedOwnerReads(db,batch,[[`SELECT owner_control_epoch::text AS epoch
     FROM public.v13_production_account WHERE id=$1 AND owner_user_id=$2::uuid FOR UPDATE`,
     [fence.accountId, owner]], [`SELECT request_id FROM private.strata_owner_arm_attempt r

@@ -94,6 +94,13 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
+const maintenanceRetirement=process.argv[2]==='src/routes/retiredMaintenance.postgres.test.ts';
+if(maintenanceRetirement){
+ env.STRATA_OFFLINE_ORDERS_DISABLED=env.STRATA_RESTRICTED_RUNTIME_AUTH='true';
+ env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED='false';
+}
+if(/^--managed-/.test(process.argv[2]??'')||/\/(ownerMaintenance|sharedDisable|sharedReactivation|managedRelease)(\.|\/)/.test(process.argv[2]??''))
+ throw Error('deployment_maintenance_retired_use_normal_account_controls');
 const generationFixture=process.argv[2]==="src/routes/sharedReactivation.postgres.test.ts";
 const handoff=/^--managed-handoff-(success|disconnect|commit|expiry|relay|relay-uncertain)$/.exec(process.argv[2]??"")?.[1];
 const schedulerOnly=!!handoff||process.argv[2]==="--managed-scheduler";

@@ -1,4 +1,3 @@
-import {sharedDrainOnly} from "./sharedMaintenanceMode";
 import { pool } from "@workspace/db";
 import {createBotRuntimeRouter} from './botRuntimeRouting';
 import {CHAMPION_RUNTIME_BOT,WARREN_RUNTIME_BOT} from './ownedRuntimeScope';
@@ -67,12 +66,7 @@ const warrenSession=createFrozenWarrenSession(pool,{
  overlapFinalAccountSnapshot:process.env.STRATA_WARREN_FINAL_ACCOUNT_SNAPSHOT_OVERLAP_ENABLED==='true',
  boundedHistoryReads:process.env.STRATA_WARREN_BOUNDED_HISTORY_READS_ENABLED==='true',
 });
-// No prior tick or pending admission can be inherited by a cold drain boot.
-// Both engines are private here. Preserve STOP and recovery on the real map.
-const routed=createBotRuntimeRouter(pool,championSession,warrenSession);
-export const personalTradingSession:typeof routed=sharedDrainOnly?Object.freeze({...routed,
- start:async()=>({ok:false as const,workerStarted:false as const,reason:"shared_drain_only"}),
-}):routed;
+export const personalTradingSession = createBotRuntimeRouter(pool,championSession,warrenSession);
 export const personalTradingControls = createDatabaseUserScopePort(pool, {
   session: personalTradingSession,
 });

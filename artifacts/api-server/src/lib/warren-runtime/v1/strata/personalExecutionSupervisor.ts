@@ -1,4 +1,3 @@
-import {assertWorkerWire,captureWorkerRelease,checkArmGeneration,reactivationEnabled,type WorkerRelease} from "../../../strata/sharedReactivation.fixture";
 import {ownedRuntimeBot,type RuntimeBotId} from './ownedRuntimeScope';
 import {WARREN_BOT} from "../strategies/warrenBotIdentity";
 import {recordWarrenExitRefusal} from "./warrenExitDiagnostics";
@@ -754,8 +753,6 @@ export function createProductionPersonalSession(
       staleBefore: new Date(observedAt - ACCOUNT_WORKER_LEASE_TTL_MS).toISOString(),
     });
     if (!claimed.ok) return claimed;
-    // A held reconciliation transfer cannot inherit a new entry capability.
-    const workerRelease=workerReleases.get(claimed);
     const state = dispatchState(input.userId, fingerprint, claimed.fencingToken);
     if(held){state.armRequested=false;state.entriesAuthorized=false;}
     let feeVerifiedAt = artifact.verifiedAt;
@@ -819,8 +816,6 @@ export function createProductionPersonalSession(
     const measuredFetch=timedFinalFetch(raw=>{
     const clockCheckedTransport=createEntryWireClockFetch(()=>{
       if(!finalLedger)throw new Error("production_final_wire_clock_missing");
-      if(workerRelease||reactivationEnabled())
-        assertWorkerWire(finalLedger.currentTransaction(),workerRelease,finalLedger.currentWireScopeToken());
       finalLedger.assertFinalWireClock();
     },raw);
     return durableSource ? createGuardedDurableFeeFetch(input.userId,input.accountId,sourceUrl,clockCheckedTransport,policyHash,fingerprint,claimed.fencingToken,holderId,digest,{borrowTransaction:()=>finalLedger?.currentTransaction()??null,wireScope:()=>finalLedger?.currentWireScopeToken()??null,consumePublicMetadata:(id,ticker)=>finalPublicMetadata?.consumeDurableWire(id,ticker)}) : apiSource ? createGuardedReviewedApiFeeFetch(input.userId,input.accountId,sourceUrl,clockCheckedTransport,policyHash,fingerprint,claimed.fencingToken,holderId,{borrowTransaction:()=>finalLedger?.currentTransaction()??null,consumePublicMetadata:(id,ticker)=>finalPublicMetadata?.consumeWire(id,ticker)}) :
@@ -1202,7 +1197,6 @@ export function createProductionPersonalSession(
     if(directSource)session.executor.bindIndependentLiveSource(directSource);
     else { session.executor.containLiveEntries(); if(requireIndependentPaperCutover())state.entriesAuthorized=false; }
     if(holdRunEntries)session.executor.containLiveEntries();
-    if(workerRelease)session.executor.bindWorkerRelease(workerRelease);
     finalLedger=session.executor.ledger;
     // Keep the exact selector and signed receipt on the entry fence used by
     // both the raw HTTP boundary and consumption of the one-use permit.
@@ -1696,10 +1690,6 @@ function leaseIdentity(row: Record<string, unknown>): {
   return { financialAccountId, providerConnectionId, vaultSecretId };
 }
 
-// Key by the exact successful transaction result. No credential is included
-// in the public lease result, and a recovered holder cannot recreate a claim.
-const workerReleases=new WeakMap<object,WorkerRelease>();
-
 /** A prepared START must atomically validate its cancellation epoch and
  * acquire the worker fence. STOP/KILL before this transaction wins; STOP/KILL
  * after it still uses the existing supervisor/lease fencing path. */
@@ -1708,25 +1698,17 @@ export async function claimWorkerLease(
   input: Parameters<typeof claimWorkerLeaseUnfenced>[1],
 ): ReturnType<typeof claimWorkerLeaseUnfenced> {
   const fence=ownerArmFence();
-  const guarded=reactivationEnabled()||Boolean(fence&&"maintenance" in fence);
-  if(!fence)return guarded?{ok:false,reason:'owner_start_generation_required'}:claimWorkerLeaseUnfenced(db,input);
+  if(!fence)return claimWorkerLeaseUnfenced(db,input);
   if(fence.phase!=='STARTING'||fence.ownerId!==input.ownerUserId||fence.accountId!==input.executionAccountId)
     return {ok:false,reason:'owner_start_scope_changed'};
   if(typeof (db as Partial<ArmDatabase>).connect!=='function')
     return {ok:false,reason:'owner_start_transaction_unavailable'};
   try {
     return await armTransaction(db as ArmDatabase,async tx=>{
-      if(guarded)await checkArmGeneration(tx,fence);
       await assertOwnerArmFence(tx,input.ownerUserId);
       const result=await claimWorkerLeaseUnfenced(tx,input);
       if(!result.ok)throw Error(result.reason);
       await recordDirectRunClaim(tx,fence,input.holderId,result.fencingToken);
-      if(guarded){
-        const release=captureWorkerRelease({owner:input.ownerUserId,account:input.executionAccountId,
-          holder:input.holderId,fence:result.fencingToken});
-        if(!release)throw Error('owner_start_generation_required');
-        workerReleases.set(result,release);
-      }
       return result;
     });
   }catch{return {ok:false,reason:'owner_start_interrupted_or_lease_unavailable'};}

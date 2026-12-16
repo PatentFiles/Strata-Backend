@@ -1,4 +1,3 @@
-import {startSharedDrainScheduler} from "./lib/strata/sharedMaintenanceScheduler";
 import {startHeldLifecycleShadowProbe} from './lib/strata/heldLifecycleShadowProbe';
 import {startHeldPrimaryBalanceProbe} from "./lib/strata/heldPrimaryBalanceProbe";
 import {startHeldExchangeLatencyProbe} from "./lib/strata/heldExchangeLatencyProbe";
@@ -23,12 +22,9 @@ import {flushLiveDecisionAnalytics} from './lib/v13-production/liveDecisionAnaly
 import {startTelemetryCaptureHeartbeat} from './lib/telemetryArchive/captureHeartbeat';
 import {createRuntimeShutdown} from './lib/runtimeShutdown';
 activatePaperFreeApiRuntime();
-// In this cold boot the singleton refuses every opening, including
-// withdrawal resume. Keep health, owner STOP and shutdown paths intact.
-const sharedDrain=startSharedDrainScheduler();
 // Archive/capture monitoring is advisory, disabled by default, and has its own
 // connection pool so a slow observer never consumes an order-critical client.
-const telemetryCaptureHeartbeat=sharedDrain?null:startTelemetryCaptureHeartbeat();
+const telemetryCaptureHeartbeat=startTelemetryCaptureHeartbeat();
 
 const rawPort = process.env["PORT"];
 
@@ -52,7 +48,6 @@ const server=app.listen(port, "0.0.0.0", (err) => {
 
   logger.info({ port, reviewedCommit: REVIEWED_RELEASE.commit, instances: 1 },
     "Server listening. Run one instance only so a second process cannot trade the same account.");
-  if(sharedDrain)return;
   if (isV13DevelopmentStaged()) {
     logger.info("Development staged: all background workers and exchange startup reads disabled pending revision review");
     return;
@@ -103,12 +98,11 @@ const server=app.listen(port, "0.0.0.0", (err) => {
   startTriangulatedMarketObserver();
 });
 
-const quiesceWorkers=()=>personalTradingSession.quiesce?.()??Promise.resolve({stopped:false,managingExposure:false});
 const shutdown=createRuntimeShutdown({
  closeHttp:()=>new Promise<void>((resolve,reject)=>{server.close(error=>error?reject(error):resolve());server.closeIdleConnections();}),
- quiesce:sharedDrain?async()=>{await sharedDrain.close();return quiesceWorkers();}:quiesceWorkers,
+ quiesce:()=>personalTradingSession.quiesce?.()??Promise.resolve({stopped:false,managingExposure:false}),
  flush:()=>flushLiveDecisionAnalytics(5000),
- closePool:async()=>{await telemetryCaptureHeartbeat?.stop();await pool.end();},
+ closePool:async()=>{await telemetryCaptureHeartbeat.stop();await pool.end();},
  report:reason=>logger.info({reason},'Backend process drain'),exit:code=>process.exit(code),
 });
 process.once('SIGTERM',()=>{void shutdown();});

@@ -1,0 +1,92 @@
+{
+  "retiredAtRequest": "2026-12-15",
+  "baseline": "7f02f73b7dce21fa68923c3c6f3cf394581ec272",
+  "executable": false,
+  "files": [
+    {
+      "original": "artifacts/api-server/src/lib/strata/ownerMaintenance.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/lib/strata/ownerMaintenance.ts.archive",
+      "sha256": "71136e3b3d94ac3f6ca4a6b85e870824edf00d51a79d69dc6a47b315e0f65b4c"
+    },
+    {
+      "original": "artifacts/api-server/src/lib/strata/ownerMaintenanceScope.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/lib/strata/ownerMaintenanceScope.ts.archive",
+      "sha256": "af02a77de15fcf0b2cb524b5ca266998002da6f44f6634629bd3f628a6e4fef9"
+    },
+    {
+      "original": "artifacts/api-server/src/lib/strata/sharedInventoryInbox.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/lib/strata/sharedInventoryInbox.ts.archive",
+      "sha256": "d0462536d5b3c48aa94d00574d4bafc238272bf53822943d3b352a9276794fe4"
+    },
+    {
+      "original": "artifacts/api-server/src/lib/strata/sharedMaintenanceCollector.fixture.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/lib/strata/sharedMaintenanceCollector.fixture.ts.archive",
+      "sha256": "f81b6e967ca73a863ae1cb6826613ef236940e6037b983d3294b717dfafdf1e1"
+    },
+    {
+      "original": "artifacts/api-server/src/lib/strata/sharedMaintenanceCollector.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/lib/strata/sharedMaintenanceCollector.ts.archive",
+      "sha256": "1b90818567f660b331fcb8effab576cc4e4b39cb964d3ceb2ac9384a002ad921"
+    },
+    {
+      "original": "artifacts/api-server/src/lib/strata/sharedMaintenanceMode.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/lib/strata/sharedMaintenanceMode.ts.archive",
+      "sha256": "a45d271725992e1c107ce00361f7e0e2ce98467c783e32b88918a5a99c126af2"
+    },
+    {
+      "original": "artifacts/api-server/src/lib/strata/sharedMaintenanceScheduler.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/lib/strata/sharedMaintenanceScheduler.ts.archive",
+      "sha256": "9f8328cb2a55407ec8823669f4f09ab946ff29bdc3183184f9f9843d57637687"
+    },
+    {
+      "original": "artifacts/api-server/src/lib/strata/sharedReactivation.fixture.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/lib/strata/sharedReactivation.fixture.ts.archive",
+      "sha256": "700ab95cd0ddc259de20e3f048111c77624b07459cfc2a7d9ed38a3dae383ca0"
+    },
+    {
+      "original": "artifacts/api-server/src/routes/managedRelease.postgres.test.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/routes/managedRelease.postgres.test.ts.archive",
+      "sha256": "dd7837cf5b98ea873a2a0ac5986baa98d056395cbb48de9b6f7a692eba47daac"
+    },
+    {
+      "original": "artifacts/api-server/src/routes/ownerMaintenance.postgres.test.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/routes/ownerMaintenance.postgres.test.ts.archive",
+      "sha256": "af646caf37a0543021a455ad6d44a64e6944b8a424d79e1abb37566883e4a656"
+    },
+    {
+      "original": "artifacts/api-server/src/routes/ownerMaintenance.schema.postgres.test.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/routes/ownerMaintenance.schema.postgres.test.ts.archive",
+      "sha256": "46f236cc2e470697352201c89b59576c158c1626b854c64c27b66eeba5d15dea"
+    },
+    {
+      "original": "artifacts/api-server/src/routes/ownerMaintenance.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/routes/ownerMaintenance.ts.archive",
+      "sha256": "53e094645589b900cc9f59023e62da36bebe8fa9faff300efab8b6344e24a4b9"
+    },
+    {
+      "original": "artifacts/api-server/src/routes/sharedDisable.postgres.test.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/routes/sharedDisable.postgres.test.ts.archive",
+      "sha256": "e82f7d0cae6e3aa135a1dde0ffb5b51bec79717fdd270ac176c620aa624371d2"
+    },
+    {
+      "original": "artifacts/api-server/src/routes/sharedReactivation.postgres.test.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/routes/sharedReactivation.postgres.test.ts.archive",
+      "sha256": "871c3203503dcf813a2296b78b7bfb76d781cdb4a88270d8f764e567e046bc7d"
+    },
+    {
+      "original": "artifacts/api-server/src/routes/sharedScheduler.fixture.ts",
+      "archive": "docs/archive/retired-deployment-maintenance/routes/sharedScheduler.fixture.ts.archive",
+      "sha256": "741fb678317e11e657497e6da7d679e227b3b04bf51e63243bb3b2debb6e84b4"
+    },
+    {
+      "original": "artifacts/api-server/src/successorWorkerPreflight.mjs",
+      "archive": "docs/archive/retired-deployment-maintenance/successorWorkerPreflight.mjs.archive",
+      "sha256": "1eb6d2c65e35a83a7060279047f74e740c56e460cac287efa6c269afa8cc567b"
+    },
+    {
+      "original": "artifacts/api-server/scripts/inventory-relay.mjs",
+      "archive": "docs/archive/retired-deployment-maintenance/inventory-relay.mjs.archive",
+      "sha256": "e7c03aa0c46d1c1ac6b2d1acae4871b85cd94b36579b9ca03e709307e8d10a45"
+    }
+  ]
+}
