@@ -36,6 +36,10 @@ jobs:
           node-version: 24.22.1
       - run: pnpm install --frozen-lockfile
       - run: pnpm run typecheck
+      - name: Isolate native CI from unrelated package-feed outages
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py" --self-test
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py"
       - name: Install isolated PostgreSQL tooling
         run: |
           sudo apt-get update

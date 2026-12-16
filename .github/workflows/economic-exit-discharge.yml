@@ -42,6 +42,10 @@ jobs:
       - name: Offline signed-evidence and authenticated route regressions
         working-directory: artifacts/api-server
         run: pnpm run test:economic-settlement && pnpm run test:economic-discharge
+      - name: Isolate native CI from unrelated package-feed outages
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py" --self-test
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py"
       - name: Install selected isolated PostgreSQL tooling
         run: |
           sudo apt-get update

@@ -19,6 +19,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm run typecheck
+      - name: Isolate native CI from unrelated package-feed outages
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py" --self-test
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py"
       - run: sudo apt-get update && sudo apt-get install -y postgresql-16
       - name: Real disposable PostgreSQL owner isolation and STOP cancellation races
         working-directory: artifacts/api-server

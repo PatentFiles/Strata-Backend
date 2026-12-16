@@ -33,6 +33,10 @@ jobs:
       - run: pnpm --filter @workspace/api-server run build
       - name: Verify owner authentication, exact evidence and unchanged denial guards
         run: pnpm --filter @workspace/api-server run test:owner-unknown-recovery
+      - name: Isolate native CI from unrelated package-feed outages
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py" --self-test
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py"
       - name: Install PostgreSQL tooling for new disposable clusters
         run: |
           sudo apt-get update

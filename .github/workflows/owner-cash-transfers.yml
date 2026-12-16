@@ -28,6 +28,10 @@ jobs:
         env:
           DATABASE_URL: postgres://fixture:fixture@127.0.0.1:1/never_connect
         run: pnpm run test:owner-cash-transfers
+      - name: Isolate native CI from unrelated package-feed outages
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py" --self-test
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py"
       - name: Install selected isolated PostgreSQL tooling
         run: |
           sudo apt-get update

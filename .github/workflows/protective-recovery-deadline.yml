@@ -33,6 +33,10 @@ jobs:
       - run: pnpm --filter @workspace/api-server run build
       - name: Verify deadline, incomplete history, uncertain commits and runner guards
         run: pnpm --filter @workspace/api-server run test:protective-recovery-deadline
+      - name: Isolate native CI from unrelated package-feed outages
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py" --self-test
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py"
       - name: Install PostgreSQL tooling for a new disposable cluster
         run: |
           sudo apt-get update

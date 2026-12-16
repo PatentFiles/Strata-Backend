@@ -24,6 +24,10 @@ jobs:
           node-version: '24'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Isolate native CI from unrelated package-feed outages
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py" --self-test
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py"
       - name: Install PostgreSQL 17
         run: |
           sudo install -d /usr/share/postgresql-common/pgdg
@@ -53,6 +57,10 @@ jobs:
       - name: Qualify owner-controlled run with the combined recovery implementation
         working-directory: artifacts/api-server
         run: node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directNativeCombined.postgres.test.ts ${{ matrix.fee }} "$(git rev-parse HEAD)" controlled-run
+      - name: Isolate native CI from unrelated package-feed outages
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py" --self-test
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py"
       - name: Install isolated private owner browser test
         working-directory: artifacts/api-server
         run: pnpm exec playwright install --with-deps chromium

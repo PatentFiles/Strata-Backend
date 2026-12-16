@@ -32,6 +32,10 @@ jobs:
       - run: pnpm --filter @workspace/api-server run build
       - name: Verify fail-closed held recovery with no network
         run: pnpm --filter @workspace/api-server run test:unknown-entry-held-recovery
+      - name: Isolate native CI from unrelated package-feed outages
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py" --self-test
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py"
       - name: Install disposable PostgreSQL tooling
         run: |
           sudo apt-get update
