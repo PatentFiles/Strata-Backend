@@ -1,8 +1,8 @@
 # Warren incident review — 2026-12-16
 
 Source: the owner's 12-hour CSV export ending 13:43:54 UTC.
-File SHA-256: aa50da5ef0da2f5de14b5445222b1de19db220eb53bb45d17f7407da1ea6086238.
-The actual exported observations cover 12:59:24–13:39:13 UTC: 951 decision
+File SHA-256: cc71bea91090c135cc3ffd775747617d130add7c10a22cc32b32fa7055c29051.
+The actual exported observations cover 12:59:34.665–13:39:07.423 UTC: 951 decision
 records, zero submitted orders and zero fills. Counts: 934 PASS, 15 ERROR,
 one QUALIFIED and one BLOCKED. Historical rows are not rewritten.
 
@@ -18,7 +18,7 @@ one QUALIFIED and one BLOCKED. Historical rows are not rewritten.
   price-refusal receipt exists. The shared live BRTI publisher's historical
   custody/continuity state was not retained for that read. Do not claim that
   age, other developers or a particular missing check caused the rejection.
-* Three quote refusals elapsed the 15-second confirmation window by 34–45 ms.
+* Three quote refusals elapsed the 15-second confirmation window by 41–47 ms.
   Each quoted price was already above its signal cap. These are no-entry
   observations, not failed fills or demonstrated lost profit.
 * One fresh near-close book had zero YES levels and 253 NO levels, 5,093 ms
