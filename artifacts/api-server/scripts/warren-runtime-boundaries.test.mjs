@@ -41,7 +41,7 @@ test('no Warren dependency can import mutable Champion strategy or financial imp
    }
    if(spec){assert.notEqual(spec,'@workspace/v13-strategy');
     if(spec.startsWith('.')){
-     const target=resolveRelative(f,spec),consumer=relative(root,f);
+     const target=resolveRelative(f,spec),consumer=relative(root,f).replaceAll('\\','/');
      assert.ok(target,'unreviewed cross-engine dependency:'+consumer+':'+spec);
      if(target===generation){
       assert.ok(remaining.has(consumer)&&ts.isImportDeclaration(n),'unexpected generation access:'+consumer);

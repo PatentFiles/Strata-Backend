@@ -1,0 +1,3 @@
+# SQL routine fingerprints are defined over the reviewed LF bytes.
+# Keep Windows staging and Linux production on the identical signed source.
+*.sql text eol=lf
