@@ -65,8 +65,11 @@ export const ownerClient=String.raw`"use strict";
   });
   function tick(){
     if(!view)return;
-    const seconds=Math.floor((view.previewUntilMs-Date.now())/1000);
-    if(seconds<=0){clear();status("Preview expired. Request a new preview and review it again.");return;}
+    // Display rounding must not discard a still-valid server preview. Decisions
+    // and the issuer continue to enforce the original millisecond deadline.
+    const remainingMs=view.previewUntilMs-Date.now();
+    if(remainingMs<=0){clear();status("Preview expired. Request a new preview and review it again.");return;}
+    const seconds=Math.ceil(remainingMs/1000);
     el("clock").textContent="This preview expires in "+seconds+" seconds.";
     el("approve").disabled=el("revoke").disabled=!el("ack").checked||!feeAccepted()||busy;
   }
