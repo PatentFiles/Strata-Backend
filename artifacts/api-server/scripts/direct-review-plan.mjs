@@ -23,11 +23,12 @@ const validUTC=value=>/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value
   Number.isFinite(Date.parse(value))&&new Date(value).toISOString()===value;
 const validDigest=value=>/^[a-f0-9]{64}$/.test(value);
 const [oldSlot,oldDigest,oldUntil]=extra;
-const renewal=mode==="renew"&&extra.length===3&&validSlot(oldSlot)&&oldSlot!==slot&&
-  validDigest(oldDigest)&&validUTC(oldUntil)&&oldUntil<until;
+const replacement=extra.length===3&&validSlot(oldSlot)&&oldSlot!==slot&&
+  validDigest(oldDigest)&&validUTC(oldUntil)&&
+  ((mode==="renew"&&oldUntil<until)||(mode==="rebind"&&oldUntil===until));
 if(mode==="schema"&&revision===undefined){
   process.stdout.write(schema);
-}else if(((mode==="binding"&&extra.length===0)||renewal)&&/^[a-f0-9]{40}$/.test(revision)&&
+}else if(((mode==="binding"&&extra.length===0)||replacement)&&/^[a-f0-9]{40}$/.test(revision)&&
     validDigest(source)&&validSlot(slot)&&validUTC(until)){
   const diagnostic=JSON.parse(gate.match(/service_binding->'diagnostic'='([^']+)'::jsonb/)[1]);
   const documentationPolicyDigest=gate.match(/service_binding->>'documentationPolicyDigest'='([a-f0-9]{64})'/)[1];
@@ -36,7 +37,7 @@ if(mode==="schema"&&revision===undefined){
     authIssuer:"https://wqsmfbzfbiilhtzpqbrb.supabase.co/auth/v1",issuerRevision:revision,
     issuerSourceDigest:source,diagnostic,documentationPolicyDigest};
   let plan=read("direct-review-bind");
-  if(renewal){
+  if(replacement){
     // Keep the ordinary binder's owner, receipt and new-slot checks verbatim.
     // A changed fragment must fail planning, never degrade to first install.
     const once=(text,anchor,replacement)=>{
@@ -48,12 +49,13 @@ if(mode==="schema"&&revision===undefined){
     if(start<0||end<=start)throw Error("unexpected_custody_template");
     const insert=plan.slice(start,end);
     const linked=once(insert,"row_data.verification,clock_timestamp(),deadline","row_data.verification,cutover,deadline");
-    const renew=once(read("direct-review-renew"),"-- @@BIND_SLOT@@",linked.trimEnd().replaceAll("\n","\n  "));
-    plan=once(plan,insert,renew).replace("@@OLD_SLOT@@",oldSlot).replace("@@OLD_DIGEST@@",oldDigest)
+    const template=mode==="rebind"?"direct-review-rebind":"direct-review-renew";
+    const change=once(read(template),"-- @@BIND_SLOT@@",linked.trimEnd().replaceAll("\n","\n  "));
+    plan=once(plan,insert,change).replace("@@OLD_SLOT@@",oldSlot).replace("@@OLD_DIGEST@@",oldDigest)
       .replace("@@OLD_UNTIL@@",oldUntil);
   }
   const result=plan.replace("@@INSTALL_DIGEST@@",installDigest)
     .replace("@@BINDING@@",()=>JSON.stringify(binding)).replace("@@SLOT@@",slot).replace("@@UNTIL@@",until);
   if(result.includes("@@"))throw Error("unexpected_custody_template");
   process.stdout.write(result);
-}else throw Error("expected schema | binding <revision> <issuer-source-digest> <technical-id> <UTC-deadline> | renew <revision> <issuer-source-digest> <technical-id> <UTC-deadline> <old-id> <old-binding-digest> <old-UTC-deadline>");
+}else throw Error("expected schema | binding <revision> <issuer-source-digest> <technical-id> <UTC-deadline> | renew or rebind <revision> <issuer-source-digest> <technical-id> <UTC-deadline> <old-id> <old-binding-digest> <old-UTC-deadline> (rebind requires identical deadlines)");

@@ -5,6 +5,8 @@ import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {Pool} from 'pg';
 import {maintenanceSchema} from './maintenanceSchema.fixture';
+import {checkPriceIssuer} from '../direct-review/pricePreflight';
+import {runCustodyTests} from '../direct-review/managedCustody.fixture';
 
 test('Champion one-time stopped reconciliation with managed PG17 and no trading',async t=>{
  const url=process.env.V13_DISPOSABLE_DATABASE_URL!;
@@ -53,6 +55,7 @@ test('Champion one-time stopped reconciliation with managed PG17 and no trading'
   AND current_setting('server_version_num')::int/10000=17 AND host(inet_server_addr())='127.0.0.1'
   AND host(inet_client_addr())='127.0.0.1' AND EXISTS(SELECT FROM pg_database WHERE datname='untouched_empty_template')`)).rows[0].n,1);
  await op.query(file('20261216060417_retire_unused_maintenance_workflow'));
+ await runCustodyTests(t,op,worker);
  // No real credential, decision or signing key. An expired synthetic service
  // record exercises the managed target check, never the approval procedure.
  const historical=JSON.parse(original.match(/service_binding @> '(\{[^']+\})'/)![1]!);
@@ -200,6 +203,44 @@ test('Champion one-time stopped reconciliation with managed PG17 and no trading'
     has_table_privilege(current_user,'private.strata_champion_repair_v1','SELECT,INSERT,DELETE,UPDATE') AS can_access`)).rows[0],{can_issue:false,can_access:false});
    await assert.rejects(worker.query("SELECT * FROM private.strata_champion_repair_v1"),/permission denied/);
    await assert.rejects(op.query("DELETE FROM private.strata_champion_repair_v1"),/immutable_champion_repair/);
+ });
+ await t.test('managed statistics views require extension identity and no usable writer access',async()=>{
+   const admin=connect('supabase_admin');
+   const issuer=connect('strata_direct_review_service');
+   const check=async(expected:boolean,description:string)=>{
+     const c=await issuer.connect();
+     try{
+       await c.query('BEGIN READ ONLY');
+       assert.equal(await checkPriceIssuer(c),expected,description);
+     }finally{await c.query('ROLLBACK');c.release();}
+   };
+   try{
+     await admin.query(`ALTER ROLE strata_direct_review_service LOGIN;
+       ALTER SCHEMA extensions OWNER TO postgres;
+       REVOKE ALL ON SCHEMA extensions FROM PUBLIC;
+       CREATE EXTENSION pg_stat_statements WITH SCHEMA extensions;
+       ALTER VIEW extensions.pg_stat_statements OWNER TO postgres;
+       ALTER VIEW extensions.pg_stat_statements_info OWNER TO postgres;`);
+     await check(true,'extension PUBLIC reads are unreachable');
+     const writer='strata_champion_policy_writer';
+     const view='extensions.pg_stat_statements_info';
+     for(const [privilege,object] of [['USAGE','SCHEMA extensions'],['SELECT',view],
+         ['SELECT (dealloc)',view],['UPDATE',view],['REFERENCES',view]] as const){
+       await admin.query('GRANT '+privilege+' ON '+object+' TO '+writer);
+       await check(false,'reject '+privilege);
+       await admin.query('REVOKE '+privilege+' ON '+object+' FROM '+writer);
+       await check(true,'restored after '+privilege);
+     }
+     await admin.query('ALTER EXTENSION pg_stat_statements DROP VIEW '+view);
+     await check(false,'unowned lookalike');
+     await admin.query('ALTER EXTENSION pg_stat_statements ADD VIEW '+view);
+     await admin.query('CREATE VIEW extensions.other AS SELECT 1; GRANT SELECT ON extensions.other TO PUBLIC');
+     await check(false,'unlisted view');
+   }finally{
+     await issuer.end();
+     await admin.query('ALTER ROLE strata_direct_review_service NOLOGIN');
+     await admin.end();
+   }
  });
  await t.test('pre-consent down retains the correction, protected records and one-time receipt',async()=>{
    const expected=await snapshot();

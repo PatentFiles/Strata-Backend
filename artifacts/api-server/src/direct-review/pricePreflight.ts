@@ -102,7 +102,24 @@ export async function checkPriceIssuer(c:PoolClient) {
    LEFT JOIN expected e ON e.oid=c.oid WHERE c.relkind IN ('r','p','m','v','f')
    AND n.nspname NOT IN ('information_schema','pg_catalog') AND n.nspname !~ '^pg_' AND
    (c.relowner=w.oid OR has_table_privilege(w.oid,c.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES') OR
-    (e.oid IS NULL AND has_any_column_privilege(w.oid,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))))
+    (e.oid IS NULL AND has_any_column_privilege(w.oid,c.oid,'SELECT,INSERT,UPDATE,REFERENCES') AND NOT (
+      -- PG17 gives PUBLIC SELECT on two statistics views. The table ACL
+      -- reports it even with the schema closed. Never accept a direct
+      -- grant, a lookalike view or any path into the extension schema.
+      c.relkind='v' AND n.nspname='extensions' AND c.relname IN ('pg_stat_statements','pg_stat_statements_info')
+      AND EXISTS(SELECT FROM pg_roles o WHERE o.rolname='postgres' AND o.oid=n.nspowner AND o.oid=c.relowner)
+      AND NOT has_schema_privilege(w.oid,n.oid,'USAGE,CREATE')
+      AND NOT has_any_column_privilege(w.oid,c.oid,'INSERT,UPDATE,REFERENCES')
+      AND EXISTS(SELECT FROM pg_depend d JOIN pg_extension x ON x.oid=d.refobjid
+        WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.objsubid=0
+          AND d.refclassid='pg_extension'::regclass AND d.refobjsubid=0 AND d.deptype='e'
+          AND x.extname='pg_stat_statements' AND x.extnamespace=n.oid AND x.extversion='1.11')
+      AND EXISTS(SELECT FROM aclexplode(c.relacl) a WHERE a.grantee=0 AND a.grantor=c.relowner
+        AND a.privilege_type='SELECT' AND NOT a.is_grantable)
+      AND NOT EXISTS(SELECT FROM aclexplode(c.relacl) a WHERE a.grantee=w.oid OR
+        (a.grantee=0 AND (a.privilege_type<>'SELECT' OR a.is_grantable OR a.grantor<>c.relowner)))
+      AND NOT EXISTS(SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attacl IS NOT NULL)
+    ))))
  AND NOT EXISTS(SELECT FROM w,expected e JOIN pg_attribute a ON a.attrelid=e.oid
    WHERE a.attnum>0 AND NOT a.attisdropped AND
     (has_column_privilege(w.oid,e.oid,a.attnum,'SELECT')<>(e.rd='*' OR a.attname=ANY(string_to_array(e.rd,',')))
