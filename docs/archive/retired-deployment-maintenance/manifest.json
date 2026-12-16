@@ -87,6 +87,11 @@
       "original": "artifacts/api-server/scripts/inventory-relay.mjs",
       "archive": "docs/archive/retired-deployment-maintenance/inventory-relay.mjs.archive",
       "sha256": "e7c03aa0c46d1c1ac6b2d1acae4871b85cd94b36579b9ca03e709307e8d10a45"
+    },
+    {
+      "original": "artifacts/api-server/scripts/successor-worker-preflight.test.mjs",
+      "archive": "docs/archive/retired-deployment-maintenance/successor-worker-preflight.test.mjs.archive",
+      "sha256": "731c78010613b2831d59e0ba84f8928f22245c52d3ec1407b49dd1d46f52cbf7"
     }
   ]
 }
