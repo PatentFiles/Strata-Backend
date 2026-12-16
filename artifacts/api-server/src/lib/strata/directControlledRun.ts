@@ -50,7 +50,7 @@ const reviewedPricePolicy=()=>
   `(p.entry_limit_source='SIGNAL_REFERENCE_OFFER' OR
     (p.entry_limit_source='${CLASS_IOC_V2}' AND EXISTS (
       SELECT 1 FROM private.strata_class_review_v2 cr
-      WHERE cr.account_id=a.id AND cr.owner_id=a.owner_user_id AND cr.release_sha=$3
+      WHERE cr.account_id=a.id AND cr.owner_id=a.owner_user_id AND cr.release_sha=g.run_binding->>'releaseSha'
         AND cr.policy_id=p.id AND cr.policy_hash=p.policy_hash AND cr.predecessor=p.supersedes_policy_id
         AND cr.evidence->>'rules'=$4 AND cr.evidence->>'documentation'=$5
         AND EXISTS(SELECT 1 FROM private.strata_current_class_v2 live
@@ -70,16 +70,49 @@ const policyMatch=()=>`p.id=a.policy_id AND p.execution_account_id=a.id
    AND r.final_stake_cents=1500 AND p.capital_limit_cents BETWEEN 1 AND 4500
    AND p.max_entry_stake_cents BETWEEN 1 AND 1500 AND p.max_entry_all_in_cents BETWEEN 1 AND 1500
    AND p.max_quote_age_ms BETWEEN 1 AND 5000 AND ${reviewedPricePolicy()}`;
+/** Saved monetary consent survives a software deployment, not a financial
+ * change. A fresh authenticated owner ARM/START still supplies r below.
+ * Reuse requires the exact unchanged class policy, credential incarnations,
+ * fee source, stake, unrevoked generation and an immutable claim proving the
+ * original consent actually reached START. No review/grant row is rewritten.
+ * Legacy one-run approvals without the saved class policy remain one-run. */
+const savedClassConsent=`EXISTS(
+ SELECT 1 FROM public.v13_live_money_policy saved
+ JOIN private.strata_owner_arm_attempt origin
+  ON origin.request_id::text=g.run_binding->>'requestId'
+  AND origin.execution_account_id=a.id AND origin.owner_user_id=a.owner_user_id
+  AND origin.control_epoch::text=g.run_binding->>'epoch'
+  AND origin.release_commit_sha=g.run_binding->>'releaseSha'
+  AND origin.final_policy_hash=g.run_binding->>'policyHash'
+  AND origin.final_fee_digest=g.run_binding->>'feeDigest'
+  AND origin.final_key_fingerprint=g.execution_fingerprint
+  AND origin.final_stake_cents::text=g.run_binding->>'stakeCents'
+  AND origin.created_at<=g.issued_at
+ JOIN public.v13_production_observation consent_claim
+  ON consent_claim.id='direct-run-claim:'||origin.request_id::text
+  AND consent_claim.account_id=a.id AND consent_claim.kind='DIRECT_OWNER_RUN_CLAIM_V2'
+  AND consent_claim.digest=encode(sha256(convert_to(consent_claim.payload::text,'UTF8')),'hex')
+  AND consent_claim.payload->>'request'=origin.request_id::text
+  AND consent_claim.payload->>'owner'=a.owner_user_id::text
+  AND consent_claim.payload->>'epoch'=origin.control_epoch::text
+  AND consent_claim.payload->>'release'=origin.release_commit_sha
+  AND consent_claim.payload->>'decision'=g.review_record_digest
+ WHERE saved.id=a.policy_id AND saved.execution_account_id=a.id
+  AND saved.state='APPROVED' AND saved.policy_hash=g.run_binding->>'policyHash'
+  AND saved.entry_limit_source='${CLASS_IOC_V2}'
+  AND saved.id=g.run_binding->>'policyId'
+  AND saved.id LIKE 'class-v2-'||(g.run_binding->>'releaseSha')||'-%'
+)`;
 const STAKE_MATCH=`st.execution_account_id=a.id AND st.configured_stake_cents=r.final_stake_cents`;
 const runRead=(bounded:boolean)=>`
  SELECT g.scope_generation::text AS generation,g.review_record_digest AS digest,g.run_binding AS run,
+   r.request_id::text AS active_request,r.control_epoch::text AS active_epoch,
    g.execution_fingerprint AS execution,g.verification_fingerprint AS verification,
    floor(extract(epoch FROM g.issued_at)*1000)::text AS issued, e.provider_connection_id::text AS provider
  FROM public.v13_production_account a
  JOIN private.strata_direct_rounding_authority g ON g.account_id=a.id AND g.owner_user_id=a.owner_user_id
  JOIN private.strata_owner_arm_attempt r ON r.execution_account_id=a.id AND r.owner_user_id=a.owner_user_id
-   AND r.control_epoch=a.owner_control_epoch AND r.request_id::text=g.run_binding->>'requestId'
-   AND r.control_epoch::text=g.run_binding->>'epoch' AND r.release_commit_sha=$3
+   AND r.control_epoch=a.owner_control_epoch AND r.release_commit_sha=$3
    AND r.final_key_fingerprint=a.key_fingerprint AND r.final_fee_digest=a.fee_artifact_digest
    AND r.final_policy_hash=g.run_binding->>'policyHash' AND r.final_fee_digest=g.run_binding->>'feeDigest'
    AND r.final_stake_cents::text=g.run_binding->>'stakeCents'
@@ -102,14 +135,18 @@ const runRead=(bounded:boolean)=>`
  WHERE a.id=$1 AND a.owner_user_id=$2::uuid AND a.commissioned AND a.subaccount=1 AND a.exchange_index=2
    AND a.execution_enabled AND NOT a.kill_switch AND a.blocked_reason IS NULL
    AND current_setting('transaction_isolation')='read committed'
-   AND g.run_binding->>'kind'='DIRECT_OWNER_RUN_V2' AND g.run_binding->>'releaseSha'=$3
+   AND g.run_binding->>'kind'='DIRECT_OWNER_RUN_V2'
+   AND ((r.request_id::text=g.run_binding->>'requestId'
+     AND r.control_epoch::text=g.run_binding->>'epoch'
+     AND g.run_binding->>'releaseSha'=$3 AND g.issued_at>=r.created_at)
+     OR ${savedClassConsent})
    AND g.run_binding->>'rules'=$4 AND g.documentation_policy_digest=$5
    AND g.run_binding->>'provider'=e.provider_connection_id::text AND g.run_binding->>'connection'=a.kalshi_connection_id::text
    AND g.run_binding->>'policyId'=a.policy_id::text AND g.execution_fingerprint=a.key_fingerprint
    AND a.owner_held_policy::jsonb=jsonb_build_object('name','HOLD_TO_SETTLEMENT_V1',
      'ownerId',a.owner_user_id,'accountId',a.id,'policyId',a.policy_id,'policyHash',r.final_policy_hash)
    AND g.review_provenance='OWNER_APPROVED' AND g.reviewed_by_user_id=a.owner_user_id
-   AND g.issued_at<=clock_timestamp() AND g.issued_at>=r.created_at AND g.expires_at='infinity'::timestamptz
+   AND g.issued_at<=clock_timestamp() AND g.expires_at='infinity'::timestamptz
    AND g.state='APPROVED' AND g.revoked_at IS NULL
    AND (($6::boolean AND r.state='STARTING' AND r.expires_at>clock_timestamp())
      OR (r.state='STARTED' AND EXISTS (
@@ -142,6 +179,7 @@ export async function readDirectRun(db:Reader,scope:RunScope,selection=false,now
   if(rows.length!==1||!directRunPinned(releaseSha))return null;
   const r=rows[0],run=r.run as Record<string,unknown>,issued=Number(r.issued),generation=Number(r.generation);
   if(!run||!isUser(run.requestId)||typeof run.epoch!=="string"||!/^[1-9][0-9]{0,18}$/.test(run.epoch)||
+     !isUser(r.active_request)||typeof r.active_epoch!=='string'||!/^[1-9][0-9]{0,18}$/.test(r.active_epoch)||
      !Number.isSafeInteger(issued)||issued<=0||issued>now()||!Number.isSafeInteger(generation)||generation<1||
      !isDigest(r.digest)||!isDigest(r.execution)||!isDigest(r.verification)||!isUser(r.provider)||
      accountId!=="strata-account-"+sha256("strata:v13:"+r.provider+":1:2").slice(0,24)||
@@ -149,7 +187,7 @@ export async function readDirectRun(db:Reader,scope:RunScope,selection=false,now
   return Object.freeze({version:DIRECT_ROUNDING_EVIDENCE_VERSION,accountId,subaccount:1 as const,exchangeIndex:2 as const,
     executionCredentialFingerprint:r.execution,verificationCredentialFingerprint:r.verification,
     documentationPolicyDigest:policyDigest,scopeGeneration:generation,authorityIssuedAtMs:issued,
-    authorityExpiresAtMs:null,runId:run.requestId,controlEpoch:run.epoch,releaseSha,
+    authorityExpiresAtMs:null,runId:r.active_request,controlEpoch:r.active_epoch,releaseSha,
     routingRulesDigest:controlledRunRules,ownerDecisionDigest:r.digest});
 }
 

@@ -31,7 +31,7 @@ const fixture={name:"disposable-owner-evidence",setup(plugin){
     });
   }};
 const common={bundle:true,platform:"node",format:"cjs",external:["pg-native","playwright","pdfjs-dist","pdfjs-dist/*","pino","pino-pretty"]};
-await build({...common,entryPoints:[env.STRATA_OWNER_CLIENT_TEST==="true"?"src/direct-review/ownerClient.test.ts":env.STRATA_COMBINED_FIXTURE_SHA?
+await build({...common,entryPoints:[env.STRATA_SAVED_CLASS_NATIVE_TEST==="true"?"src/direct-review/savedClassRun.postgres.test.ts":env.STRATA_OWNER_CLIENT_TEST==="true"?"src/direct-review/ownerClient.test.ts":env.STRATA_COMBINED_FIXTURE_SHA?
   "src/lib/strata/directNativeCombined.postgres.test.ts":preflight?"src/direct-review/provision.postgres.test.ts":
   "src/direct-review/owner.postgres.test.ts"],outfile,plugins:[fixture]});
 if(count!==1)throw Error("fixture_missing");

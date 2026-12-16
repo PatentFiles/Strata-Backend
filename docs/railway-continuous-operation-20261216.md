@@ -63,3 +63,19 @@ Rollback uses the previous verified image and its complete previous configuratio
 No database migration or financial-history change is part of this patch.
 Private issuer consent/custody records remain immutable historical authority;
 this patch does not rewrite or falsely reissue those owner decisions.
+
+## Existing C52/C53 financial terms across software releases
+
+The original class-policy approval and successfully started owner-run claim
+remain immutable. A new authenticated ARM/START may reuse those unchanged
+financial terms, provided the original policy, both credential incarnations,
+fee evidence, stake, account, provider and unrevoked authority all still match.
+The current request/epoch and fenced lease, not the old run, supply current
+execution identity. Missing or tampered original claims, financial changes,
+revocation, STOP/KILL and missing current START continue to refuse.
+
+This removes a software-release-only blocker without issuing fresh owner
+consent, rewriting a policy or extending technical/private-issuer custody.
+The private review service is not required for this routine saved-policy restart.
+The native restricted-role regression exercises both accepted continuity and
+its financial/identity/lifecycle denials. No production database writes occur.
