@@ -136,9 +136,13 @@ if(env.STRATA_DISPOSABLE_DRAIN_OFF_PROBE==="true"){
    (SELECT count(*) FROM public.v13_production_intent) AS intents,
    (SELECT count(*) FROM public.v13_production_position) AS positions`)).rows[0];
  const original=await accounting();
+ if(env.STRATA_DISPOSABLE_HANDOFF==="success"){
+  await op.query(readFileSync("../../supabase/migrations/20261127021634_direct_price_refusal_retry.sql","utf8"));
+  await install("terminal-zero-native-registration");
+ }
  await install("shared-disable-managed");
  if(schedulerOnly){
-  const {verifyScheduler}=await import("./sharedScheduler.fixture");
+  const {verifyScheduler,checkSuccessorSession}=await import("./sharedScheduler.fixture");
   await verifyScheduler(t,op,worker,db,one,install,publicKey);
   if(env.STRATA_DISPOSABLE_HANDOFF==="success")await t.test("continued generation enrolls only the restricted successor, with no automatic enable",async()=>{
    const {rows:[{id}]}=await op.query("SELECT next_window AS id FROM private.strata_pin_continuation_v1 WHERE singleton");
@@ -149,6 +153,7 @@ if(env.STRATA_DISPOSABLE_DRAIN_OFF_PROBE==="true"){
    await assert.rejects(op.query(enroll,[id,one.bridge,one.target,two.targetTree,login(one)]),fail);
    assert.equal((await op.query(enroll,args)).rows[0].generation,"5");
    await check(first,one,5,id);
+   await checkSuccessorSession(db,one,id,"enrolled");
    await assert.rejects(op.query(enroll,args),fail);
    for(const p of [worker,first,second])await assert.rejects(p.query(activate),fail);
    assert.equal((await op.query("SELECT count(*)::int n FROM public.v13_production_account WHERE NOT kill_switch OR execution_enabled")).rows[0].n,0);
