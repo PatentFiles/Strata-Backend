@@ -1,3 +1,4 @@
+import {randomBytes} from "node:crypto";
 import { mkdtempSync, readdirSync, existsSync, rmSync, writeFileSync, appendFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve, delimiter } from "node:path";
@@ -94,9 +95,10 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
+const stoppedRepair=process.argv[2]==='src/routes/championStoppedRepair.postgres.test.ts';
 const retirementManaged=process.argv[2]==='src/routes/retiredMaintenanceManaged.postgres.test.ts';
 const maintenanceRetirement=retirementManaged||process.argv[2]==='src/routes/retiredMaintenance.postgres.test.ts';
-if(maintenanceRetirement){
+if(maintenanceRetirement||stoppedRepair){
  env.STRATA_OFFLINE_ORDERS_DISABLED=env.STRATA_RESTRICTED_RUNTIME_AUTH='true';
  env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED='false';
 }
@@ -239,10 +241,15 @@ function run(command, args, options = {}) {
 console.info("ISOLATED_FINAL_OVERLAP_ENV",JSON.stringify({port,fullSuite,final:env.STRATA_FINAL_PUBLIC_METADATA_PREFETCH_ENABLED,older:env.STRATA_PUBLIC_METADATA_PREFETCH_ENABLED}));
 let started = false;
 try {
-  run(executable(bin, "initdb"), ["-D", join(root, "data"), "-U", (managedRelease||retirementManaged)?"supabase_admin":user, "--auth=trust", "--no-locale", "--encoding=UTF8", "--no-sync",
+  run(executable(bin, "initdb"), ["-D", join(root, "data"), "-U", (managedRelease||retirementManaged||stoppedRepair)?"supabase_admin":user, "--auth=trust", "--no-locale", "--encoding=UTF8", "--no-sync",
     "--set=shared_buffers=16MB"]);
   // Configuration avoids nested shell quoting differences in Windows pg_ctl.
   appendFileSync(join(root,'data','postgresql.conf'), "\nunix_socket_directories = ''\n");
+  if(stoppedRepair){
+    const marker='ephemeral_'+randomBytes(16).toString('hex');
+    env.STRATA_STOPPED_TEST_CLUSTER=marker;
+    appendFileSync(join(root,'data','postgresql.conf'),"\ncluster_name = '"+marker+"'\n");
+  }
   if(schedulerOnly){
     // One ephemeral loopback certificate, never an inherited CA or key.
     const config=join(root,"tls.cnf"),key=join(root,"data","server.key"),cert=join(root,"data","server.crt");
@@ -262,7 +269,7 @@ try {
     // socket, which restricted test containers may not permit creating.
     `-h 127.0.0.1 -p ${port}`, "-w", "start"]);
   started = true;
-  if(managedRelease||retirementManaged){
+  if(managedRelease||retirementManaged||stoppedRepair){
     // Only the new, loopback-only cluster created above. Keep bootstrap OID 10
     // distinct from the disposable schema fixture and the non-superuser installer.
     run(process.execPath,["-e",`const c=new(require("pg").Client)({
