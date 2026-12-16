@@ -29,3 +29,19 @@ Local release candidate. Neither installation nor closure arms a worker. Keep ex
 ## Failure and recovery
 
 Allow a failed transaction to roll back and verify its outcome. After a committed disable preserve the fences, history, old slot and decisions. A stale binary, credential change, unknown transaction, failed preflight or interrupted handoff requires holding disabled and reviewed forward recovery. Never drop guards, overwrite a receipt, reset a generation or restore execution flags. The separate Champion pre-consent down migration is subject to its own gates. Exercise each new release on disposable data first. The local suite uses the managed SQL under synthetic roles, a loopback exchange and a restart. It cannot certify provider inventory, live permissions, signed exchange flatness, issuer custody or a production release.
+
+## Read-only successor checks
+
+Run the following as a one-shot pre-deploy command from the reviewed backend checkout. Use the same direct, sealed worker connection as the stopped target. Keep all three execution switches, owner self-activation, automatic withdrawals and the shared drain scheduler explicitly false. Require restricted runtime authentication. The command never starts the API or an order worker.
+
+```sh
+node artifacts/api-server/src/successorWorkerPreflight.mjs MODE TARGET_SHA TARGET_TREE BRIDGE_SHA WINDOW_ID DISABLE_GENERATION PROJECT_ID ENVIRONMENT_ID SERVICE_ID DIRECT_DATABASE_HOST
+```
+
+Supply the reviewed platform IDs and exact build independently of provider-injected metadata. The last argument is a hostname only. Do not pass a connection string or private material on the command line. The service must use its dedicated SHA-named successor login and direct PostgreSQL with full certificate verification.
+
+1. After the operator independently verifies the signed disable receipt, stopped inventory, Champion migration and separate issuer checks, use `before-close` with the receipt generation and no reactivation pin. This checks the latest PIN and the native, run, owner maintenance and Champion catalogs. Confirm the actual stopped runtime still matches the expected build. The worker cannot inspect the private disable receipt or grant itself enrollment.
+2. Follow the controlled RELEASE, CLOSED and successor enrollment steps. Keep the same arguments except for mode `enrolled`. Set the reactivation pin to the reviewed target. The fifth catalog check now requires the exact release, tree, window and closed generation equal to the original disable generation plus two. A revoked or missing enrollment must fail.
+3. Compare the receipt to the provider deployment and independently verified pins. A failed command, missing receipt, or conflicting release means hold disabled. Success is a point-in-time read-only check and grants no execution authority. Retain the normal signed evidence, owner approvals and locked worker admission checks.
+
+The separate disposable TLS regression uses `node artifacts/api-server/scripts/run-v13-disposable-postgres.mjs --managed-handoff-success`. Run it only with isolated PostgreSQL 17 and external egress blocked.

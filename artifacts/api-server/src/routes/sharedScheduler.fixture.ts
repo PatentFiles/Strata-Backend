@@ -7,7 +7,7 @@ import {setDefaultResultOrder} from "node:dns";
 import {join,dirname} from "node:path";
 import fs from "node:fs/promises";
 import {setTimeout as sleep} from "node:timers/promises";
-import type {Pool} from "pg";
+import {Client,type Pool} from "pg";
 import {pool,poolConfig} from "@workspace/db";
 import {canonical} from "../lib/v13-production/types";
 import {sharedDrainOnly,sharedDrainBoot} from "../lib/strata/sharedMaintenanceMode";
@@ -282,6 +282,7 @@ export async function verifyScheduler(t:TestContext,op:Pool,worker:Pool,db:URL,p
      await c.query("BEGIN");await c.query("ALTER TABLE private.strata_boot_hold_v2 DISABLE TRIGGER retain; DELETE FROM private.strata_boot_hold_v2; ALTER TABLE private.strata_boot_hold_v2 ENABLE TRIGGER retain");
      await assert.rejects(c.query(phase,release),/continuation_disable_required/);await c.query("ROLLBACK");
     }finally{c.release(true);}
+    await checkSuccessorSession(db,pair,windowId,"before-close");
     await op.query(phase,release);await op.query(phase,[windowId,"CLOSED",pair.bridge,pair.target]);
     assert.deepEqual(await total(),{...disabled,generation:5,phase:"CLOSED"});
     await assert.rejects(worker.query(claim),/shared_disable_claim/);
@@ -357,4 +358,38 @@ export async function verifyScheduler(t:TestContext,op:Pool,worker:Pool,db:URL,p
   info("SIGNED_SCHEDULER_RECEIPT",JSON.stringify({accounts:4,verifiedSyntheticGets:28,inventoryAgeAtReadbackMs:row.age,
    generation:1,observations:1,disableReceipts:0,externalRequests:0,executionAuthority:"NONE"}));
  });
+}
+
+/** Reuse the real read-only verifier against the scratch TLS server.
+ * Provider, build and host selection checks run independently of this fixture. */
+export async function checkSuccessorSession(db:URL, pair:Deployment, window:string, mode:"before-close"|"enrolled"){
+ const env=process.env;
+ assert.equal(env.STRATA_OFFLINE_ORDERS_DISABLED,"true");
+ assert.equal(env.STRATA_DISPOSABLE_HANDOFF,"success");
+ assert.equal(db.hostname,"127.0.0.1");
+ const {inspectSession}=await import(join(process.cwd(),"src","successorWorkerPreflight.mjs"));
+ const pin={mode,release:pair.target,tree:pair.targetTree,bridge:pair.bridge,window,
+  generation:mode==="before-close"?"3":"5"};
+ const inspect=async(user:string,overrides:Partial<typeof pin>={})=>{
+  const c=new Client({user,host:"localhost",port:Number(db.port),database:"postgres",
+   ssl:{ca:env.STRATA_DATABASE_CA_CERT,rejectUnauthorized:true,servername:"localhost"},
+   connectionTimeoutMillis:1800});
+  try{
+   await c.connect();
+   return await inspectSession(c,{...pin,...overrides});
+  }finally{await c.end();}
+ };
+ const login="strata_successor_"+pair.target;
+ const proof=await inspect(login);
+ assert.equal(proof.executionAuthority,"NONE");
+ assert.equal(proof.enrollmentVerified,mode==="enrolled");
+ assert.equal(proof.verified.length,mode==="enrolled"?5:4);
+ await assert.rejects(inspect("maintenance_fixture"),/session/);
+ await assert.rejects(inspect(login,{window:randomUUID()}),/window/);
+ await assert.rejects(inspect(login,{generation:"1"}),/window/);
+ await assert.rejects(inspect(login,{bridge:"9".repeat(40)}),/window/);
+ if(mode==="before-close")await assert.rejects(inspect(login,{mode:"enrolled"}),/window/);
+ else await assert.rejects(inspect(login,{tree:"f".repeat(40)}),/shared-worker-preflight/);
+ console.info("SUCCESSOR_PREFLIGHT_TEST",JSON.stringify({mode,generation:pin.generation,
+  probes:proof.verified.length,orders:false,executionAuthority:proof.executionAuthority}));
 }
