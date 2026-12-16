@@ -198,7 +198,7 @@ export async function runCustodyTests(t:TestContext,setup:Pool,worker:Pool){
       await deny(rebind.replaceAll(until,expired),/owner_binding_input_refused/);
       await deny(rebind.replace(predecessor,sha256("different")),/custody_predecessor_drift/);
       await deny(rebind.replace(revision,sha),/custody_predecessor_drift/);
-      await deny(rebind.replace(corrected,source),/custody_predecessor_drift/);
+      assert.throws(()=>plan("rebind",revision,"invalid-source-digest",fixed,until,next,predecessor,until));
       await deny(rebind.replace(previous.serviceId,randomUUID()),/custody_predecessor_drift/);
       await deny(`UPDATE private.strata_direct_review_custody_v1 SET revoked_at=clock_timestamp() WHERE id='${next}';`+
         rebind,/custody_predecessor_retired/);
@@ -232,5 +232,35 @@ export async function runCustodyTests(t:TestContext,setup:Pool,worker:Pool){
       assert.deepEqual(await snapshot(),after);
       assert.deepEqual(await history(),again);
     });
+
+    await t.test("a Warren-only release can rebind the identical issuer source without any owner decision or deadline extension",async()=>{
+      const nextSlot=randomUUID(),nextRevision="4".repeat(40);
+      const oldState=await snapshot(),oldHistory=await history();
+      const oldHash=(await c.query("SELECT encode(sha256(convert_to(service_binding::text,'UTF8')),'hex') hash FROM private.strata_direct_review_custody_v1 WHERE id=$1",[fixed])).rows[0].hash;
+      const same=synthetic(inner(plan("rebind",nextRevision,corrected,nextSlot,until,fixed,oldHash,until)));
+      assert.throws(()=>plan("rebind",nextRevision,corrected,nextSlot,utc(7200000),fixed,oldHash,until));
+      await deny(same.replace(nextRevision,revision),/custody_predecessor_drift/);
+      await deny(same.replace(oldHash,sha256("wrong predecessor")),/custody_predecessor_drift/);
+      await deny("UPDATE public.v13_production_account SET execution_enabled=true,kill_switch=false WHERE id='fixture-0';"+same,
+        /custody_rebind_not_stopped/);
+      await deny(`ALTER TABLE private.strata_direct_review_custody_v1 ADD CONSTRAINT reject_same_source CHECK(id<>'${nextSlot}'::uuid);`+same,
+        /reject_same_source/);
+      assert.deepEqual(await snapshot(),oldState);assert.deepEqual(await history(),oldHistory);
+      await c.query(same);
+      const result=await snapshot();
+      assert.equal(result.length,4);
+      assert.deepEqual(result.slice(0,2),oldState.slice(0,2));
+      assert.deepEqual(result[2].immutable,oldState[2].immutable);
+      assert.equal(result[3].id,nextSlot);assert.equal(result[3].revoked_at,null);
+      assert.equal(new Date(result[3].immutable.configured_at).getTime(),result[2].revoked_at.getTime());
+      assert.deepEqual(result[3].immutable,{...oldState[2].immutable,id:nextSlot,configured_at:result[3].immutable.configured_at,
+        service_binding:{...oldState[2].immutable.service_binding,issuerRevision:nextRevision}});
+      assert.equal(new Date(result[3].immutable.valid_until).toISOString(),until);
+      await c.query(same);assert.deepEqual(await snapshot(),result);assert.deepEqual(await history(),oldHistory);
+      await deny(same.replace(nextSlot,randomUUID()),/custody_predecessor_retired/);
+      await deny(same.replace(corrected,sha256("different successor source")),/owner_binding_drift/);
+      assert.deepEqual(await snapshot(),result);assert.deepEqual(await history(),oldHistory);
+    });
+
   }finally{try{await c.query("ROLLBACK");}finally{c.release();}}
 }
