@@ -52,6 +52,8 @@ export class DualReferences{
  finalAgreement(close:number,target:number,side:'yes'|'no',now:number){
   const w=this.window;if(!w||!this.fresh(now)||w.quarterCloseTimestampMs!==close||w.sourceTimestampMs>now||now-w.sourceTimestampMs>1500||w.sourceTimestampMs>=close)return false;
   const sign=side==='yes'?1:-1;
-  return sign*(Number(w.windowAverageUsd)-target)>0&&sign*(this.fast!.price-target)>0&&sign*(this.slow!.price-target)>0;
+  // Current means Champion's latest 5-Hz price. The independent 1-Hz
+  // stream supplies the running-average evidence, not a lagged spot veto.
+  return sign*(Number(w.windowAverageUsd)-target)>0&&sign*(this.fast!.price-target)>0;
  }
 }

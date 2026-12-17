@@ -125,3 +125,18 @@ test('suspension during latency invalidates the pending modeled order',()=>{
  }}));
  for(const lane of r.lanes.filter(l=>l.variant==='FINAL_30S'))assert.ok(!lane.trades.some(t=>t.decisionAt===CLOSE-26000+5));
 });
+
+test('latest 5Hz crossing and valid running average do not wait for a lagging 1Hz spot tick',()=>{
+ const refs=new DualReferences();let slowSeq=0,fastSeq=0,total=0;
+ const send=(payload:Record<string,unknown>,at:number)=>refs.push({schemaVersion:1,seq:1,kind:'REFERENCE',availableAtMs:at+5,receivedAtMs:at+5,monotonicNs:'1',payload});
+ for(let n=0;n<=35;n++){
+  const at=CLOSE-61000+n*1000,price=n===35?49999:50010;
+  const count=Math.max(0,n-1);if(count>0)total+=price;
+  send(ref('cfbenchmarks_value',at,price,++slowSeq,count?{sum:total,count}:undefined),at);
+  send(ref('cfbenchmarks_value_5hz',at,price,++fastSeq),at);
+ }
+ const crossing=CLOSE-25800;send(ref('cfbenchmarks_value_5hz',crossing,50001,++fastSeq),crossing);
+ assert.ok(refs.window);assert.equal(refs.slow?.price,49999);assert.equal(refs.fast?.price,50001);
+ assert.equal(refs.finalAgreement(CLOSE,50000,'yes',crossing+5),true);
+ assert.equal(refs.finalAgreement(CLOSE,50000,'no',crossing+5),false);
+});
