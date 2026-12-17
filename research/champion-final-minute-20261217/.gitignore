@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.ndjson
+*-report.json
+.venv/
