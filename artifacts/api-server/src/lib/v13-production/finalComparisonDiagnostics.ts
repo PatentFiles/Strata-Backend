@@ -67,3 +67,15 @@ export function captureFinalComparison(input:{cashEntry:boolean;stored:MarketEvi
 export function isFinalComparisonDiagnostics(value:unknown):value is FinalComparisonDiagnostics{
  return !!value&&typeof value==='object'&&branded.has(value);
 }
+
+/** Diagnostic only: a price increase changes the direct-account cash bound
+ * as well as its price field. That second category must not hide a proven
+ * above-limit ask behind a generic fee-change label. Never relax the gate. */
+export function finalAskAboveSealedLimit(d:FinalComparisonDiagnostics|undefined):boolean{
+ if(!d||!isFinalComparisonDiagnostics(d)||!d.cashEntry||d.freshBestAsk===null||d.pinnedLimitMicros===null||
+  Math.round(d.freshBestAsk*1e6)<=d.pinnedLimitMicros||!d.categories.includes('fresh_fee_limit_above_pinned')||
+  d.categories.some(c=>c!=='fresh_fee_limit_above_pinned'&&c!=='cash_or_fee_bound_changed'))return false;
+ return ['storedCashValid','freshCashValid','policyVersionEqual','sourceUrlEqual','formulaVersionEqual','modelEqual',
+  'policyHashEqual','artifactDigestEqual','feeMetadataDigestEqual','seriesDigestEqual','marketEqual','sideEqual','gridEqual',
+  'exitBoundEqual','tradeBoundNotHigher','samePriceTradeBoundEqual'].every(k=>d.flags[k]===true);
+}

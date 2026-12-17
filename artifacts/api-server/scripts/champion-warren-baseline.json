@@ -23,7 +23,8 @@
     },
     {
       "path": "artifacts/api-server/src/lib/v13-production/executor.ts",
-      "sha256": "587930b7f06fd913409ac6ee73fd74a021f7c8a5dacf86fec5e32e804882bb64"
+      "sha256": "06bfde46dfca058e6a5e984db866b6819a4bb10c24a0f1be1d32803e89b169a8",
+      "previousSha256": "587930b7f06fd913409ac6ee73fd74a021f7c8a5dacf86fec5e32e804882bb64"
     },
     {
       "path": "artifacts/api-server/src/lib/v13-production/ledger.ts",
@@ -31,11 +32,13 @@
     },
     {
       "path": "artifacts/api-server/src/lib/v13-production/worker.ts",
-      "sha256": "8a608063f6d2a28b29429929bfd9127d4abffb60adad37a4b6777db1cb23c5d5"
+      "sha256": "f7f1debb971f2787040a744f614c3d80c13f493164dc5bbe4504cc421adbc6af",
+      "previousSha256": "8a608063f6d2a28b29429929bfd9127d4abffb60adad37a4b6777db1cb23c5d5"
     },
     {
       "path": "artifacts/api-server/src/lib/v13-production/directEntrySource.ts",
-      "sha256": "fda8f669cf4a8ef788531d8eae60d34cc78057a87deb3efac4fa873c3d9babf8"
+      "sha256": "8786b87858ecbff3528cf6aa839e03347ade60fe0f60dfac281ccf6e5b84bf60",
+      "previousSha256": "fda8f669cf4a8ef788531d8eae60d34cc78057a87deb3efac4fa873c3d9babf8"
     },
     {
       "path": "artifacts/api-server/src/lib/v13ExecutionPlanner.ts",
@@ -49,5 +52,11 @@
       "path": "artifacts/api-server/src/lib/v13LiveMoneyEntryPreflight.ts",
       "sha256": "e297c759abbd0dac622e06b603a5f5b442e6aefb0b8ea421218e772239292ed2"
     }
-  ]
+  ],
+  "approvedChampionUpdate": {
+    "pr": 537,
+    "originalTestedHead": "759bde8692bbdcc9392e341eba51a0da24193d20",
+    "scope": "Independent C52 source/refusal/depth diagnostics; no Warren implementation changes",
+    "diagnosticIntegration": "Price-bound refusal and exact recross mismatch diagnostics; no cap or freshness change"
+  }
 }

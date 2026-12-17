@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {captureFinalComparison,isFinalComparisonDiagnostics} from './finalComparisonDiagnostics';
+import {captureFinalComparison,isFinalComparisonDiagnostics,finalAskAboveSealedLimit} from './finalComparisonDiagnostics';
 import {entryCashRiskFeeFixture} from './entryCashRisk.fixture';
 import {cashRiskModelFingerprint,cashRiskFeeFingerprint,samePinnedCashModel} from '../v13EntryCashRisk';
 import {beginExecutionStage,type StageTiming} from './stageTiming';import type {MarketEvidence} from './types';
@@ -39,4 +39,22 @@ test('semantic component flags distinguish policy/artifact/fee/series changes wi
   const key=field==='gridDigest'?'gridEqual':field+'Equal';assert.equal(d.flags[key],false);
   assert.ok(d.categories.includes('semantic_model_or_scope_changed'));assert.doesNotMatch(JSON.stringify(d),/[a-f0-9]{64}/);
  }
+});
+
+test('direct cash bound changes do not conceal a confirmed above-limit ask',()=>{
+ for(const freshPrice of [.53,.55]){
+  const i=input();i.stored=book(.52);i.fresh=book(freshPrice);i.pinnedLimitMicros=520000;
+  // Real supported model identity; its direct price-derived cash bound is a
+  // separate scalar diagnostic. Verify the classifier without issuing orders.
+  const d=captureFinalComparison(i)!;assert.equal(finalAskAboveSealedLimit(d),true);
+  assert.equal(finalAskAboveSealedLimit({...d}),false);
+ }
+});
+test('changed economics, below-limit ask, stale clocks and missing evidence are not price-only labels',()=>{
+ assert.equal(finalAskAboveSealedLimit(undefined),false);
+ const changed=input();changed.fresh.fee.cashRisk!.gridDigest='e'.repeat(64);
+ changed.fresh.fee.cashRisk!.modelFingerprint=cashRiskModelFingerprint(changed.fresh.fee.cashRisk!);changed.fresh.fee.fingerprint=cashRiskFeeFingerprint(changed.fresh.fee);
+ assert.equal(finalAskAboveSealedLimit(captureFinalComparison(changed)),false);
+ const same=input();same.fresh=book(.38);assert.equal(finalAskAboveSealedLimit(captureFinalComparison(same)),false);
+ const stale=input();stale.sampledAtMs=40000;assert.equal(finalAskAboveSealedLimit(captureFinalComparison(stale)),false);
 });

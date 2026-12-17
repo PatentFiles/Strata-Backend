@@ -2,7 +2,8 @@ import {executionRuntimeRole} from './lib/strata/warrenRuntimeBoundary';
 import {startHeldLifecycleShadowProbe} from './lib/strata/heldLifecycleShadowProbe';
 import {startHeldPrimaryBalanceProbe} from "./lib/strata/heldPrimaryBalanceProbe";
 import {startHeldExchangeLatencyProbe} from "./lib/strata/heldExchangeLatencyProbe";
-import app from "./app";
+import application from "./app";
+import {routeListener} from "../../../scripts/railway-api-routing.mjs";
 import { logger } from "./lib/logger";
 import { REVIEWED_RELEASE } from "./lib/strata/reviewedRelease";
 import { isV13DevelopmentStaged } from "./lib/v13DevelopmentStaging";
@@ -41,6 +42,7 @@ if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
 
+const app=routeListener(application,pool,process.env);
 const server=app.listen(port, "0.0.0.0", (err) => {
   if (err) {
     logger.error({ err }, "Error listening on port");
