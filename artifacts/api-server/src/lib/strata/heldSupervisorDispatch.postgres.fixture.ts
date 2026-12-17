@@ -2450,8 +2450,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
         assert.deepEqual([...ceilingSigned].sort(),['balance','fills','orders','positions','settlements']);
         const c=comparison50;assert.ok(c);
         // The all-in per-contract debit moves from 52 to 54 cents even with
-        // unchanged fee terms. The existing price-only audit therefore does
-        // not apply. Require both observations and the original refusal.
+        // unchanged fee terms. Both price and its cash bound still refuse; the
+        // diagnostic now identifies the above-limit ask without hiding it.
         assert.deepEqual(c.categories,['fresh_fee_limit_above_pinned','cash_or_fee_bound_changed']);
         assert.equal(c.flags.cashBoundEqual,false);
         assert.equal(Number(one.decision.preflight.cashRisk.entryCashDebitMicros),14560000);
@@ -2463,8 +2463,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
           'artifactDigestEqual','feeMetadataDigestEqual','seriesDigestEqual','gridEqual','marketEqual',
           'sideEqual','formulaVersionEqual','exitBoundEqual','tradeBoundNotHigher','samePriceTradeBoundEqual'])assert.equal(c.flags[field],true,field);
         assert.equal(c.flags.feeLimitNotHigher,false);assert.equal(c.flags.samePinnedCashModel,false);
-        assert.equal(obs.rows[0].audit,'fee_comparison_refused');
-        assert.equal(obs.rows[0].diagnostic,null);
+        assert.equal(obs.rows[0].audit,'final_ask_above_sealed_limit');
+        assert.deepEqual(obs.rows[0].diagnostic,{code:'final_ask_above_sealed_limit',finalAskMicros:520000,pinnedLimitMicros:500000});
         assert.equal(encodedCeiling,false);assert.equal(nativeFences,0);
         assert.equal(times.fee,undefined);assert.equal(times.wire_source_admission,undefined);
         assert.ok(times.dispatchEnd<3000);
@@ -2478,7 +2478,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
         assert.equal(c.freshFeeLimit,finalAsk/100);assert.equal(c.freshBestAsk,finalAsk/100);
         assert.equal(c.flags.modelEqual,true);assert.equal(c.flags.feeLimitNotHigher,false);
         assert.equal(c.flags.samePinnedCashModel,false);
-        assert.equal(obs.rows[0].audit,'fee_comparison_refused');
+        assert.equal(obs.rows[0].audit,'final_ask_above_sealed_limit');
+        assert.deepEqual(obs.rows[0].diagnostic,{code:'final_ask_above_sealed_limit',finalAskMicros:finalAsk*10000,pinnedLimitMicros:ceilingCents*10000});
         assert.equal(encodedCeiling,false);assert.equal(nativeFences,0);
         assert.equal(times.fee,undefined);assert.equal(times.wire_source_admission,undefined);
         console.log('ABOVE_AUTHORIZED_CLASS_REFUSED');
