@@ -840,14 +840,16 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  let freshDebit50=0;
  const sideExpected=isNo?"NO":"YES", countExpected=fourthRefusal?28:27,ceilingCents=fourthRefusal?50:confirm?53:52;
  const expectedAllIn=fourthRefusal?1456:confirm?1485:1458;
- const firstAsk=referenceCents===50||referenceCents===52?referenceCents:45;
+ const missingHistory=profile==="ack-gap-missing";
+ const ackGap=profile==="ack-gap"||missingHistory;
+ const firstAsk=ackGap||referenceCents===50||referenceCents===52?referenceCents:45;
  const aboveClass=!fourthRefusal&&finalAsk>ceilingCents;
  const feeDrift=latency==="price"&&referenceCents===50&&finalAsk===51;
  let comparison50:import('../v13-production/finalComparisonDiagnostics').FinalComparisonDiagnostics|undefined;
  const ceilingSigned=new Set<string>();
  let sampled=0,lastAsk=0,encodedCeiling=false,initialBook=false,verifiedSnapshot=false;
  if(ceilingReplay){
-   assert.ok([49,50,52,53].includes(referenceCents));
+   assert.ok([49,50,52,53].includes(referenceCents)||(ackGap&&referenceCents===51));
    assert.ok(Number.isSafeInteger(finalAsk)&&finalAsk>=45&&finalAsk<=(fourthRefusal?52:ceilingCents+1));
    if(fourthRefusal)assert.ok(referenceCents===50&&finalAsk===52&&latency==="price");
    if(fifth)assert.ok(referenceCents===50);
@@ -855,7 +857,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED,"true");
    process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA=sha;
    assert.ok(latency && (["incident","price","fixed","gap","late","slow","unknown","stop","credential","lease","reserve"].includes(latency)||
-     (latency==="fast"&&stress==="guards")));
+     (latency==="fast"&&(stress==="guards"||ackGap))));
    assert.ok(latency==="price"?fourthRefusal||aboveClass||(isNo&&finalAsk===48)||feeDrift:!aboveClass);
    assert.equal(process.env.NODE_ENV,"test");
  }
@@ -892,11 +894,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const baselineIndependentCapture=ProductionExecutor.prototype.captureIndependentEntry;
  let actualV2Executor:ProductionExecutor|undefined;
  let brtiSocket:ReturnType<typeof openDecisionBrtiConnection>|undefined,brtiTimer:ReturnType<typeof setInterval>|undefined;
- let completedWarrenEntryObservations=0;
+ let completedWarrenEntryObservations=0,completedNativeObservations=0;
  if(prepareV2Review||nativeZero||warrenPipeline)ProductionExecutor.prototype.captureIndependentEntry=async function(...args){
    actualV2Executor=this;reads++;
    const result=await baselineIndependentCapture.apply(this,args);
    if(warrenPipeline)completedWarrenEntryObservations++;
+   if(nativeZero)completedNativeObservations++;
    return result;
  };
  let actualV2Witness:V2RecrossProducerWitness|undefined;
@@ -1462,6 +1465,16 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      throw Error('native_fixture_orders_disabled');
    };
  }
+ let gapReads=0,settledAt="",beforeDebit=0,heldRefusal="";
+ const dischargeState=async()=>(await setup.query(`SELECT payload_digest,
+    private.strata_has_economic_exit_discharge($1,client_order_id) AS current
+   FROM private.strata_economic_exit_discharge WHERE execution_account_id=$1 ORDER BY client_order_id`,[account])).rows;
+ let initialDischarges:Awaited<ReturnType<typeof dischargeState>>=[];
+ const savedHeld=ProductionLedger.prototype.reconcileHeld;
+ if(missingHistory)ProductionLedger.prototype.reconcileHeld=async function(...args){
+   try{return await savedHeld.apply(this,args);}
+   catch(e){heldRefusal=(e as Error).message;throw e;}
+ };
  const recorder=ceilingReplay||classRecross?await localSignedRecorder(material,(body,id,index)=>{
    mark("loopback");
    assert.equal(AccountScopedExchange.prototype.submit,savedSubmit);
@@ -1470,6 +1483,15 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal(body.count,countExpected.toFixed(2));
    assert.equal(body.price,isNo?"0.4800":(ceilingCents/100).toFixed(4));
    encodedCeiling=true;nativeFences++;
+   if(ackGap){
+     const created_time=new Date().toISOString();
+     beforeDebit=cash;cash-=14511800;qty=2700;
+     orders.push({order_id:id,client_order_id:body.client_order_id,ticker:successor,book_side:'bid',
+       subaccount_number:1,exchange_index:2,created_time,status:'executed',yes_price_dollars:body.price,
+       initial_count_fp:body.count,fill_count_fp:body.count,remaining_count_fp:'0.00',reduce_only:false});
+     fills.push({trade_id:'ack-gap-fill',order_id:id,ticker:successor,count_fp:body.count,yes_price_dollars:body.price,
+       no_price_dollars:'0.4800',fee_cost:'0.471800',subaccount_number:1,exchange_index:2,created_time});
+   }
    if(classRecross){
      if(index===1){nativeClient=body.client_order_id;return false;}
      firstClient=body.client_order_id;
@@ -1733,13 +1755,17 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    if(path==='/trade-api/v2/portfolio/orders')return respond({orders:[...held.snapshot.orders.map(o=>({
     client_order_id:o.request.clientOrderId,ticker:o.request.market,order_id:o.orderId,status:'executed',
     book_side:'ask',yes_price_dollars:'0.49',initial_count_fp:'3.00',fill_count_fp:'3.00',
-    created_time:new Date(held.snapshot.fills.find(x=>x.orderId===o.orderId)!.occurredAtMs-5000).toISOString(),subaccount_number:1,exchange_index:2})),...orders],cursor:''});
+    created_time:new Date(held.snapshot.fills.find(x=>x.orderId===o.orderId)!.occurredAtMs-5000).toISOString(),subaccount_number:1,exchange_index:2})),
+    // Only the first history response after the ACK lags its corresponding fill.
+    ...(ackGap&&orders.length&&++gapReads===1?[]:orders)],cursor:''});
    if(path==='/trade-api/v2/portfolio/fills')return respond({fills:[...held.snapshot.fills.map(f=>({
     trade_id:f.id,order_id:f.orderId,ticker:f.market,count_fp:'3.00',yes_price_dollars:'0.51',no_price_dollars:'0.49',
     fee_cost:'0.052500',created_time:new Date(f.occurredAtMs).toISOString(),subaccount_number:1,exchange_index:2})),...fills],cursor:''});
-   if(path==='/trade-api/v2/portfolio/positions')return respond({market_positions:submitted.length&&!zeroRecross?[{ticker:successor,
+   if(path==='/trade-api/v2/portfolio/positions')return respond({market_positions:(ackGap?qty>0:submitted.length&&!zeroRecross)?[{ticker:successor,
     position_fp:((quoteSwing||noIncident?-qty:qty)/100).toFixed(2),subaccount_number:1,exchange_index:2}]:[],cursor:''});
-   if(path==='/trade-api/v2/portfolio/settlements')return respond({settlements:[held,...archive].map(x=>x.rawSettlement),cursor:''});
+   if(path==='/trade-api/v2/portfolio/settlements')return respond({settlements:[
+     ...[held,...(missingHistory&&orders.length?archive.slice(1):archive)].map(x=>x.rawSettlement),
+     ...(settledAt?[{ticker:successor,yes_count_fp:'27.00',no_count_fp:'0.00',market_result:'no',revenue:0,settled_time:settledAt}]:[])],cursor:''});
    if(ceilingReplay&&path.endsWith('/orderbook')){
      assert.equal(path,'/trade-api/v2/markets/'+successor+'/orderbook');
      // Asks are complements of opposite-side bids. The actual worker
@@ -1974,6 +2000,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   if(latency){
     const receipts=await setup.query("SELECT private.strata_has_economic_exit_discharge($1,client_order_id) AS current FROM private.strata_economic_exit_discharge WHERE execution_account_id=$1",[account]);
     assert.equal(receipts.rows.length,4);assert.ok(receipts.rows.every(x=>x.current));
+    if(ackGap)initialDischarges=await dischargeState();
     console.log("FOUR_EXITS_VERIFIED");
   }
   if(warrenPipeline){
@@ -2079,7 +2106,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     await (await import('../../direct-review/controlledNative.fixture')).withControlledStart(nativeRuntime!,startWorker):await startWorker();
   assert.equal(started.workerStarted,true,JSON.stringify({started,httpErrors}));
   const profile=()=>({firstExitClient,activeExitClient,wireExitClient,depthArgumentSignalSeen,depthSignalSeen,signedSignalSeen,exitPrepareCount,exitPreparedAt,depthAt,depthFinishedAt,balanceAt,advisoryGateAt,advisoryGateDoneAt,advisoryGateResult,reservePublicAt,reservePublicDoneAt,markFeeAt,markFeeDone,originalOldest,exitWireAge});
-  const describe=async()=>({submitted,httpErrors,cash,qty,reads,completedWarrenEntryObservations,...(exitOverlap?{protectiveFirstAttempt:profile()}:{}),
+  const describe=async()=>({submitted,httpErrors,cash,qty,reads,completedWarrenEntryObservations,completedNativeObservations,...(exitOverlap?{protectiveFirstAttempt:profile()}:{}),
    account:(await setup.query("SELECT blocked_reason,cash_micros,reserved_micros FROM public.v13_production_account WHERE id=$1",[account])).rows,
    decisions:(await setup.query("SELECT stage,outcome,reason_code FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at DESC LIMIT 8",[account])).rows,
    intents:(await setup.query('SELECT state,kind FROM public.v13_production_intent WHERE account_id=$1',[account])).rows});
@@ -2104,7 +2131,10 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   // cross the synthetic venue before the worker has actually consumed its
   // below-target baseline: an invocation counter alone races slower CI reads.
   // Both observations use the original live fixture clock and 5Hz feed.
-  await until(async()=>warrenPipeline?completedWarrenEntryObservations>=2:reads>=1,describe);
+  // Native capture also awaits database checks before sampling the feed.
+  // Keep the baseline in place until that capture completes, even on cold CI.
+  await until(async()=>warrenPipeline?completedWarrenEntryObservations>=2:
+    nativeZero?completedNativeObservations>=1:reads>=1,describe);
   await pause(250);entryBookReads=0;btc=ceilingReplay?(isNo?99989:confirm?100021:100011):priceBufferReplay?100011:(quoteSwing||noIncident)?99990:profiled&&!second?99980:100020;
   if(nativeZero){
     const entries=async()=>(await setup.query(`SELECT i.*,s.evidence_bytes,s.evidence_sha256,s.entry_generation,
@@ -2114,6 +2144,40 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
       JOIN public.v13_production_position p ON p.id=i.id AND p.account_id=i.account_id
       JOIN public.v13_production_account a ON a.id=i.account_id
       WHERE i.account_id=$1 AND i.kind='ENTRY' AND i.market=$2 ORDER BY i.created_at`,[account,successor])).rows;
+    if(ackGap){
+      const status=async()=>({gapReads,nativeFences,outcome,failure,...await describe()});
+      await until(async()=>gapReads>=2,status,9000);
+      if(missingHistory){
+        await until(async()=>!!heldRefusal,status,4500);
+        assert.equal(heldRefusal,'economic_discharge_final_settlement_unverified');
+        const rows=await entries();assert.equal(rows.length,1);
+        assert.equal(rows[0].state,'UNKNOWN');assert.equal(Number(rows[0].account_reserve),14580000);
+        assert.equal(Number(rows[0].filled_hundredths),0);
+        const a=(await setup.query("SELECT a.cash_micros,w.arm_requested FROM public.v13_production_account a JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id WHERE a.id=$1",[account])).rows[0];
+        assert.equal(Number(a.cash_micros),beforeDebit);assert.equal(a.arm_requested,false);
+        assert.deepEqual(await dischargeState(),initialDischarges);
+        assert.equal(recorder?.records.length,1);assert.equal(nativeFences,1);assert.equal(transportMutations,0);
+        console.log("STRATA_ACK_GAP_REFUSED",JSON.stringify({durable,gapReads,heldRefusal,nativeFences,transportMutations}));
+        return;
+      }
+      await until(async()=>Number((await entries())[0]?.quantity_hundredths)===2700,status,4500);
+      qty=0;settledAt=new Date().toISOString();
+      await until(async()=>Number((await entries())[0]?.quantity_hundredths)===0,status,7500);
+      const rows=await entries();assert.equal(rows.length,1);
+      const one=rows[0];
+      assert.equal(one.exchange_order_id,recorder?.records[0]?.orderId);
+      assert.equal(Number(one.filled_hundredths),2700);assert.equal(one.terminal,true);
+      assert.equal(Number(one.account_reserve),0);
+      const events=await setup.query("SELECT kind,cash_delta_micros FROM public.v13_production_event WHERE account_id=$1 AND intent_id=$2 ORDER BY occurred_at",[account,one.id]);
+      assert.deepEqual(events.rows.map(e=>[e.kind,Number(e.cash_delta_micros)]),[['FILL',-14511800],['SETTLEMENT',0]]);
+      const a=(await setup.query("SELECT a.cash_micros,w.arm_requested FROM public.v13_production_account a JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id WHERE a.id=$1",[account])).rows[0];
+      assert.equal(Number(a.cash_micros),beforeDebit-14511800);assert.equal(a.arm_requested,false);
+      assert.equal(recorder?.records.length,1);assert.equal(nativeFences,1);assert.equal(transportMutations,0);
+      assert.ok(nativeRuntime&&recorder?.records[0]?.accepted);
+      assert.deepEqual(await dischargeState(),initialDischarges);
+      console.log("STRATA_ACK_GAP_PASS",JSON.stringify({durable,gapReads,nativeFences,transportMutations,events:events.rows,armed:a.arm_requested,reserve:one.account_reserve}));
+      return;
+    }
     if(latency){
       const status=async()=>({reads,nativeFences,transportMutations,failure,gateReason,times,outcome,single,projected,queries,rechecks,preparedGates});
       await until(async()=>!!outcome,status,12000);
@@ -2336,8 +2400,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(first.crossing_key,successor+':first');assert.equal(first.exchange_order_id,orders[0]!.order_id);
     assert.equal(first.reserved_micros,'0');assert.equal(first.account_reserve,'0');
     assert.deepEqual([...signedPostIocReadKinds].sort(),['balance','fills','orders','positions']);
-    const prior=reads;recrossOffer=true;btc=99990;
-    await until(async()=>reads>=prior+2,status);
+    const prior=completedNativeObservations;recrossOffer=true;btc=99990;
+    await until(async()=>completedNativeObservations>=prior+2,status);
     assert.equal((await entries()).length,1,'no attempt on a level or previous crossing');
     btc=100010;
     await until(async()=>nativeFailures.length>0||nativeFences===2&&(await entries())[1]?.state==='UNKNOWN',status);
@@ -2995,6 +3059,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    AccountScopedExchange.prototype.snapshot=originalSnapshot;
    if(nativeZero){DirectEntrySource.prototype.registerNative=register;AccountScopedExchange.prototype.submit=savedSubmit;AccountScopedExchange.prototype.cancel=savedCancel;}
    FinalPublicMetadataPhases.prototype.start=oldPhaseStart;ProductionLedger.prototype.assertFinalWireClock=originalWireClock;
+   if(missingHistory)ProductionLedger.prototype.reconcileHeld=savedHeld;
    ProductionLedger.prototype.transaction=originalTransaction;
    ProductionExecutor.prototype.dispatch=originalDispatch;
    AccountScopedExchange.prototype.market=originalMarket;

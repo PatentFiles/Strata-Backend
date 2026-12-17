@@ -1,3 +1,4 @@
+import {unresolvedEconomicExposureSQL} from "./economicExitDischargeScope";
 import {canonical, digest, type Request, type Snapshot} from "../v13-production/types";
 import type {OwnedKalshiRead} from "./personalExchangeRead";
 import type {RecoveryHoldScope} from "./unknownEntryRecoveryHold";
@@ -43,7 +44,8 @@ export async function readAcknowledgedEntry(db: Queryable, scope: RecoveryHoldSc
       AND a.subaccount=1 AND a.exchange_index=2 AND i.kind='ENTRY' AND i.state='UNKNOWN'
       AND i.terminal=false AND i.dispatch_at IS NOT NULL AND i.filled_hundredths=0
       AND NOT EXISTS (SELECT 1 FROM public.v13_production_intent other WHERE other.account_id=i.account_id
-        AND other.id<>i.id AND other.state IN ('PREPARED','DISPATCHED','UNKNOWN'))
+        AND other.id<>i.id AND other.state IN ('PREPARED','DISPATCHED','UNKNOWN')
+        ${unresolvedEconomicExposureSQL('other.account_id','other.client_order_id','other.kind')})
     LIMIT 2`, [scope.accountId, scope.intentId, scope.ownerId, scope.keyFingerprint]);
   if (result.rows.length !== 1) return null;
   const found = result.rows[0]!;

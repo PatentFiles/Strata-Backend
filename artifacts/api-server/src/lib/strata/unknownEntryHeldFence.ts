@@ -1,3 +1,4 @@
+import {unresolvedEconomicExposureSQL} from './economicExitDischargeScope';
 import {lockIndependentActivity} from './ownerUnknownRecoveryHeld';
 import type {PoolClient} from '@workspace/db';
 import type {Account} from '../v13-production/ledger';
@@ -42,7 +43,9 @@ export function createUnknownEntryHeldFence(input:RecoveryHoldScope){
      (SELECT count(*) FROM private.kalshi_owner_topups WHERE execution_account_id=$1 AND state='active')+
      (SELECT count(*) FROM private.kalshi_owner_pilot_transfers WHERE execution_account_id=$1 AND state<>'completed')+
      (SELECT count(*) FROM private.kalshi_owner_shard_allocations WHERE execution_account_id=$1 AND state<>'completed')+
-     (SELECT count(*) FROM private.strata_emergency_exit_reservations WHERE execution_account_id=$1 AND state IN ('PREPARED','DISPATCHED','UNKNOWN')))::text AS n`,[s.accountId]);
+     (SELECT count(*) FROM private.strata_emergency_exit_reservations m
+      WHERE m.execution_account_id=$1 AND m.state IN ('PREPARED','DISPATCHED','UNKNOWN')
+      ${unresolvedEconomicExposureSQL('m.execution_account_id','m.client_order_id')}))::text AS n`,[s.accountId]);
    if(active.rows.length!==1||active.rows[0].n!=='0')throw Error('held_recovery_independent_activity_pending');
   },
   async beforeCommit(tx:PoolClient,a:Account){
