@@ -1,5 +1,6 @@
 import {getMarketEvidenceReadTiming} from "../strata/marketEvidenceReadTiming";
 import {V13_CHAMPION_PARAMETER_SET} from "@workspace/v13-strategy";
+import {matchesClassTerms,type ClassExecutionCeiling} from "../v13ClassIocTerms";
 import {signalCap} from "../v13ExecutionPlanner";
 
 const captured = new WeakSet<object>();
@@ -23,7 +24,7 @@ const milliseconds = (v:unknown):number|null => {
  * Existing observedAtMs is sampled before owned market reads, not provider time
  * or response receipt. Unknown transport timestamps/RTT remain explicitly null.
  */
-export function captureEntryPriceDiagnostics(source:unknown,book:unknown) {
+export function captureEntryPriceDiagnostics(source:unknown,book:unknown,terms?:ClassExecutionCeiling) {
   try {
     if(!source || typeof source!=="object" || !book || typeof book!=="object")return undefined;
     const s=source as Record<string,unknown>, b=book as Record<string,unknown>;
@@ -34,7 +35,12 @@ export function captureEntryPriceDiagnostics(source:unknown,book:unknown) {
       ?V13_CHAMPION_PARAMETER_SET.parameters.scoutMaxOffer
       :V13_CHAMPION_PARAMETER_SET.parameters.confirmMaxOffer;
     const plannerCap=signal===null?null:signalCap(signal);
-    const effectiveCeiling=referenceOffer!==null && plannerCap!==null ? Math.min(referenceOffer,plannerCap):null;
+    // Only the already-bound class terms in PREPARE may distinguish a class
+    // limit from the legacy reference. Never infer the policy from the quote.
+    if(terms!==undefined&&(!signal||!side||referenceOffer===null||s.bot_strategy_id!==undefined||
+       !matchesClassTerms(terms,signal,referenceOffer)))return undefined;
+    const effectiveCeiling=terms!==undefined ? terms.executionCeilingMicros/1e6 :
+      referenceOffer!==null && plannerCap!==null ? Math.min(referenceOffer,plannerCap):null;
     const levels=Array.isArray(b.asks)?b.asks:[];
     const sampledAskLevels=[];
     for(let i=0;i<Math.min(levels.length,3);i++){
@@ -46,7 +52,7 @@ export function captureEntryPriceDiagnostics(source:unknown,book:unknown) {
       ?sampledAskLevels.reduce((n,l)=>n+(l.priceDollars!<=effectiveCeiling+1e-12?l.availableContracts!:0),0):null;
     const evaluatedAtMs=s.evaluated_at instanceof Date ? s.evaluated_at.getTime()
       :typeof s.evaluated_at==="string" && /^\d{4}-\d\d-\d\dT/.test(s.evaluated_at)?Date.parse(s.evaluated_at):null;
-    const diagnostic=Object.freeze({version:1 as const,signal,side,referenceOffer,championCap,plannerCap,effectiveCeiling,
+    const diagnostic=Object.freeze({version:1 as const,...(terms?{priceClass:terms.signal}:{}),signal,side,referenceOffer,championCap,plannerCap,effectiveCeiling,
       bestAskDollars:price(b.bestAskDollars),bestBidDollars:price(b.bestBidDollars),
       sampledAskLevels:Object.freeze(sampledAskLevels),sampledContractsAtOrBelowCeiling,
       depthTruncated:levels.length>3,sourceEvaluatedAtMs:milliseconds(evaluatedAtMs),

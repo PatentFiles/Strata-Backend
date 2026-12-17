@@ -12,9 +12,15 @@ const root=resolve(fileURLToPath(new URL('..',import.meta.url)));
  * files: the fetched index must match the existing build context byte-for-byte.
  */
 export function ensureBuildCheckout(directory=root,env=process.env){
+ assert.equal(env.RAILWAY_GIT_BRANCH,'main','Production follows protected main');
+ return ensureExactBuildCheckout(directory,env);
+}
+/** Exact code provenance only. This helper grants no execution authority.
+ * The orders-disabled hosted qualifier is the sole non-production caller. */
+export function ensureExactBuildCheckout(directory=root,env=process.env){
  const sha=env.RAILWAY_GIT_COMMIT_SHA;
  assert.match(sha??'',/^[a-f0-9]{40}$/,'Railway Git commit is unavailable');
- assert.equal(env.RAILWAY_GIT_BRANCH,'main','Production follows protected main');
+
  const git=(...args)=>execFileSync('git',args,{cwd:directory,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
  if(!existsSync(join(directory,'.git'))){
   const scratch=mkdtempSync(join(tmpdir(),'strata-build-git-'));

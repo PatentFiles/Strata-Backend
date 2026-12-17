@@ -14,6 +14,7 @@ export function getEntryRefusalAudit(error:unknown):EntryRefusalAuditCode|undefi
 
 export const PREPARE_ENTRY_PRICE_REFUSAL = "live_money_best_ask_above_signal_ceiling";
 type PrepareEntryPriceFacts = Readonly<{
+  priceClass?: "SCOUT"|"CONFIRM";
   referenceOfferMicros: number;
   effectiveCeilingMicros: number;
   recheckAskMicros: number;
@@ -23,18 +24,25 @@ const validMicros=(n:unknown):n is number => typeof n==="number"&&Number.isSafeI
 /** This projection is owner-history telemetry only. Never use it to authorize an order or retry. */
 export function normalizePrepareEntryPriceFacts(input:Readonly<Record<string,unknown>>|undefined):PrepareEntryPriceFacts|undefined{
   if(!input)return undefined;
-  const {referenceOfferMicros,effectiveCeilingMicros,recheckAskMicros}=input;
+  const {referenceOfferMicros,effectiveCeilingMicros,recheckAskMicros,priceClass}=input;
+  if(priceClass!==undefined){
+    if((priceClass!=="SCOUT"&&priceClass!=="CONFIRM")||
+       !validMicros(referenceOfferMicros)||!validMicros(effectiveCeilingMicros)||!validMicros(recheckAskMicros)||
+       effectiveCeilingMicros!==(priceClass==="SCOUT"?520000:530000)||
+       referenceOfferMicros>effectiveCeilingMicros||recheckAskMicros<=effectiveCeilingMicros)return undefined;
+    return Object.freeze({priceClass,referenceOfferMicros,effectiveCeilingMicros,recheckAskMicros});
+  }
   if(validMicros(referenceOfferMicros)&&validMicros(effectiveCeilingMicros)&&validMicros(recheckAskMicros)&&
      effectiveCeilingMicros<=referenceOfferMicros&&recheckAskMicros>effectiveCeilingMicros)
     return Object.freeze({referenceOfferMicros,effectiveCeilingMicros,recheckAskMicros});
   return undefined;
 }
 export function recordPrepareEntryPriceFacts(error:unknown,price:Readonly<{
-  referenceOffer:number|null;effectiveCeiling:number|null;bestAskDollars:number|null;
+  priceClass?:string;referenceOffer:number|null;effectiveCeiling:number|null;bestAskDollars:number|null;
 }>|undefined):void{
   if(!(error instanceof Error)||error.message!==PREPARE_ENTRY_PRICE_REFUSAL||!price)return;
   const micros=(dollars:number|null)=>dollars===null?null:Math.round(dollars*1_000_000);
-  const facts=normalizePrepareEntryPriceFacts({referenceOfferMicros:micros(price.referenceOffer),
+  const facts=normalizePrepareEntryPriceFacts({priceClass:price.priceClass,referenceOfferMicros:micros(price.referenceOffer),
     effectiveCeilingMicros:micros(price.effectiveCeiling),recheckAskMicros:micros(price.bestAskDollars)});
   if(facts)preparePriceMarks.set(error,facts);
 }

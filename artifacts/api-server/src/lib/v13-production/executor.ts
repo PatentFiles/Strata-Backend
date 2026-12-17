@@ -1,3 +1,4 @@
+import {refusedAskMicros} from "./championPriceRefusal";
 import {withFirstEntryReads} from "./firstEntryReadScope";
 import {NativeTerminalZero,nativeKey,nativeRecrossSelected} from "./nativeTerminalZero";
 import type {ProtectiveSealFreshness} from "../strata/ownedProtectiveFinancialIntent";
@@ -23,7 +24,7 @@ import {OwnedFeedTimingCapture} from "../strata/ownedFeedReadTiming";
 import type {CommittedForwardSourceHint} from "../forwardTestSignalWake";
 import {ExecutionSubtimings} from "./executionSubtimings";
 import {recordEntryRefusalAudit,recordPrepareEntryPriceFacts,type EntryRefusalAuditCode} from "./entryRefusalAudit";
-import {captureFinalComparison,type FinalComparisonDiagnostics} from "./finalComparisonDiagnostics";
+import {captureFinalComparison,finalAskAboveSealedLimit,isFinalComparisonDiagnostics,type FinalComparisonDiagnostics} from "./finalComparisonDiagnostics";
 import {bindClassCeiling} from "../strata/bindClassCeiling";
 import {CLASS_IOC_V2,type ClassExecutionCeiling} from "../v13ClassIocTerms";
 import {DIRECT_ENTRY_CASH_RISK_VERSION,entryCashProof,validEntryCashRisk,samePinnedCashModel,pinnedEntryDepthAvailable,type V13EntryCashProof} from "../v13EntryCashRisk";
@@ -92,7 +93,7 @@ export type FirstReadReceiptWriter = Readonly<{
  pin:FirstReadReceiptWorkerPin;
  database:Pick<ProductionLedger["pool"],"query">;
 }>;
-type PreparedPublicHandoff=Readonly<{first?:boolean;classPolicy?:string;invocation?:symbol;id:string;capability:string;policyHash:string;source:FinalPublicMetadataContext["source"]}>;
+type PreparedPublicHandoff=Readonly<{first?:boolean;recrossReads?:boolean;classPolicy?:string;invocation?:symbol;id:string;capability:string;policyHash:string;source:FinalPublicMetadataContext["source"]}>;
 export class FreshHeldExitNoLongerQualifies extends Error {
  constructor(){super("fresh_held_exit_no_longer_qualifies");}
 }
@@ -396,6 +397,9 @@ export class ProductionExecutor {
         "direct_entry_intent_source_mismatch");
       this.assertDirectBinding(this.#directSource);
       const entrySource=i.decision?.source as Partial<DirectEvaluation>|undefined;
+      if(entrySource?.class_refusal_of!==undefined)requireProof(i.kind==="ENTRY"&&i.decision?.executionCeiling&&
+        this.#directSource.validClassContinuation(entrySource as DirectEvaluation,i.decision.executionCeiling as ClassExecutionCeiling),
+        'class_fresh_cross_not_current');
       if(entrySource?.price_retry_of!==undefined)requireProof(this.#directSource.priceRetryPermitted(),'direct_price_retry_release_disabled');
     }
   }
@@ -761,6 +765,8 @@ export class ProductionExecutor {
       const prior = duplicate.rows?{rows:duplicate.rows}:await observePrepareRead(diagnostics.prepareReads,'duplicate_lookup',()=>tx.query<Intent>(direct?"SELECT * FROM v13_production_intent WHERE account_id=$1 AND (direct_source_id=$2 OR crossing_key=$3)":"SELECT * FROM v13_production_intent WHERE account_id=$1 AND (evaluation_id=$2 OR crossing_key=$3)", [a.id, evaluationId, source.crossing_key]));
       if (prior.rows.length) {
         requireProof(!pending,"native_recross_slot_spent");
+        if(source.class_refusal_of)requireProof(prior.rows.length===1&&prior.rows[0]!.direct_source_id===source.id,
+          "class_fresh_cross_slot_spent");
         // On a duplicate, preserve a pending first-read failure/refresh and
         // release this transaction before waiting for the result. Never reserve twice.
         if(readPending){if(!finished)return null;collectReadyBook();}
@@ -829,7 +835,8 @@ export class ProductionExecutor {
       // Preserve original fail-closed capacity read precedence before owner
       // policy decisions, especially the freshness/replay recovery boundary.
       const dayStart=new Date(new Date(this.now()).toISOString().slice(0,10));
-      const locked=first&&this.accountOwnerUserId
+      const recrossReads=!!pending&&p.entryLimitSource===CLASS_IOC_V2&&this.batchNativeReads(source,evaluationId);
+      const locked=(first||recrossReads)&&this.accountOwnerUserId
         ?await readFirstEntryCapacity((sql,params)=>tx.query(sql,params),a.id,dayStart,this.accountOwnerUserId):null;
       const b=locked?locked.capacity:await readPrepareEntryCapacity((sql,params)=>tx.query(sql,params),a.id,dayStart);
       const stake=locked?this.checkedStake(locked.stake):await this.readConfiguredStake(tx);
@@ -852,7 +859,7 @@ export class ProductionExecutor {
       requireProof(capital >= 0n, "production_capital_exhausted");
       requireProof(stake.cents <= p.maxEntryStakeCents, "configured_stake_above_approved_maximum");
       // The recross must independently qualify under the same run and class.
-      // The first-only read scheduler remains first-only. A configured but inconsistent release refuses that entry.
+      // A batched native read never selects the first-only financial branch.
       const classEntry=p.entryLimitSource===CLASS_IOC_V2;
       let executionCeiling:ClassExecutionCeiling|undefined;
       if(classEntry){
@@ -865,6 +872,8 @@ export class ProductionExecutor {
         requireProof(terms,"direct_class_authority_unproven");
         executionCeiling=terms;
       }
+      if(source.class_refusal_of)requireProof(first&&!pending&&direct&&executionCeiling&&invocationActive?.()&&
+        direct.validClassContinuation(source as DirectEvaluation,executionCeiling),"class_fresh_cross_authority_changed");
       const preflightInput = {
         ...(executionCeiling?{sealQualifiedCeiling:true,executionCeiling}:{}),
         policy: p, strategyParameterSetId: source.strategy_parameter_set_id, strategyParameterHash: source.strategy_parameter_hash,
@@ -881,6 +890,24 @@ export class ProductionExecutor {
       };
       const pf=preflightV13LiveMoneyEntry(preflightInput);
       diagnostics.sizing=captureEntrySizingDiagnostics(preflightInput,pf);
+      // Telemetry only, after a definitive refusal. No extra book or authority read.
+      if(executionCeiling&&!pf.ok&&pf.reason==='live_money_best_ask_above_signal_ceiling')
+        diagnostics.price=captureEntryPriceDiagnostics(source,book,executionCeiling);
+      if(classEntry&&first&&!pending&&executionCeiling&&direct?.classRefusalPermitted()&&
+         !pf.ok&&pf.reason==='live_money_best_ask_above_signal_ceiling'&&invocationActive?.()&&
+         source.brti&&isCurrentDecisionBrti(source.brti)&&validEntryCashRisk(book.fee)&&
+         book.fee.cashRisk.marketTicker===source.market_ticker&&book.fee.cashRisk.side===side&&
+         book.fee.cashRisk.policyHash===p.policyHash&&money(a.reserved_micros)===0n&&
+         Number(b.open)===0&&money(b.basis)===0n&&capital>=15000000n&&stake.cents===1500){
+        const ask=refusedAskMicros(book,executionCeiling,p,this.now());
+        if(ask!==null){
+          // Nothing has been reserved or submitted. Speculative public metadata
+          // is discarded by finally. Install the pointer only after COMMIT.
+          const committed=await direct.recordClassRefusal(tx,source as DirectEvaluation,executionCeiling,ask);
+          requireProof(invocationActive()&&isCurrentDecisionBrti(source.brti),"class_price_refusal_stopped");
+          return {priceRefusalRecorded:true as const,committed};
+        }
+      }
       if(!classEntry&&!pf.ok&&pf.reason==='live_money_best_ask_above_signal_ceiling'&&direct&&!pending&&direct.priceRetryPermitted()){
         // This branch is BEFORE UUID creation, position/intent INSERT or reserve
         // mutation. Commit only an immutable no-order receipt; never send or
@@ -935,13 +962,15 @@ export class ProductionExecutor {
         await this.ledger.assertConservation(tx, a);
       }
       if(direct&&this.finalPublicMetadata&&this.overlapFinalAccountSnapshot&&this.exchange.mode==="LIVE"&&this.accountOwnerUserId&&this.authorizeFinalEntry){
-        handoff={id,first,...(first&&classEntry?{classPolicy:pf.policyHash}:{}),invocation:speculative?.invocation,capability:cap,policyHash:pf.policyHash,source:Object.freeze({evaluationId,marketTicker:request.market,
+        handoff={id,first,...(recrossReads?{recrossReads:true}:{}),...(first&&classEntry?{classPolicy:pf.policyHash}:{}),invocation:speculative?.invocation,capability:cap,policyHash:pf.policyHash,source:Object.freeze({evaluationId,marketTicker:request.market,
           evaluatedAtMs:new Date(source.evaluated_at).getTime(),btcProviderAgeMs:source.btc_provider_age_ms,
           btcReceiveAgeMs:source.btc_receive_age_ms,marketAgeMs:source.market_age_ms})};
       }
       return id;
       },{prepareReads:diagnostics.prepareReads,initialIntent:first?{
         id:evaluationId,crossing:source.crossing_key,receive:rows=>{duplicate.rows=rows;}}:undefined});
+      if(result&&typeof result==="object"&&"committed" in result&&typeof result.committed==="function")
+        result.committed();
       if(handoff){
         const old=this.#preparedPublic;
         if(old?.invocation)this.finalPublicMetadata?.finish(old.id,old.invocation);
@@ -1112,7 +1141,7 @@ export class ProductionExecutor {
     const operation=()=>{
       if(prepared)this.finalPublicMetadata?.start("FINAL_MARKET",{intentId:id,invocation,source:prepared.source,policyHash:prepared.policyHash});
       const execute=()=>this.dispatchWithPhases(id,invocation,prepared);
-      return prepared?.first&&this.accountOwnerUserId
+      return (prepared?.first||prepared?.recrossReads)&&this.accountOwnerUserId
         ?withFirstEntryReads(this.accountOwnerUserId,this.ledger.accountId,execute,prepared.classPolicy):execute();
     };
     return (this.finalPublicMetadata.dispatch?this.finalPublicMetadata.dispatch(id,invocation,operation):operation()).finally(()=>this.finalPublicMetadata?.finish(id,invocation));
@@ -1143,6 +1172,24 @@ export class ProductionExecutor {
       !!s.brti&&!s.price_retry_of&&s.bot_strategy_id===undefined&&!!s.market_ticker&&
       s.native_zero?.kind==="NATIVE_BRTI_ZERO_V1"&&s.crossing_key===nativeKey(s.market_ticker);
   }
+  // Reuse bounded, transaction-local reads only after locked class-policy
+  // admission. Never mark a native intent as a first entry. No prior proof,
+  // clock or permission is reused, and all three native locks still run.
+  private batchNativeReads(source:Partial<DirectEvaluation>,id:string|null):boolean {
+    const sha=process.env.RAILWAY_GIT_COMMIT_SHA;
+    return !!sha && process.env.STRATA_CHAMPION_RECROSS_READ_BATCH_ENABLED==="true" &&
+      process.env.STRATA_DIRECT_FIRST_READ_BATCH_SHA===sha &&
+      process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA===sha && !source.class_refusal_of &&
+      this.classRecross(source,id);
+  }
+  private nativeReadHandoff(i:Intent,p?:PreparedPublicHandoff|null):boolean {
+    if(!p?.recrossReads)return false;
+    const source=i.decision.source as DirectEvaluation;
+    requireProof(!p.first&&i.kind==="ENTRY"&&p.id===i.id&&p.policyHash===i.policy_hash&&
+      p.capability===i.capability_digest&&i.decision.executionCeiling&&source?.native_zero&&
+      this.batchNativeReads(source,i.direct_source_id??null),"native_recross_read_binding_changed");
+    return true;
+  }
   private batchIntent(i:Intent):boolean {
     return i.kind==="ENTRY"&&this.batchFirstEntryProofs(i.decision?.source as Partial<DirectEvaluation>,i.direct_source_id??null);
   }
@@ -1166,11 +1213,12 @@ export class ProductionExecutor {
         requireProof(i.kind==="ENTRY"&&locked&&i.policy_hash===prepared.policyHash&&i.capability_digest===prepared.capability&&
           canonical(locked.source)===canonical(prepared.source),"production_prepared_public_source_changed");
       }else if(i.kind==="ENTRY"&&this.finalPublicMetadata){const context=this.phaseContext(i,invocation);if(context)this.finalPublicMetadata.start("FINAL_MARKET",context);}
-      await this.gate(tx,a,i.kind==="EXIT",null,false,true,undefined,this.batchIntent(i)?"first-entry":false);
+      const groupNative=this.nativeReadHandoff(i,prepared);
+      await this.gate(tx,a,i.kind==="EXIT",null,false,true,undefined,(this.batchIntent(i)||groupNative)?"first-entry":false);
       const staged=i.kind==="ENTRY" ? i.decision.source as DirectEvaluation : undefined;
       if(staged?.native_zero){
         requireProof(this.#nativeZero&&this.#directSource&&i.direct_source_id&&this.authorizeFinalEntry&&
-          canonical(await this.#directSource.readExact(tx,i.direct_source_id,this.now()))===canonical(staged),
+          canonical(await this.#directSource.readExact(tx,i.direct_source_id,this.now(),undefined,groupNative))===canonical(staged),
           "native_recross_dispatch_custody");
         await this.#nativeZero.assertLocked(tx,a,staged,i.policy_hash,this.now(),
           {id:i.id,reserved:i.reserved_micros,state:"PREPARED"},i.decision.executionCeiling as ClassExecutionCeiling|undefined);
@@ -1183,7 +1231,7 @@ export class ProductionExecutor {
         await this.ledger.persist(tx, a);
       }
       return true;
-    },prepared?.first?{initialIntent:{id,receive:rows=>{claim.rows=rows;}}}:undefined);
+    },(prepared?.first||prepared?.recrossReads)?{initialIntent:{id,receive:rows=>{claim.rows=rows;}}}:undefined);
     if (!claimed) {
       this.startTiming("dispatch",{intentId:id})("noop_not_prepared");
       return;
@@ -1208,16 +1256,18 @@ export class ProductionExecutor {
       const finalLock:{rows?:Intent[]}={};
       await this.ledger.transaction(async (tx, a) => {
         const i = (finalLock.rows??(await tx.query<Intent>("SELECT * FROM v13_production_intent WHERE id=$1 FOR UPDATE", [id])).rows)[0]!;
-        if(prepared?.first)requireProof(i?.id===id&&i.account_id===a.id&&i.state==="DISPATCHED"&&
+        const groupNative=!!i&&this.nativeReadHandoff(i,prepared);
+        if(prepared?.first||prepared?.recrossReads)requireProof(i?.id===id&&i.account_id===a.id&&i.state==="DISPATCHED"&&
           !i.terminal&&i.exchange_order_id==null&&money(i.filled_hundredths)===0n&&
-          i.capability_digest===prepared.capability&&this.batchIntent(i),"production_prepared_public_source_changed");
+          i.capability_digest===prepared.capability&&(this.batchIntent(i)||groupNative),"production_prepared_public_source_changed");
         requireProof(i.kind !== "EXIT" || a.owner_held_policy == null, "owner_hold_to_settlement");
         if(i?.kind==="ENTRY"&&this.timingObserver)feeAuthorityTiming.capture=new FeeAuthorityTimingCapture();
         // Lock and recheck the durable capability/authorization before entering
         // the transport. Network quote/account proof belongs at its final
         // pre-sign boundary; doing it here as well duplicates signed reads.
         const batchEntry=this.batchIntent(i);
-        await this.gate(tx,a,i.kind==="EXIT",id,false,true,undefined,batchEntry?"first-entry":false);
+        const boundedReads=batchEntry||groupNative;
+        await this.gate(tx,a,i.kind==="EXIT",id,false,true,undefined,boundedReads?"first-entry":false);
         const lockedPolicy = await this.ledger.policy(tx, a);
         requireProof(lockedPolicy.policyHash === i.policy_hash &&
           canonical(identity(a)) === canonical(i.decision.identity) &&
@@ -1271,7 +1321,7 @@ export class ProductionExecutor {
           // account and intent locks. No signed read may start before proof.
           let others:{rows:Array<{id:string}>};
           const priorSigned=this.#economicReconciledSnapshot;
-          const combined=batchEntry&&directFinalReads&&priorSigned&&this.accountOwnerUserId&&economicExitFinalityEnabled();
+          const combined=boundedReads&&directFinalReads&&priorSigned&&this.accountOwnerUserId&&economicExitFinalityEnabled();
           let projected:Record<string,unknown>[]|undefined;
           if(combined){
             const {rows}=await tx.query(`${BOUNDED_ECONOMIC_CTE}, scope AS MATERIALIZED (SELECT
@@ -1290,7 +1340,7 @@ export class ProductionExecutor {
           const economicProof=others.rows.length===0?null:projected
             ?(projected.length?verifyEconomicRuntimeEvidence(projected,{account:a,ownerId:this.accountOwnerUserId!,
               snapshot:priorSigned!,nowMs:this.now(),currentIntentId:id}):null)
-            :await this.economicUnknownProof(tx,a,id,undefined,undefined,batchEntry);
+            :await this.economicUnknownProof(tx,a,id,undefined,undefined,boundedReads);
           requireProof(others.rows.length===0||economicProof!==null&&others.rows.every(r=>economicProof.exitIds.includes(r.id)),
             "production_other_uncertain_order");
           // The committed claim, account/intent locks, policy SHARE lock and first final
@@ -1306,7 +1356,7 @@ export class ProductionExecutor {
             // the transaction connection. Its authorization runs at the wire.
             if(earlyMarket.ok)this.finalPublicMetadata?.start("WIRE_FEE",phaseContext);
           }
-          await this.gate(tx,a,i.kind==="EXIT",id,false,true,undefined,batchEntry?"first-entry":false);
+          await this.gate(tx,a,i.kind==="EXIT",id,false,true,undefined,boundedReads?"first-entry":false);
           const p = await this.ledger.policy(tx, a);
           requireProof(p.policyHash === i.policy_hash && canonical(identity(a)) === canonical(i.decision.identity) &&
             i.capability_digest === digest({ id: i.id, request: i.request, decision: i.decision, policyHash: i.policy_hash, fee: i.fee_fingerprint }),
@@ -1446,10 +1496,10 @@ export class ProductionExecutor {
           if(pendingSnapshot){const outcome=await pendingSnapshot;if(!outcome.ok)throw outcome.error;snapshot=outcome.snapshot;}
           else snapshot=await readFinalSnapshot(oldest);
           let verifiedBasis:bigint|undefined;
-          await this.ledger.finalAccountProof(tx,a,snapshot,this.now(),batchEntry?"bounded-prepare":false,
+          await this.ledger.finalAccountProof(tx,a,snapshot,this.now(),boundedReads?"bounded-prepare":false,
             projectFinalBasis?basis=>{verifiedBasis=basis;}:undefined);
           if(economicProof){
-            const fresh=await this.economicUnknownProof(tx,a,id,snapshot,undefined,batchEntry);
+            const fresh=await this.economicUnknownProof(tx,a,id,snapshot,undefined,boundedReads);
             requireProof(fresh?.receiptDigest===economicProof.receiptDigest,"economic_discharge_final_receipt_changed");
           }
           // Network reads above can consume the evidence lifetime. Recheck all
@@ -1461,7 +1511,7 @@ export class ProductionExecutor {
             this.assertIntentSourceKind(i);
             const direct=this.#directSource;
             const source = direct?await direct.readExact(tx,i.direct_source_id!,this.now(),
-              gate=>{finalSourceGate=gate;},batchEntry):(await tx.query("SELECT * FROM forward_test_evaluations WHERE id=$1 FOR SHARE", [i.evaluation_id])).rows[0];
+              gate=>{finalSourceGate=gate;},boundedReads):(await tx.query("SELECT * FROM forward_test_evaluations WHERE id=$1 FOR SHARE", [i.evaluation_id])).rows[0];
             const sourceMatches=canonical(source)===canonical(i.decision.source);
             if(direct&&!sourceMatches)finalSourceGate??=source==null?"direct_read_unavailable":"canonical_mismatch";
             requireProof(auditGate(sourceMatches,"source_changed") &&
@@ -1559,6 +1609,9 @@ export class ProductionExecutor {
                   throw Error("production_final_wire_source_expired");
                 }
               }
+              if(source.class_refusal_of)requireProof(direct&&i.decision?.executionCeiling&&
+                direct.validClassContinuation(source as DirectEvaluation,i.decision.executionCeiling as ClassExecutionCeiling),
+                "class_fresh_cross_wire_unproven");
               if(direct)assertWarrenWindowAtSend(source as DirectEvaluation,now);
               if(direct)requireProof(Number.isSafeInteger(source.original_oldest_ms)&&now>=source.original_oldest_ms&&now-source.original_oldest_ms<=5000&&now<source.market_close_ms,"direct_entry_original_source_expired");
               this.assertLiveSourceQuote(source);
@@ -1641,7 +1694,7 @@ export class ProductionExecutor {
             ? { acknowledgedOrderId } : {}),
         });
         await this.ledger.persist(tx, a);
-      },prepared?.first?{initialIntent:{id,receive:rows=>{finalLock.rows=rows;}}}:undefined);
+      },(prepared?.first||prepared?.recrossReads)?{initialIntent:{id,receive:rows=>{finalLock.rows=rows;}}}:undefined);
       dispatchTiming("reconciliation_required",{feeAuthorityReads:feeAuthorityTiming.capture?.snapshot()});
     } catch (error) {
       let refusalAudit:EntryRefusalAuditCode|undefined;
@@ -1659,17 +1712,15 @@ export class ProductionExecutor {
           const comparison=finalComparison;
           // Preserve the existing rejection reason for control and analytics consumers.
           // Store only numeric telemetry, and classify the sole observed price mismatch.
-          const priceOnly=reason==="production_final_fee_or_quote_changed"&&i.kind==="ENTRY"&&
-            comparison?.categories.length===1&&comparison.categories[0]==="fresh_fee_limit_above_pinned"&&
-            comparison.flags.feeMetadataDigestEqual===true&&comparison.flags.seriesDigestEqual===true&&
-            comparison.flags.policyHashEqual===true&&comparison.flags.artifactDigestEqual===true&&
-            comparison.freshBestAsk!==null&&comparison.pinnedLimitMicros!==null&&
-            Math.round(comparison.freshBestAsk*1_000_000)>comparison.pinnedLimitMicros;
+          const priceOnly=reason==='production_final_fee_or_quote_changed'&&i.kind==='ENTRY'&&finalAskAboveSealedLimit(comparison);
           if(i.kind==="ENTRY")refusalAudit=priceOnly?"final_ask_above_sealed_limit":finalBlockGate??
             (reason==="production_final_wire_source_expired"||reason==="direct_entry_original_source_expired"
               ?"source_stale_or_invalid":undefined);
           await this.ledger.observe(tx, "PROVEN_NOT_POSTED", { id, reason,
             ...(refusalAudit?{entryRefusalAudit:refusalAudit}:{}),
+            // Persist only the existing bounded scalar allowlist, not provider
+            // bodies or keys. No accounting authority is derived from this.
+            ...(isFinalComparisonDiagnostics(comparison)?{finalComparison:comparison}:{}),
             ...(priceOnly&&comparison&&comparison.freshBestAsk!==null?{diagnostic:{
               code:"final_ask_above_sealed_limit", finalAskMicros:Math.round(comparison.freshBestAsk*1_000_000),
               pinnedLimitMicros:comparison.pinnedLimitMicros,

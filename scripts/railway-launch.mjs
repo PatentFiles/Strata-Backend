@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {routeEnvironment} from './railway-api-routing.mjs';
 import {readFileSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {resolve} from 'node:path';
@@ -53,7 +54,8 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try{
   const mode=process.argv[2];assert.ok(['api','check','feed-proof'].includes(mode)&&process.argv.length===3);
   const build=JSON.parse(readFileSync(resolve(root,'artifacts/api-server/dist/build-manifest.json'),'utf8'));
-  const env=releaseEnvironment(process.env,build);
+  const verified=releaseEnvironment(process.env,build);
+  const env=mode==='feed-proof'?verified:routeEnvironment(verified,build);
   const file=mode==='api'?'artifacts/api-server/dist/index.mjs':mode==='check'?'scripts/railway-preflight.mjs':'artifacts/api-server/dist/operatorBrtiWorkerProofMain.mjs';
   const args=mode==='feed-proof'?['--orders-disabled-worker-proof','--expected-sha',build.revision]:[];
   console.log(JSON.stringify({event:'railway_runtime_source',revision:build.revision,fixedCommitPin:false,mode,workerStarted:false}));

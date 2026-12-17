@@ -1,6 +1,9 @@
 import {isEntryRefusalAuditCode,normalizePrepareEntryPriceFacts,PREPARE_ENTRY_PRICE_REFUSAL} from "./entryRefusalAudit";
 import {isEntryGateBlockReason} from "./entryGateBlockAudit";
 import {BoundedAnalyticsQueue} from './boundedAnalyticsQueue';
+import type {ReadonlyResearchBook} from "../forwardTestOrderbookDepth";
+import {rejectedCrossDepth} from "./rejectedCrossDepth";
+import {nativeAuditReason,nativeFailureFacts,type nativeFailure} from "./nativeRecrossAudit";
 import {randomUUID} from "node:crypto";
 import {type Pool,type PoolClient} from "@workspace/db";
 import {dedicatedTelemetryPool,closeTelemetryPool} from './telemetryWriterPool';
@@ -20,6 +23,9 @@ export type LiveDecisionInput = LiveDecisionPolicy & {
  outcome:"PASS"|"QUALIFIED"|"BLOCKED"|"ERROR"; reasonCode:string;
  reasonDetail?:string|null; market?:string|null; direction?:string|null;
  signal?:string|null; sourceId?:string|null;
+ // Immediate normalization only. Never enqueue raw books or credentials.
+ observedBook?:ReadonlyResearchBook;
+ recrossFailure?: ReturnType<typeof nativeFailure>;
  // Only code-owned scalar market observations; never transport bodies, keys,
  // signature headers, arbitrary error messages, or an execution capability.
  facts?:Record<string,number|string|boolean|null>;
@@ -60,6 +66,8 @@ const warrenV2Refusals=new Set(["invalid_market_or_clock","invalid_or_unordered_
 /** Fixed code-owned error categories only. Never persist arbitrary exception text. */
 export function liveAnalyticsFailure(error:unknown):string{
  const m=error instanceof Error?error.message:"";
+ const recross=error instanceof Error?nativeAuditReason(error):undefined;
+ if(recross)return recross;
  // Preserve this fixed, non-sensitive refusal instead of hiding price protection.
  if(m==="live_money_best_ask_above_signal_ceiling")return m;
  return /^(?:direct_entry_|direct_live_|production_|personal_exchange_|entry_|account_|stale_worker_|durable_fee_)[a-z0-9_]{1,96}$/.test(m)?m:"live_evaluation_or_execution_failed";
@@ -72,8 +80,11 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
     !["PASS","QUALIFIED","BLOCKED","ERROR"].includes(input.outcome)||!code.test(input.reasonCode)||
     (input.botId!==undefined&&!allowedBot(input.botId)))return null;
  const priceFacts=input.stage==="PREPARE"&&input.outcome==="BLOCKED"&&input.reasonCode===PREPARE_ENTRY_PRICE_REFUSAL&&
-  input.sourceId&&UUID.test(input.sourceId)?normalizePrepareEntryPriceFacts(input.facts):undefined;
- const facts:Record<string,unknown>={...priceFacts};
+  input.sourceId&&UUID.test(input.sourceId)&&
+  (input.facts?.priceClass===undefined||input.botId===LIVE_CHAMPION_BOT)?normalizePrepareEntryPriceFacts(input.facts):undefined;
+ const recross=input.botId===LIVE_CHAMPION_BOT&&input.outcome==="BLOCKED"&&input.sourceId&&UUID.test(input.sourceId)
+  ?nativeFailureFacts(input.recrossFailure,input):undefined;
+ const facts:Record<string,unknown>={...priceFacts,...recross};
  for(const [k,v] of Object.entries(input.facts??{})){
   if(k==="entryGateBlockReason"){
    if(input.stage==="ENTRY_GATE"&&input.outcome==="BLOCKED"&&isEntryGateBlockReason(v))facts[k]=v;
@@ -119,6 +130,13 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
    continue;
   }
   facts[k]=typeof v==="boolean"?v:numberOrNull(v);
+ }
+ if(input.botId===LIVE_CHAMPION_BOT&&input.stage==="OBSERVATION"&&facts.freshCross===true&&facts.continuous===true&&
+    ((input.outcome==="PASS"&&["price_independent_entry_filter_not_met","velocity_unavailable","strategy_pass",
+      "strategy_trigger_not_qualified"].includes(input.reasonCode))||
+     (input.outcome==="BLOCKED"&&input.reasonCode==="crossing_already_consumed")||
+     (input.outcome==="ERROR"&&input.reasonCode==="entry_book_reader_unavailable"))){
+  facts.rejectedCrossDepthV1=rejectedCrossDepth(input.market,input.direction,input.observedAtMs,input.observedBook);
  }
  return {id:randomUUID(),execution_account_id:input.accountId,owner_user_id:input.ownerId,
   observed_at:new Date(input.observedAtMs).toISOString(),release_commit_sha:input.releaseSha,

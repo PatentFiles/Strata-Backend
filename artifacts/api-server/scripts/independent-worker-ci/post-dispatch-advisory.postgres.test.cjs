@@ -32,7 +32,8 @@ function fixture({dispatchFailure=false,analyticsFailure=false,refusalCode}={}){
     V13_CHAMPION_PARAMETER_SET:{parameters:{fixture:true}}};
    if(p==='../strata/deployedGitSha')return {deployedGitSha:()=>sha,requireIndependentPaperCutover:()=>true};
    if(p==='../strata/ownedFeeFailureDiagnostic')return {getOwnedFeeFailureStage:()=>undefined};
-   if(p==='./boundedAnalyticsQueue'||p==='./entryRefusalAudit')return load(p);
+   if(p==='./boundedAnalyticsQueue'||p==='./entryRefusalAudit'||
+      p==='./rejectedCrossDepth'||p==='./nativeRecrossAudit')return load(p);
    if(name==='./worker'&&p==='./liveDecisionAnalytics'){
     const actual=load(p);
     return {...actual,enqueueLiveDecision(input){

@@ -154,6 +154,16 @@ if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
           throw Error("unexpected baseline comparison");
         env.STRATA_DISPOSABLE_BRTI_BASELINE="true";
       }
+    }else if(process.argv[5]==="controlled-run"&&/^class-refusal-(yes|no|off|late|pressure)$/.test(process.argv[6])&&process.argv.length===7){
+      env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED="false";
+      env.STRATA_FIXTURE_CLASS_VARIANT=process.argv[6];
+      const pressure=process.argv[6]==="class-refusal-pressure";
+      const late=process.argv[6]==="class-refusal-late";
+      if((pressure||late)&&mode!=="reviewed")throw Error("expected reviewed mode");
+      if(pressure)env.STRATA_FIXTURE_CLASS_STRESS="tail";
+      env.STRATA_DISPOSABLE_BRTI_CASE=process.argv[6]==="class-refusal-no"?"unknown":late?"late":"fast";
+      env.STRATA_FIXTURE_SIGNAL_CENTS="50";
+      env.STRATA_FIXTURE_FINAL_CENTS="51";
     }else if(process.argv[5]==="controlled-run"&&["ack-gap","ack-gap-missing"].includes(process.argv[6])&&process.argv.length===7){
       env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED="false";
       env.STRATA_UNKNOWN_ENTRY_PROTECTIVE_RECOVERY_ENABLED="true";
@@ -171,9 +181,12 @@ if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
       env.STRATA_DISPOSABLE_BRTI_CASE="price";
       env.STRATA_FIXTURE_CLASS_VARIANT=env.STRATA_FIXTURE_SIGNAL_CENTS="50";
       env.STRATA_FIXTURE_FINAL_CENTS="53";
-    }else if(process.argv[5]==="controlled-run"&&process.argv[6]==="class-recross"&&process.argv.length===7){
+    }else if(process.argv[5]==="controlled-run"&&["class-recross","class-recross-with-refusal","class-recross-with-refusal-batch","class-recross-clock","class-recross-clock-batch"].includes(process.argv[6])&&process.argv.length===7){
       env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED="false";
       env.STRATA_FIXTURE_CLASS_RECROSS="true";
+      if(process.argv[6]!=="class-recross")env.STRATA_FIXTURE_ENABLE_REFUSAL="true";
+      if(process.argv[6].startsWith("class-recross-clock"))env.STRATA_FIXTURE_FRESH_CLOCK="true";
+      if(process.argv[6].endsWith("-batch"))env.STRATA_CHAMPION_RECROSS_READ_BATCH_ENABLED="true";
     }else if(process.argv[6]!==undefined){
       if(process.argv[5]!=="controlled-run"||process.argv[6]!=="eight-hours")throw Error("unknown run profile");
       env.STRATA_DISPOSABLE_SQL_CLOCK=join(root,"advance-eight-hours");
