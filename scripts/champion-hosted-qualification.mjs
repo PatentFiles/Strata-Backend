@@ -34,7 +34,7 @@ export async function qualify(env){
   await c.connect();const sock=c.connection.stream;
   assert.equal(sock.encrypted,true);assert.equal(sock.authorized,true);assert.equal(tls.checkServerIdentity(config.ssl.servername,sock.getPeerCertificate()),undefined);
   await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-  const role=await c.query(`SELECT current_user=session_user AND current_user='strata_api_runtime' AS restricted_login,
+  const role=await c.query(`SELECT current_user=session_user AND rolcanlogin AND pg_has_role(session_user,'strata_api_runtime','USAGE') AS restricted_login,
    NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolbypassrls AND NOT rolreplication AS restricted,
    current_setting('row_security')='on' AND current_setting('transaction_read_only')='on' AS read_only_rls
    FROM pg_roles WHERE rolname=session_user`);
