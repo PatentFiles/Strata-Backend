@@ -127,6 +127,88 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(e[0]=='REFERENCE' for e in events),2);self.assertEqual(sum(e[0]=='WS' for e in events),1)
         self.assertFalse(any(x['cmd'] not in ('subscribe','update_subscription') for x in sent))
 
+
+def authority_rows(now=OPEN):
+    """Synthetic validation fixture, never a provider or financial attestation."""
+    rows=[]
+    for mode in ('REVIEWED','DURABLE'):
+        row={'market':MARKET,'mode':mode,'receiptId':'fixture-'+mode,'publicationDigest':'a'*64,'apiEvidenceDigest':'b'*64,
+             'observedAtMs':now,'marketVerifiedAtMs':now,'validFromMs':now-1000,'validUntilMs':now+60000,
+             'entryRatePpm':70000,'exitRatePpm':70000,'entryMultiplierPpm':1000000,'exitMultiplierPpm':1000000,
+             'settlementFeeMicrosPerHundredth':'0','rounding':'CONSERVATIVE_CENTICONTRACT_CASH','provenance':'SUPPLIED_AUTHORITY_EXPORT'}
+        rows.append({**row,'termsDigest':c.base.digest(row)})
+    return rows
+
+def rehash(row):
+    row['termsDigest']=c.base.digest({k:v for k,v in row.items() if k!='termsDigest'})
+    return row
+
+class ReadinessTests(unittest.TestCase):
+    def test_current_original_fee_rows_pass_without_retimestamping_or_writes(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'fees.json';p.write_text(c.base.canonical(authority_rows()),encoding='utf-8');before=p.read_bytes()
+            self.assertEqual(c.fee_export_preflight(p,['REVIEWED','DURABLE'],OPEN),p.resolve())
+            self.assertEqual(p.read_bytes(),before)
+    def test_stale_and_cross_market_modes_do_not_claim_matched_fee_readiness(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'fees.json';rows=authority_rows();p.write_text(c.base.canonical(rows),encoding='utf-8')
+            with self.assertRaisesRegex(c.CaptureError,'CURRENT_MATCHED_FEE_MODES_REQUIRED'):c.fee_export_preflight(p,['REVIEWED','DURABLE'],OPEN+5001)
+            rows[1]['market']='KXBTC15M-DIFFERENT-00';rehash(rows[1]);p.write_text(c.base.canonical(rows),encoding='utf-8')
+            with self.assertRaisesRegex(c.CaptureError,'CURRENT_MATCHED_FEE_MODES_REQUIRED'):c.fee_export_preflight(p,['REVIEWED','DURABLE'],OPEN)
+    def test_future_malformed_or_unverified_terms_are_not_accepted_by_preflight(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'fees.json'
+            changes=[{'observedAtMs':OPEN+1},{'entryRatePpm':True},{'entryRatePpm':1000001},
+                     {'provenance':'SYNTHETIC'},{'settlementFeeMicrosPerHundredth':'-1'},
+                     {'validFromMs':OPEN+1},{'receiptId':'bad\nidentity'},{'rounding':'GUESSED'}]
+            for change in changes:
+                rows=authority_rows();rows[0].update(change);rehash(rows[0]);p.write_text(c.base.canonical(rows),encoding='utf-8')
+                with self.subTest(change=change),self.assertRaises(c.CaptureError):c.fee_export_preflight(p,['REVIEWED'],OPEN)
+            rows=authority_rows();rows[0]['termsDigest']='f'*64;p.write_text(c.base.canonical(rows),encoding='utf-8')
+            with self.assertRaisesRegex(c.CaptureError,'FEE_EXPORT_DIGEST_INVALID'):c.fee_export_preflight(p,['REVIEWED'],OPEN)
+    def test_fee_mode_names_and_missing_exports_are_explicit(self):
+        for modes in ([],['LIVE'],['DURABLE','DURABLE']):
+            with self.assertRaisesRegex(c.CaptureError,'PLAN_FEE_MODES_INVALID'):c.fee_export_preflight(None,modes,OPEN)
+        with self.assertRaisesRegex(c.CaptureError,'INDEPENDENT_FEE_EXPORT_REQUIRED'):c.fee_export_preflight(None,['REVIEWED'],OPEN)
+    def test_all_missing_local_prerequisites_report_together_with_no_network(self):
+        with patch.dict(os.environ,{},clear=True),patch.object(c.subprocess,'run',return_value=types.SimpleNamespace(stdout='')), \
+             patch('importlib.metadata.version',side_effect=RuntimeError('not installed')):
+            r=c.local_readiness()
+        self.assertFalse(r['localPrerequisitesReady']);self.assertEqual(r['networkRequests'],0)
+        self.assertEqual(set(r['blockers']),{'ISOLATED_PINNED_DEPENDENCIES_REQUIRED','DEDICATED_READ_ONLY_CREDENTIALS_MISSING','INDEPENDENT_FEE_EXPORT_REQUIRED'})
+        self.assertFalse(r['readOnlyScopeVerified']);self.assertFalse(r['feedEntitlementsVerified'])
+    def test_ready_local_files_do_not_claim_provider_scope_or_feed_entitlement(self):
+        pins={'websockets':'17.4','cryptography':'51.0.0','cffi':'2.1.1','pycparser':'3.12'}
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'fees.json';p.write_text(c.base.canonical(authority_rows()),encoding='utf-8')
+            with patch.dict(os.environ,{c.base.KEY_ID_ENV:'never-output-this-id',c.base.KEY_FILE_ENV:'never-output-this-path'},clear=True), \
+                 patch.object(c.subprocess,'run',return_value=types.SimpleNamespace(stdout='')), \
+                 patch('importlib.metadata.version',side_effect=lambda name:pins[name]), \
+                 patch.object(c.ReadOnlyAuthentication,'from_environment',return_value=object()),patch.object(c.base,'now_ms',return_value=OPEN):
+                r=c.local_readiness(p)
+            self.assertTrue(r['localPrerequisitesReady']);self.assertEqual(r['blockers'],[])
+            self.assertFalse(r['readOnlyScopeVerified']);self.assertFalse(r['feedEntitlementsVerified']);self.assertFalse(r['captureRun'])
+            self.assertNotIn('never-output',json.dumps(r));self.assertEqual(r['ordersSubmitted'],0)
+    def test_secret_bearing_key_exceptions_do_not_escape_readiness(self):
+        with patch.dict(os.environ,{c.base.KEY_ID_ENV:'hidden-id',c.base.KEY_FILE_ENV:'hidden-path'},clear=True), \
+             patch.object(c.subprocess,'run',return_value=types.SimpleNamespace(stdout='')), \
+             patch.object(c.ReadOnlyAuthentication,'from_environment',side_effect=ValueError('PRIVATE KEY hidden-path hidden-id')):
+            r=c.local_readiness()
+        self.assertIn('DEDICATED_READ_ONLY_KEY_FILE_INVALID',r['blockers'])
+        for forbidden in ('PRIVATE KEY','hidden-path','hidden-id'):self.assertNotIn(forbidden,json.dumps(r))
+
+class StudyPreflightTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stale_fees_stop_one_command_before_provider_verification_or_output_creation(self):
+        import run_study as runner
+        from unittest.mock import AsyncMock
+        auth=types.SimpleNamespace(verify=AsyncMock(side_effect=AssertionError('NO_PROVIDER_CALL_ALLOWED')))
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'fees.json';p.write_text(c.base.canonical(authority_rows()),encoding='utf-8');out=Path(d)/'should-not-exist'
+            args=types.SimpleNamespace(fee_export=str(p),fee_modes='REVIEWED,DURABLE',directory=str(out),id='test',start=None,markets=1)
+            with patch.object(c.ReadOnlyAuthentication,'from_environment',return_value=auth),patch.object(c.base,'now_ms',return_value=OPEN+5001):
+                with self.assertRaisesRegex(c.CaptureError,'CURRENT_MATCHED_FEE_MODES_REQUIRED'):await runner.run(args)
+            auth.verify.assert_not_awaited();self.assertFalse(out.exists())
+
 if __name__=='__main__':
     import sys
     # Prove even accidental networking from a fixture fails before socket IO.

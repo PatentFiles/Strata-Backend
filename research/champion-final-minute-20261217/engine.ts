@@ -84,6 +84,11 @@ export class FinalMinuteReplay{
    if(m.open!==open||m.close!==close||m.target!==null&&target!==null&&m.target!==target)m.invalid.add('OFFICIAL_MARKET_IDENTITY_CHANGED');
    if(target!==null)m.target=target;m.lastMeta=e.receivedAtMs;m.status=String(raw.status);m.providerResult=providerResult;
   }
+  // An unrecognized result/status is missing protocol evidence, not a known
+  // non-trading market. Preserve the row but exclude it from matched totals.
+  if(providerResult!==null&&providerResult!=='yes'&&providerResult!=='no')m.invalid.add('OFFICIAL_MARKET_OUTCOME_INVALID');
+  if(typeof raw.status!=='string'||!['initialized','unopened','open','active','inactive','closed','suspended','determined','disputed','amended','finalized','settled'].includes(raw.status))m.invalid.add('OFFICIAL_MARKET_STATUS_INVALID');
+  if(['open','active'].includes(m.status)&&providerResult!==null)m.invalid.add('OFFICIAL_MARKET_STATE_INCONSISTENT');
   if(raw.status==='finalized'&&(raw.result==='yes'||raw.result==='no')){
    const settled=Date.parse(String(raw.settlement_ts));
    if(!Number.isSafeInteger(settled)||settled<close||settled>e.receivedAtMs||m.result&&m.result!==raw.result){m.invalid.add('FINAL_SETTLEMENT_EVIDENCE_INVALID');return;}
@@ -104,6 +109,8 @@ export class FinalMinuteReplay{
    m.lastDecision=now;
    if(!['open','active'].includes(m.status)||m.providerResult!==null){m.points=[];continue;}
    if(m.target===null||now-m.lastMeta>5000){m.points=[];if(now>=m.open+5000)this.gap('OFFICIAL_STRIKE_OR_METADATA_UNAVAILABLE',now,m.ticker);continue;}
+   if(m.close-now<=this.plan.finalWindowMs&&!this.references.finalEvidenceAvailable(m.close,now))
+    m.invalid.add('FINAL_MINUTE_REFERENCE_EVIDENCE_MISSING');
    for(const mode of this.plan.feeModes)if(!feesCurrent(this.fees.get(m.ticker+':'+mode),now))m.invalid.add('FEE_COVERAGE_MISSING_'+mode);
    const previous=m.points.at(-1);
    const continuous=!!previous&&t.provider>previous.provider&&t.received>previous.received&&t.provider-previous.provider<=5000&&t.received-previous.received<=5000;

@@ -49,8 +49,14 @@ export class DualReferences{
   }catch(error){this.reset(channel);return {channel,gap:error instanceof Error?error.message:'REFERENCE_INVALID'};}
  }
  fresh(now:number){return !!this.fast&&!!this.slow&&[this.fast,this.slow].every(t=>t.available<=now&&now-t.provider<=REFERENCE_MAX_AGE);}
+ /** Availability is separate from directional agreement. A missing average is
+  * unmeasured evidence, never proof that the final-minute strategy abstained. */
+ finalEvidenceAvailable(close:number,now:number):boolean{
+  const w=this.window;return !!w&&this.fresh(now)&&w.quarterCloseTimestampMs===close&&w.sourceTimestampMs<=now&&
+   now-w.sourceTimestampMs<=1500&&w.sourceTimestampMs<close;
+ }
  finalAgreement(close:number,target:number,side:'yes'|'no',now:number){
-  const w=this.window;if(!w||!this.fresh(now)||w.quarterCloseTimestampMs!==close||w.sourceTimestampMs>now||now-w.sourceTimestampMs>1500||w.sourceTimestampMs>=close)return false;
+  if(!this.finalEvidenceAvailable(close,now))return false;const w=this.window!;
   const sign=side==='yes'?1:-1;
   // Current means Champion's latest 5-Hz price. The independent 1-Hz
   // stream supplies the running-average evidence, not a lagged spot veto.

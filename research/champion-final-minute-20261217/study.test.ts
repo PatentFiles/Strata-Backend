@@ -151,3 +151,33 @@ test('unknown or absent result content is not silently treated as unresolved',()
   for(const lane of r.lanes)assert.equal(lane.trades.length,0);
  }
 });
+
+test('temporary missing final-minute average cannot masquerade as a qualifying no-trade interval',()=>{
+ const r=run(capture({alter:e=>{if(e.kind==='REFERENCE'&&e.payload.channel==='cfbenchmarks_value'&&e.availableAtMs>=CLOSE-30000&&e.availableAtMs<CLOSE-23000)
+  delete (e.payload.frame as any).msg.last_60s_windowed_average_15min;return e;}}));
+ assert.equal(r.coverage[0]!.eligible,false);assert.ok(r.coverage[0]!.reasons.includes('FINAL_MINUTE_REFERENCE_EVIDENCE_MISSING'));
+ for(const c of r.comparisons){assert.equal(c.eligibleMarkets,0);assert.equal(c.incrementalAfterFeeMicros,'0');}
+});
+test('missing running-average field before the entry window is not a false loss of final-window coverage',()=>{
+ const r=run(capture({alter:e=>{if(e.kind==='REFERENCE'&&e.payload.channel==='cfbenchmarks_value'&&e.availableAtMs>=CLOSE-50000&&e.availableAtMs<CLOSE-40000)
+  delete (e.payload.frame as any).msg.last_60s_windowed_average_15min;return e;}}));
+ assert.equal(r.coverage[0]!.eligible,true,JSON.stringify(r.coverage));
+});
+test('unknown or missing outcome metadata cannot qualify a zero-trade comparison',()=>{
+ for(const value of [undefined,'unrecognized',{},'YES']){
+  const r=run(capture({alter:e=>{if(e.kind==='MARKET'&&(e.payload.market as any).status==='active'){
+   if(value===undefined)delete (e.payload.market as any).result;else (e.payload.market as any).result=value;}return e;}}));
+  assert.equal(r.coverage[0]!.eligible,false);assert.ok(r.coverage[0]!.reasons.includes('OFFICIAL_MARKET_OUTCOME_INVALID'));
+  for(const c of r.comparisons)assert.equal(c.eligibleMarkets,0);
+ }
+});
+test('unknown market status is incomplete evidence while a known suspension is a valid no-entry interval',()=>{
+ for(const [status,expected] of [['provider_new_state',false],['suspended',true]] as const){
+  const r=run(capture({alter:e=>{if(e.kind==='MARKET'&&e.availableAtMs<CLOSE)(e.payload.market as any).status=status;return e;}}));
+  assert.equal(r.coverage[0]!.eligible,expected,JSON.stringify(r.coverage));for(const lane of r.lanes)assert.equal(lane.trades.length,0);
+ }
+});
+test('valid disagreement is measured abstention, not missing evidence',()=>{
+ const r=run(capture({price:()=>49998}));assert.equal(r.coverage[0]!.eligible,true,JSON.stringify(r.coverage));
+ for(const lane of r.lanes)assert.equal(lane.trades.length,0);for(const c of r.comparisons)assert.equal(c.eligibleMarkets,1);
+});

@@ -251,8 +251,108 @@ def plan_command(args):
     with out.open('x',encoding='utf-8',newline='\n') as f:f.write(base.canonical(p)+'\n')
     print(base.canonical({'ok':True,'planDigest':base.digest(p),'ordersEnabled':False,'captureRun':False}))
 
+def fee_export_preflight(path, modes, now=None):
+    """Validate original supplied evidence locally, never restamp it or create
+    authority. A fresh row for every requested mode must share one market.
+    The live exporter must continue refreshing rows during capture."""
+    checked = base.now_ms() if now is None else now
+    if (not isinstance(modes, (list, tuple)) or not modes or len(modes) > 2
+        or len(set(modes)) != len(modes) or any(m not in ('REVIEWED', 'DURABLE') for m in modes)):
+        raise CaptureError('PLAN_FEE_MODES_INVALID')
+    if not path:
+        raise CaptureError('INDEPENDENT_FEE_EXPORT_REQUIRED')
+    try:
+        p = Path(path).resolve(strict=True)
+        if p.is_relative_to(ROOT) or not p.is_file() or p.stat().st_size > base.MAX_BODY:
+            raise CaptureError('CAPTURE_AND_AUTHORITY_FILES_MUST_BE_EXTERNAL')
+        rows = json.loads(p.read_text(encoding='utf-8'))
+    except CaptureError:
+        raise
+    except (OSError, ValueError, UnicodeError):
+        raise CaptureError('FEE_EXPORT_UNAVAILABLE') from None
+    if (not isinstance(rows, list) or not rows or len(rows) > 1000
+        or any(not isinstance(r, dict) or set(r) != base.FEE_KEYS for r in rows)):
+        raise CaptureError('INDEPENDENT_FEE_EXPORT_REQUIRED')
+    fresh = {}
+    for row in rows:
+        if (row['provenance'] != 'SUPPLIED_AUTHORITY_EXPORT' or row['rounding'] != 'CONSERVATIVE_CENTICONTRACT_CASH'
+            or row['mode'] not in ('REVIEWED', 'DURABLE') or not isinstance(row['market'], str)
+            or not base.TICKER.fullmatch(row['market'])):
+            raise CaptureError('FEE_EXPORT_PROVENANCE_INVALID')
+        for k in ('publicationDigest', 'apiEvidenceDigest', 'termsDigest'):
+            if not isinstance(row[k], str) or not re.fullmatch('[a-f0-9]{64}', row[k]):
+                raise CaptureError('FEE_EXPORT_DIGEST_INVALID')
+        if not isinstance(row['receiptId'], str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', row['receiptId']):
+            raise CaptureError('FEE_EXPORT_RECEIPT_INVALID')
+        for k in ('observedAtMs', 'marketVerifiedAtMs', 'validFromMs', 'validUntilMs', 'entryRatePpm', 'exitRatePpm', 'entryMultiplierPpm', 'exitMultiplierPpm'):
+            if type(row[k]) is not int or not 0 <= row[k] < 2**53:
+                raise CaptureError('FEE_EXPORT_NUMBER_INVALID')
+        if (not 0 < row['marketVerifiedAtMs'] <= row['observedAtMs'] <= checked
+            or not 0 < row['validFromMs'] <= row['observedAtMs'] < row['validUntilMs']):
+            raise CaptureError('FEE_EXPORT_CLOCK_INVALID')
+        if (any(row[k] > 1000000 for k in ('entryRatePpm', 'exitRatePpm'))
+            or any(row[k] > 100000000 for k in ('entryMultiplierPpm', 'exitMultiplierPpm'))
+            or not isinstance(row['settlementFeeMicrosPerHundredth'], str)
+            or not re.fullmatch(r'(0|[1-9][0-9]{0,15})', row['settlementFeeMicrosPerHundredth'])):
+            raise CaptureError('FEE_EXPORT_TERMS_INVALID')
+        if row['termsDigest'] != base.digest({k:v for k,v in row.items() if k != 'termsDigest'}):
+            raise CaptureError('FEE_EXPORT_DIGEST_INVALID')
+        if row['validFromMs'] <= checked < row['validUntilMs'] and checked-row['marketVerifiedAtMs'] <= 5000:
+            fresh.setdefault(row['market'], set()).add(row['mode'])
+    if not any(set(modes).issubset(available) for available in fresh.values()):
+        raise CaptureError('CURRENT_MATCHED_FEE_MODES_REQUIRED')
+    return p
+
+
+def local_readiness(fee_export=None, modes=('REVIEWED', 'DURABLE')):
+    """No provider connection, key signing, file writes or production access.
+    Never print key identifiers, paths, PEM bytes or raw exception messages."""
+    from importlib import metadata
+    blockers = []
+    checks = {'cleanCheckout': False, 'pinnedPythonDependencies': False,
+              'dedicatedCredentialInputs': False, 'keyFileLocallyLoadable': False,
+              'currentMatchedFeeEvidence': False}
+    try:
+        checks['cleanCheckout'] = not subprocess.run(['git', '-C', str(ROOT), 'status', '--porcelain'],
+            check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception:
+        pass
+    if not checks['cleanCheckout']:
+        blockers.append('CLEAN_CAPTURE_CHECKOUT_REQUIRED')
+    try:
+        pins = [line.strip().split('==') for line in (LEGACY.parent/'requirements.txt').read_text(encoding='utf-8').splitlines()
+                if line.strip() and not line.lstrip().startswith('#')]
+        checks['pinnedPythonDependencies'] = bool(pins) and all(len(p) == 2 and metadata.version(p[0]) == p[1] for p in pins)
+    except Exception:
+        pass
+    if not checks['pinnedPythonDependencies']:
+        blockers.append('ISOLATED_PINNED_DEPENDENCIES_REQUIRED')
+    checks['dedicatedCredentialInputs'] = bool(os.environ.get(base.KEY_ID_ENV) and os.environ.get(base.KEY_FILE_ENV))
+    if not checks['dedicatedCredentialInputs']:
+        blockers.append('DEDICATED_READ_ONLY_CREDENTIALS_MISSING')
+    else:
+        try:
+            ReadOnlyAuthentication.from_environment()
+            checks['keyFileLocallyLoadable'] = True
+        except Exception:
+            blockers.append('DEDICATED_READ_ONLY_KEY_FILE_INVALID')
+    try:
+        fee_export_preflight(fee_export, modes)
+        checks['currentMatchedFeeEvidence'] = True
+    except CaptureError as error:
+        blockers.append(str(error))
+    except Exception:
+        blockers.append('FEE_EXPORT_UNAVAILABLE')
+    return {'version':'CHAMPION_STUDY_READINESS_V1', 'localPrerequisitesReady': all(checks.values()),
+            'checks': checks, 'blockers': blockers, 'readOnlyScopeVerified': False, 'feedEntitlementsVerified': False,
+            'captureRun': False, 'networkRequests': 0, 'ordersSubmitted': 0, 'productionWrites': 0}
+
 async def main_async(args):
     if args.command=='plan':plan_command(args);return
+    if args.command=='readiness':
+        report=local_readiness(args.fee_export,args.fee_modes.split(','))
+        print(base.canonical(report))
+        raise SystemExit(0 if report['localPrerequisitesReady'] else 2)
     auth=ReadOnlyAuthentication.from_environment();await auth.verify()
     if args.command=='check':
         print(base.canonical({'ok':True,'verifiedScopes':['read'],'ordersEnabled':False,'channelEntitlements':'NOT_YET_VERIFIED'}));return
@@ -263,19 +363,15 @@ async def main_async(args):
         raise CaptureError('CLEAN_CAPTURE_CHECKOUT_REQUIRED')
     if output.is_relative_to(ROOT) or fees.is_relative_to(ROOT) or fees.stat().st_size>base.MAX_BODY:
         raise CaptureError('CAPTURE_AND_AUTHORITY_FILES_MUST_BE_EXTERNAL')
-    rows=json.loads(fees.read_text(encoding='utf-8'))
-    if not isinstance(rows,list) or not rows or len(rows)>1000 or any(not isinstance(row,dict) or set(row)!=base.FEE_KEYS for row in rows):
-        raise CaptureError('INDEPENDENT_FEE_EXPORT_REQUIRED')
-    if any(row['provenance']!='SUPPLIED_AUTHORITY_EXPORT' or row['termsDigest']!=base.digest({k:v for k,v in row.items() if k!='termsDigest'}) for row in rows):
-        raise CaptureError('FEE_EXPORT_PROVENANCE_INVALID')
-    if not set(p['feeModes']).issubset({row['mode'] for row in rows}):
-        raise CaptureError('ALL_REGISTERED_FEE_MODES_REQUIRED')
+    fee_export_preflight(fees,p['feeModes'])
     os.umask(0o077)
     await FinalMinuteCollector(p,Journal(output,max_bytes=512000000),auth,fees).run()
     print(base.canonical({'captureProcessesComplete':True,'comparisonStatus':'NOT_VALIDATED','ordersEnabled':False}))
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);sub=parser.add_subparsers(dest='command',required=True)
+    ready=sub.add_parser('readiness',help='Check local prerequisites without a provider connection or secret output.')
+    ready.add_argument('--fee-export');ready.add_argument('--fee-modes',default='REVIEWED,DURABLE')
     sub.add_parser('check');p=sub.add_parser('plan');p.add_argument('--id',required=True);p.add_argument('--output',required=True)
     p.add_argument('--start');p.add_argument('--markets',type=int,default=1);p.add_argument('--fee-modes',default='REVIEWED,DURABLE')
     c=sub.add_parser('capture');c.add_argument('--plan',required=True);c.add_argument('--output',required=True);c.add_argument('--fee-export',required=True)
