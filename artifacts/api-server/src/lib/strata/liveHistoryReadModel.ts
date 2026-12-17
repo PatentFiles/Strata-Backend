@@ -296,7 +296,9 @@ WITH accounts AS MATERIALIZED (
  FROM private.strata_live_decision_log_v1 d JOIN accounts a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id
  WHERE d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz
  ${intentIdsOnly?"AND false":""}
-), filtered AS MATERIALIZED (
+), filtered AS NOT MATERIALIZED (
+ -- Let PostgreSQL push page limits and narrow aggregate projections through
+ -- the UNION. Spooling the entire cohort for every refresh spills to disk.
  SELECT row_id,observed_at,status,reason_code,record_type,submitted_orders,fill_count,net_pnl,fees,decision_stage,decision_key
  FROM candidates
  WHERE ($15::text IS NULL OR record_type=$15)
@@ -304,10 +306,27 @@ WITH accounts AS MATERIALIZED (
  AND ($8::text IS NULL OR position(upper($8) in upper(market))>0)
  AND ($9::text IS NULL OR strategy_version=$9)
  AND ($10::text IS NULL OR position(lower($10) in lower(coalesce(reason_code,'')||' '||coalesce(reason_detail,'')))>0)
+), grouped AS MATERIALIZED (
+ -- Aggregate the narrow cohort once. Summary and reason counts then read a
+ -- handful of groups, not hundreds of thousands of spooled observation rows.
+ SELECT record_type,status,decision_stage,reason_code,count(*) AS n,
+  sum(submitted_orders) AS submitted_orders,sum(fill_count) AS fill_count,
+  sum(net_pnl) AS net_pnl,sum(fees) AS fees,
+  count(*) FILTER(WHERE record_type='LEDGER_INTENT' AND fill_count>0 AND fees IS NULL) AS missing_fees
+ FROM filtered GROUP BY record_type,status,decision_stage,reason_code
 ), page_keys AS MATERIALIZED (
- SELECT row_id,observed_at,decision_key
- FROM filtered WHERE ($11::timestamptz IS NULL OR (observed_at,row_id)<($11::timestamptz,$12::text))
- ORDER BY filtered.observed_at DESC,row_id DESC LIMIT $13
+ SELECT row_id,observed_at,decision_key FROM (
+  (SELECT row_id,observed_at,decision_key FROM filtered WHERE record_type='LEDGER_INTENT'
+   AND ($11::timestamptz IS NULL OR (observed_at,row_id)<($11::timestamptz,$12::text))
+   ORDER BY observed_at DESC,row_id DESC LIMIT $13)
+  UNION ALL
+  (SELECT row_id,observed_at,decision_key FROM filtered WHERE record_type='LIVE_DECISION'
+   AND ($11::timestamptz IS NULL OR observed_at<=$11::timestamptz)
+   AND ($11::timestamptz IS NULL OR (observed_at,row_id)<($11::timestamptz,$12::text))
+   -- UUID ordering equals canonical decision row-ID ordering. This lets the
+   -- existing time/UUID index stop at one page rather than sort the full log.
+   ORDER BY observed_at DESC,decision_key DESC LIMIT $13)
+ ) bounded_pages ORDER BY observed_at DESC,row_id DESC LIMIT $13
 ), page AS (
  SELECT l.row_id,l.observed_at::text AS observed_at,l.account_id,l.account_name,l.market,l.direction,l.signal,l.status,
    l.reason_code,l.reason_detail,l.strategy_version,l.record_type,l.submitted_orders,l.fill_count::text,
@@ -324,22 +343,22 @@ WITH accounts AS MATERIALIZED (
  FROM page_keys k JOIN private.strata_live_decision_log_v1 d ON d.id=k.decision_key
  JOIN accounts a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id
 ), reasons AS (
- SELECT reason_code,count(*) AS count FROM filtered WHERE reason_code IS NOT NULL AND status IN ('PASS','BLOCKED','ERROR')
+ SELECT reason_code,sum(n) AS count FROM grouped WHERE reason_code IS NOT NULL AND status IN ('PASS','BLOCKED','ERROR')
  GROUP BY reason_code ORDER BY count DESC,reason_code LIMIT 10
 )
 SELECT
  COALESCE((SELECT jsonb_agg(to_jsonb(page) ORDER BY observed_at::timestamptz DESC,row_id DESC) FROM page),'[]'::jsonb) AS rows,
- (SELECT jsonb_build_object('evaluations',count(*) FILTER(WHERE record_type='LIVE_DECISION' AND decision_stage='OBSERVATION'),
-  'passes',count(*) FILTER(WHERE record_type='LIVE_DECISION' AND status='PASS'),
-  'blockedRecords',count(*) FILTER(WHERE status='BLOCKED'),
-  'errors',count(*) FILTER(WHERE status='ERROR'),
+ (SELECT jsonb_build_object('evaluations',coalesce(sum(n) FILTER(WHERE record_type='LIVE_DECISION' AND decision_stage='OBSERVATION'),0),
+  'passes',coalesce(sum(n) FILTER(WHERE record_type='LIVE_DECISION' AND status='PASS'),0),
+  'blockedRecords',coalesce(sum(n) FILTER(WHERE status='BLOCKED'),0),
+  'errors',coalesce(sum(n) FILTER(WHERE status='ERROR'),0),
   'submittedOrders',coalesce(sum(submitted_orders),0),'fills',coalesce(sum(fill_count),0),
-  'wins',count(*) FILTER(WHERE status IN ('SETTLED_WIN','CLOSED_WIN')),
-  'losses',count(*) FILTER(WHERE status IN ('SETTLED_LOSS','CLOSED_LOSS')),
-  'breakeven',count(*) FILTER(WHERE status='BREAKEVEN'),
+  'wins',coalesce(sum(n) FILTER(WHERE status IN ('SETTLED_WIN','CLOSED_WIN')),0),
+  'losses',coalesce(sum(n) FILTER(WHERE status IN ('SETTLED_LOSS','CLOSED_LOSS')),0),
+  'breakeven',coalesce(sum(n) FILTER(WHERE status='BREAKEVEN'),0),
   'netPnlMicros',sum(net_pnl)::text,'feeMicros',sum(fees)::text,
-  'intentsWithUnavailableFees',count(*) FILTER(WHERE record_type='LEDGER_INTENT' AND fill_count>0 AND fees IS NULL))
- FROM filtered) AS summary,
+  'intentsWithUnavailableFees',coalesce(sum(missing_fees),0))
+ FROM grouped) AS summary,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('reason',reason_code,'count',count) ORDER BY count DESC,reason_code) FROM reasons),'[]'::jsonb) AS reasons,
  (SELECT min(first_at)::text FROM accounts a CROSS JOIN LATERAL (
     SELECT d.observed_at AS first_at FROM private.strata_live_decision_log_v1 d

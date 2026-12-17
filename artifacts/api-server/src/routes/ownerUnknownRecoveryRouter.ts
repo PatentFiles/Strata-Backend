@@ -51,6 +51,20 @@ export function createOwnerUnknownRecoveryRouter(requireUser:RequestHandler,port
   }catch{res.status(503).json({ok:false,reason:'recovery_request_outcome_unverified',outcomeUnknown:true,
    retryAuthorized:false,ordersSubmitted:false,workerStarted:false,tradingAuthorized:false});}
  });
+ router.post('/recover-for-arm',async(req,res)=>{
+  const identity=owner(res);if(!identity)return void res.status(401).json({error:'Unauthorized'});
+  if(!port)return void res.status(503).json({ok:false,reason:'recovery_service_unavailable'});
+  try{const out=await port.recoverForArm(identity,req.body);res.status(out.ok?200:409).json(sanitizePublic(out));}
+  catch{res.status(503).json({ok:false,reason:'arm_recovery_outcome_unverified',outcomeUnknown:true,retryAuthorized:false});}
+ });
+ router.get('/arm-recovery-status',async(req,res)=>{
+  const identity=owner(res);if(!identity)return void res.status(401).json({error:'Unauthorized'});
+  if(!port)return void res.status(503).json({ok:false,reason:'recovery_service_unavailable'});
+  if(Object.keys(req.query).length!==1||typeof req.query.targetIntentId!=='string')
+   return void res.status(400).json({reason:'arm_recovery_exact_target_required'});
+  try{const out=await port.armRecoveryStatus(identity,req.query.targetIntentId);res.status(out.ok?200:409).json(sanitizePublic(out));}
+  catch{res.status(503).json({ok:false,reason:'arm_recovery_status_unavailable',retryAuthorized:false});}
+ });
  router.get('/receipts/:receiptId',async(req,res)=>{
   const identity=owner(res);if(!identity)return void res.status(401).json({error:'Unauthorized'});
   if(!port)return void res.status(503).json({ok:false,reason:'recovery_service_unavailable'});

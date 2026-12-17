@@ -46,7 +46,7 @@ type Scan = {orders?: readonly unknown[]; fills?: readonly unknown[]; archive?: 
 type AckRow = {payload?: unknown; digest?: string; request?: unknown; market?: string; client_order_id?: string;
   side?: string; exchange_order_id?: string | null};
 function fixture(scans: Scan[], options: {acks?: readonly AckRow[]; ownerMatches?: boolean; fenceMatches?: boolean;
-  ackChangesAtCommit?: boolean; otherUnresolved?: boolean} = {}) {
+  ackChangesAtCommit?: boolean; otherUnresolved?: boolean; recoveryEnabled?:string} = {}) {
   let scan = -1, held = false, finished = false, commitStarted = false;
   const commits: Snapshot[] = [];
   const mappingStages: string[] = [];
@@ -118,7 +118,7 @@ function fixture(scans: Scan[], options: {acks?: readonly AckRow[]; ownerMatches
       return diagnostic;
     }, input, session, state, db, get, identity,
     material: {keyId: "", privateKey: ""}, now: () => now, fingerprint: identity.keyFingerprint,
-    process: {env: {STRATA_UNKNOWN_ENTRY_PROTECTIVE_RECOVERY_ENABLED: "true"}},
+    process: {env: {STRATA_UNKNOWN_ENTRY_PROTECTIVE_RECOVERY_ENABLED: options.recoveryEnabled}},
     claimed: {fencingToken: 4}, holderId: "fixture-holder", policyHash: "fixture-policy", leaseIds: {},
     held: undefined, heldOpening: undefined, heldRecoveryScope: null, recoveryAbort: null,
     finalLedger: null, activeMetadata: null, finalPublicMetadata: null, directRounding: null,
@@ -174,7 +174,7 @@ test("fill before acknowledged order row enters one bounded disarmed recovery ep
     ["changed worker fence", {}, {}, {fenceMatches: false}, 1],
     ["other unresolved intent", {}, {}, {otherUnresolved: true}, 1],
     ["different orphan ID", {fills: [{...fill, order_id: "other-order"}]}, {}, {}, 1],
-    ["multiple orphan IDs", {fills: [fill, {...fill, trade_id: "other", order_id: "other-order"}]}, {}, {}, 1],
+    ["multiple orphan IDs", {fills: [fill, {...fill, trade_id: "other", order_id: "other-order"}]}, {}, {recoveryEnabled:"true"}, 1],
     ["wrong order ID for matching client", {},
       {orders: [{...order, order_id: "other-order"}], fills: [{...fill, order_id: "other-order"}]}, {}, 2],
     ["wrong market on order", {}, {orders: [{...order, ticker: "other-market"}]}, {}, 2],
@@ -202,4 +202,15 @@ test("fill before acknowledged order row enters one bounded disarmed recovery ep
     assert.equal(f.commits.length, 0);
     assert.deepEqual(f.acks(), before);
   });
+});
+
+test('unrelated mapper failure remains closed without opt-in',async()=>{
+ const f=fixture([{orders:[order]}]);
+ assert.equal(await f.session.worker.recoverUnreconciledEntry(new Error('personal_exchange_history_unreconciled')),false);
+ assert.equal(f.commits.length,0);assert.equal(f.reads(),0);
+});
+test('Champion and independent Warren use the same bounded gap admission guards',()=>{
+ const frozen=readFileSync('src/lib/warren-runtime/v1/strata/personalExecutionSupervisor.ts','utf8');
+ const start='    let recoveryAttempted=false;',end='    session.executor.afterReconcile=';
+ assert.equal(frozen.slice(frozen.indexOf(start),frozen.indexOf(end,frozen.indexOf(start))),section(start,end));
 });
