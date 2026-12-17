@@ -567,6 +567,8 @@ export class ProductionLedger {
         if (a.owner_held_policy != null) await this.verifyOwnerHeldPolicy(a, tx);
         const economicDischarges=await readEconomicExitDischarges(tx,a.id,true);
         assertNoEconomicExitContradiction(economicDischarges,snapshot);
+        // A held retry may discount a prior exit only with the original signed settlement still present.
+        if (held) assertEconomicDischargeSettlements(economicDischarges,snapshot);
         const financiallyDischarged=new Set(economicDischarges.map(d=>String(d.exit_intent_id)));
         const originalFreeze = a.blocked_reason;
         const openingCash = money(a.cash_micros), openingReserve = a.reserved_micros;

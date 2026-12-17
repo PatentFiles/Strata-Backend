@@ -16,7 +16,8 @@ if(process.env.STRATA_DISPOSABLE_CLAIM_LOSS==="true"){
     await loseAfterFencedClaim();
     assert.fail("process did not terminate");
   });
-}else test(mode+(process.env.STRATA_FIXTURE_FEE_WINDOW?" owner fee-window amendment only, no run or transport":
+}else test(mode+(process.env.STRATA_FIXTURE_CLASS_VARIANT?.startsWith("ack-gap")?
+  " delayed ACK history with four discharged exits, loopback only":process.env.STRATA_FIXTURE_FEE_WINDOW?" owner fee-window amendment only, no run or transport":
   " Direct sizing on native recross under restricted runtime, no order transport"),async()=>{
   await runEconomicDischargeFullCycle(false,"candidate",mode==="durable",undefined,true,false,true,
     undefined,false,false,undefined,false,"direct_native_combined");
