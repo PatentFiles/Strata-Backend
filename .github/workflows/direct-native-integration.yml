@@ -100,3 +100,20 @@ jobs:
         if: matrix.fee == 'reviewed'
         working-directory: artifacts/api-server
         run: node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directNativeCombined.postgres.test.ts reviewed "$(git rev-parse HEAD)" controlled-run brti-late class-49-47-double
+      - name: Exercise fresh class refusals, deadline and terminal-zero separation without external orders
+        working-directory: artifacts/api-server
+        run: |
+          set -euo pipefail
+          pin="$(git rev-parse HEAD)"
+          profiles=(class-refusal-yes class-recross-with-refusal-batch)
+          if [[ "${{ matrix.fee }}" == reviewed ]]; then
+            profiles=(class-refusal-no class-refusal-pressure class-refusal-late class-recross-clock class-recross-clock-batch)
+          fi
+          for profile in "${profiles[@]}"; do
+            node scripts/run-v13-disposable-postgres.mjs src/lib/strata/directNativeCombined.postgres.test.ts "${{ matrix.fee }}" "$pin" controlled-run "$profile"
+          done
+      - name: Verify busy worker rejection and old process retirement on disposable sockets
+        if: matrix.fee == 'durable'
+        run: |
+          env -i PATH="$PATH" PG_BINDIR=/usr/lib/postgresql/17/bin STRATA_OFFLINE_ORDERS_DISABLED=true \
+            node --test scripts/railway-replacement-guard.postgres.test.mjs
