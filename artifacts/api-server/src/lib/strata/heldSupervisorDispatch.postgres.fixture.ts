@@ -894,11 +894,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const baselineIndependentCapture=ProductionExecutor.prototype.captureIndependentEntry;
  let actualV2Executor:ProductionExecutor|undefined;
  let brtiSocket:ReturnType<typeof openDecisionBrtiConnection>|undefined,brtiTimer:ReturnType<typeof setInterval>|undefined;
- let completedWarrenEntryObservations=0;
+ let completedWarrenEntryObservations=0,completedNativeObservations=0;
  if(prepareV2Review||nativeZero||warrenPipeline)ProductionExecutor.prototype.captureIndependentEntry=async function(...args){
    actualV2Executor=this;reads++;
    const result=await baselineIndependentCapture.apply(this,args);
    if(warrenPipeline)completedWarrenEntryObservations++;
+   if(nativeZero)completedNativeObservations++;
    return result;
  };
  let actualV2Witness:V2RecrossProducerWitness|undefined;
@@ -2105,7 +2106,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     await (await import('../../direct-review/controlledNative.fixture')).withControlledStart(nativeRuntime!,startWorker):await startWorker();
   assert.equal(started.workerStarted,true,JSON.stringify({started,httpErrors}));
   const profile=()=>({firstExitClient,activeExitClient,wireExitClient,depthArgumentSignalSeen,depthSignalSeen,signedSignalSeen,exitPrepareCount,exitPreparedAt,depthAt,depthFinishedAt,balanceAt,advisoryGateAt,advisoryGateDoneAt,advisoryGateResult,reservePublicAt,reservePublicDoneAt,markFeeAt,markFeeDone,originalOldest,exitWireAge});
-  const describe=async()=>({submitted,httpErrors,cash,qty,reads,completedWarrenEntryObservations,...(exitOverlap?{protectiveFirstAttempt:profile()}:{}),
+  const describe=async()=>({submitted,httpErrors,cash,qty,reads,completedWarrenEntryObservations,completedNativeObservations,...(exitOverlap?{protectiveFirstAttempt:profile()}:{}),
    account:(await setup.query("SELECT blocked_reason,cash_micros,reserved_micros FROM public.v13_production_account WHERE id=$1",[account])).rows,
    decisions:(await setup.query("SELECT stage,outcome,reason_code FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at DESC LIMIT 8",[account])).rows,
    intents:(await setup.query('SELECT state,kind FROM public.v13_production_intent WHERE account_id=$1',[account])).rows});
@@ -2130,7 +2131,10 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   // cross the synthetic venue before the worker has actually consumed its
   // below-target baseline: an invocation counter alone races slower CI reads.
   // Both observations use the original live fixture clock and 5Hz feed.
-  await until(async()=>warrenPipeline?completedWarrenEntryObservations>=2:reads>=1,describe);
+  // Native capture also awaits database checks before sampling the feed.
+  // Keep the baseline in place until that capture completes, even on cold CI.
+  await until(async()=>warrenPipeline?completedWarrenEntryObservations>=2:
+    nativeZero?completedNativeObservations>=1:reads>=1,describe);
   await pause(250);entryBookReads=0;btc=ceilingReplay?(isNo?99989:confirm?100021:100011):priceBufferReplay?100011:(quoteSwing||noIncident)?99990:profiled&&!second?99980:100020;
   if(nativeZero){
     const entries=async()=>(await setup.query(`SELECT i.*,s.evidence_bytes,s.evidence_sha256,s.entry_generation,
@@ -2396,8 +2400,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     assert.equal(first.crossing_key,successor+':first');assert.equal(first.exchange_order_id,orders[0]!.order_id);
     assert.equal(first.reserved_micros,'0');assert.equal(first.account_reserve,'0');
     assert.deepEqual([...signedPostIocReadKinds].sort(),['balance','fills','orders','positions']);
-    const prior=reads;recrossOffer=true;btc=99990;
-    await until(async()=>reads>=prior+2,status);
+    const prior=completedNativeObservations;recrossOffer=true;btc=99990;
+    await until(async()=>completedNativeObservations>=prior+2,status);
     assert.equal((await entries()).length,1,'no attempt on a level or previous crossing');
     btc=100010;
     await until(async()=>nativeFailures.length>0||nativeFences===2&&(await entries())[1]?.state==='UNKNOWN',status);
