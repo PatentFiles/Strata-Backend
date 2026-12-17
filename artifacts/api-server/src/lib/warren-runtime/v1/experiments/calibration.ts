@@ -1,4 +1,4 @@
-import {readFileSync,statSync} from 'node:fs';
+
 import {experimentDigest} from './profiles';
 export type CalibrationObservation={market:string;observedAtMs:number;closeMs:number;settledAtMs:number;
  predictedYes:number;marketYes:number;resolvedYes:boolean;sourceDigest:string;};
@@ -61,7 +61,8 @@ export function verifyCalibrationArtifact(value:unknown,expectedDigest:string,no
 export function loadWarrenCalibration(now=Date.now()):VerifiedCalibration|null{
  const path=process.env.STRATA_WARREN_CALIBRATION_FILE,digest=process.env.STRATA_WARREN_CALIBRATION_DIGEST;
  if(!path||!digest)return null;
- try{if(statSync(path).size>64*1024*1024)return null;return verifyCalibrationArtifact(JSON.parse(readFileSync(path,'utf8')),digest,now);}catch{return null;}
+ // Optional evidence loading must not add filesystem access to baseline execution.
+ try{const {readFileSync,statSync}=require('node:fs') as typeof import('node:fs');if(statSync(path).size>64*1024*1024)return null;return verifyCalibrationArtifact(JSON.parse(readFileSync(path,'utf8')),digest,now);}catch{return null;}
 }
 export function calibratedBounds(proof:VerifiedCalibration|null,rawYes:number,now:number,closeMs:number):{yesLowMicros:number;yesHighMicros:number;calibrationDigest:string}|null{
  if(!proof||!issued.has(proof)||!Number.isFinite(rawYes)||rawYes<=0||rawYes>=1||!Number.isSafeInteger(closeMs)||closeMs-now<5000||now<proof.report.validationEndMs||now-proof.report.validationEndMs>7*86400000)return null;

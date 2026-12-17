@@ -98,7 +98,7 @@ function verifySharedConstruction(c,enabled,finalEnabled=false,overlapEnabled=fa
   assert.equal(controls.kind,"controls");assert.equal(controls.pool,session.pool);
   assert.equal(controls.options.session,c.module.exports.personalTradingSession);
   assert.equal(c.module.exports.personalTradingControls.session,c.module.exports.personalTradingSession);
-  assert.deepEqual(c.envReads,[flag,finalFlag,initialMarketFlag,earlyDirectFlag,overlapFlag,boundedFlag,cooperativeHeldFlag,
+  assert.deepEqual(c.envReads,[flag,finalFlag,initialMarketFlag,earlyDirectFlag,overlapFlag,boundedFlag,'STRATA_EXECUTION_RUNTIME_ROLE',cooperativeHeldFlag,
    'STRATA_WARREN_PUBLIC_METADATA_PREFETCH_ENABLED','STRATA_WARREN_FINAL_PUBLIC_METADATA_PREFETCH_ENABLED',
    'STRATA_WARREN_EARLY_DIRECT_PUBLIC_METADATA_PREFETCH_ENABLED','STRATA_WARREN_OVERLAP_INITIAL_MARKET_READ_ENABLED',
    'STRATA_WARREN_FINAL_ACCOUNT_SNAPSHOT_OVERLAP_ENABLED','STRATA_WARREN_BOUNDED_HISTORY_READS_ENABLED'],
