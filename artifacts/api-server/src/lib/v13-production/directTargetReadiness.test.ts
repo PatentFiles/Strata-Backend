@@ -58,3 +58,15 @@ test('PREPARE price diagnostics are source-linked and reject partial or out-of-r
   for(const key of Object.keys(facts))assert.equal(row?.facts[key],undefined);
  }
 });
+
+test('class-level recheck evidence stays scoped to a linked Champion price refusal',()=>{
+ const facts={priceClass:'SCOUT',referenceOfferMicros:500000,effectiveCeilingMicros:520000,recheckAskMicros:530000};
+ const input={accountId:'test',ownerId:'11111111-1111-4111-8111-111111111111',
+  botId:'v13-champion-2-c52-confirm53',releaseSha:'a'.repeat(40),observedAtMs:1001,
+  sourceId:'33333333-3333-4333-8333-333333333333',stage:'PREPARE' as const,outcome:'BLOCKED' as const,
+  reasonCode:'live_money_best_ask_above_signal_ceiling',facts};
+ const row=normalizeLiveDecision(input);
+ for(const [k,v] of Object.entries(facts))assert.equal(row?.facts[k],v);
+ for(const bad of [{botId:undefined},{sourceId:undefined},{stage:'DISPATCH' as const},{reasonCode:'production_other_refusal'}])
+   assert.equal(normalizeLiveDecision({...input,...bad})?.facts.priceClass,undefined);
+});

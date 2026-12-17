@@ -9,6 +9,7 @@
  * liquidity until a new exchange book snapshot is verified.
  */
 import {performance} from "node:perf_hooks";
+import {setResearchDepthView} from "./v13-production/rejectedCrossDepth";
 import {createPrivateKey,createSign,constants} from "node:crypto";
 import {getEngineStatus} from "./forwardTestRepository";
 import {readKalshiBrtiShadowStatus} from "./kalshiBrtiShadowStream";
@@ -343,7 +344,10 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
   if(enabledSigner)void refreshMarket();
  },5000);
  monitor.unref?.();
+ // Expose only the existing connected stream. Never refresh for telemetry.
+ setResearchDepthView(()=>!halted && depthState==="CONNECTED" ? depth : null);
  return {stop:()=>{
+  setResearchDepthView(undefined);
   halted=true;running=false;
   if(monitor){clearInterval(monitor);monitor=null;}
   if(cbRetry){clearTimeout(cbRetry);cbRetry=null;}

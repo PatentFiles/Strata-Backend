@@ -1,3 +1,5 @@
+import {independentClassCross,renewedClassScope,type ClassRefusal} from "./championPriceRefusal";
+import type {ClassExecutionCeiling} from "../v13ClassIocTerms";
 import {currentCross,nativeKey,nativeRecrossSelected,type NativeOrigin} from "./nativeTerminalZero";
 import {directBookDepthAudit} from "./directBookDepthAudit";
 import type {CommittedForwardSourceHint} from '../forwardTestSignalWake';
@@ -64,6 +66,9 @@ export type DirectEvaluation={
  direct_quote_evidence:Quote;
  /** A fresh observation after one committed pre-order price refusal, never a wire replay. */
  price_retry_of?:string;
+ /** A distinct qualifying crossing following a durable, pre-intent class refusal. */
+ class_refusal_of?:string;
+ class_previous?:DecisionBrtiEvent;
  /** Issued only by the current BRTI producer, sealed and read back on PREPARE. */
  native_zero?:NativeOrigin;
 };
@@ -80,7 +85,7 @@ function observedVelocity(points:Point[]):number|null{
 type Quote={timestampAuthority:"LOCAL_RECEIPT_ONLY";started:number;headers:number;completed:number;
  digest:string;normalizedBookDigest:string;yesBid:number;noBid:number};
 type Unsigned={version:1;account:string;owner:string|null;ticker:string;evaluation:string;oldest:number;observed:number;closesAt:number;
- environment:Environment;source:DirectEvaluation;quote:Quote;priceRetryProtocol?:"PRICE_REFUSAL_V1";};
+ environment:Environment;source:DirectEvaluation;quote:Quote;priceRetryProtocol?:"PRICE_REFUSAL_V1";classRefusalProtocol?:"CLASS_PRICE_REFUSAL_V2";};
 type Receipt=Unsigned&{producerSeal:string};
 type Query=Pick<Pool|PoolClient,"query">;
 /** A held position has its own market and quantity; current-window discovery
@@ -199,6 +204,8 @@ export class DirectEntrySource{
  #warrenSettlementV2:WarrenSettlementTracker|null=null;
  get strategyId():string{return this.#selectedBot;}
  #priceRetryStorage=false;
+ #classRefusalStorage=false;
+ #lastRefusal:ClassRefusal|null=null;
  #lastReadyMarket:string|null=null;
  #heldPrior:(Prior&{positionId:string})|null=null;#heldPoints:Point[]=[];
  #transferredPosition:TransferredPosition|null=null;
@@ -249,6 +256,8 @@ export class DirectEntrySource{
   source.#usesBrti=useBrti;
   source.#selectedBot=botId;source.#warren=botId===WARREN_BOT?new WarrenBuffettResearch():null;
   source.#warrenSettlementV2=botId===WARREN_BOT&&useBrti?new WarrenSettlementTracker():null;
+  source.#classRefusalStorage=source.#usesBrti&&!source.#warren&&
+   process.env.STRATA_CHAMPION_FRESH_AFTER_REFUSAL_ENABLED==="true";
   source.#priceRetryStorage=process.env.STRATA_DIRECT_PRICE_RETRY_V1_SHA===scope.worker.releaseSha;
   return source;
  }
@@ -257,6 +266,7 @@ export class DirectEntrySource{
   const source=this.marketObservation(scope);
   source.#transferredPosition=Object.freeze({...position});
   source.#priceRetryStorage=false;
+  source.#classRefusalStorage=false;
   return source;
  }
  static isolatedSimulation(scope:DirectScope,feeds:ForwardTestFeeds,clock:()=>number){
@@ -273,6 +283,42 @@ export class DirectEntrySource{
  static isolatedWarrenSimulation(scope:DirectScope,feeds:ForwardTestFeeds,clock:()=>number){
   const source=this.isolatedSimulation(scope,feeds,clock);source.#selectedBot=WARREN_BOT;
   source.#warren=new WarrenBuffettResearch();return source;
+ }
+ classRefusalPermitted():boolean{
+  const sha=this.#scope.worker?.releaseSha;
+  return this.#classRefusalStorage&&!!sha&&this.#usesBrti&&!this.#warren&&!this.#transferredPosition&&
+   this.#environment==="LIVE_OBSERVATION"&&process.env.NODE_ENV==="production"&&
+   process.env.STRATA_CHAMPION_FRESH_AFTER_REFUSAL_ENABLED==="true"&&
+   process.env.RAILWAY_GIT_COMMIT_SHA===sha&&process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA===sha&&
+   process.env.STRATA_DIRECT_FIRST_READ_BATCH_SHA===sha&&nativeRecrossSelected(sha);
+ }
+ validClassContinuation(s:DirectEvaluation,terms?:ClassExecutionCeiling):boolean{
+  const previous=s.class_previous,r=this.#lastRefusal;
+  return !!r&&!!previous&&s.class_refusal_of===r.id&&this.classRefusalPermitted()&&
+   currentCross(s,previous)&&independentClassCross(r,s,previous)&&
+   (!terms||renewedClassScope(r.terms,terms));
+ }
+ /** Return a commit callback, never a transport capability. A failed or
+  * ambiguous transaction cannot seed the next source, including on restart. */
+ async recordClassRefusal(tx:Query,s:DirectEvaluation,c:ClassExecutionCeiling,ask:number){
+  this.assertExecutorBinding("LIVE",this.#scope);
+  const digest=DirectEntrySource.validatedSourceDigest(s),event=s.brti;
+  requireProof(this.classRefusalPermitted()&&digest&&event&&isCurrentDecisionBrti(event)&&
+   s.fresh_cross&&s.qualifying_trigger&&!s.native_zero&&!s.price_retry_of&&!s.bot_strategy_id&&
+   s.account_id===this.#scope.accountId&&s.owner_user_id===this.#scope.ownerId&&
+   c.accountId===s.account_id&&c.ownerId===s.owner_user_id&&c.releaseSha===this.#scope.worker?.releaseSha&&
+   c.observedOffer===s.entry_offer&&c.signal===s.signal&&ask>c.executionCeilingMicros&&
+   Number.isSafeInteger(ask)&&ask<1000000&&(!s.class_refusal_of||this.validClassContinuation(s,c)),
+   "class_price_refusal_unproven");
+  const result=await tx.query(
+   "INSERT INTO private.strata_champion_price_refusal(source_id,account_id,crossing_key,owner_user_id,source_sha256,release_sha,policy_hash,class_ceiling,best_ask_micros) "+
+   "VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) ON CONFLICT DO NOTHING RETURNING source_id,recorded_at",
+   [s.id,s.account_id,s.crossing_key,s.owner_user_id,digest,c.releaseSha,c.policyHash,JSON.stringify(c),ask]);
+  const at=new Date(result.rows[0]?.recorded_at).getTime();
+  requireProof(result.rows.length===1&&result.rows[0]?.source_id===s.id&&time(at),"class_refusal_missing");
+  const r:ClassRefusal=Object.freeze({id:s.id,ticker:s.market_ticker,direction:s.direction,target:s.target,
+    open:s.market_open_ms,close:s.market_close_ms,at,event:Object.freeze({...event}),terms:Object.freeze({...c})});
+  return ()=>{if(this.classRefusalPermitted()&&(!this.#lastRefusal||this.#lastRefusal.at<r.at))this.#lastRefusal=r;};
  }
  priceRetryPermitted():boolean{
   if(!this.#priceRetryStorage)return false;
@@ -331,6 +377,7 @@ export class DirectEntrySource{
    "JOIN public.v13_production_account a ON a.id=s.account_id "+
    (withCustody?"WHERE s.id=$6 AND s.account_id=custody.execution_account_id AND a.owner_user_id IS NOT DISTINCT FROM $2::uuid ":
     "WHERE s.id=$1 AND s.account_id=$2 AND a.owner_user_id IS NOT DISTINCT FROM $3::uuid ")+
+   (this.#classRefusalStorage?"AND NOT EXISTS(SELECT 1 FROM private.strata_champion_price_refusal r WHERE r.source_id=s.id) ":"")+
    (this.#priceRetryStorage?"AND NOT EXISTS(SELECT 1 FROM private.strata_direct_price_refusal price_refusal WHERE price_refusal.source_id=s.id) ":"")+
    (this.#retryRehearsal?"AND EXISTS(SELECT 1 FROM public.strata_direct_entry_current c WHERE c.source_id=s.id AND c.account_id=s.account_id AND c.crossing_key=s.crossing_key) AND NOT EXISTS(SELECT 1 FROM public.strata_direct_entry_refusal f WHERE f.source_id=s.id) ":"")+
    "FOR SHARE OF s";
@@ -404,6 +451,7 @@ export class DirectEntrySource{
    outcome:"ERROR",reasonCode:"live_evaluation_incomplete",facts:{}
   };
   const facts=audit.facts!;
+  let observedBook:ReadonlyResearchBook|undefined;
   let auditAt=Date.now();
   let failureStage="database_scope";
   let feedFailure:ForwardReadFailure|undefined;
@@ -516,6 +564,7 @@ export class DirectEntrySource{
    // malformed data, without trusting either shape for order admission.
    Object.assign(facts,directBookDepthAudit(book,close-observed));
    const quote=top(book,market.ticker,cycle,observed);
+   observedBook=book;
    const oldest=Math.min(cycle,provider,received,fetched,quote.started);
    requireProof(observed-oldest<=AGE&&oldest>=open&&observed<close,"direct_entry_original_source_expired");
    const up=(10000-quote.noBid)/10000,down=(10000-quote.yesBid)/10000;
@@ -572,8 +621,23 @@ export class DirectEntrySource{
     btc_provider_age_ms:observed-provider,btc_receive_age_ms:observed-received,market_age_ms:observed-fetched,
     account_id:account,owner_user_id:this.#scope.ownerId,worker_pin:this.#scope.worker??null,direct_quote_evidence:quote};
    assertDirectEntryQuoteEvidence(source,observed);
+   const receiptProtocol=this.classRefusalPermitted()&&!priceRetryOf;
+   const last=this.#lastRefusal;
+   if(receiptProtocol&&last&&last.ticker===ticker){
+    // No lookup on the first-entry path. Only a prior successful COMMIT in
+    // this same producer can provide the predecessor. A fresh source still
+    // needs its own immutable INSERT and a new locked PREPARE.
+    if(!continuous||!prior?.brti||!isCurrentDecisionBrti(prior.brti)||
+       !currentCross(source,prior.brti)||!independentClassCross(last,source,prior.brti)){
+     audit.outcome="BLOCKED";audit.reasonCode="crossing_already_consumed";
+     audit.reasonDetail="A separate current crossing after the price refusal was not proven.";
+     return null;
+    }
+    source.class_refusal_of=last.id;source.class_previous=prior.brti;
+   }
    const unsigned:Unsigned={version:1,account,owner:this.#scope.ownerId,ticker,evaluation:id,oldest,observed,closesAt:close,
-    environment:this.#environment,source,quote,...(this.priceRetryPermitted()?{priceRetryProtocol:"PRICE_REFUSAL_V1" as const}:{})};
+    ...(receiptProtocol?{classRefusalProtocol:"CLASS_PRICE_REFUSAL_V2" as const}:{}),
+    environment:this.#environment,source,quote,...(!source.class_refusal_of&&this.priceRetryPermitted()?{priceRetryProtocol:"PRICE_REFUSAL_V1" as const}:{})};
    const receipt:Receipt={...unsigned,producerSeal:this.#seal(JSON.stringify(unsigned))};
    const bytes=JSON.stringify(receipt),sourceHash=sha(bytes);
    const r=await db.query(
@@ -587,18 +651,18 @@ export class DirectEntrySource{
     // observed champion crossing can stage a different, worker-sealed key.
     // It has no durable effect until native PREPARE commits successfully.
     if(nativeOrigin&&this.#usesBrti&&this.#environment==="LIVE_OBSERVATION"&&
-       !this.#warren&&!priceRetryOf&&prior.brti&&isCurrentDecisionBrti(prior.brti)&&currentCross(source,prior.brti)){
+       !this.#warren&&!priceRetryOf&&!source.class_refusal_of&&prior.brti&&isCurrentDecisionBrti(prior.brti)&&currentCross(source,prior.brti)){
      const origin=nativeOrigin(source,prior.brti);
      if(origin){
       const successor:DirectEvaluation={...source,crossing_key:nativeKey(ticker),native_zero:origin};
       const next:Unsigned={version:1,account,owner:this.#scope.ownerId,ticker,evaluation:id,oldest,observed,
        closesAt:close,environment:this.#environment,source:successor,quote};
       this.#pendingNative={id,bytes:JSON.stringify({...next,producerSeal:this.#seal(JSON.stringify(next))})};
-      audit.outcome="PASS";audit.reasonCode="native_terminal_zero_pending";
+      audit.sourceId=id;audit.outcome="PASS";audit.reasonCode="native_terminal_zero_pending";
       return id;
      }
     }
-    if(afterBlockedV2&&!source.price_retry_of&&source.fresh_cross&&continuous&&this.#scope.worker&&this.#scope.ownerId&&
+    if(afterBlockedV2&&!source.class_refusal_of&&!source.price_retry_of&&source.fresh_cross&&continuous&&this.#scope.worker&&this.#scope.ownerId&&
       !process.env.RAILWAY_ENVIRONMENT_ID&&!process.env.RAILWAY_SERVICE_ID&&!process.env.RAILWAY_PROJECT_ID&&
       /^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(process.env.V13_DISPOSABLE_DATABASE_URL??"")){
      const w=Object.freeze({kind:"V2_RECROSS_READ_ONLY"} as const);
@@ -640,7 +704,7 @@ export class DirectEntrySource{
   }finally{
    this.#running=false;
    if(this.#environment==="LIVE_OBSERVATION"&&this.#scope.ownerId&&this.#scope.worker)
-    enqueueLiveDecision({...audit,...this.auditPolicy,accountId:this.#scope.accountId,ownerId:this.#scope.ownerId,
+    enqueueLiveDecision({...audit,...this.auditPolicy,observedBook,accountId:this.#scope.accountId,ownerId:this.#scope.ownerId,
      botId:this.#selectedBot,releaseSha:this.#scope.worker.releaseSha,observedAtMs:auditAt,stage:"OBSERVATION"});
   }
  }
@@ -680,6 +744,10 @@ export class DirectEntrySource{
    const receipt=JSON.parse(bytes) as Receipt,{producerSeal,...unsigned}=receipt;
    if(typeof producerSeal!=="string"||!HASH.test(producerSeal)||!timingSafeEqual(Buffer.from(producerSeal,"hex"),Buffer.from(this.#seal(JSON.stringify(unsigned)),"hex")))return null;
    const s=receipt.source;
+   if(s.class_refusal_of!==undefined||s.class_previous!==undefined){
+    if(receipt.classRefusalProtocol!=="CLASS_PRICE_REFUSAL_V2"||receipt.priceRetryProtocol!==undefined||
+       !this.validClassContinuation(s))return null;
+   }
    if(s.price_retry_of&&(!UUID.test(s.price_retry_of)||!this.priceRetryPermitted()||receipt.priceRetryProtocol!=="PRICE_REFUSAL_V1"))return null;
    if(this.#usesBrti){
     // Take one publisher sample, exactly as isCurrentDecisionBrti does.

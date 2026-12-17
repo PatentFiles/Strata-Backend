@@ -1,17 +1,19 @@
+import {checkReplacement} from './railway-replacement-guard.mjs';
 import assert from 'node:assert/strict';
+import {admitRoute,routingEnabled} from './railway-api-routing.mjs';
 import tls from 'node:tls';
 import {createRequire} from 'node:module';
 import {readFileSync} from 'node:fs';
 import {poolConfig} from '../lib/db/src/poolConfig.ts';
 const require=createRequire(new URL('../artifacts/api-server/package.json',import.meta.url));
 const {Client}=require('pg');let client,stage='database_tls';
-/** Infrastructure readiness only. No account updates, owner approvals, fleet
- * freeze, all-users-stopped condition, old SHA or maintenance-table dependency.
+/** Read-only infrastructure and replacement readiness. No account updates,
+ * operator-managed SHA pins, owner approvals or changes to execution flags.
  * Normal runtime account/lease/risk/one-use order checks remain authoritative.
  */
 try{
  const config=poolConfig(process.env.DATABASE_URL);assert.equal(config.ssl?.rejectUnauthorized,true);
- client=new Client({...config,application_name:'strata_release_readiness',statement_timeout:6000,connectionTimeoutMillis:10000});
+ client=new Client({...config,application_name:routingEnabled(process.env)?process.env.PGAPPNAME:'strata_release_readiness',statement_timeout:6000,connectionTimeoutMillis:10000});
  client.on('error',()=>{process.exitCode=1;});await client.connect();
  const socket=client.connection.stream;assert.equal(socket.encrypted,true);assert.equal(socket.authorized,true);
  assert.equal(tls.checkServerIdentity(config.ssl.servername,socket.getPeerCertificate()),undefined);
@@ -35,6 +37,32 @@ try{
   if(file==='direct-run')await client.query('ROLLBACK');
  }
  await client.query('ROLLBACK');
+ stage='class_refusal_readiness';
+ for(const flag of ['STRATA_CHAMPION_FRESH_AFTER_REFUSAL_ENABLED','STRATA_CHAMPION_RECROSS_READ_BATCH_ENABLED']){
+  const value=process.env[flag];
+  assert.ok(value===undefined||value==='false'||value==='true');
+  if(value==='true'){
+   const sha=process.env.RAILWAY_GIT_COMMIT_SHA;
+   assert.match(sha??'',/^[a-f0-9]{40}$/);
+   for(const key of ['STRATA_DIRECT_CHAMPION_IOC_V2_SHA','STRATA_DIRECT_FIRST_READ_BATCH_SHA',
+      'STRATA_NATIVE_ZERO_RECROSS_SHA','STRATA_DIRECT_PRECISION_RELEASE_SHA','STRATA_DIRECT_OWNER_RUN_SHA','STRATA_LIVE_BRTI_SHA'])
+    assert.equal(process.env[key],sha);
+  }
+ }
+ if(process.env.STRATA_CHAMPION_FRESH_AFTER_REFUSAL_ENABLED==='true'){
+  await client.query('BEGIN READ ONLY');
+  const {rows}=await client.query(readFileSync(new URL('../docs/qualification/champion-fresh-after-refusal-worker-preflight.sql',import.meta.url),'utf8'));
+  assert.deepEqual(rows,[{class_refusal_access:true,class_refusal_guards:true,class_refusal_uniqueness:true}]);
+  Object.assign(checks,rows[0]);
+  await client.query('ROLLBACK');
+ }
+ stage='incumbent_runtime_idle';
+ Object.assign(checks,await checkReplacement(client,process.env));
+ // Optional separate transaction stages only a route, never an activation.
+ if(routingEnabled(process.env)){
+  stage='candidate_routing';
+  checks.route=await admitRoute(client,process.env,'stage');
+ }
  console.log(JSON.stringify({event:'railway_readiness',ok:true,checks,ordersSubmitted:0,transfersSubmitted:0,financialWrites:0}));
 }catch{console.error(JSON.stringify({event:'railway_readiness_failed',stage}));process.exitCode=1;}
 finally{if(client)await client.end().catch(()=>{});}

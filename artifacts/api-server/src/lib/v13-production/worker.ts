@@ -6,6 +6,7 @@ import { ProductionExecutor } from "./executor";
 import {getEntryRefusalAudit,getPrepareEntryPriceFacts} from "./entryRefusalAudit";
 import {isEntryGateBlockReason,isNewEntryHoldCause,type EntryGateBlockReason} from "./entryGateBlockAudit";
 import {enqueueLiveDecision,liveAnalyticsFailure} from "./liveDecisionAnalytics";
+import {nativeFailure} from "./nativeRecrossAudit";
 import {deployedGitSha,requireIndependentPaperCutover} from "../strata/deployedGitSha";
 import {getOwnedFeeFailureStage} from "../strata/ownedFeeFailureDiagnostic";
 import { consumeOwnedPosition, type ProtectiveExitDispatch } from "./consumer";
@@ -247,9 +248,10 @@ export class ProductionWorker {
           const feeStage=getOwnedFeeFailureStage(error);
           const entryRefusalAudit=stage==="DISPATCH"?getEntryRefusalAudit(error):undefined;
           const preparePriceFacts=stage==="PREPARE"?getPrepareEntryPriceFacts(error):undefined;
+          const recrossFailure=nativeFailure(error);
           this.enqueueOwnedDecision({accountId:this.executor.ledger.accountId,ownerId:this.executor.accountOwnerUserId,
             botId:this.executor.observedBotId??undefined,releaseSha:deployedGitSha(),observedAtMs:Date.now(),stage,outcome:"BLOCKED",reasonCode,sourceId,
-            ...(feeStage?{reasonDetail:feeStage}:{}),
+            ...(feeStage?{reasonDetail:feeStage}:{}),...(recrossFailure?{recrossFailure}:{}),
             ...(newCause?{facts:{entryGateBlockReason:newCause}}:entryRefusalAudit?{facts:{entryRefusalAudit}}:preparePriceFacts?{facts:preparePriceFacts}:{})});
         };
         if(!this.entriesOpen()||this.lifecycle!==tickLifecycle){

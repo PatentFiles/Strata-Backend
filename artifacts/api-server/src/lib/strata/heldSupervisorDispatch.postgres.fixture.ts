@@ -836,7 +836,15 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  const delayFee=stress==="tail"||stress==="double";
  let delayedFee=false,guardQueries=0;
  const fifth=profile==="50N",fourthRefusal=profile==="50R";
- const isNo=referenceCents===49||fifth,confirm=referenceCents===53;
+ const refusalScenario=profile?.startsWith("class-refusal-")===true;
+ const refusalOff=profile==="class-refusal-off";
+ const refusalPressure=profile==="class-refusal-pressure";
+ const isNo=referenceCents===49||fifth||profile==="class-refusal-no",confirm=referenceCents===53;
+ // Stronger than a self-loop on the same quote. One initial refusal and
+ // one independently requalified refusal, followed by a third fresh source.
+ let refusalRound=0;
+ const refusalHistory:Array<{id:string;provider:number;recorded:number}>=[];
+ const refusalOffer=()=>refusalRound===0?52:50;
  let freshDebit50=0;
  const sideExpected=isNo?"NO":"YES", countExpected=fourthRefusal?28:27,ceilingCents=fourthRefusal?50:confirm?53:52;
  const expectedAllIn=fourthRefusal?1456:confirm?1485:1458;
@@ -857,7 +865,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED,"true");
    process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA=sha;
    assert.ok(latency && (["incident","price","fixed","gap","late","slow","unknown","stop","credential","lease","reserve"].includes(latency)||
-     (latency==="fast"&&(stress==="guards"||ackGap))));
+     (latency==="fast"&&(stress==="guards"||ackGap||refusalScenario))));
    assert.ok(latency==="price"?fourthRefusal||aboveClass||(isNo&&finalAsk===48)||feeDrift:!aboveClass);
    assert.equal(process.env.NODE_ENV,"test");
  }
@@ -1156,10 +1164,11 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   expiration_time:close,expected_expiration_time:close,latest_expiration_time:close,
   yes_bid_dollars:'0.5000',yes_ask_dollars:'0.5000',no_bid_dollars:'0.5000',no_ask_dollars:'0.5000'};
  if(incident)Object.assign(market,noIncident?{yes_bid_dollars:'0.4800',yes_ask_dollars:'0.5300',no_bid_dollars:'0.4700',no_ask_dollars:'0.5200'}:{yes_ask_dollars:'0.5100',no_bid_dollars:'0.4900'});
+ const marketReference=refusalScenario?refusalOffer():referenceCents;
  if(ceilingReplay)Object.assign(market,isNo?
-   {yes_bid_dollars:(1-referenceCents/100).toFixed(4),no_ask_dollars:(referenceCents/100).toFixed(4),yes_ask_dollars:'0.5600',no_bid_dollars:'0.4400'}:
-   {yes_bid_dollars:'0.4400',no_ask_dollars:'0.5600',yes_ask_dollars:(referenceCents/100).toFixed(4),
-    no_bid_dollars:(1-referenceCents/100).toFixed(4)});
+   {yes_bid_dollars:(1-marketReference/100).toFixed(4),no_ask_dollars:(marketReference/100).toFixed(4),yes_ask_dollars:'0.5600',no_bid_dollars:'0.4400'}:
+   {yes_bid_dollars:'0.4400',no_ask_dollars:'0.5600',yes_ask_dollars:(marketReference/100).toFixed(4),
+    no_bid_dollars:(1-marketReference/100).toFixed(4)});
  // Like the Direct-only qualification, require the complete venue tick grid.
  if(quoteSwing||combinedZero)Object.assign(market,{price_level_structure:'tapered_deci_cent',price_ranges:[{start:'0.0000',end:'0.1000',step:'0.0010'},{start:'0.1000',end:'0.9000',step:'0.0100'},{start:'0.9000',end:'1.0000',step:'0.0010'}]});
  const archive=latency?[3,2,1].map(n=>economicSettlementFixture(at-n*45000,false,n)):[];
@@ -1182,6 +1191,49 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
  let wireSql=0;
  let single=0,projected=0,queries=0,preparedGates=0,rechecks=0,claimChanged=false,failure="",gateReason="",outcome="";
  const modelDelay=delayFee||["incident","fixed","slow","off"].includes(latency??"")||(ceilingReplay&&latency==="price");
+ // Observe only. Each release sees the same original production clock,
+ // real PostgreSQL callbacks, authenticated history and loopback transport.
+ const measureZero=classRecross&&process.env.STRATA_FIXTURE_ENABLE_REFUSAL==="true";
+ const freshClock=measureZero&&process.env.STRATA_FIXTURE_FRESH_CLOCK==="true";
+ type Trace={provider:number;origin:number;stage:string;spans:[string,number,number][];sql:Record<string,number[]>};
+ let trace:Trace|undefined;
+ const ms=(n:number)=>Math.round(n*100)/100;
+ if(measureZero){
+   DirectEntrySource.prototype.capture=async function(...args){
+     const id=await baselineCapture.apply(this,args);
+     if(id){
+       const event=this.readConsumedBrtiDiagnostic();assert.ok(event?.current);
+       trace={provider:event.providerAtMs,origin:performance.now(),stage:"captured",spans:[],sql:{}};
+     }
+     return id;
+   };
+   ProductionExecutor.prototype.startTiming=function(stage,context){
+     const done=originalTiming.call(this,stage,context),t=trace;
+     if(!t)return done;
+     const prev=t.stage,start=performance.now();t.stage=stage;
+     return (result,extra)=>{
+       t.spans.push([stage,ms(start-t.origin),ms(performance.now()-start)]);
+       t.stage=prev;return done(result,extra);
+     };
+   };
+   ProductionLedger.prototype.transaction=async function(this:ProductionLedger,body,options){
+     const t=trace;
+     if(!t)return originalTransaction.call(this,body,options);
+     const start=performance.now(),where=t.stage;
+     try{
+       return await originalTransaction.call(this,async(tx,a)=>{
+         const port=tx as unknown as {query:(...args:unknown[])=>Promise<unknown>};
+         const raw=port.query;
+         port.query=async function(...args){
+           const stage=t.stage,at=performance.now();
+           try{return await raw.apply(this,args);}
+           finally{(t.sql[stage]??=[]).push(ms(performance.now()-at));}
+         };
+         try{return await body(tx,a);}finally{port.query=raw;}
+       },options);
+     }finally{t.spans.push(["tx/"+where,ms(start-t.origin),ms(performance.now()-start)]);}
+   } as typeof originalTransaction;
+ }
  const sinceTick=()=>Date.now()-providerAt;
  const mark=(name:string)=>{if(providerAt)times[name]??=sinceTick();};
  const delay=waitForFixtureElapsed;
@@ -1242,6 +1294,12 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
    };
    ProductionLedger.prototype.transaction=async function(this:ProductionLedger,body,options){
      if(!providerAt||outcome)return originalTransaction.call(this,body,options);
+     if(refusalPressure&&times.prepare_entryEnd!==undefined&&times.dispatch===undefined&&
+       refusalRound===2&&times.claimPause===undefined){
+       mark("claimPause");
+       await delay(providerAt+times.claimPause,72);
+       mark("claimResume");
+     }
      if(times.dispatch!==undefined&&!claimChanged){
        claimChanged=true;
        // Inject only after the real dispatch claim commits, outside the next
@@ -1335,7 +1393,8 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
        const cents=Math.round(Number(value.bestAskDollars)*100);
        if(prep){
          sampled=cents;
-         assert.ok(value.asks.some(l=>Number(l.priceDollars)===(firstAsk===45 ? .46 : firstAsk/100)));
+         if(refusalScenario&&refusalRound<2)assert.equal(cents,53);
+         else assert.ok(value.asks.some(l=>Number(l.priceDollars)===(firstAsk===45 ? .46 : firstAsk/100)));
        }else{
          lastAsk=cents;
          if(fourthRefusal)freshDebit50=value.fee.cashRisk?.entryCashDebitPerContractMicros??0;
@@ -1389,13 +1448,18 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      }finally{await tx.query("ROLLBACK TO SAVEPOINT source_without_intent");}
    };
    ProductionExecutor.prototype.dispatch=async function(id){
-     if(firstClient&&changedReleaseRejected===0){
+     // The deliberate SHA mismatch consumes the prepared handoff by design.
+     // Keep that independent negative in the original qualification profile.
+     // The A/B clock profile instead measures one untouched first dispatch.
+     if(firstClient&&!freshClock&&changedReleaseRejected===0){
        const check=async()=>(await setup.query(`SELECT state,dispatch_at,reserved_micros,capability_digest
          FROM public.v13_production_intent WHERE id=$1 AND account_id=$2`,[id,account])).rows[0];
        const before=await check();
        assert.equal(before.state,"PREPARED");assert.equal(before.dispatch_at,null);
        process.env.STRATA_NATIVE_ZERO_RECROSS_SHA="b".repeat(40);
-       try{await assert.rejects(originalDispatch.call(this,id),/native_recross_dispatch_custody/);}
+       try{await assert.rejects(originalDispatch.call(this,id),
+         measureZero&&process.env.STRATA_CHAMPION_RECROSS_READ_BATCH_ENABLED==="true"
+           ?/native_recross_read_binding_changed/:/native_recross_dispatch_custody/);}
        finally{process.env.STRATA_NATIVE_ZERO_RECROSS_SHA=sha;}
        assert.deepEqual(await check(),before);
        assert.equal(nativeFences,1);assert.equal(transportMutations,0);
@@ -1506,6 +1570,13 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
   const u=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
   const path=u.pathname,method=init?.method??'GET';
   if(recorder&&method==="POST"&&init){
+    if(measureZero){
+      assert.ok(trace);
+      console.log("NATIVE_ZERO_STAGES",JSON.stringify({durable,index:recorder.records.length,
+        captureAgeMs:ms(Date.now()-trace.provider-(performance.now()-trace.origin)),transportAgeMs:Date.now()-trace.provider,
+        spans:trace.spans,sql:trace.sql}));
+      trace=undefined;
+    }
     mark("transport");return recorder.send(u,init);
   }
   if(nativeZero&&(method!=='GET'||(input instanceof Request&&input.method!=='GET'))){
@@ -1773,8 +1844,9 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      const final=times.final_preparation!==undefined;
      const preparing=times.prepare_entry!==undefined;
      if(!preparing)initialBook=true;
+     const displayed=refusalScenario?(preparing&&refusalRound<2?53:refusalOffer()):referenceCents;
      const bids=final?[[(1-finalAsk/100).toFixed(4),latency==="price"&&isNo&&finalAsk===48?'26.99':'100.00']]:
-       preparing&&firstAsk===45?[['0.5400','100.00'],['0.5500','100.00']]:[[(1-referenceCents/100).toFixed(4),'100.00']];
+       preparing&&firstAsk===45?[['0.5400','100.00'],['0.5500','100.00']]:[[(1-displayed/100).toFixed(4),'100.00']];
      const other=[['0.4400','100.00']];
      const resp=respond({orderbook_fp:{yes_dollars:isNo?bids:other,no_dollars:isNo?other:bids}});
      Object.defineProperty(resp,'url',{value:u.href});return resp;
@@ -1986,6 +2058,22 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
      if(amendClass){
        assert.ok(amendment);
        policy=amendment.id;policyHash=amendment.hash;revokePricing=amendment.withdraw;
+       if((refusalScenario&&!refusalOff)||(classRecross&&process.env.STRATA_FIXTURE_ENABLE_REFUSAL==="true")){
+         const sql=readFileSync("../../docs/qualification/champion-fresh-after-refusal.sql","utf8");
+         await setup.query(sql);
+         const restricted=await nativeRuntime.connect();
+         try{
+           await restricted.query("BEGIN READ ONLY");
+           const gate=await restricted.query(readFileSync("../../docs/qualification/champion-fresh-after-refusal-worker-preflight.sql","utf8"));
+           assert.equal(gate.rows.length,1);
+           const checks=Object.values(gate.rows[0]);
+           assert.ok(checks.length&&checks.every(v=>v===true),JSON.stringify(gate.rows[0]));
+           console.log("CLASS_REFUSAL_ROLE_VERIFIED",JSON.stringify(gate.rows[0]));
+         }finally{
+           try{await restricted.query("ROLLBACK");}finally{restricted.release();}
+         }
+         process.env.STRATA_CHAMPION_FRESH_AFTER_REFUSAL_ENABLED="true";
+       }
      }else assert.equal(amendment,null);
    }
    await setup.query("UPDATE public.v13_production_account SET kill_switch=false,execution_enabled=true WHERE id=$1",[account]);
@@ -2144,6 +2232,86 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
       JOIN public.v13_production_position p ON p.id=i.id AND p.account_id=i.account_id
       JOIN public.v13_production_account a ON a.id=i.account_id
       WHERE i.account_id=$1 AND i.kind='ENTRY' AND i.market=$2 ORDER BY i.created_at`,[account,successor])).rows;
+    if(refusalScenario){
+      assert.ok(actualV2Executor&&recorder&&nativeRuntime);
+      const status=async()=>({refusalRound,sampled,times,...await describe()});
+      const flat=async()=>{
+        const row=(await setup.query(`SELECT a.reserved_micros::text AS reserve,
+         (SELECT count(*)::int FROM public.v13_production_position WHERE account_id=a.id AND quantity_hundredths<>0) AS held,
+         (SELECT count(*)::int FROM public.v13_production_intent WHERE account_id=a.id AND market=$2) AS intents
+         FROM public.v13_production_account a WHERE id=$1`,[account,successor])).rows[0];
+        assert.deepEqual(row,{reserve:"0",held:0,intents:0});
+        assert.equal(recorder!.records.length,0);assert.equal(nativeFences,0);assert.equal(transportMutations,0);
+      };
+      const sources=async()=> (await setup.query(`SELECT id,entry_generation,evidence_bytes,evidence_sha256
+        FROM public.strata_direct_entry_source WHERE account_id=$1 AND market_ticker=$2
+        ORDER BY observed_at`,[account,successor])).rows;
+      const refuseCount=refusalOff?1:2;
+      for(let index=0;index<refuseCount;index++){
+        await until(async()=>times.prepare_entryEnd!==undefined,status,10000);
+        assert.equal(sampled,53);
+        await flat();
+        const prior=await sources();assert.equal(prior.length,index+1);
+        const item=prior[index],source=JSON.parse(item.evidence_bytes).source;
+        assert.equal(source.entry_offer,refusalOffer()/100);
+        assert.equal(source.signal,"SCOUT");assert.equal(source.fresh_cross,true);
+        assert.equal(source.direction,isNo?"DOWN":"UP");
+        assert.equal(item.entry_generation,index?2:1);
+        assert.equal(source.class_refusal_of,refusalHistory.at(-1)?.id);
+        if(!refusalOff){
+          const receipts=(await setup.query(`SELECT source_id,source_sha256,best_ask_micros,class_ceiling,
+            extract(epoch FROM recorded_at)*1000 AS recorded FROM private.strata_champion_price_refusal
+            WHERE account_id=$1 AND crossing_key=$2 ORDER BY recorded_at`,[account,successor+":first"])).rows;
+          assert.equal(receipts.length,index+1,JSON.stringify(await status()));
+          const refusal=receipts[index];
+          assert.equal(refusal.source_id,item.id);assert.equal(refusal.source_sha256,item.evidence_sha256);
+          assert.equal(Number(refusal.best_ask_micros),530000);
+          assert.equal(refusal.class_ceiling.executionCeilingMicros,520000);
+          assert.equal(refusal.class_ceiling.observedOffer,source.entry_offer);
+          assert.ok(Number(refusal.recorded)>=source.brti.sourceTimestampMs);
+          if(index){
+            assert.ok(source.brti.sourceTimestampMs>refusalHistory[index-1].recorded);
+            assert.ok(source.class_previous.sourceTimestampMs>refusalHistory[index-1].recorded);
+            assert.ok(source.direct_quote_evidence.started>refusalHistory[index-1].recorded);
+          }else{
+            // The actual restricted runtime cannot backdate or edit receipts,
+            // or acquire the old V1 price-retry route for the same source.
+            const table="private.strata_champion_price_refusal";
+            await assert.rejects(nativeRuntime.query("INSERT INTO "+table+"(recorded_at) VALUES(now())"),{code:"42501"});
+            await assert.rejects(nativeRuntime.query("UPDATE "+table+" SET recorded_at=now()"),{code:"42501"});
+            await assert.rejects(nativeRuntime.query("DELETE FROM "+table),{code:"42501"});
+            await assert.rejects(nativeRuntime.query(`INSERT INTO private.strata_direct_price_refusal
+             (source_id,account_id,crossing_key,owner_user_id,source_sha256,release_sha,policy_hash,reference_micros,best_ask_micros,reason)
+             SELECT source_id,account_id,crossing_key,owner_user_id,source_sha256,release_sha,policy_hash,
+             520000,best_ask_micros,'live_money_best_ask_above_signal_ceiling' FROM private.strata_champion_price_refusal
+             WHERE source_id=$1`,[item.id]),/class_legacy_refusal_forbidden/);
+          }
+          refusalHistory.push({id:item.id,provider:source.brti.sourceTimestampMs,recorded:Number(refusal.recorded)});
+        }
+        // A cheaper quote on the same side is insufficient. Observe at least
+        // two completed scans before generating the opposite-side BRTI.
+        refusalRound++;Object.assign(market,isNo?{yes_bid_dollars:"0.5000",no_ask_dollars:"0.5000"}:
+          {no_bid_dollars:"0.5000",yes_ask_dollars:"0.5000"});
+        // Reset only the harness stopwatch for the next independent capture.
+        // Never replace a timestamp in a worker sample, receipt or clock.
+        providerAt=0;for(const k of Object.keys(times))delete times[k];
+        let scans=completedNativeObservations;
+        await until(async()=>completedNativeObservations>=scans+2,status,8000);
+        await flat();assert.equal((await sources()).length,index+1);
+        btc=isNo?100004:99996;
+        scans=completedNativeObservations;
+        await until(async()=>completedNativeObservations>=scans+2,status,8000);
+        await flat();assert.equal((await sources()).length,index+1);
+        btc=isNo?99989:100011;
+      }
+      if(refusalOff){
+        await until(async()=>(await setup.query(`SELECT 1 FROM private.strata_live_decision_log_v1
+         WHERE execution_account_id=$1 AND reason_code='crossing_already_consumed' LIMIT 1`,[account])).rowCount===1,status,8000);
+        await flat();assert.equal((await sources()).length,1);
+        console.log("CLASS_REFUSAL_DISABLED_PASS",JSON.stringify({durable,consumed:true,orders:0}));
+        return;
+      }
+    }
     if(ackGap){
       const status=async()=>({gapReads,nativeFences,outcome,failure,...await describe()});
       await until(async()=>gapReads>=2,status,9000);
@@ -2342,6 +2510,56 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
       const reference=process.env.STRATA_DISPOSABLE_BRTI_BASELINE==="true";
       const serial=reference||latency==="off";
       const summary={latency,durable,reference,signedLocalRequests:recorder?.records.length??0,...await status(),state:one.state,reserve:Number(one.account_reserve)};
+      if(refusalScenario){
+        const predecessor=refusalHistory[1];
+        assert.equal(one.decision.source.class_refusal_of,predecessor.id);
+        assert.equal(one.entry_generation,2);
+        assert.ok(providerAt>predecessor.recorded);
+        assert.equal(one.decision.source.price_retry_of,undefined);
+        assert.ok(one.decision.source.class_previous.sourceTimestampMs>predecessor.recorded);
+        assert.ok(one.decision.source.direct_quote_evidence.started>predecessor.recorded);
+        if(latency==="late"){
+          assert.ok(times.sourceEnd<=3000&&times.feeFence>3000);
+          assert.equal(failure,"production_final_wire_source_expired");
+          assert.equal(gateReason,"brti_expired");
+          assert.equal(recorder!.records.length,0);assert.equal(one.state,"BLOCKED");
+          assert.equal(Number(one.account_reserve),0);
+          console.log("CLASS_REFUSAL_LATE_PASS",JSON.stringify({sourceMs:times.sourceEnd,feeFenceMs:times.feeFence,orders:0}));
+          return;
+        }
+        if(refusalPressure){
+          console.log("CLASS_REFUSAL_PRESSURE",JSON.stringify({times,outcome,failure}));
+          assert.ok(delayedFee&&times.feeFence-times.fee>=448);
+          assert.ok(times.claimResume-times.claimPause>=72);
+        }
+        assert.equal(outcome,isNo?"post_uncertain":"reconciliation_required");
+        assert.equal(Number(one.account_reserve),14580000);assert.equal(one.state,"UNKNOWN");
+        assert.equal(recorder!.records.length,1);assert.equal(nativeFences,1);
+        assert.equal(times.wire_source_admission<=3000,true);
+        const chain=(await setup.query(`SELECT id,class_generation FROM public.strata_direct_entry_source
+          WHERE account_id=$1 AND market_ticker=$2 ORDER BY class_generation`,[account,successor])).rows;
+        assert.deepEqual(chain.map(x=>[x.id,Number(x.class_generation)]),
+          [[refusalHistory[0].id,0],[predecessor.id,1],[one.direct_source_id,2]]);
+        assert.equal((await setup.query("SELECT count(*)::int AS n FROM private.strata_champion_price_refusal WHERE account_id=$1",[account])).rows[0].n,2);
+        assert.equal(transportMutations,0);assert.deepEqual(httpErrors,[]);
+        assert.ok(nativeRuntime);
+        await assert.rejects(nativeRuntime.query(`INSERT INTO public.v13_production_intent
+          SELECT (jsonb_populate_record(NULL::public.v13_production_intent,to_jsonb(i)||
+            jsonb_build_object('id',$2::text,'client_order_id',$3::text,'direct_source_id',$4::text))).*
+            FROM public.v13_production_intent i WHERE i.id=$1`,
+          [one.id,randomUUID(),'v13p-'+randomUUID(),predecessor.id]),/class_refused_source_retired/);
+        const replayed=await nativeRuntime.query(`INSERT INTO public.strata_direct_entry_source
+          (id,account_id,market_ticker,crossing_key,observed_at,oldest_source_at,closes_at,evidence_bytes,evidence_sha256)
+          SELECT id,account_id,market_ticker,crossing_key,observed_at,oldest_source_at,closes_at,evidence_bytes,evidence_sha256
+          FROM public.strata_direct_entry_source WHERE id=$1 RETURNING id`,[one.direct_source_id]);
+        assert.equal(replayed.rowCount,0);
+        assert.equal((await entries()).length,1);assert.equal(recorder!.records.length,1);
+        console.log("CLASS_REFUSAL_FRESH_PASS",JSON.stringify({durable,side:sideExpected,refusals:2,
+          signal:referenceCents,finalAsk,quantity:one.request.contracts,pinnedCents:ceilingCents,
+          reserveCents:expectedAllIn,transportAgeMs:times.transport,outcome,loopback:nativeFences,
+          duplicatePrevented:true,orders:0}));
+        return;
+      }
       // Preserve sanitized timings even when the machine genuinely misses a deadline.
       console.log("STRATA_LATENCY_MEASURED",JSON.stringify(summary));
       assert.ok(preparedGates>=1&&claimChanged);
@@ -2459,11 +2677,16 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
     await assert.rejects(actualV2Executor!.prepareEntry(next.direct_source_id),/native_recross_requires_new_worker_observation|production_source_not_qualifying_champion/);
     await actualV2Executor!.dispatch(next.id);
     assert.equal((await entries()).length,2);assert.equal(nativeFences,2);
-    assert.equal(orphanRejected,1);assert.equal(changedReleaseRejected,1);
+    assert.equal(orphanRejected,1);assert.equal(changedReleaseRejected,freshClock?0:1);
     assert.equal(transportMutations,0);assert.equal(submitted.length,0);assert.deepEqual(httpErrors,[]);assert.deepEqual(nativeFailures,[]);
     assert.equal((await setup.query("SELECT to_regnamespace('strata_terminal_zero_candidate') IS NULL no_review")).rows[0].no_review,true);
     if(horizon)await horizon.finish();
     if(classRecross){
+      if(process.env.STRATA_FIXTURE_ENABLE_REFUSAL==="true"){
+        const receipts=await setup.query("SELECT 1 FROM private.strata_champion_price_refusal WHERE account_id=$1",[account]);
+        assert.equal(receipts.rowCount,0);
+        console.log("NATIVE_ZERO_UNCHANGED_REFUSAL_ENABLED");
+      }
       assert.equal(recorder?.records.length,2);
       assert.equal(recorder!.records[0]!.orderId,old.exchange_order_id);
       assert.deepEqual(recorder!.records.map(r=>r.body),[old,next].map(row=>encodeProductionOrder(row.request)));

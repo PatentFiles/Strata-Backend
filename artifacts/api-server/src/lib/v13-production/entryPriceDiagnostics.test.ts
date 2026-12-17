@@ -73,3 +73,29 @@ test('only genuine attached full-read timings survive; provider RTT stays unmeas
  assert.equal(captureEntryPriceDiagnostics(source,{...timedBook})?.evidenceReads,undefined,
   'timing belongs to exact evidence object; copying does not manufacture provenance');
 });
+
+import {recordPrepareEntryPriceFacts,getPrepareEntryPriceFacts,normalizePrepareEntryPriceFacts,PREPARE_ENTRY_PRICE_REFUSAL} from './entryRefusalAudit';
+import {CLASS_IOC_V2,CLASS_HASH,CLASS_SET,type ClassExecutionCeiling} from '../v13ClassIocTerms';
+for(const signal of ['SCOUT','CONFIRM'] as const){
+ test('class refusal records the actual '+signal+' cap and keeps the observed price',()=>{
+  const cap=signal==='SCOUT'?520000:530000;
+  const limit={version:CLASS_IOC_V2,signal,parameterSetId:CLASS_SET,parameterHash:CLASS_HASH,scoutMicros:520000,
+    confirmMicros:530000,observedOffer:.48,executionCeilingMicros:cap} as ClassExecutionCeiling;
+  for(const direction of ['UP','DOWN']){
+   const s={...source,signal,direction},ask=(cap+10000)/1e6;
+   const b={...book,bestAskDollars:ask.toFixed(4),asks:[{priceDollars:ask.toFixed(4),availableContracts:'27'}]};
+   const d=captureEntryPriceDiagnostics(s,b,limit)!;
+   assert.equal(d.effectiveCeiling,cap/1e6);
+   assert.equal(captureEntryPriceDiagnostics(s,b)?.effectiveCeiling,.48);
+   const e=new Error(PREPARE_ENTRY_PRICE_REFUSAL);
+   recordPrepareEntryPriceFacts(e,d);
+   const facts=getPrepareEntryPriceFacts(e)!;
+   assert.deepEqual(facts,{priceClass:signal,referenceOfferMicros:480000,effectiveCeilingMicros:cap,recheckAskMicros:cap+10000});
+   for(const wrong of [{recheckAskMicros:cap},{effectiveCeilingMicros:cap+1},{priceClass:'OTHER'},
+     {referenceOfferMicros:cap+1},{priceClass:undefined}])
+      assert.equal(normalizePrepareEntryPriceFacts({...facts,...wrong}),undefined);
+   assert.equal(captureEntryPriceDiagnostics({...s,bot_strategy_id:'unrelated'},b,limit),undefined);
+   assert.equal(captureEntryPriceDiagnostics(s,b,{...limit,parameterHash:'f'.repeat(64)}),undefined);
+  }
+ });
+}

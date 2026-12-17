@@ -49,3 +49,61 @@ test('release scripts contain no fixed Git literals or account-maintenance gates
   assert.doesNotMatch(text,/strata_maintenance_|strata_pin_fence|owner_maintenance|UPDATE\s+(?:public\.)?v13_production_account|DELETE\s+FROM|INSERT\s+INTO/i);
  }
 });
+
+import {checkReplacement, idleSql} from './railway-replacement-guard.mjs';
+const clear = {visible:true,workers_idle:true,starts_idle:true,capital_idle:true,
+ intents_idle:true,protective_idle:true,withdrawals_idle:true};
+
+test('replacement only: every check must be literally true, rollback even on refusal',async()=>{
+ const cases=[[],[clear,clear],[{}],[{...clear,visible:1}],Error('cancelled'),
+  ...Object.keys(clear).flatMap(k=>[false,null,undefined].map(v=>[{...clear,[k]:v}]))];
+ for(const rows of cases){
+  const statements=[];
+  await assert.rejects(checkReplacement({async query(sql,args){
+   statements.push(sql);
+   if(sql===idleSql){
+    assert.deepEqual(args,[false]);
+    if(rows instanceof Error)throw rows;
+    return {rows};
+   }
+  }},{}));
+  assert.equal(statements[0],'BEGIN READ ONLY');
+  assert.equal(statements.at(-1),'ROLLBACK');
+  assert.equal(statements.filter(s=>s===idleSql).length,1);
+ }
+});
+test('replacement only: deployment check is called before success and never on API cold boot',async()=>{
+ for(const enabled of ['true','false','TRUE',undefined]){
+  let n=0;
+  assert.deepEqual(await checkReplacement({async query(sql,args){
+   if(sql===idleSql){n++;assert.deepEqual(args,[enabled==='true']);return {rows:[clear]};}
+  }},{STRATA_ECONOMIC_EXIT_FINALITY_ENABLED:enabled}),clear);
+  assert.equal(n,1);
+ }
+ const preflight=readFileSync(new URL('railway-preflight.mjs',import.meta.url),'utf8');
+ assert.match(preflight,/await checkReplacement\(client,process.env\)[\s\S]*event:'railway_readiness'/);
+ assert.doesNotMatch(readFileSync(new URL('railway-launch.mjs',import.meta.url),'utf8'),/checkReplacement/);
+});
+
+import {createRequire} from 'node:module';
+import {routeEnvironment,routeListener} from './railway-api-routing.mjs';
+test('opt-in uses the shared pg client startup tag without changing disabled launches',()=>{
+ const {Client}=createRequire(new URL('../artifacts/api-server/package.json',import.meta.url))('pg');
+ const identity='11111111-1111-4111-8111-111111111111';
+ const e={...env,RAILWAY_ENVIRONMENT_ID:identity,RAILWAY_SERVICE_ID:identity,RAILWAY_DEPLOYMENT_ID:identity,
+  DATABASE_URL:'postgres://db.'+'a'.repeat(20)+'.supabase.co/test'};
+ const enabled={...e,STRATA_RAILWAY_ROUTED_CUTOVER:'true'};
+ const tagged=routeEnvironment(releaseEnvironment(enabled,build),build);
+ assert.equal(e,routeEnvironment(e,build));
+ const app=()=>{};assert.equal(routeListener(app,null,e),app);
+ const previous=process.env.PGAPPNAME;
+ try{
+  process.env.PGAPPNAME=tagged.PGAPPNAME;
+  // Inspect the driver parameters without connecting to any host.
+  const pg=new Client({connectionString:e.DATABASE_URL});
+  assert.equal(pg.getStartupConf().application_name,'strata-api:'+identity);
+ }finally{if(previous===undefined)delete process.env.PGAPPNAME;else process.env.PGAPPNAME=previous;}
+ for(const change of [{RAILWAY_DEPLOYMENT_ID:undefined},{RAILWAY_SERVICE_ID:undefined},
+   {RAILWAY_ENVIRONMENT_ID:undefined},{DATABASE_URL:e.DATABASE_URL+'?options=-cfoo=1'}])
+  assert.throws(()=>routeEnvironment({...enabled,...change},build));
+});

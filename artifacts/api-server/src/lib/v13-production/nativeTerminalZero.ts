@@ -5,6 +5,7 @@ import {liveBrtiMode} from "../strata/liveBrtiRelease";
 import {canonical,digest,requireProof,type Snapshot} from "./types";
 import {identity,type Account,type ReconciliationReceipt} from "./ledger";
 import type {DirectEvaluation} from "./directEntrySource";
+import {signedRecrossFailure} from "./nativeRecrossAudit";
 import {reconciliationObservation} from "./reconciliationObservation";
 
 export const nativeKey=(market:string)=>market+":brti-zero:1";
@@ -128,7 +129,7 @@ export class NativeTerminalZero {
       original.market_ticker===i.market&&original.market_close_ms===source.market_close_ms&&original.target===source.target&&
       original.worker_pin?.credentialFingerprint===a.key_fingerprint&&original.worker_pin?.releaseSha===this.releaseSha&&
       original.brti&&original.brti.sourceTimestampMs<o.previous.sourceTimestampMs&&
-      !original.price_retry_of&&!original.native_zero&&!original.bot_strategy_id&&
+      !original.class_refusal_of&&!original.price_retry_of&&!original.native_zero&&!original.bot_strategy_id&&
       canonical(original)===canonical(i.decision.source),"native_recross_original_source_invalid");
     const initial=i.decision.executionCeiling as ClassExecutionCeiling|undefined;
     if(initial!==undefined||ceiling!==undefined) {
@@ -158,10 +159,16 @@ export class NativeTerminalZero {
     }
     for(const s of [b.snapshot,c.snapshot,...(claimed?.snapshot?[claimed.snapshot]:[])]){
       const order=uniqueZero(s,i.market);
-      requireProof((s!==claimed?.snapshot||s.observedAtMs>=c.snapshot.observedAtMs)&&order&&order.orderId===i.exchange_order_id&&canonical(order.request)===canonical(i.request)&&
+      const matches=(s!==claimed?.snapshot||s.observedAtMs>=c.snapshot.observedAtMs)&&order&&order.orderId===i.exchange_order_id&&canonical(order.request)===canonical(i.request)&&
         order.request.side===i.side&&canonical(s.identity)===canonical(identity(a))&&s.historyFromMs<=at(i.created_at)&&
-        at(i.dispatch_at)<=s.observedAtMs&&s.observedAtMs<=now&&now-s.observedAtMs<=5000,
-        "native_recross_signed_order_changed");
+        at(i.dispatch_at)<=s.observedAtMs&&s.observedAtMs<=now;
+      if(!(matches&&now-s.observedAtMs<=5000)){
+        // Keep the exact gate and error. Sample at the fence, not when telemetry drains.
+        throw signedRecrossFailure(source,!claimed?"prepare":claimed.state==="PREPARED"?"claim":"final",
+          s===b.snapshot?"earlier":s===c.snapshot?"current":"final",
+          matches===true&&Number.isSafeInteger(s.observedAtMs)&&s.observedAtMs>0&&now-s.observedAtMs>5000,
+          now,b.snapshot.observedAtMs,c.snapshot.observedAtMs,claimed?.snapshot?.observedAtMs);
+      }
     }
   }
 }
