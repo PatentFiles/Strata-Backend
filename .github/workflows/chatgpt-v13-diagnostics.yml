@@ -670,6 +670,11 @@ jobs:
           echo "/usr/lib/postgresql/${{ matrix.postgres }}/bin" >> "$GITHUB_PATH"
       - name: Pin Warren import boundaries, independent routing and unchanged baseline decisions
         run: pnpm --filter @workspace/api-server test:warren-buffett
+      - name: Isolated Warren policy, authenticated routing, selection and immutable exit evidence
+        working-directory: artifacts/api-server
+        run: |
+          pnpm run test:warren-experiments
+          pnpm run test:warren-experiments-postgres
       - name: Execute frozen Warren accounting, partial fills, no-send, unknown recovery and restart
         working-directory: artifacts/api-server
         run: |

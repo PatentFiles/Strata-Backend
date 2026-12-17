@@ -1,3 +1,4 @@
+import {verifiedWarrenMaximum,type WarrenPricePermission} from './experiments/valuePolicy';
 import {matchesClassTerms,type ClassExecutionCeiling} from "./v13ClassIocTerms";
 import {prepareVerifiedEntryFeeRepricing,validEntryFeePriceGrid} from "./entryCashFeeRepricing";
 import {digest} from "./v13-production/types";
@@ -75,7 +76,7 @@ export function directChampionCeiling(signal:V13ExecutionSignal,offer:number):nu
  const cap=signal==="SCOUT"?champion.scoutMaxOffer:signal==="CONFIRM"?champion.confirmMaxOffer:null;
  return cap!==null&&Number.isFinite(cap)&&Number.isFinite(offer)&&offer>0&&offer<=cap?offer:null;
 }
-export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V13ExecutionDirection;referenceOffer:number;
+export function planCashBoundEntry(input:{warrenPricePermission?:WarrenPricePermission;signal:V13ExecutionSignal;direction:V13ExecutionDirection;referenceOffer:number;
  maxStakeCents:number;bestAskDollars:string|null;askLevels:V13DepthLevel[];fee:V13VerifiedFeeEvidence;budgetCents:number;retainQualifiedReference?:boolean;holdPolicyHash?:string;sealQualifiedCeiling?:boolean;executionCeiling?:ClassExecutionCeiling}):
  {ok:true;plan:V13IocEntryPlan;cashRisk:V13EntryCashProof;feeEvidence:V13VerifiedFeeEvidence}|{ok:false;reason:string}{
  const {fee,budgetCents,holdPolicyHash,executionCeiling:c}=input;
@@ -100,7 +101,9 @@ export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V1
  // computed at the single immutable signal ceiling, even if no seller
  // currently quotes that exact tick. Never add a synthetic depth level.
  if(input.sealQualifiedCeiling===true){
-  const ceiling=c===undefined?directChampionCeiling(input.signal,input.referenceOffer):c.executionCeilingMicros/1e6;
+  const valueMaximum=verifiedWarrenMaximum(input.warrenPricePermission);
+  const ceiling=c===undefined?(valueMaximum===null?directChampionCeiling(input.signal,input.referenceOffer):
+   input.referenceOffer<=valueMaximum/1e6?valueMaximum/1e6:null):c.executionCeilingMicros/1e6;
   if(ceiling===null||!direct||!reprice||!input.retainQualifiedReference||!holdPolicyHash||holdPolicyHash!==fee.cashRisk!.policyHash||
      !Number.isSafeInteger(input.maxStakeCents)||input.maxStakeCents!==1500||budgetCents>1500||
      !Number.isFinite(ceiling)||ceiling<=0||ceiling>=1||!Array.isArray(input.askLevels)||

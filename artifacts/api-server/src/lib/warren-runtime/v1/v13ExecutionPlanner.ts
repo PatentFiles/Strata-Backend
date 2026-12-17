@@ -1,3 +1,4 @@
+import {verifiedWarrenMaximum,type WarrenPricePermission} from './experiments/valuePolicy';
 import {matchesClassTerms, type ClassExecutionCeiling} from "./v13ClassIocTerms";
 export type V13ExecutionSignal = "SCOUT" | "CONFIRM";
 export type V13ExecutionDirection = "UP" | "DOWN";
@@ -75,6 +76,7 @@ function expectedCostForContracts(
  * account-level risk checks are intentionally layered after this planner.
  */
 export function planV13IocEntry(input: {
+  warrenPricePermission?:WarrenPricePermission;
   executionCeiling?: ClassExecutionCeiling;
   signal: V13ExecutionSignal;
   direction: V13ExecutionDirection;
@@ -115,7 +117,9 @@ export function planV13IocEntry(input: {
   const c = input.executionCeiling;
   if (c !== undefined && !matchesClassTerms(c,input.signal,input.referenceOffer))
     return {ok:false,reason:"invalid_input"};
-  const maximumPrice = c === undefined ? Math.min(signalCap(input.signal), input.referenceOffer)
+  const warrenMax=verifiedWarrenMaximum(input.warrenPricePermission);
+  if(input.warrenPricePermission!==undefined&&(warrenMax===null||c!==undefined))return {ok:false,reason:'invalid_input'};
+  const maximumPrice = c === undefined ? Math.min(warrenMax===null?signalCap(input.signal):warrenMax/1e6, input.referenceOffer)
     : c.executionCeilingMicros / 1e6;
   if (!Number.isFinite(bestAsk) || bestAsk <= 0 || bestAsk >= 1) {
     return { ok: false, reason: "invalid_input" };

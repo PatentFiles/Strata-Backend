@@ -45,7 +45,9 @@ test('shared platform trust boundaries cannot silently drift from the qualified 
 });
 test('public composition contains two distinct engines and does not inherit Champion rollout flags for Warren',()=>{
  const source=readFileSync('src/lib/strata/sharedPersonalTradingControls.ts','utf8');
- assert.match(source,/createBotRuntimeRouter\(pool,championSession,warrenSession\)/);
+ assert.match(source,/createBotRuntimeRouter\(pool,/);
+ assert.ok(source.includes("(runtimeRole==='WARREN'||runtimeRole==='ROUTER')?closedRuntime():championSession"));
+ assert.ok(source.includes("(runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRuntime():warrenSession"));
  assert.match(source,/expectedBotId:CHAMPION_RUNTIME_BOT/);assert.match(source,/expectedBotId:WARREN_RUNTIME_BOT/);
  const w=source.slice(source.indexOf('const warrenSession='),source.indexOf('export const personalTradingSession'));
  for(const name of ['PUBLIC_METADATA_PREFETCH','FINAL_PUBLIC_METADATA_PREFETCH','EARLY_DIRECT_PUBLIC_METADATA_PREFETCH',

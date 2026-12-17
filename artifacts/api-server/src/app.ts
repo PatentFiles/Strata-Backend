@@ -1,3 +1,7 @@
+import {executionRouterSurface} from './lib/strata/executionRouterSurface';
+import {createStrataAccess,verifySupabaseAccessToken,remoteJwks} from './lib/strata/supabaseAuth';
+import {pool} from '@workspace/db';
+import {executionRuntimeRole,isolatedWarrenSurface} from './lib/strata/warrenRuntimeBoundary';
 import {ownerUnknownRecoveryCandidateCache} from "./middlewares/ownerUnknownRecoveryCandidateCache";
 import express, { type Express } from "express";
 import cors from "cors";
@@ -24,6 +28,18 @@ import {
 } from "./routes/pairCommissioningApproval";
 
 const app: Express = express();
+app.use(isolatedWarrenSurface(executionRuntimeRole()));
+if(executionRuntimeRole()==='ROUTER'){
+ const origins=(process.env.STRATA_WEB_ORIGIN??'').split(',').map(x=>x.trim());
+ app.use(cors({credentials:true,origin:(value,callback)=>callback(null,!value||origins.includes(value))}));
+ app.use(express.json({limit:'5mb'}));
+ app.use(express.raw({type:'*/*',limit:'5mb'}));
+ const authUrl=process.env.SUPABASE_URL;if(!authUrl)throw Error('supabase_url_missing');
+ const keys=remoteJwks(authUrl);
+ const requireOwner=createStrataAccess({verifyToken:token=>verifySupabaseAccessToken(token,{supabaseUrl:authUrl,keys}),
+  roleOf:async(subject)=>{const r=await pool.query('SELECT role FROM public.profiles WHERE id=$1::uuid',[subject]);return r.rows[0]?.role??null;}}).requireUser;
+ app.use(executionRouterSurface({db:pool,requireOwner,championOrigin:process.env.STRATA_CHAMPION_SERVICE_ORIGIN??'',warrenOrigin:process.env.STRATA_WARREN_SERVICE_ORIGIN??''}));
+}
 app.use(v13DevelopmentStagingMiddleware);
 
 // This development-only route must run before the reflected CORS policy and

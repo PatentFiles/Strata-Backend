@@ -1,3 +1,4 @@
+import type {WarrenPricePermission} from './experiments/valuePolicy';
 import {matchesClassPolicy,type ClassExecutionCeiling} from "./v13ClassIocTerms";
 import {planCashBoundEntry,type V13EntryCashRisk,type V13EntryCashProof} from "./v13EntryCashRisk";
 import {
@@ -32,6 +33,7 @@ export type V13VerifiedFeeEvidence = {
 };
 
 export type V13LiveMoneyEntryPreflightInput = {
+  warrenPricePermission?:WarrenPricePermission;
   policy: V13ApprovedLiveMoneyPolicy;
   strategyParameterSetId: string;
   strategyParameterHash: string;
@@ -129,6 +131,7 @@ export function preflightV13LiveMoneyEntry(
       return {ok:false,reason:"live_money_class_authority_unproven"};
   }
   const planInput={
+    warrenPricePermission:input.warrenPricePermission,
     executionCeiling:input.executionCeiling,
     signal: input.signal,
     direction: input.direction,

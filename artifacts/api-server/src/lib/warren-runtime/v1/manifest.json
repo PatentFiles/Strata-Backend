@@ -57,7 +57,8 @@
     "node:path",
     "node:perf_hooks",
     "pdfjs-dist/legacy/build/pdf.mjs",
-    "pg"
+    "pg",
+    "node:fs"
   ],
   "files": [
     {
@@ -388,7 +389,7 @@
       "source": "artifacts/api-server/src/lib/strata/directPrecisionRollout.ts",
       "path": "strata/directPrecisionRollout.ts",
       "sourceSha256": "1afa8aa00457a3b702b087e0d9005ab5e081cad9ec087f04840ea37b5fb79b2b",
-      "forkSha256": "630936e162b41e63206b0e0319df8d59f932985049960982712c01e8047743e9"
+      "forkSha256": "aeab45a0ab0314baaad434459c8eaa3c5a939af5e35cbf2d72ceb0951048de83"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/directRoundingOwnedAdapters.ts",
@@ -400,7 +401,7 @@
       "source": "artifacts/api-server/src/lib/strata/directRoundingRegistry.ts",
       "path": "strata/directRoundingRegistry.ts",
       "sourceSha256": "7d5a77dba17213aae3b09d2ff31604963b08e97352a0f9fb00c9ebbb411c9c0f",
-      "forkSha256": "e2e3fd90df4e04a824db1e92a4827077653f5c58d23ba67f0c331d4c8127a37c"
+      "forkSha256": "ded2c8b83800e699510e796b13f244f867070989414facf969b9020e3892f49f"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts",
@@ -838,7 +839,7 @@
       "source": "artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts",
       "path": "strata/personalExecutionSupervisor.ts",
       "sourceSha256": "128aab8e0c9132911c207b11ea2e65c8725cd0bd3dafdd842208d97ca8e651a8",
-      "forkSha256": "c91ffc9c55a55c3037051cc0f45e9b65f826d7b6dbb57280a1e8b90eaea4fd69"
+      "forkSha256": "8163eabc1e9637b3654e57b16ef7a176279d5768de411fc1ee3b9d06747f6ee9"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/personalHistoryMappingDiagnostic.ts",
@@ -1084,7 +1085,7 @@
       "source": "artifacts/api-server/src/lib/v13-production/directEntrySource.ts",
       "path": "v13-production/directEntrySource.ts",
       "sourceSha256": "fda8f669cf4a8ef788531d8eae60d34cc78057a87deb3efac4fa873c3d9babf8",
-      "forkSha256": "0a1a79600b21a02f58e575b004ceac7be456dc9df61db8a7f5e2dcc7a41ef662"
+      "forkSha256": "3222ab2a8f22e1e8453af608e71bc0bae2e37afcd4b2735f5ff54f9e00a1f89e"
     },
     {
       "source": "artifacts/api-server/src/lib/v13-production/directTargetReadiness.ts",
@@ -1132,7 +1133,7 @@
       "source": "artifacts/api-server/src/lib/v13-production/executor.ts",
       "path": "v13-production/executor.ts",
       "sourceSha256": "587930b7f06fd913409ac6ee73fd74a021f7c8a5dacf86fec5e32e804882bb64",
-      "forkSha256": "eb901493337b21ad02c2adc6e732ea06e0501b49cee350979a636009de75a984"
+      "forkSha256": "e2e60d681cf282cebf2503d5ed61ec4cf8010a6708bf7fce794b7f89c2f98155"
     },
     {
       "source": "artifacts/api-server/src/lib/v13-production/finalComparisonDiagnostics.ts",
@@ -1252,7 +1253,7 @@
       "source": "artifacts/api-server/src/lib/v13-production/sourceReference.ts",
       "path": "v13-production/sourceReference.ts",
       "sourceSha256": "f353920419b8a23db8f1f4bf0f76636dbfefec27d40987238ae232f2d36f9adb",
-      "forkSha256": "9dc03d4b49c2b8a530c52e8685ff656b1e773998a559d92b0bc5ca7e39330fa2"
+      "forkSha256": "0568ebc84b55e0f14d70c4c285fd40e9951b3966e3fa7e7b1e588ca0d4e91b5f"
     },
     {
       "source": "artifacts/api-server/src/lib/v13-production/stageTiming.ts",
@@ -1300,19 +1301,19 @@
       "source": "artifacts/api-server/src/lib/v13EntryCashRisk.ts",
       "path": "v13EntryCashRisk.ts",
       "sourceSha256": "dbe8a701e503f2eeeeb6c08f0cf149f8322615048a900bbdc1dcf013f3a5212a",
-      "forkSha256": "ddc830a7544fc930713ec874b63a070842d25d34ad0edd25527bc93de06049e6"
+      "forkSha256": "365cbb8fc593ce9bbfb6c8fabe1c49050eeceae01cdb2b2abb84bc3027ff744d"
     },
     {
       "source": "artifacts/api-server/src/lib/v13ExecutionPlanner.ts",
       "path": "v13ExecutionPlanner.ts",
       "sourceSha256": "e8d5292d32d7dd6884515c5a5dac9f88024a5ff6acbc1e63e1102be48195ba54",
-      "forkSha256": "e8d5292d32d7dd6884515c5a5dac9f88024a5ff6acbc1e63e1102be48195ba54"
+      "forkSha256": "9552b4f9d9a9730f349d126da16d82e1ed338fe4d767bfd4c12c5c5060b3667c"
     },
     {
       "source": "artifacts/api-server/src/lib/v13LiveMoneyEntryPreflight.ts",
       "path": "v13LiveMoneyEntryPreflight.ts",
       "sourceSha256": "e297c759abbd0dac622e06b603a5f5b442e6aefb0b8ea421218e772239292ed2",
-      "forkSha256": "a93464fccebdcf16857670da828aff76ec23ee4112c287c65516cde0176a09ca"
+      "forkSha256": "bc78422c4cd9feefe5303e7ce53cef6a7b8093c31b1972cccd8cf1bac1329702"
     },
     {
       "source": "artifacts/api-server/src/lib/v13LiveMoneyRisk.ts",
@@ -1331,9 +1332,58 @@
       "path": "strata/ownedRuntimeScope.ts",
       "sourceSha256": null,
       "forkSha256": "1b7547aeecdb98bc7ad9bddb6451fa2b39ca443d18e829f22e558850afdde832"
+    },
+    {
+      "source": null,
+      "path": "experiments/bindings.ts",
+      "sourceSha256": null,
+      "forkSha256": "f72d33ee7ba6a2a8aa972ed0f6bf231026fc6e6581bc1723e8484edf13704475"
+    },
+    {
+      "source": null,
+      "path": "experiments/calibration.ts",
+      "sourceSha256": null,
+      "forkSha256": "fa8429cd09dbf3364afc9a499a4d0b4eef928ac6cb2e42eeec32f790f5fc6bb6"
+    },
+    {
+      "source": null,
+      "path": "experiments/exitPolicy.ts",
+      "sourceSha256": null,
+      "forkSha256": "9c4b37b702cc164ccb7d63d723066e99cd01559f9c40d5627a8a451a19e4e0c8"
+    },
+    {
+      "source": null,
+      "path": "experiments/profiles.ts",
+      "sourceSha256": null,
+      "forkSha256": "1b8080ae2e6b4c67e970daffac1c57362d2593f7dc508efa4fc3a92572bc8dd4"
+    },
+    {
+      "source": null,
+      "path": "experiments/selection.ts",
+      "sourceSha256": null,
+      "forkSha256": "a3a882dad2f2f2f88216ae2c6660489d5a9190c5edd785bdc9750e2c95b28d60"
+    },
+    {
+      "source": null,
+      "path": "experiments/valuePolicy.ts",
+      "sourceSha256": null,
+      "forkSha256": "88716983b08cc37d44f49250e2dbf734424f4ff33caa3845c087bf10793203eb"
+    },
+    {
+      "source": null,
+      "path": "experiments/performance.ts",
+      "sourceSha256": null,
+      "forkSha256": "bf4c2f8073530a74dfc321caa7c5b675b8da58d75818923a5ec2f2e3afd02db4"
+    },
+    {
+      "source": null,
+      "path": "experiments/precision.ts",
+      "sourceSha256": null,
+      "forkSha256": "a2f3e52410ffb3ead3ea5c60dc592eb58a8725075a7bbfa247b82d88e087ad9e"
     }
   ],
   "reviewedDeltas": [
-    "Owner-selected runtime rechecked before signer use and before lease claim."
+    "Owner-selected runtime rechecked before signer use and before lease claim.",
+    "Owner-scoped immutable experiment selection, persistent exit proofs and calibrated value mode, opt-in only."
   ]
 }

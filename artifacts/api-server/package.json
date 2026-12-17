@@ -134,8 +134,11 @@
     "test:warren-matched-replay": "node scripts/run-warren-matched-research.mjs test",
     "research:warren-replay": "node scripts/run-warren-matched-research.mjs replay",
     "test:owner-approved-policy-renewal": "esbuild src/lib/strategies/ownerApprovedPolicyRenewal.test.ts --bundle --platform=node --format=cjs --outfile=dist/owner-approved-policy-renewal.test.cjs && node --test dist/owner-approved-policy-renewal.test.cjs && node scripts/run-v13-disposable-postgres.mjs src/lib/strategies/ownerApprovedPolicyRenewal.postgres.test.ts",
-    "test:warren-runtime-isolation": "node --test scripts/warren-runtime-boundaries.test.mjs && esbuild src/lib/strata/botRuntimeRouting.test.ts --bundle --platform=node --format=cjs --outfile=dist/bot-runtime-routing.test.cjs && node --test dist/bot-runtime-routing.test.cjs",
-    "test:warren-protective-read-boundary": "node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenProtectiveReadBoundary.test.ts"
+    "test:warren-runtime-isolation": "node --test scripts/warren-runtime-boundaries.test.mjs scripts/champion-warren-nonregression.test.mjs && esbuild src/lib/strata/botRuntimeRouting.test.ts --bundle --platform=node --format=cjs --outfile=dist/bot-runtime-routing.test.cjs && node --test dist/bot-runtime-routing.test.cjs",
+    "test:warren-protective-read-boundary": "node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenProtectiveReadBoundary.test.ts",
+    "test:warren-experiments": "node scripts/run-warren-experiments.mjs",
+    "test:warren-experiments-postgres": "node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenExperimentSelection.postgres.test.ts && node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenExperimentSource.postgres.test.ts && node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenPerformance.postgres.test.ts",
+    "warren:evaluate-calibration": "esbuild scripts/warren-evaluate-calibration.ts --bundle --platform=node --format=cjs --outfile=dist/warren-evaluate-calibration.cjs && node dist/warren-evaluate-calibration.cjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1179.0",

@@ -1,3 +1,4 @@
+import {executionRuntimeRole} from '../lib/strata/warrenRuntimeBoundary';
 import { Router, type IRouter } from "express";
 import { HealthCheckResponse } from "@workspace/api-zod";
 import { BUILD_RELEASE, V13_CHAMPION_PARAMETER_HASH, V13_CHAMPION_PARAMETER_SET } from "@workspace/v13-strategy";
@@ -29,7 +30,7 @@ router.get("/healthz", (_req, res) => {
   // Liveness is not trading readiness. Return only allowlisted, non-secret
   // pin comparisons so stale startup overrides are visible after each deploy.
   res.setHeader('Cache-Control', 'no-store');
-  res.json({ ...data, deployedGitSha: deployedGitSha(), build:BUILD_PROVENANCE,
+  res.json({ ...data, executionRuntimeRole:executionRuntimeRole(), deployedGitSha: deployedGitSha(), build:BUILD_PROVENANCE,
     platformRelease: platformReleaseDiagnostics() });
 });
 

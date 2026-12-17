@@ -8,12 +8,23 @@ const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 /** A release advertising both features is the retained owner rollout.
  * Either pin keeps that feature in scope while its switch is withdrawn.
  * Single-feature releases keep their existing admission paths. */
+/** The isolated Warren service cannot inherit Champion precision/recross
+ * activation. Its independent switch still needs the existing account proof. */
+export function warrenPrecisionEnvironment(env:NodeJS.ProcessEnv):NodeJS.ProcessEnv{
+ if(env.STRATA_EXECUTION_RUNTIME_ROLE!=='WARREN')return env;
+ const e:NodeJS.ProcessEnv={...env,STRATA_DIRECT_PRECISION_ENABLED:env.STRATA_WARREN_DIRECT_PRECISION_ENABLED,
+  STRATA_DIRECT_PRECISION_RELEASE_SHA:env.STRATA_WARREN_DIRECT_PRECISION_SHA};
+ for(const k of ['STRATA_NATIVE_ZERO_RECROSS_ENABLED','STRATA_NATIVE_ZERO_RECROSS_SHA','STRATA_DIRECT_OWNER_RUN_ENABLED','STRATA_DIRECT_OWNER_RUN_SHA'])delete e[k];
+ return e;
+}
 export function combinedOwnerRelease(env:NodeJS.ProcessEnv=process.env):boolean {
+ env=warrenPrecisionEnvironment(env);
  return (env.STRATA_DIRECT_PRECISION_ENABLED==='true'||env.STRATA_DIRECT_PRECISION_RELEASE_SHA!==undefined)&&
    (env.STRATA_NATIVE_ZERO_RECROSS_ENABLED==='true'||env.STRATA_NATIVE_ZERO_RECROSS_SHA!==undefined);
 }
 export async function directWorkerFeatures(scope:DirectPrecisionScope,champion:boolean,nativeEligible:boolean,
  select:((scope:DirectPrecisionScope)=>Promise<boolean>|boolean)|undefined,env:NodeJS.ProcessEnv=process.env) {
+ env=warrenPrecisionEnvironment(env);
  const combined=combinedOwnerRelease(env);
  const selected=(!combined||champion&&nativeEligible)&&(await select?.(scope))===true;
  if(combined!==combinedOwnerRelease(env))throw Error("direct_rounding_release_changed");
@@ -23,12 +34,14 @@ export async function directWorkerFeatures(scope:DirectPrecisionScope,champion:b
 /** Synchronous release fence for a previously selected session. Recheck
  * this at the locked read and at the wire boundary without any I/O. */
 export function directPrecisionReleaseCurrent(releaseSha:string,env:NodeJS.ProcessEnv=process.env):boolean {
+ env=warrenPrecisionEnvironment(env);
  return env.NODE_ENV==='production'&&env.STRATA_DIRECT_PRECISION_ENABLED==='true'&&
   sha.test(releaseSha)&&env.STRATA_DIRECT_PRECISION_RELEASE_SHA===releaseSha&&
   env.RAILWAY_GIT_COMMIT_SHA===releaseSha&&
   (!combinedOwnerRelease(env)||(env.STRATA_NATIVE_ZERO_RECROSS_ENABLED==='true'&&env.STRATA_NATIVE_ZERO_RECROSS_SHA===releaseSha));
 }
 export function directRunPinned(releaseSha:string,env:NodeJS.ProcessEnv=process.env):boolean{
+ env=warrenPrecisionEnvironment(env);
  try{return env.STRATA_DIRECT_OWNER_RUN_SHA===releaseSha&&combinedOwnerRelease(env)&&
    directPrecisionReleaseCurrent(releaseSha,env)&&liveBrtiMode(releaseSha,env)==='kalshi_authenticated_5hz';}
  catch{return false;}
@@ -41,6 +54,7 @@ export function directRunPinned(releaseSha:string,env:NodeJS.ProcessEnv=process.
  */
 export async function selectDirectPrecisionSizing(scope:DirectPrecisionScope,readAuthority:ReadAuthority,
  env:NodeJS.ProcessEnv=process.env,now:()=>number=Date.now):Promise<boolean>{
+ env=warrenPrecisionEnvironment(env);
  if(!directPrecisionReleaseCurrent(scope.releaseSha,env)||!uuid.test(scope.ownerId)||
   !scope.accountId||scope.accountId.length>200||scope.accountId.trim()!==scope.accountId)return false;
  try{

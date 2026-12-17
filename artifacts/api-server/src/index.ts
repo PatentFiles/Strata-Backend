@@ -1,3 +1,4 @@
+import {executionRuntimeRole} from './lib/strata/warrenRuntimeBoundary';
 import {startHeldLifecycleShadowProbe} from './lib/strata/heldLifecycleShadowProbe';
 import {startHeldPrimaryBalanceProbe} from "./lib/strata/heldPrimaryBalanceProbe";
 import {startHeldExchangeLatencyProbe} from "./lib/strata/heldExchangeLatencyProbe";
@@ -50,6 +51,13 @@ const server=app.listen(port, "0.0.0.0", (err) => {
     "Server listening. Run one instance only so a second process cannot trade the same account.");
   if (isV13DevelopmentStaged()) {
     logger.info("Development staged: all background workers and exchange startup reads disabled pending revision review");
+    return;
+  }
+  if(executionRuntimeRole()==='ROUTER')return; // Router never constructs or schedules a trading task.
+  if(executionRuntimeRole()==='WARREN'){
+    // Isolated Warren has no fleet-wide auto-withdrawal, legacy scheduler or
+    // commissioning observers. Authenticated owner START is still required.
+    startKalshiBrtiShadowFeed();
     return;
   }
   startFeeArtifactMonitor();

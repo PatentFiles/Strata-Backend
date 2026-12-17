@@ -1,3 +1,9 @@
+import {readWarrenExperiment} from '../experiments/selection';
+import {verifiedExperiment,type WarrenExperiment} from '../experiments/profiles';
+import {WarrenExitHistory,type WarrenExitProof} from '../experiments/exitPolicy';
+import {loadWarrenCalibration,calibratedBounds,type VerifiedCalibration} from '../experiments/calibration';
+import {assessValueQuote,type ValueBounds} from '../experiments/valuePolicy';
+import {ownedWarrenExit} from '../experiments/bindings';
 import {currentCross,nativeKey,nativeRecrossSelected,type NativeOrigin} from "./nativeTerminalZero";
 import {directBookDepthAudit} from "./directBookDepthAudit";
 import type {CommittedForwardSourceHint} from "../forwardTestSignalWake";
@@ -60,6 +66,7 @@ type TransferredPosition=Readonly<{
 }>;
 type Environment="LIVE_OBSERVATION"|"SIMULATION";
 export type DirectEvaluation={
+ warren_experiment?:WarrenExperiment;warren_value_bounds?:ValueBounds;
   /** Bound authenticated Kalshi BRTI event, never copied from browser data. */
   brti?:DecisionBrtiEvent;
  id:string;evaluation_source:"direct_live_v1"|"direct_simulation_v1";execution_environment:Environment;
@@ -96,6 +103,7 @@ type Query=Pick<Pool|PoolClient,"query">;
 /** A held position has its own market and quantity; current-window discovery
  * cannot substitute for that contract, including during rollover. */
 export type DirectHeldEvaluation={
+ warren_experiment?:WarrenExperiment;warren_exit_proof?:WarrenExitProof;
   brti?:DecisionBrtiEvent;
  id:string;evaluation_source:"direct_held_simulation_v1"|"direct_held_live_v1";execution_environment:Environment;
  position_id:string;account_id:string;owner_user_id:string|null;worker_pin:DirectWorkerPin|null;
@@ -144,8 +152,9 @@ function top(book:ReadonlyResearchBook,market:string,cycle:number,now:number,hel
 /** Check the original confirmation deadline against the send clock, even
  * when the newer book and the latest BTC sample are still under five seconds.
  * Keep the existing typed pre-transport expiry path for safe cancellation. */
-export function assertWarrenWindowAtSend(source:Pick<DirectEvaluation,'bot_strategy_id'|'warren_crossing'>,now:number):void{
+export function assertWarrenWindowAtSend(source:Pick<DirectEvaluation,'bot_strategy_id'|'warren_crossing'|'warren_experiment'>,now:number):void{
  if(source.bot_strategy_id!==WARREN_BOT)return;
+ if(verifiedExperiment(source.warren_experiment)?.profile.entry==='SETTLEMENT_VALUE')return;
  const cross=source.warren_crossing;
  requireProof(cross&&time(now)&&time(cross.crossedAtMs)&&time(cross.expiresAtMs)&&
   cross.crossedAtMs<=now&&now<cross.expiresAtMs,"direct_entry_original_source_expired");
@@ -213,6 +222,23 @@ export class DirectEntrySource{
  #retryRehearsal=false;
  #selectedBot:string=V13_CHAMPION_PARAMETER_SET.id;#warren:WarrenBuffettResearch|null=null;
  #warrenSettlementV2:WarrenSettlementTracker|null=null;
+ #experiment:WarrenExperiment|null=null;#calibration:VerifiedCalibration|null=null;
+ readonly #exitHistory=new WarrenExitHistory();
+ async configureExperiment(db:{query(sql:string,values?:unknown[]):Promise<{rows:any[]}>}){
+  if(this.#selectedBot!==WARREN_BOT||!this.#scope.ownerId)return;
+  this.#experiment=await readWarrenExperiment(db,this.#scope.ownerId,this.#scope.accountId);
+  if(this.#experiment&&this.#experiment.profile.id!=='baseline_v1'&&this.#environment==='LIVE_OBSERVATION')
+   requireProof(process.env.STRATA_EXECUTION_RUNTIME_ROLE==='WARREN','isolated_warren_service_required');
+  this.#calibration=this.#experiment?.calibrationDigest?loadWarrenCalibration(this.#now()):null;
+  // Losing calibration must close NEW entries, not prevent management of an
+  // already-owned position. Held exits retain their explicit legacy fallback.
+  if(this.#calibration?.digest!==this.#experiment?.calibrationDigest)this.#calibration=null;
+ }
+ /** Test-only setter remains behind the disposable source factory. */
+ configureIsolatedExperiment(value:WarrenExperiment){
+  requireProof(this.#environment==='SIMULATION'&&simulationEnvironment(),'warren_disposable_required');
+  requireProof(verifiedExperiment(value),'warren_profile_invalid');this.#experiment=value;
+ }
  get strategyId():string{return this.#selectedBot;}
  #priceRetryStorage=false;
  #warrenQualified:{sourceId:string;candidate:WarrenCandidate}|null=null;
@@ -241,7 +267,7 @@ export class DirectEntrySource{
    providerAtMs:e.sourceTimestampMs,upstreamAtMs:e.upstreamReceivedAtMs,receivedAtMs:e.receivedAtMs,
    checkedAtMs:Date.now(),current:isCurrentDecisionBrti(e),tradingAuthority:false as const});
  }
- #clearHeld(){this.#heldPrior=null;this.#heldPoints=[];}
+ #clearHeld(){this.#heldPrior=null;this.#heldPoints=[];this.#exitHistory.reset();}
  private constructor(scope:DirectScope,environment:Environment,private readonly feeds:ForwardTestFeeds,private readonly clock:()=>number,private readonly auditPolicy:LiveDecisionPolicy={}){
   requireProof(typeof scope.accountId==="string"&&scope.accountId.length>0&&scope.accountId.length<=128&&
    (scope.ownerId===null||UUID.test(scope.ownerId)),"direct_entry_scope_invalid");
@@ -423,11 +449,11 @@ export class DirectEntrySource{
     const r=await db.query(`SELECT * FROM (WITH custody AS MATERIALIZED (${sql})
      SELECT custody.execution_account_id AS verified_account,
        position.position_id,position.position_account_id,position.position_market,
-       position.position_side,position.position_quantity,published.payload,published.digest
+       position.position_side,position.position_quantity,position.warren_experiment,published.payload,published.digest
      FROM custody
      LEFT JOIN LATERAL (
       SELECT p.id AS position_id,p.account_id AS position_account_id,p.market AS position_market,
-        p.side AS position_side,p.quantity_hundredths::text AS position_quantity
+        p.side AS position_side,p.quantity_hundredths::text AS position_quantity,i.decision->'warrenExperiment' AS warren_experiment
       FROM public.v13_production_position p JOIN public.v13_production_account a ON a.id=p.account_id
       JOIN public.v13_production_intent i ON i.id=p.id AND i.account_id=p.account_id
       WHERE p.id=$7 AND p.account_id=custody.execution_account_id
@@ -572,8 +598,14 @@ export class DirectEntrySource{
    Object.assign(facts,{velocity,previousBuffer});
    const input={marketTicker:market.ticker,btcPrice:btc.price,target,previousBuffer,velocity,
     freshness:"current" as const,position:null};
-   const needsPrice=this.#warren?warren?.outcome==='QUOTE_REQUIRED':needsV13EntryPrice(input);
+   const valueMode=this.#experiment?.profile.entry==='SETTLEMENT_VALUE';
+   const valueBounds=valueMode&&warrenValuation?calibratedBounds(this.#calibration,warrenValuation.yesProbability,now,close):null;
+   const needsPrice=valueMode?!!valueBounds:this.#warren?warren?.outcome==='QUOTE_REQUIRED':needsV13EntryPrice(input);
    facts.needsEntryPrice=needsPrice;
+   if(valueMode&&!needsPrice){
+    audit.outcome='PASS';audit.reasonCode='warren_calibration_or_value_unavailable';
+    audit.reasonDetail='No current supported calibrated value; no order quote requested.';return null;
+   }
    if(this.#warren&&!needsPrice){
     audit.outcome=warren?.outcome==='ERROR'?'ERROR':'PASS';audit.reasonCode='warren_'+(warren?.reason??'no_candidate');
     audit.reasonDetail='Warren pending-cross rules did not authorize a fresh quote.';return null;
@@ -611,7 +643,7 @@ export class DirectEntrySource{
     facts.warrenV2GrossNoEdge=1-facts.warrenV2YesProbability-down;
    }
    const baseDecision=evaluateV13Strategy({...input,upOffer:up,downOffer:down});
-   const warrenPriced=this.#warren&&warren?.candidate?this.#warren.price(warren.candidate,
+   const warrenPriced=!valueMode&&this.#warren&&warren?.candidate?this.#warren.price(warren.candidate,
     {market:market.ticker,requestStartedAtMs:quote.started,receivedAtMs:quote.completed,upOffer:up,downOffer:down},observed):null;
    if(warren?.candidate&&warrenPriced?.quoteRefusal){
     // Preserve original clocks so future exports identify the actual refusal.
@@ -625,17 +657,26 @@ export class DirectEntrySource{
     facts.warrenConfirmationRemainingMs=warren.candidate.crossing.expiresAtMs-observed;
    }
    const warrenOk=warrenPriced?.outcome==='QUALIFIED'&&warren?.candidate;
-   const decision=this.#warren&&warren?.candidate?{...baseDecision,
+   let decision=this.#warren&&warren?.candidate?{...baseDecision,
     signal:warrenOk?warren.candidate.signal:'PASS' as const,
     direction:warren.candidate.direction,qualifyingTrigger:Boolean(warrenOk),
     freshCross:warren.candidate.freshCrossAtObservation,
     entrySideOffer:warrenOk?warrenPriced!.referenceOffer??null:null,
     reason:warrenPriced?.reason??'warren_qualification_refused'}:baseDecision;
+   if(valueMode&&valueBounds&&this.#experiment){
+    const choices=([{side:'YES',ask:up,bid:quote.yesBid,depth:book.noBids},{side:'NO',ask:down,bid:quote.noBid,depth:book.yesBids}] as const)
+     .map(c=>({c,r:assessValueQuote(this.#experiment!,valueBounds,{side:c.side,askMicros:Math.round(c.ask*1e6),bidMicros:c.bid*100,
+       feeMicros:0,slippageMicros:0,depthHundredths:String(c.depth.reduce((n,l)=>n+l.contractsHundredths,0)),observedAtMs:observed},observed,close)}))
+     .filter(x=>x.r.ok).sort((a,b)=>(b.r.ok?b.r.netEdgeMicros:0)-(a.r.ok?a.r.netEdgeMicros:0));
+    const chosen=choices[0];
+    decision={...baseDecision,signal:chosen?'SCOUT':'PASS',direction:chosen?.c.side==='YES'?'UP':'DOWN',
+     qualifyingTrigger:!!chosen,freshCross:false,entrySideOffer:chosen?.c.ask??null,reason:chosen?'warren_calibrated_value_candidate':'warren_value_edge_insufficient'};
+   }
    auditAt=observed;audit.signal=decision.signal;audit.direction=decision.direction;
    audit.reasonDetail=decision.reason;
    Object.assign(facts,{upOffer:up,downOffer:down,entryOffer:decision.entrySideOffer,candidateOffer:decision.candidateOffer,
     freshCross:decision.freshCross,separation:decision.separation,qualifyingTrigger:decision.qualifyingTrigger});
-   if(this.#warren&&warren?.candidate){
+   if(!valueMode&&this.#warren&&warren?.candidate){
     const diagnostic=warrenQuoteAudit(warren.candidate,warrenPriced,up,down);
     // C52/C53's immediate-cross classifier can have no candidate here.
     // Record the actual delayed-cross side, even on a price refusal.
@@ -662,6 +703,8 @@ export class DirectEntrySource{
     execution_environment:this.#environment,market_ticker:ticker,crossing_key:crossing,
     entry_policy_version:V13_ENTRY_POLICY_VERSION,strategy_parameter_set_id:V13_CHAMPION_PARAMETER_SET.id,
     strategy_parameter_hash:V13_CHAMPION_PARAMETER_HASH,
+    ...(this.#experiment?{warren_experiment:this.#experiment}:{}),
+    ...(valueMode&&valueBounds?{warren_value_bounds:valueBounds,bot_strategy_id:WARREN_BOT,bot_spec_hash:WARREN_BOT_HASH,warren_settlement_v2:warrenValuation}:{}),
     ...(warrenOk?{bot_strategy_id:WARREN_BOT,bot_spec_hash:WARREN_BOT_HASH,warren_crossing:warren.candidate.crossing,
       ...(warrenValuation?{warren_settlement_v2:warrenValuation}:{})}:{}),
     evaluated_at:new Date(observed).toISOString(),original_oldest_ms:oldest,market_open_ms:open,market_close_ms:close,
@@ -836,7 +879,13 @@ export class DirectEntrySource{
     s.original_oldest_ms!==receipt.oldest||s.market_close_ms!==receipt.closesAt||s.market_open_ms>receipt.oldest||s.entry_policy_version!==V13_ENTRY_POLICY_VERSION||
     s.strategy_parameter_hash!==V13_CHAMPION_PARAMETER_HASH||s.strategy_parameter_set_id!==V13_CHAMPION_PARAMETER_SET.id||
     (this.#selectedBot===WARREN_BOT?(s.bot_strategy_id!==WARREN_BOT||s.bot_spec_hash!==WARREN_BOT_HASH):s.bot_strategy_id!==undefined)||
+    canonical(s.warren_experiment??null)!==canonical(this.#experiment)||
     !s.qualifying_trigger||(!s.fresh_cross&&this.#selectedBot!==WARREN_BOT)||!s.crossing_consumed||s.position_was_open||s.feed_freshness!=="current")return refuse("identity_or_qualification_invalid");
+   if(this.#experiment?.profile.entry==='SETTLEMENT_VALUE'){
+    const v=s.warren_settlement_v2;
+    const current=v&&calibratedBounds(this.#calibration,v.yesProbability,now,s.market_close_ms);
+    if(!v||v.observedAtMs>receipt.observed||now-v.observedAtMs>3000||!current||canonical(current)!==canonical(s.warren_value_bounds))return refuse('original_source_expired');
+   }
    assertDirectEntryQuoteEvidence(s,now);
    DirectEntrySource.#validatedDigests.set(s,row.evidence_sha256);
    return Object.freeze(s);
@@ -849,7 +898,7 @@ export class DirectEntrySource{
  }
  async #heldPosition(db:Query,id:string){
   const r=await db.query(
-   "SELECT p.id,p.account_id,p.market,p.side,p.quantity_hundredths::text AS quantity_hundredths "+
+   "SELECT p.id,p.account_id,p.market,p.side,p.quantity_hundredths::text AS quantity_hundredths, i.decision->'warrenExperiment' AS warren_experiment, i.decision->'book'->'fee'->'cashRisk'->>'exitLossPerContractMicros' AS exit_loss_micros "+
    "FROM public.v13_production_position p JOIN public.v13_production_account a ON a.id=p.account_id "+
    "JOIN public.v13_production_intent i ON i.id=p.id AND i.account_id=p.account_id "+
    "WHERE p.id=$1 AND p.account_id=$2 AND a.owner_user_id IS NOT DISTINCT FROM $3::uuid "+
@@ -914,9 +963,28 @@ export class DirectEntrySource{
    // wrong-side recross rule remains eligible from current evidence alone.
    const input={marketTicker:pos.market,btcPrice:btc.price,target:market.target,previousBuffer:null,velocity,
     upOffer:up,downOffer:down,freshness:"current" as const,position:{status:"open" as const,direction:pos.side==="YES"?"up" as const:"down" as const}};
-   const decision=evaluateV13Strategy(input);
-   if(decision.signal!=="EXIT"||!decision.positionExitReason)return null;
+   const experiment=pos.warren_experiment==null?null:verifiedExperiment(pos.warren_experiment);
+   requireProof(pos.warren_experiment==null||experiment,'warren_held_profile_invalid');
+   let exitProof:WarrenExitProof|null=null;
+   if(experiment&&experiment.profile.exit!=='LEGACY'){
+    const published=readKalshiBrtiShadowStatus(observed);
+    const model=this.#warrenSettlementV2&&this.#usesBrti?this.#warrenSettlementV2.observePublished(
+     {ticker:pos.market,target,openMs:open,closeMs:close},published.lastIndex,published.lastFrame,observed):null;
+    const bounds=model?.ok?calibratedBounds(this.#calibration,model.value.yesProbability,observed,close):null;
+    const exitFee=typeof pos.exit_loss_micros==='string'&&/^\d+$/.test(pos.exit_loss_micros)?Number(pos.exit_loss_micros):null;
+    const bid=(pos.side==='YES'?quote.yesBid:quote.noBid)*100;
+    exitProof=this.#exitHistory.observe({atMs:observed,providerAtMs:provider,market:pos.market,positionId:parentId,
+     side:pos.side,target,btc:btc.price,velocity,closeMs:close,sigma:model?.ok?model.value.settlementStdDev:null,
+     holdLowMicros:bounds?(pos.side==='YES'?bounds.yesLowMicros:1000000-bounds.yesHighMicros):null,
+     holdHighMicros:bounds?(pos.side==='YES'?bounds.yesHighMicros:1000000-bounds.yesLowMicros):null,
+     sellNetMicros:exitFee!==null&&Number.isSafeInteger(exitFee)?Math.max(0,bid-exitFee):null,
+     calibrationDigest:bounds?.calibrationDigest??null},experiment);
+    if(!exitProof)return null;
+   }else{
+    const decision=evaluateV13Strategy(input);if(decision.signal!=='EXIT'||!decision.positionExitReason)return null;
+   }
    const id=randomUUID(),source:DirectHeldEvaluation={id,evaluation_source:this.#environment==="SIMULATION"?"direct_held_simulation_v1":"direct_held_live_v1",execution_environment:this.#environment,
+    ...(experiment?{warren_experiment:experiment,warren_exit_proof:exitProof!}:{}),
     position_id:parentId,account_id:this.#scope.accountId,owner_user_id:this.#scope.ownerId,worker_pin:this.#scope.worker??null,
     market_ticker:pos.market,side:pos.side,quantity_hundredths:pos.quantity_hundredths,
     strategy_parameter_set_id:V13_CHAMPION_PARAMETER_SET.id,strategy_parameter_hash:V13_CHAMPION_PARAMETER_HASH,
@@ -994,7 +1062,7 @@ export class DirectEntrySource{
   if(!joined)await this.#assertDatabase(db,allowExpired);
   const j=joined?.rows[0];
   const pos=joined?(j?.position_id?{id:j.position_id,account_id:j.position_account_id,market:j.position_market,
-    side:j.position_side,quantity_hundredths:j.position_quantity}:null):await this.#heldPosition(db,parentId);
+    side:j.position_side,quantity_hundredths:j.position_quantity,warren_experiment:j.warren_experiment}:null):await this.#heldPosition(db,parentId);
   if(!pos)return null;
   const r=joined??await db.query("SELECT payload,digest FROM public.v13_production_observation WHERE id=$1 AND account_id=$2 "+
    "AND kind=$3 FOR SHARE",[id,this.#scope.accountId,this.#environment==="SIMULATION"?"DIRECT_HELD_SIMULATION_V1":"DIRECT_HELD_LIVE_V1"]);
@@ -1016,8 +1084,7 @@ export class DirectEntrySource{
     s.feed_freshness!=="current"||!time(s.original_oldest_ms)||!time(s.market_close_ms)||!time(Date.parse(s.evaluated_at))||
     s.original_oldest_ms>Date.parse(s.evaluated_at)||Date.parse(s.evaluated_at)>now||Date.parse(s.evaluated_at)>=s.market_close_ms||
     (!allowExpired&&(now-s.original_oldest_ms>AGE||now>=s.market_close_ms)))return null;
-   const decision=evaluateV13Strategy({marketTicker:s.market_ticker,btcPrice:s.btc_price,target:s.target,previousBuffer:null,
-    velocity:s.velocity,upOffer:s.up_offer,downOffer:s.down_offer,freshness:"current",position:{status:"open",direction:s.side==="YES"?"up":"down"}});
+   const decision=ownedWarrenExit(s,{warrenExperiment:pos.warren_experiment}, {id:parentId,market:pos.market,side:pos.side});
    return decision.signal==="EXIT"&&decision.positionExitReason?Object.freeze(s):null;
   }catch{return null;}
  }

@@ -36,7 +36,7 @@ AND NOT EXISTS(SELECT 1 FROM private.strata_direct_rounding_authority later WHER
 LIMIT 2 FOR SHARE OF execution_credential, verification_credential`;
 type Query={query:(sql:string,values:unknown[])=>Promise<{rows:Record<string,unknown>[]}>};
 export function createDirectRoundingRegistry(db:Query,ownerUserId:string,now:()=>number=Date.now,selection=false){return async(accountId:string):Promise<DirectAccountRoundingIdentity|null>=>{try{
- const controlled=process.env.STRATA_DIRECT_OWNER_RUN_SHA!==undefined;
+ const controlled=process.env.STRATA_EXECUTION_RUNTIME_ROLE!=='WARREN'&&process.env.STRATA_DIRECT_OWNER_RUN_SHA!==undefined;
  if(controlled){
    const run=await readDirectRun(db,{accountId,ownerId:ownerUserId,releaseSha:process.env.RAILWAY_GIT_COMMIT_SHA??''},selection,now);
    if(run)return run;

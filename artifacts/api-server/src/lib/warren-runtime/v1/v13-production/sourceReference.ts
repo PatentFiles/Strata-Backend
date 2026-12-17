@@ -1,3 +1,5 @@
+import {assertValueSource} from '../experiments/bindings';
+import {verifiedExperiment} from '../experiments/profiles';
 import {assertWarrenSourceReference} from "../strategies/warrenBuffettSourceReference";
 import {WARREN_BOT} from "../strategies/warrenBotIdentity";
 import {evaluateV13Strategy,previousBufferFromSide,type V13Decision} from "../base-strategy/index";
@@ -31,7 +33,10 @@ export function assertChampionSourceReference(value:unknown):V13Decision {
 /** Different signal algorithms retain different source proof rules; no fallback. */
 export function assertAuthorizedEntrySourceReference(value:unknown):V13Decision {
  const id=value&&typeof value==='object'&&!Array.isArray(value)?(value as Record<string,unknown>).bot_strategy_id:undefined;
- if(id===WARREN_BOT)return assertWarrenSourceReference(value);
+ if(id===WARREN_BOT){
+  if(verifiedExperiment((value as Record<string,unknown>).warren_experiment)?.profile.entry==='SETTLEMENT_VALUE')return assertValueSource(value);
+  return assertWarrenSourceReference(value);
+ }
  requireProof(id===undefined||id===null,'production_bot_identity_unsupported');
  return assertChampionSourceReference(value);
 }

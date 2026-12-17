@@ -1,0 +1,53 @@
+{
+  "baseline": "b5ca99d26b00dde9b715c15fa27502433918ae22",
+  "files": [
+    {
+      "path": "lib/v13-strategy/src/index.ts",
+      "sha256": "8a1e48ecd3c4b9c61e8b443484e941fc0a2f968d10f3623c852ec721ac17a984"
+    },
+    {
+      "path": "lib/v13-strategy/src/parameters.ts",
+      "sha256": "2248f31c7c829a3273d64ea5bf50db7226ae5d078949819c70ae4434ed55feda"
+    },
+    {
+      "path": "lib/v13-strategy/src/entryPolicy.ts",
+      "sha256": "358c3694fb7d67e3f34a2988f4c2c077f6de6d2bc5b72772399ad124f5ca29b5"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts",
+      "sha256": "83c220967ede0272a104845bd8a1ffbb571a0f070cbb8e96454c2a1213eb75eb"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/strata/accountProductionSession.ts",
+      "sha256": "905ffafe57d83fdfe963bb9cf41c07028aff525fe4b5b30ba9f8e16e5c02ada0"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/v13-production/executor.ts",
+      "sha256": "587930b7f06fd913409ac6ee73fd74a021f7c8a5dacf86fec5e32e804882bb64"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/v13-production/ledger.ts",
+      "sha256": "68272e8b909a12f4f73ece66aed89b406a9357c8d45c110a5fac374e1a9772e8"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/v13-production/worker.ts",
+      "sha256": "8a608063f6d2a28b29429929bfd9127d4abffb60adad37a4b6777db1cb23c5d5"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/v13-production/directEntrySource.ts",
+      "sha256": "fda8f669cf4a8ef788531d8eae60d34cc78057a87deb3efac4fa873c3d9babf8"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/v13ExecutionPlanner.ts",
+      "sha256": "e8d5292d32d7dd6884515c5a5dac9f88024a5ff6acbc1e63e1102be48195ba54"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/v13EntryCashRisk.ts",
+      "sha256": "dbe8a701e503f2eeeeb6c08f0cf149f8322615048a900bbdc1dcf013f3a5212a"
+    },
+    {
+      "path": "artifacts/api-server/src/lib/v13LiveMoneyEntryPreflight.ts",
+      "sha256": "e297c759abbd0dac622e06b603a5f5b442e6aefb0b8ea421218e772239292ed2"
+    }
+  ]
+}

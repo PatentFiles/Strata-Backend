@@ -1,3 +1,6 @@
+import {ownedWarrenExit,verifyEntryValueAfterCosts} from '../experiments/bindings';
+import {verifiedExperiment} from '../experiments/profiles';
+import {warrenPricePermission} from '../experiments/valuePolicy';
 import {withFirstEntryReads} from "./firstEntryReadScope";
 import {NativeTerminalZero,nativeKey,nativeRecrossSelected} from "./nativeTerminalZero";
 import type {ProtectiveSealFreshness} from "../strata/ownedProtectiveFinancialIntent";
@@ -309,7 +312,7 @@ export class ProductionExecutor {
         selectedBudgetCents:stake.capitalCents,cashMicros:money(a.cash_micros),otherReservedMicros:money(a.reserved_micros)}),
         "v2_prepare_stake_unfunded");
       const f=preflightV13LiveMoneyEntry({policy:p,strategyParameterSetId:source.strategy_parameter_set_id,
-        strategyParameterHash:source.strategy_parameter_hash,signal:source.signal,direction:source.direction,
+        strategyParameterHash:source.strategy_parameter_hash,warrenPricePermission:verifiedExperiment((source as DirectEvaluation).warren_experiment)?warrenPricePermission((source as DirectEvaluation).warren_experiment!)??undefined:undefined,signal:source.signal,direction:source.direction,
         referenceOffer:source.entry_offer,bestAskDollars:book.bestAskDollars,askLevels:book.asks,quoteAgeMs:now-book.observedAtMs,
         nowMs:now,feeEvidence:book.fee,availableCashCents:cents(cash),capitalRemainingCents:cents(capital),openPositions:Number(cap.open),
         realizedDailyLossCents:Math.ceil(Number(money(cap.daily_loss))/10_000),realizedTotalLossCents:Math.ceil(Number(money(cap.total_loss))/10_000),
@@ -872,6 +875,7 @@ export class ProductionExecutor {
       const preflightInput = {
         ...(executionCeiling?{sealQualifiedCeiling:true,executionCeiling}:{}),
         policy: p, strategyParameterSetId: source.strategy_parameter_set_id, strategyParameterHash: source.strategy_parameter_hash,
+        warrenPricePermission:verifiedExperiment((source as DirectEvaluation).warren_experiment)?warrenPricePermission((source as DirectEvaluation).warren_experiment!)??undefined:undefined,
         signal: source.signal, direction: source.direction, referenceOffer: source.entry_offer,
         bestAskDollars: book.bestAskDollars, askLevels: book.asks,
         quoteAgeMs: this.now() - book.observedAtMs, nowMs: this.now(), feeEvidence: book.fee,
@@ -908,13 +912,28 @@ export class ProductionExecutor {
       const id = speculative?.intentId??randomUUID(), clientOrderId = `v13p-${id}`;
       const request: Request = { market: source.market_ticker, side, action: "BUY", contracts: pf.plan.contracts,
         limitMicros: Math.round(pf.plan.limitPrice * 1_000_000), timeInForce: "IOC", reduceOnly: false, clientOrderId };
+      const experiment=verifiedExperiment((source as DirectEvaluation).warren_experiment);
+      requireProof(!(source as DirectEvaluation).warren_experiment||(experiment&&experiment.policyHash===pf.policyHash&&
+        direct?.strategyId===WARREN_BOT),'warren_selected_profile_policy_changed');
+      let warrenValueAssessment:ReturnType<typeof verifyEntryValueAfterCosts>|undefined;
+      if(experiment?.profile.entry==='SETTLEMENT_VALUE'){
+       const v=source as DirectEvaluation,b=v.warren_value_bounds;
+       requireProof(b,'warren_value_bounds_missing');
+       warrenValueAssessment=verifyEntryValueAfterCosts(experiment,b!,side,request.limitMicros,
+        Math.max(pf.selectedFeeEvidence?.cashRisk?.entryTradeFeePerContractMicros??Math.ceil(book.fee.reservedEntryFeeCents*10000/request.contracts!),
+         pf.cashRisk?Number((BigInt(pf.cashRisk.entryCashDebitMicros)+BigInt(request.contracts!)-1n)/BigInt(request.contracts!))-request.limitMicros:0),
+        (side==='YES'?v.direct_quote_evidence.yesBid:v.direct_quote_evidence.noBid)*100,
+        String(request.contracts!*100),Date.parse(v.evaluated_at),this.now(),v.market_close_ms);
+      }
       const preparedBook=pf.selectedFeeEvidence?{...book,fee:pf.selectedFeeEvidence}:book;
       // The V1 request and reserve are unchanged. V2 remains a sealed, non-authoritative assessment.
-      const warrenV2Assessment=direct?.environment==='LIVE_OBSERVATION'&&source.bot_strategy_id===WARREN_BOT
+      const warrenV2Assessment=!warrenValueAssessment&&direct?.environment==='LIVE_OBSERVATION'&&source.bot_strategy_id===WARREN_BOT
         &&DirectEntrySource.validatedSourceDigest(source)
         ?assessWarrenV2Entry(source as DirectEvaluation,preflightInput,pf,preparedBook):undefined;
       const decision = {
         source, book:preparedBook, preflight: pf, policy: p, identity: identity(a),
+        ...(experiment?{warrenExperiment:experiment}:{}),
+        ...(warrenValueAssessment?{warrenValueAssessment}:{}),
         ...(executionCeiling?{executionCeiling}:{}),
         ...(warrenV2Assessment?{warrenV2Assessment}:{}),
         configuredStakeCents: stake.cents, stakeRevision: stake.revision,
@@ -1085,10 +1104,7 @@ export class ProductionExecutor {
           source[k] + age <= p.maxQuoteAgeMs) &&
         Math.abs(source.signed_buffer - (source.btc_price - source.target)) < 0.00001,
       "production_exit_feed_unproven");
-      const ownedDecision = evaluateV13Strategy({ marketTicker: pos.market, btcPrice: source.btc_price,
-        target: source.target, previousBuffer: null, velocity: source.velocity,
-        upOffer: source.up_offer, downOffer: source.down_offer, freshness: "current",
-        position: { status: "open", direction: pos.side === "YES" ? "up" : "down" } });
+      const ownedDecision = ownedWarrenExit(source,parent.decision,{id:pos.id,market:pos.market,side:pos.side});
       requireProof(ownedDecision.signal === "EXIT" && ownedDecision.positionExitReason, "production_owned_exit_not_eligible");
       const qty = money(pos.quantity_hundredths);
       // Exact hundredths protect partial fills without increasing entry sizing.
