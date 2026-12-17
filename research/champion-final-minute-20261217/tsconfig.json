@@ -1,0 +1,1 @@
+{"extends":"../../tsconfig.base.json","compilerOptions":{"noEmit":true,"incremental":false,"types":["node"],"typeRoots":["../../artifacts/api-server/node_modules/@types"],"paths":{"@workspace/v13-strategy":["../../lib/v13-strategy/src/index.ts"]}},"include":["*.ts"]}

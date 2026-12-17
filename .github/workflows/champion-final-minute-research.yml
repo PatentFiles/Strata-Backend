@@ -1,0 +1,51 @@
+name: Champion final-minute read-only study
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'research/champion-final-minute-20261217/**'
+      - 'research/warren-matched-20261203/capture.py'
+      - 'artifacts/api-server/src/lib/cfBenchmarks*.ts'
+      - 'artifacts/api-server/src/lib/strategies/matchedReplay/**'
+      - 'lib/v13-strategy/**'
+      - '.github/workflows/champion-final-minute-research.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'research/champion-final-minute-20261217/**'
+      - '.github/workflows/champion-final-minute-research.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: champion-final-minute-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  isolated-recorder-replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check the isolated TypeScript dependency graph
+        working-directory: artifacts/api-server
+        run: pnpm exec tsc -p ../../research/champion-final-minute-20261217/tsconfig.json
+      - name: Read-only scope, dual-channel recorder and journal tests without network
+        run: python -B research/champion-final-minute-20261217/test_record.py -v
+      - name: Three-way same-market replay with credentials stripped and sockets denied
+        run: node research/champion-final-minute-20261217/run.mjs test
+      - name: Existing Champion and Warren runtime isolation remains intact
+        working-directory: artifacts/api-server
+        run: node --test scripts/champion-warren-nonregression.test.mjs scripts/warren-runtime-boundaries.test.mjs
