@@ -41,7 +41,12 @@ export function attributeBot(row:HistoryRow,selections:Selection[]):HistoryRow{
    }
   }
  }
- return {...row,bot_id:bot,bot_name:label(bot),bot_source:source};
+ // This callback is advisory: the immutable ledger, not this decision
+ // row, is the source of truth for submission, fills, and reconciliation.
+ const explanation=row.record_type==='LIVE_DECISION'&&details.stage==='DISPATCH'&&
+  row.reason_code==='direct_entry_observed_dispatch_returned'&&!row.reason_detail
+  ?{reason_detail:'Dispatcher finished evaluating this signal. This is not a separate order or fill; see the linked ledger intent for the exchange outcome.'}:{};
+ return {...row,...explanation,bot_id:bot,bot_name:label(bot),bot_source:source};
 }
 
 /** History selects only the already owner-scoped result page (<= 1000 rows).
