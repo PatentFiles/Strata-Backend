@@ -1,3 +1,5 @@
+import {selectWarrenPrecision} from '../warren-runtime/v1/experiments/precision';
+import {executionRuntimeRole,closedRuntime} from './warrenRuntimeBoundary';
 import { pool } from "@workspace/db";
 import {createBotRuntimeRouter} from './botRuntimeRouting';
 import {CHAMPION_RUNTIME_BOT,WARREN_RUNTIME_BOT} from './ownedRuntimeScope';
@@ -34,6 +36,7 @@ const boundedHistoryReads=readPublicMetadataPrefetchConfig(process.env.STRATA_BO
 for(const [label,config] of [["strata_final_account_snapshot_overlap_config_invalid",finalAccountSnapshotOverlap],["strata_bounded_history_reads_config_invalid",boundedHistoryReads]] as const){
   if(config.source==="invalid"){try{console.warn(label,{enabled:false});}catch{}}
 }
+const runtimeRole=executionRuntimeRole();
 const {
   startTransferredHeld: _startTransferredHeld,
   releaseHeldIncumbent: _releaseHeldIncumbent,
@@ -43,7 +46,7 @@ const {
   reclaimCoordinatedHeldIncumbent: _reclaimCoordinatedHeldIncumbent,
   recoverCoordinatedHeldTransfer: _recoverCoordinatedHeldTransfer,
   ...championSession
-} = createProductionPersonalSession(pool, {
+} = (runtimeRole==='WARREN'||runtimeRole==='ROUTER')?{...closedRuntime(),startTransferredHeld:undefined,releaseHeldIncumbent:undefined,heldHandoffDestinationId:undefined,drainCoordinatedHeldIncumbent:undefined,acceptCoordinatedHeld:undefined,reclaimCoordinatedHeldIncumbent:undefined,recoverCoordinatedHeldTransfer:undefined}:createProductionPersonalSession(pool, {
   expectedBotId:CHAMPION_RUNTIME_BOT,
   overlapFinalAccountSnapshot:finalAccountSnapshotOverlap.enabled,
   boundedHistoryReads:boundedHistoryReads.enabled,
@@ -57,8 +60,9 @@ const {
 // Independent workers, executor, protective sender, ledger implementation and
 // strategy constants. Only authenticated market input and account-wide custody
 // primitives remain shared. Feature configuration is separately named for Warren.
-const warrenSession=createFrozenWarrenSession(pool,{
+const warrenSession=(runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRuntime():createFrozenWarrenSession(pool,{
  expectedBotId:WARREN_RUNTIME_BOT,
+ directPrecisionSizing:scope=>selectWarrenPrecision(pool,scope),
  publicMetadataPrefetch:process.env.STRATA_WARREN_PUBLIC_METADATA_PREFETCH_ENABLED==='true',
  finalPublicMetadataPrefetch:process.env.STRATA_WARREN_FINAL_PUBLIC_METADATA_PREFETCH_ENABLED==='true',
  earlyDirectPublicMetadataPrefetch:process.env.STRATA_WARREN_EARLY_DIRECT_PUBLIC_METADATA_PREFETCH_ENABLED==='true',
@@ -66,7 +70,9 @@ const warrenSession=createFrozenWarrenSession(pool,{
  overlapFinalAccountSnapshot:process.env.STRATA_WARREN_FINAL_ACCOUNT_SNAPSHOT_OVERLAP_ENABLED==='true',
  boundedHistoryReads:process.env.STRATA_WARREN_BOUNDED_HISTORY_READS_ENABLED==='true',
 });
-export const personalTradingSession = createBotRuntimeRouter(pool,championSession,warrenSession);
+export const personalTradingSession = createBotRuntimeRouter(pool,
+ (runtimeRole==='WARREN'||runtimeRole==='ROUTER')?closedRuntime():championSession,
+ (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRuntime():warrenSession);
 export const personalTradingControls = createDatabaseUserScopePort(pool, {
   session: personalTradingSession,
 });

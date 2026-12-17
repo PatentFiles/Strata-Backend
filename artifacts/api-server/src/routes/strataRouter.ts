@@ -1,3 +1,6 @@
+import {warrenExperimentsRouter} from './warrenExperiments';
+import type {WarrenExperimentService} from '../lib/warren-runtime/v1/experiments/selection';
+import type {RequestHandler} from 'express';
 import {createOwnerUnknownRecoveryRouter} from "./ownerUnknownRecoveryRouter";
 import type {OwnerUnknownRecoveryPort} from "../lib/strata/ownerUnknownRecoveryService";
 import { EmergencyStopMicroLiveBody } from "@workspace/api-zod";
@@ -32,6 +35,9 @@ export interface StrataHttpDeps extends ProductionHttpDeps, StrataAccessDeps {
   commissioning?: CommissioningPort;
   userScope?: UserScopePort;
   unknownAccountingRecovery?: OwnerUnknownRecoveryPort;
+  warrenExperiments?:WarrenExperimentService;
+  warrenRuntimeBoundary?:RequestHandler;
+  warrenOnlyRuntime?:boolean;
 }
 
 function blockedCommissioningPort(): CommissioningPort {
@@ -156,6 +162,14 @@ function blockedCommissioningPort(): CommissioningPort {
 export function createStrataRouter(deps: StrataHttpDeps): IRouter {
   const access = createStrataAccess(deps);
   const router: IRouter = Router();
+  // The dedicated Warren deployment has no all-account developer controls.
+  // Health is outside this router; authenticated owner routes are rechecked.
+  if(deps.warrenOnlyRuntime)router.use((req,res,next)=>{
+   if(req.path==='/me'||req.path.startsWith('/me/'))return next();
+   res.status(404).json({error:'Route unavailable on isolated Warren runtime'});
+  });
+  if(deps.warrenRuntimeBoundary)router.use('/me',access.requireUser,deps.warrenRuntimeBoundary);
+  router.use('/me/warren-experiments',warrenExperimentsRouter(access.requireUser,deps.warrenExperiments));
   router.use(createProductionRouter(deps, access.requireDeveloper));
   // All-account financial analytics is ADMIN-only; an authenticated standard
   // customer can read only their own execution records. No provider calls.

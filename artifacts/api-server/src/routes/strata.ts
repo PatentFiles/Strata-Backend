@@ -1,3 +1,6 @@
+import {warrenValueSizingEligible} from '../lib/warren-runtime/v1/experiments/precision';
+import {createWarrenExperimentService} from '../lib/warren-runtime/v1/experiments/selection';
+import {executionRuntimeRole,warrenOwnerBoundary} from '../lib/strata/warrenRuntimeBoundary';
 import {createOwnerUnknownRecoveryService} from "../lib/strata/ownerUnknownRecoveryService";
 import {loadedMaterial} from "../lib/strata/inAppProtectiveRelease";
 import {readOwnedKalshiFeeds} from "../lib/strata/personalExchangeRead";
@@ -63,6 +66,11 @@ export default createStrataRouter({
   emergencyStop: () => emergencyStopMicroLive(),
   commissioning: createDatabaseCommissioningPort(() => supervisor().view().workerRunning),
   userScope: personalTradingControls,
+  warrenOnlyRuntime:executionRuntimeRole()==='WARREN',
+  warrenExperiments:createWarrenExperimentService({db:pool,
+   isScheduled:(owner,account)=>personalTradingSession.isScheduled(owner,account),runtimeRole:executionRuntimeRole,
+   valueSizingAvailable:(ownerId,accountId)=>warrenValueSizingEligible(pool,{ownerId,accountId,releaseSha:process.env.RAILWAY_GIT_COMMIT_SHA??''})}),
+  warrenRuntimeBoundary:executionRuntimeRole()==='COMBINED'?undefined:warrenOwnerBoundary({db:pool,role:executionRuntimeRole(),origin:process.env.STRATA_WARREN_SERVICE_ORIGIN}),
   unknownAccountingRecovery: createOwnerUnknownRecoveryService({
     db: pool, now: Date.now,
     isScheduled: (owner, account) => personalTradingSession.isScheduled(owner, account),

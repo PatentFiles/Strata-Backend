@@ -136,6 +136,7 @@ WITH accounts AS MATERIALIZED (
    COALESCE(ev.fill_count,0) AS fill_count,ev.net_pnl AS net_pnl,ev.fees AS fees,
    jsonb_build_object(
     'intentId',i.id,'parentIntentId',i.parent_id,'intentKind',i.kind,'intentState',i.state,
+    'warrenExperiment',CASE WHEN i.decision->'source'->>'bot_strategy_id'='warren-buffett-delayed-cross-v1' THEN i.decision->'warrenExperiment' ELSE parent.decision->'warrenExperiment' END,
     'exchangeOrderId',i.exchange_order_id,'evaluationId',i.evaluation_id,'directSourceId',i.direct_source_id,
     'dispatchAt',i.dispatch_at,'postAcknowledgment',post.diagnostic,
     'sourceProvenance',CASE WHEN i.direct_source_id IS NOT NULL THEN 'INDEPENDENT_LIVE_SOURCE' ELSE 'HISTORICAL_LEDGER_INTENT' END,

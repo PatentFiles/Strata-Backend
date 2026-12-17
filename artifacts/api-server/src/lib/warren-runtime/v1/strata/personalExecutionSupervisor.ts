@@ -791,6 +791,7 @@ export function createProductionPersonalSession(
         feeDigest:transferred.feeDigest,policyHash:transferred.policyHash,assertRelease:held.assertRelease})
       :directAllowed?DirectEntrySource.marketObservation(directScope,
         {policyHash,configuredStakeCents:configuredStake,policyRevision:number(loaded.row.risk_policy_revision),allocationPreset:text(loaded.row.risk_preset_id)},selectedBot):null;
+    if(directSource&&selectedBot===WARREN_BOT)await directSource.configureExperiment(db);
     const rawOwnedTransport=directAllowed?createIndependentProductionFetch(()=>finalLedger,undefined,directRolloutScope,publicAdmission):personalProductionFetch;
     const precisionScope=Object.freeze({ownerId:input.userId,accountId:input.accountId,releaseSha:startupSha});
     // Never reopen legacy entries on cold start after a run decision. A
