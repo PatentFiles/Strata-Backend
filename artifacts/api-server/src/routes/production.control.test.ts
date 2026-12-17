@@ -292,8 +292,17 @@ test("entry loss recheck and kill switch stay in front of submit without a new o
   assert.match(prepareExit, /production_exit_not_owned/);
   // Bind all three dispatch gates. An exit exemption must stay conditional
   // on the actual intent kind, including the locked FINAL check.
-  const claimGate = 'await this.gate(tx,a,i.kind==="EXIT",null,false,true,undefined,this.batchIntent(i)?"first-entry":false)';
-  const lockedGate = 'await this.gate(tx,a,i.kind==="EXIT",id,false,true,undefined,batchEntry?"first-entry":false)';
+  const claimGate = 'await this.gate(tx,a,i.kind==="EXIT",null,false,true,undefined,(this.batchIntent(i)||groupNative)?"first-entry":false)';
+  const lockedGate = 'await this.gate(tx,a,i.kind==="EXIT",id,false,true,undefined,boundedReads?"first-entry":false)';
+  // Reuse grouped reads only via the bound native handoff. Neither
+  // scheduling choice may remove a gate or permit a blocked ENTRY.
+  assert.equal(dispatch.split(claimGate).length-1,1);
+  assert.equal(dispatch.split(lockedGate).length-1,2);
+  assert.ok(dispatch.includes('const groupNative=this.nativeReadHandoff(i,prepared);'));
+  assert.ok(dispatch.includes('const groupNative=!!i&&this.nativeReadHandoff(i,prepared);'));
+  assert.ok(dispatch.includes('const boundedReads=batchEntry||groupNative;'));
+  assert.ok(dispatch.includes('batchEntry?this.batchIntent(i):this.classRecross(origin,i.direct_source_id??null)'));
+  assert.equal(dispatch.split('await this.#nativeZero.assertLocked(').length-1,2);
   const claimIndex = dispatch.indexOf(claimGate);
   const lockIndex = dispatch.indexOf(lockedGate);
   const finalIndex = dispatch.indexOf("const final = async");

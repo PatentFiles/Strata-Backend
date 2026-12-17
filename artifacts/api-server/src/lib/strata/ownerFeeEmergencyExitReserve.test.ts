@@ -313,7 +313,9 @@ test("setup crossing 5s rolls back before acquiring any lock",async()=>{
   let wall=NOW+4999;
   const trace:string[]=[];
   const x=h({onSql:sql=>{trace.push(sql);if(sql.startsWith("BEGIN"))wall+=2;}});
-  const window=postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>wall);
+  // Advance both clocks with BEGIN. Host scheduling must not spend the
+  // final millisecond before the fixture reaches the rollback boundary.
+  const window=postCommitProtectiveWindow({originalOldestMs:NOW,marketCloseMs:NOW+60000,maxQuoteAgeMs:5000},()=>wall,()=>wall-NOW);
   await assert.rejects(x.run(undefined,{window,verifyDepth:async()=>{}}),ProtectiveExitPostCommitExpired);
   assert.equal(trace.length,2);
   assert.equal(trace[1],"ROLLBACK");
