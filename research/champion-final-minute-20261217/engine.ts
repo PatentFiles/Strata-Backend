@@ -72,13 +72,17 @@ export class FinalMinuteReplay{
   if(!isStudyInterval(this.plan,open,close))return;
   if(raw.market_type!=='binary')reject('MARKET_NOT_BINARY');
   const strike=marketStrikeEvidence(raw),target=strike.valid?strike.value:null;
+  // Public Kalshi metadata represents an unresolved outcome as an empty
+  // string; execution adapters normalize it to null. Do the same narrowly,
+  // without treating an absent or unknown outcome as a finalized result.
+  const providerResult=raw.result===''?null:raw.result;
   let m=this.markets.get(ticker);
   if(!m){
    if([...this.markets.values()].some(x=>x.open===open))reject('AMBIGUOUS_MARKET_FOR_REGISTERED_WINDOW');
-   m={status:String(raw.status),providerResult:raw.result,ticker,open,close,target,lastMeta:e.receivedAtMs,firstMeta:e.availableAtMs,lastFast:null,lastSlow:null,firstFast:null,firstSlow:null,lastWindow:null,invalid:new Set(),result:null,settledAt:null,points:[],lastDecision:0};this.markets.set(ticker,m);
+   m={status:String(raw.status),providerResult,ticker,open,close,target,lastMeta:e.receivedAtMs,firstMeta:e.availableAtMs,lastFast:null,lastSlow:null,firstFast:null,firstSlow:null,lastWindow:null,invalid:new Set(),result:null,settledAt:null,points:[],lastDecision:0};this.markets.set(ticker,m);
   }else{
    if(m.open!==open||m.close!==close||m.target!==null&&target!==null&&m.target!==target)m.invalid.add('OFFICIAL_MARKET_IDENTITY_CHANGED');
-   if(target!==null)m.target=target;m.lastMeta=e.receivedAtMs;m.status=String(raw.status);m.providerResult=raw.result;
+   if(target!==null)m.target=target;m.lastMeta=e.receivedAtMs;m.status=String(raw.status);m.providerResult=providerResult;
   }
   if(raw.status==='finalized'&&(raw.result==='yes'||raw.result==='no')){
    const settled=Date.parse(String(raw.settlement_ts));

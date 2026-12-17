@@ -140,3 +140,14 @@ test('latest 5Hz crossing and valid running average do not wait for a lagging 1H
  assert.equal(refs.finalAgreement(CLOSE,50000,'yes',crossing+5),true);
  assert.equal(refs.finalAgreement(CLOSE,50000,'no',crossing+5),false);
 });
+
+test('official active-market empty result normalizes narrowly without changing modeled entries',()=>{
+ const baseline=run(capture());const observedFormat=run(capture({alter:e=>{if(e.kind==='MARKET'&&(e.payload.market as any).status==='active')(e.payload.market as any).result='';return e;}}));
+ assert.deepEqual(observedFormat.comparisons,baseline.comparisons);assert.equal(observedFormat.coverage[0]!.eligible,true);
+});
+test('unknown or absent result content is not silently treated as unresolved',()=>{
+ for(const value of [undefined,'pending',{},'YES']){
+  const r=run(capture({alter:e=>{if(e.kind==='MARKET'&&(e.payload.market as any).status==='active'){if(value===undefined)delete (e.payload.market as any).result;else (e.payload.market as any).result=value;}return e;}}));
+  for(const lane of r.lanes)assert.equal(lane.trades.length,0);
+ }
+});
