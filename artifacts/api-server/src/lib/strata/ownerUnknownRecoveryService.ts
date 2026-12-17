@@ -1,3 +1,4 @@
+import {recoverUnknownForArm,armUnknownResult,accountingReadyForArm,type ArmUnknownRecoveryResult} from './ownerArmUnknownRecovery';
 import {fenceOwnerUnknownForAccounting,verifiedAccountingAttemptClaim} from './ownerUnknownRecoveryFence';
 import {createHeldUnknownAccountingRecovery} from './ownerUnknownRecoveryHeld';
 import {unresolvedEconomicExposureSQL} from './economicExitDischargeScope';
@@ -18,11 +19,12 @@ function fields(body: unknown, allowed: string[]): body is Body {
 }
 /** Trusted server composition only. No ambient DB, signer, provider or supervisor.
  * The owner comes exclusively from verified AAL2 middleware, never the body.
- * Fence and accounting are separate explicit actions, with no automatic retry.
+ * Separate legacy actions and the explicit Dashboard coordinator share these
+ * same native guards. No uncertain request is automatically retried.
  */
 export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependencies) {
  const recover = createHeldUnknownAccountingRecovery(deps);
- return {
+ const service = {
   /**
    * Read-only owner-scoped discovery. A customer must not need an internal
    * database UUID to locate their own held UNKNOWN entry. Discovery alone is
@@ -165,5 +167,34 @@ export function createOwnerUnknownRecoveryService(deps: UnknownRecoveryDependenc
    } catch { return {...fail('recovery_receipt_read_unavailable'),accountingCommitted:null,outcomeUnknown:true,retryAuthorized:false}; }
   },
  };
+ // Readback uses the same owner-bound receipt verifier and live supervisor.
+ // No attempt can be restarted merely because its HTTP response was lost.
+ const armRecoveryStatus=async(ownerId:string,targetIntentId:string):Promise<ArmUnknownRecoveryResult>=>{
+  if(!uuid(ownerId)||!uuid(targetIntentId))return armUnknownResult('', 'arm_recovery_identity_invalid');
+  try{
+   const r=await deps.db.query(`SELECT o.id,o.kind FROM public.v13_production_observation o
+    JOIN public.v13_production_account a ON a.id=o.account_id
+    WHERE a.owner_user_id=$1::uuid AND a.subaccount=1 AND a.exchange_index=2
+      AND o.payload->>'targetIntentId'=$2
+      AND o.kind IN ('OWNER_UNKNOWN_ACCOUNTING_KILL_FENCE','OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION')
+    ORDER BY o.observed_at DESC,o.id DESC LIMIT 2`,[ownerId,targetIntentId]);
+   if(!r.rows.length)return armUnknownResult(targetIntentId,'arm_recovery_not_started');
+   const accounting=r.rows.find(x=>x.kind==='OWNER_UNKNOWN_ACCOUNTING_RECONCILIATION');
+   const fence=r.rows.find(x=>x.kind==='OWNER_UNKNOWN_ACCOUNTING_KILL_FENCE');
+   const fenceReceiptId=uuid(fence?.id)?fence.id:null;
+   if(accounting&&uuid(accounting.id)){
+    const proof=await service.receipt(ownerId,accounting.id);
+    if(accountingReadyForArm(targetIntentId,accounting.id,proof))return armUnknownResult(targetIntentId,
+     'arm_recovery_verified_requires_normal_arm',{ok:true,fenceReceiptId,receiptId:accounting.id,
+      accountingCommitted:true,executionRemainsKilled:true,localAccountingTerminalAndFlat:true});
+    return armUnknownResult(targetIntentId,'arm_recovery_accounting_readback_unverified',
+     {fenceReceiptId,receiptId:accounting.id,accountingCommitted:null,outcomeUnknown:true});
+   }
+   return armUnknownResult(targetIntentId,'arm_recovery_existing_attempt_requires_receipt_review',
+    {fenceReceiptId,accountingCommitted:null,outcomeUnknown:true});
+  }catch{return armUnknownResult(targetIntentId,'arm_recovery_status_unavailable',{accountingCommitted:null,outcomeUnknown:true});}
+ };
+ return {...service,armRecoveryStatus,
+  recoverForArm:(ownerId:string,body:unknown)=>recoverUnknownForArm(ownerId,body,{...service,status:armRecoveryStatus})};
 }
 export type OwnerUnknownRecoveryPort = ReturnType<typeof createOwnerUnknownRecoveryService>;

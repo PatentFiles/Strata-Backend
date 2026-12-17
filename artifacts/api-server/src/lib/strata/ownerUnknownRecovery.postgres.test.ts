@@ -1,3 +1,4 @@
+import {OWNER_ARM_UNKNOWN_RECOVERY_CONFIRMATION} from './ownerArmUnknownRecovery';
 import {createOwnerUnknownRecoveryService,OWNER_UNKNOWN_NEW_ATTEMPT_CONFIRMATION,OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT} from './ownerUnknownRecoveryService';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -421,6 +422,36 @@ test('isolated owner UNKNOWN recovery uses actual mapper, ledger, transaction an
    const drift=await service.receipt(owner,receiptId);assert.equal(drift.ok,false);
    assert.equal(drift.accountingCommitted,true,'historical commit remains truthful despite current drift');
    assert.equal(signerReads,1);assert.equal(feedReads,1,'receipt inspection never calls the provider');
+  });
+  await t.test('Dashboard ARM recovery books exact settlement once, replays read-only and isolates owners',async()=>{
+   for(const actor of [owner,'99999999-9999-4999-8999-999999999999']){
+    await reset();
+    if(actor!==owner){
+     await pool.query('UPDATE public.v13_production_account SET owner_user_id=$1',[actor]);
+     await pool.query('UPDATE public.financial_accounts SET user_id=$1',[actor]);
+     await pool.query('UPDATE public.v13_live_money_policy SET created_by=$1',[actor]);
+     await pool.query('UPDATE private.kalshi_connection_credentials SET owner_user_id=$1',[actor]);
+     await pool.query('UPDATE private.kalshi_account_worker_lease SET owner_user_id=$1',[actor]);
+    }
+    await pool.query('UPDATE public.v13_production_account SET blocked_reason=NULL');
+    let signedReads=0;
+    const service=createOwnerUnknownRecoveryService({db:pool,now:Date.now,isScheduled:()=>false,
+     material:async()=>material,readFeeds:async(_m,at)=>{signedReads++;return raw(at);}});
+    const body={targetIntentId:target,confirmation:OWNER_ARM_UNKNOWN_RECOVERY_CONFIRMATION,
+     protectiveAutomationAcknowledgment:OWNER_UNKNOWN_PROTECTION_ACKNOWLEDGMENT};
+    const before=await state();
+    const foreign=await service.recoverForArm(actor===owner?'99999999-9999-4999-8999-999999999999':owner,body);
+    assert.equal(foreign.ok,false);assert.deepEqual(await state(),before);assert.equal(signedReads,0);
+    const out=await service.recoverForArm(actor,body);assert.equal(out.ok,true,JSON.stringify(out));
+    const after=await state();assert.equal(after.a.reserved_micros,'0');assert.equal(after.a.cash_micros,'23720000');
+    assert.equal(after.a.kill_switch,true);assert.equal(after.a.execution_enabled,false);assert.equal(after.a.blocked_reason,null);
+    assert.equal(after.i.terminal,true);assert.equal(after.i.filled_hundredths,'300');assert.equal(signedReads,1);
+    const read=await service.armRecoveryStatus(actor,target);assert.equal(read.ok,true,JSON.stringify(read));
+    const replay=await service.recoverForArm(actor,body);assert.equal(replay.ok,true);assert.equal(signedReads,1);
+    assert.deepEqual(await state(),after);assert.equal(replay.workerStarted,false);assert.equal(replay.ordersSubmitted,false);
+    await pool.query('UPDATE private.kalshi_account_worker_lease SET fencing_token=fencing_token+1');
+    assert.equal((await service.armRecoveryStatus(actor,target)).ok,false);
+   }
   });
   await t.test('winning settlement imports exact proceeds without clearing freeze or restarting',async()=>{
    await reset();const input=await frozenInput();

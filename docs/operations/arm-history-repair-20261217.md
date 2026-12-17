@@ -1,0 +1,18 @@
+# Stopped ARM and history repair — 2026-12-17
+
+## Verified incident
+The affected entry received HTTP 201 with a durable POST_ATTEMPT order acknowledgment. The next complete signed portfolio read exposed the fill before the matching order appeared in the order-list response. The mapper refused at `fill_order` at 2026-12-17T01:17:40.290Z, stopping reconciliation with the entry still UNKNOWN and its original reservation retained. A later read-only signed scan contained the terminal order and all 22 filled contracts. No order needs to be resent.
+
+## Repairs
+The stopped Dashboard's explicit confirmation is coordinated through the existing owner/AAL2 unknown-entry accounting service. The server discovers exactly one owner-bound target, fences the stopped worker, verifies that durable receipt, imports complete signed accounting once, and verifies a terminal/flat accounting receipt. The response never authorizes START. The frontend subsequently performs the normal saved-policy ARM flow; the owner still separately chooses START. Lost responses lead to a GET readback, not a repeated accounting request. Existing attempts require their current receipts rather than inferred rollback.
+
+The same-session bounded recovery is enabled by default only for the proven, complete `fill_order` gap. Durable acknowledgment, exact original fills, owner scope, worker token, bounded read budget and the existing held native ledger remain mandatory. Other mapper failures retain the opt-in gate. The independent Warren implementation receives the same narrow admission change. PR535's verified prior-exit-discharge predicates and signed-settlement recheck are explicitly ported into Warren's existing isolated modules, without importing mutable Champion code. The manifest hashes for only these four reviewed runtime files are updated; no authority, policy, strategy parameters or platform boundaries change.
+
+History uses one narrow grouped aggregate and separate bounded decision/ledger pages, rather than repeatedly materializing and sorting the entire cohort. A fixed production read-only cohort returned exactly equal rows, summaries, accounts and coverage. The observed SQL run improved from about 1.26 seconds with 3,940 temporary blocks to about 1.02 seconds with zero temporary blocks; this is a single diagnostic comparison, not a capacity guarantee. Authenticated account scoping and financial-record precision are unchanged.
+
+## Validation and rollout
+Run the owner-unknown-recovery offline and disposable PostgreSQL suites, held recovery offline suite, native live-decision history tests, workspace typecheck, API build, and the Warren isolation, ledger, cycle and partial-fill suites. Frontend acceptance includes two independent standard owners through the actual Dashboard confirmation and authenticated client, separate START, cancellation/owner-change/lost-response tests, both history Refresh controls and temporary gateway recovery. External traffic is blocked in browser and database fixtures.
+
+Deploy backend before publishing the paired frontend. Verify main/deployed commit identity and `/api/healthz`; verify the frontend release manifest after publication. Production diagnosis here was read-only: no owner session was impersonated, balance/reserve was manually cleared, order submitted, money transferred, or bot started. The authenticated owner must confirm the recovery action for their existing order.
+
+Rollback is a code revert and redeploy of the paired application changes. Never reverse posted accounting by rewriting balances or deleting recovery receipts. Read any original durable receipt before another recovery action; preserve financial history and current owner safety state across rollback.

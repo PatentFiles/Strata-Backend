@@ -24,6 +24,7 @@ globalThis.fetch=deny;
 process.on('exit',()=>{process.stderr.write('unknown_recovery_network_attempts='+attempts+'\\n');if(attempts)process.exitCode=1;});
 `;
 export const offlineTests=[
+ 'src/lib/strata/ownerArmUnknownRecovery.test.ts',
  'src/lib/strata/ownerUnknownRecoveryPlan.test.ts',
  'src/lib/strata/ownerUnknownRecoveryCandidates.test.ts',
 

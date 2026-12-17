@@ -1262,16 +1262,23 @@ export function createProductionPersonalSession(
         session.executor.prefetchDirectPublicMetadata=hint=>directSource.ownsCommittedMetadata(hint)?startPublic(hint):null;
       }else session.executor.prefetchCommittedPublicMetadata=startPublic;
     }
-    // Opt-in, same owning session only. Process loss never reconstitutes this
+    // Same owning session only. A proven fill-before-order gap is recovered by default.
+    // Other mapping failures remain opt-in. Process loss never reconstitutes this
     // mode: claimWorkerLease still refuses an already-owned lease. KILL remains
     // a full halt, and no recovery callback can submit an order itself.
     let recoveryAttempted=false;
     session.worker.heldRecoveryActive=()=>heldRecoveryScope!==null;
     session.worker.recoverUnreconciledEntry=async error=>{
-      if(process.env.STRATA_UNKNOWN_ENTRY_PROTECTIVE_RECOVERY_ENABLED!=="true"||recoveryAttempted||
+      if(recoveryAttempted||
         !(error instanceof Error)||error.message!=="personal_exchange_history_unreconciled")return false;
+      const initialGapRead=fillOrderFailures.get(error);
+      const gap=initialGapRead?fillOrderGap(initialGapRead):null;
+      // A complete signed scan and one orphan order ID are only admission to
+      // existing bounded recovery. The durable acknowledgment, exact worker
+      // fence, owner and immutable fill evidence must still verify below.
+      if(!gap&&process.env.STRATA_UNKNOWN_ENTRY_PROTECTIVE_RECOVERY_ENABLED!=="true")return false;
       // An explicitly configured canary may exercise only its exact account.
-      // Leave legacy deployments unchanged when no canary scope is configured.
+      // This optional scope never broadens owner or exact-worker authority.
       const recoveryCanaryAccount=process.env.STRATA_UNKNOWN_ENTRY_PROTECTIVE_RECOVERY_CANARY_ACCOUNT;
       if(recoveryCanaryAccount!==undefined&&recoveryCanaryAccount!==input.accountId)return false;
       recoveryAttempted=true;
@@ -1282,8 +1289,6 @@ export function createProductionPersonalSession(
       state.armRequested=false;
       technicalRelease.beginReconciliation();
       activeMetadata?.discard();activeMetadata=null;finalPublicMetadata?.discardAll();
-      const initialGapRead=fillOrderFailures.get(error);
-      const gap=initialGapRead?fillOrderGap(initialGapRead):null;
       if(initialGapRead===null)return false;
       const target=await db.query(`SELECT id FROM public.v13_production_intent
         WHERE account_id=$1 AND kind='ENTRY' AND state='UNKNOWN' AND terminal=false

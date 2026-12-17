@@ -99,7 +99,7 @@ async function harness(options: {missingPort?: boolean; actualService?: boolean;
   now: Date.now, isScheduled: () => false,
   material: async () => {calls.material++; throw Error('unreachable_signer');},
   readFeeds: async () => {calls.feeds++; throw Error('unreachable_provider');},
- } as never) : Object.fromEntries(['fence', 'reconcile', 'receipt'].map(action => [action, async (ownerId: string, body: unknown) => {
+ } as never) : Object.fromEntries(['fence', 'reconcile', 'receipt','recoverForArm','armRecoveryStatus'].map(action => [action, async (ownerId: string, body: unknown) => {
   calls.actions.push({action, ownerId, body});
   if (options.throwing) throw Error('database_password=never-expose synthetic-private-key');
   return output;
@@ -127,7 +127,7 @@ for (const [name, options] of [
  const h = await harness();
  const bearer = `Bearer ${await token(options)}`;
  for (const [path, method, body] of [[prefix, 'GET', undefined], [prefix+'/fence', 'POST', h.fence],
-  [prefix+'/reconcile', 'POST', h.reconcile], [prefix+'/receipts/'+receipt, 'GET', undefined]] as const) {
+  [prefix+'/reconcile', 'POST', h.reconcile], [prefix+'/recover-for-arm','POST',h.reconcile], [prefix+'/arm-recovery-status','GET',undefined], [prefix+'/receipts/'+receipt, 'GET', undefined]] as const) {
   const r = await dispatch(h.router, path, method, bearer, body);
   assert.equal(r.status, 401, JSON.stringify(r));
  }
