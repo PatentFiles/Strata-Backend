@@ -154,6 +154,13 @@ if(['src/lib/strata/nativeTerminalZero.postgres.test.ts',
           throw Error("unexpected baseline comparison");
         env.STRATA_DISPOSABLE_BRTI_BASELINE="true";
       }
+    }else if(process.argv[5]==="controlled-run"&&["ack-gap","ack-gap-missing"].includes(process.argv[6])&&process.argv.length===7){
+      env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED="false";
+      env.STRATA_UNKNOWN_ENTRY_PROTECTIVE_RECOVERY_ENABLED="true";
+      env.STRATA_DISPOSABLE_BRTI_CASE="fast";
+      env.STRATA_FIXTURE_CLASS_VARIANT=process.argv[6];
+      env.STRATA_FIXTURE_SIGNAL_CENTS="51";
+      env.STRATA_FIXTURE_FINAL_CENTS="52";
     }else if(process.argv[5]==="controlled-run"&&process.argv[6]==="fee-window"&&
        (process.argv.length===8||(process.argv.length===9&&process.argv[7]==="5000"&&process.argv[8]==="successor"))){
       if(process.argv[8]==="successor")env.STRATA_FIXTURE_POLICY_SUCCESSOR="true";
