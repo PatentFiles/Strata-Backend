@@ -2,14 +2,14 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {SequencedBooks,type BookEnvelope} from './book';import {replayLifecycle,buildSyntheticJournal} from './journal';
 import {independentRuntimeStatus} from './runtimeStatus';import {WARREN_VALUE_SPEC_HASH,digest} from './spec';
 import {plan,event,AT,TICKER,ACCOUNT,POLICY,ID,clone} from './fixtures.test-support';
-const frame=(seq:number,changes:Record<string,unknown>={},type:'orderbook_snapshot'|'orderbook_delta'='orderbook_snapshot'):BookEnvelope=>({connection:'one',receivedAtMs:AT+seq,
- frame:{type,sid:7,seq,sending_ts_ms:AT,msg:{market_ticker:TICKER,clock:3,yes_dollars_fp:[['0.4900','10.00']],no_dollars_fp:[['0.5000','10.00']],...changes}}});
+const frame=(seq:number,changes:Record<string,unknown>={},type:'orderbook_snapshot'|'orderbook_delta'='orderbook_snapshot'):BookEnvelope=>({connection:'one',receivedAtMs:AT+seq,updateIntervalMs:0,
+ frame:{type,sid:7,seq,sending_ts_ms:AT,msg:{market_ticker:TICKER,clock:type==='orderbook_snapshot'?3:4,yes_dollars_fp:[['0.4900','10.00']],no_dollars_fp:[['0.5000','10.00']],...changes}}});
 test('real-time book retains all same-clock deltas and consumes control sequence without clock dedup',()=>{
  const books=new SequencedBooks();assert.equal(books.apply(frame(1)).ok,true);
  assert.equal(books.apply(frame(2,{side:'yes',price_dollars:'0.4900',delta_fp:'-1.00'},'orderbook_delta')).ok,true);
- assert.equal(books.apply({connection:'one',receivedAtMs:AT+3,frame:{type:'ok',sid:7,seq:3,msg:{}}}).ok,true);
+ assert.equal(books.apply({connection:'one',receivedAtMs:AT+3,updateIntervalMs:0,frame:{type:'ok',sid:7,seq:3,msg:{}}}).ok,true);
  assert.equal(books.apply(frame(4,{side:'yes',price_dollars:'0.4900',delta_fp:'-1.00'},'orderbook_delta')).ok,true);
- const state=books.current(TICKER,AT+5,100);assert.ok(state);assert.equal(state.clock,3);assert.equal(state.sequence,4);assert.equal(state.yesBids[0]!.quantityHundredths,800);
+ const state=books.current(TICKER,AT+5,100);assert.ok(state);assert.equal(state.clock,4);assert.equal(state.sequence,4);assert.equal(state.yesBids[0]!.quantityHundredths,800);
 });
 test('sequence gap, duplicate and reconnect cannot carry old depth; explicit new snapshot repairs',()=>{
  for(const change of [frame(4,{side:'yes',price_dollars:'0.4900',delta_fp:'1.00'},'orderbook_delta'),frame(1,{side:'yes',price_dollars:'0.4900',delta_fp:'1.00'},'orderbook_delta'),{...frame(2,{side:'yes',price_dollars:'0.4900',delta_fp:'1.00'},'orderbook_delta'),connection:'two'}]){

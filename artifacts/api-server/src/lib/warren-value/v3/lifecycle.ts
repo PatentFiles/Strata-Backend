@@ -133,7 +133,7 @@ export function transition(previous:LifecycleState,event:LifecycleEvent):{state:
   }
   o.orderId=event.orderId;o.fills=clone(event.fills);o.filledHundredths=event.filledHundredths;
   if(event.terminal){s.lastTerminalAtMs=event.observedAtMs;s.flatProofAtMs=null;s.order=null;s.phase=s.position?'HELD':'AWAITING_FLAT';}
-  else{s.phase=filled?'PARTIAL':'RESTING';if(s.stopped||s.killed||event.atMs>=o.plan.expiresAtMs)cancel('control_or_quote_lifetime_reached');}
+  else{s.phase=filled?'PARTIAL':'RESTING';if(s.stopped&&o.plan.action==='BUY'||s.killed||event.atMs>=o.plan.expiresAtMs)cancel('control_or_quote_lifetime_reached');}
   effect('ACCOUNTING_OBSERVATION','verified_evidence_requires_authoritative_ledger_commit');
  }else if(event.type==='RECONCILED_FLAT'){
   requireThat(!s.order&&!s.position&&s.lastTerminalAtMs!==null&&event.accountBinding===s.accountBinding&&event.policyHash===s.policyHash&&event.fence===s.fence&&

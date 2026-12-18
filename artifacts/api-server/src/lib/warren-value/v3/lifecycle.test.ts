@@ -69,3 +69,13 @@ test('exact historical event replay is an idempotent no-op even after subsequent
  const repeated=transition(m.state,original);assert.equal(repeated.effects[0]!.type,'NOOP');assert.deepEqual(repeated.state,before);
  assert.throws(()=>transition(m.state,{...original,atMs:AT+6}));
 });
+
+test('STOP preserves an in-flight protective IOC sell while preventing new entries',()=>{
+ const {m,p}=sent();m.push('OBSERVED_ORDER',AT+20,observation(p));m.push('STOP',AT+25);
+ const exit=plan(AT+30,{action:'SELL',mode:'IOC',expiresAtMs:AT+1030,priceMicros:450000});m.push('PLAN',AT+30,{plan:exit});
+ m.push('SEND_STARTED',AT+35,{clientOrderId:'wv3-'+ORDER});
+ const observed=observation(exit,AT+40,[],false);observed.clientOrderId='wv3-'+ORDER;observed.orderId=ID;
+ const checked=m.push('OBSERVED_ORDER',AT+40,observed);assert.equal(checked.effects.some(e=>e.type==='CANCEL_ONCE'),false);
+ assert.equal(m.state.order?.plan.action,'SELL');assert.equal(m.state.position?.quantityHundredths,100);
+ const killed=m.push('KILL',AT+45);assert.equal(killed.effects.some(e=>e.type==='CANCEL_ONCE'),true);
+});

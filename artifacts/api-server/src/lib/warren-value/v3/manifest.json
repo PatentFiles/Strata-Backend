@@ -2,14 +2,14 @@
   "version": "WARREN_INDEPENDENT_SOURCE_MANIFEST_V3",
   "strategyId": "warren-independent-value-v3",
   "semanticVersion": "1.0.0",
-  "implementationSha256": "d6d0d3bd5a4562e1cb9411e5bed1415c1c04fb458dcc4497532b037ce39002a1",
+  "implementationSha256": "0af9db2c8be0184edb33e5614d9012063ac84a496c89d14054f8806b5e5ab449",
   "financialAuthority": "NONE",
   "nativeLiveBinding": "NOT_IMPLEMENTED",
   "baselineBackendCommit": "555b9ae18a989ac5fe314f54d893c63bd1ef8af7",
   "files": [
     {
       "path": "book.ts",
-      "sha256": "dabd774ae7347ff45fdbd49ed9138a49324a55a1ec0b703cf3036bba9ead924a"
+      "sha256": "154b9e655b6ae2745f8218084363599a280c52460fc9ebd0c2675c27239cd714"
     },
     {
       "path": "economics.ts",
@@ -21,7 +21,7 @@
     },
     {
       "path": "implementation.ts",
-      "sha256": "f370f800fd2b2487cb0c35fc3092f05fa8467e066ebf2f9b86fd577aeceaafcd"
+      "sha256": "fd78fe96dae38fa29d803b6f1db15ebc76e3de154c26fbc9dbe2ffd2ea86157e"
     },
     {
       "path": "journal.ts",
@@ -29,7 +29,7 @@
     },
     {
       "path": "lifecycle.ts",
-      "sha256": "a010b25985a4d422fab4c340d47c7384fc3b87b3f9152e402415087925c78cf3"
+      "sha256": "83e3f2fb300be1052919c695f02f0ad815d66c1456c14ec35dd0bf8709746bf1"
     },
     {
       "path": "model.ts",
