@@ -59,8 +59,8 @@ function fixture(check:(x:{results:Result[];delta:(seq:number,clock:number,price
  }finally{stop();Date.now=realNow;globalThis.WebSocket=realSocket;}
 }
 test("same-clock 28→14 at the same limit records 14, never the incomplete next action",()=>fixture(({delta,results})=>{
- delta(101,401,"0.4800","28.00");assert.deepEqual(results,[]);
- delta(102,401,"0.4800","-14.00");assert.deepEqual(results,[]);
+ delta(101,401,"0.4800","28.00");assert.equal(results.length,0);
+ delta(102,401,"0.4800","-14.00");assert.equal(results.length,0);
  delta(103,402,"0.4800","50.00");
  assert.equal(results.length,1);
  const hit=results[0]!;
@@ -71,24 +71,24 @@ test("same-clock 28→14 at the same limit records 14, never the incomplete next
  assert.ok(hit.at>hit.quoteAt!);
 }));
 test("same-clock two-level 14+14→14 reports final complete depth, not intermediate 28",()=>fixture(({delta,results})=>{
- delta(101,401,"0.4800","14.00");delta(102,401,"0.4900","14.00");assert.deepEqual(results,[]);
- delta(103,401,"0.4800","-14.00");assert.deepEqual(results,[]);
+ delta(101,401,"0.4800","14.00");delta(102,401,"0.4900","14.00");assert.equal(results.length,0);
+ delta(103,401,"0.4800","-14.00");assert.equal(results.length,0);
  delta(104,402,"0.4900","20.00");
  assert.equal(results[0]?.askTicks,5100);assert.equal(results[0]?.visibleWithinCap100,1400);
  assert.equal(results[0]?.seq,103);
 }));
 test("the only mid-action in-range quote disappears before the action completes",()=>fixture(({delta,results,reset})=>{
  delta(101,401,"0.4800","27.00");delta(102,401,"0.4800","-27.00");
- delta(103,402,"0.4600","1.00");assert.deepEqual(results,[]);
+ delta(103,402,"0.4600","1.00");assert.equal(results.length,0);
  reset();assert.equal(results[0]?.code,UNMEASURED);
 }));
 test("higher-clock receipt at the inclusive BRTI deadline is still timely",()=>fixture(({delta,results})=>{
- delta(101,401,"0.4800","27.00",3299);assert.deepEqual(results,[]);
+ delta(101,401,"0.4800","27.00",3299);assert.equal(results.length,0);
  delta(102,402,"0.4800","1.00",3300);
  assert.equal(results[0]?.code,ASK_RETURN);assert.equal(results[0]?.at,results[0]?.deadline);
 }));
 test("higher-clock receipt after original BRTI deadline cannot prove staged return",()=>fixture(({delta,results})=>{
- delta(101,401,"0.4800","27.00",3299);assert.deepEqual(results,[]);
+ delta(101,401,"0.4800","27.00",3299);assert.equal(results.length,0);
  delta(102,402,"0.4800","1.00",3301);
  assert.equal(results[0]?.code,UNMEASURED);assert.equal(results[0]?.reason,"window_ended_no_observed_return");
 }));
@@ -107,7 +107,7 @@ test("clock regression cannot confirm the staged candidate",()=>fixture(({delta,
  assert.equal(results[0]?.code,UNMEASURED);assert.equal(results[0]?.reason,"book_reset");
 }));
 test("starting already in range is not evidence of a return",()=>fixture(({delta,results,reset})=>{
- delta(101,401,"0.4800","27.00");delta(102,402,"0.4800","1.00");assert.deepEqual(results,[]);
+ delta(101,401,"0.4800","27.00");delta(102,402,"0.4800","1.00");assert.equal(results.length,0);
  reset();assert.equal(results[0]?.code,UNMEASURED);
 },"0.4800"));
 test("two safely confirmed observations cannot double count one refusal",()=>fixture(({delta,results})=>{
