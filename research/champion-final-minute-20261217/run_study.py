@@ -16,13 +16,8 @@ async def run(args):
     # Refuse missing/writable credentials and missing fees BEFORE creating a
     # directory, connecting streams or waiting for the registered window.
     auth=c.ReadOnlyAuthentication.from_environment()
+    fee=c.fee_export_preflight(args.fee_export,args.fee_modes.split(','))
     await auth.verify()
-    fee=Path(args.fee_export).resolve(strict=True)
-    if fee.is_relative_to(c.ROOT) or fee.stat().st_size>c.base.MAX_BODY:
-        raise c.CaptureError('INDEPENDENT_FEE_EXPORT_REQUIRED')
-    rows=json.loads(fee.read_text(encoding='utf-8'))
-    if not isinstance(rows,list) or not rows:
-        raise c.CaptureError('INDEPENDENT_FEE_EXPORT_REQUIRED')
     if subprocess.run(['git','-C',str(c.ROOT),'status','--porcelain'],check=True,capture_output=True,text=True,timeout=10).stdout.strip():
         raise c.CaptureError('CLEAN_CAPTURE_CHECKOUT_REQUIRED')
     output=Path(args.directory).resolve()

@@ -26,6 +26,8 @@ The 1-Hz `last_60s_windowed_average_15min` is distinct from the trailing `avg_60
 
 The book starts with a WebSocket snapshot and applies contiguous subscription-sequenced deltas using the existing fixed-point reconstruction. Snapshot refreshes and recovery use the **same authenticated WebSocket**, never REST order-book snapshots. Missing/empty sides mean no measured liquidity, not an assumed offer. Lost frames, incorrect clocks, reconnects and stale evidence close eligibility until new valid coverage exists. Recovering a feed does not retroactively turn a previously incomplete market into a valid common cohort. Subsequent capital-dependent markets are also excluded after an incomplete earlier window.
 
+Coverage validation distinguishes **measured abstention** from missing evidence. During every tradable decision observation in the final 30 seconds, the running-window evidence must be current and valid, even when no crossing qualifies. A transient missing average cannot disappear from the report merely because the field returns before the close. Unknown/malformed outcome or status values exclude the common market rather than producing a misleading valid zero-trade comparison. Known non-tradable states remain measured no-entry observations, and a valid average on the opposite side remains measured disagreement.
+
 The report requires an official finalized exact-market result and settlement timestamp. A provisional running average, 60 observed ticks, a `determined` market or a Bitcoin last tick is not a payout authority.
 
 ## Fees, fills and honest performance limits
@@ -50,6 +52,14 @@ The report provides each lane's modeled trades, costs, fees, rounding, payout an
 Use a clean reviewed checkout, Node 24, repository `pnpm install --frozen-lockfile`, and a separate Python 3.13 environment with the existing pinned `research/warren-matched-20261203/requirements.txt`. No production dependency is changed.
 
 The only accepted credential inputs are `STRATA_RESEARCH_KALSHI_KEY_ID` and `STRATA_RESEARCH_KALSHI_PRIVATE_KEY_FILE`. The file must be outside the repository, small and access-restricted. Configure these privately in the isolated runner; never email, commit, log or paste a key in chat. The exact key must be provider-verified as having only `read` scope, and its actual subscriptions must receive both feeds and the book. A successful key check does not by itself prove feed entitlement. No live bot key is reused or created.
+
+Before any network capture, run the **local-only** readiness check from the isolated Python environment. It reports clean-checkout state, pinned dependencies, dedicated key-file availability, and current matched fee-export evidence together. It does not sign requests, connect to a provider, expose key IDs/paths, create outputs or claim that provider scopes and feed entitlements were verified. Omit the fee argument to see all missing prerequisites; exit code 2 means the run is not configured yet.
+
+```powershell
+python research/champion-final-minute-20261217/record.py readiness --fee-export C:\StrataCapture\verified-fees.json --fee-modes REVIEWED,DURABLE
+```
+
+The fee preflight requires original digest-consistent fields and at least one same-market set with every requested mode verified within five seconds. It does not refresh an observation clock or make independent fee evidence authoritative by changing its label. The exporter must keep refreshing the registered markets during capture. The one-command runner refuses invalid/stale fees before opening a provider connection or creating its output directory.
 
 ```powershell
 # No output includes credentials. Missing or writable credentials fail closed.
