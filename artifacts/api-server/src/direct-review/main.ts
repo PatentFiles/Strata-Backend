@@ -1,3 +1,4 @@
+import {serviceReadiness,mountPrivateReadiness} from './readiness';
 import {Pool} from "pg";
 import {once} from "node:events";
 import {BUILD_PROVENANCE} from "../lib/buildProvenance";
@@ -16,26 +17,42 @@ async function main() {
   // adding a variable or replacing the start command.
   const b=config.scope.binding;
   const privateBuild=typeof __STRATA_PRIVATE_OWNER_BUILD__!=="undefined"&&__STRATA_PRIVATE_OWNER_BUILD__;
-  if((mode!=="--preflight"&&!privateBuild)||b.serviceId!==stagedService.serviceId||
+  if((mode!=="--preflight"&&mode!=="--service-preflight"&&!privateBuild)||b.serviceId!==stagedService.serviceId||
       b.projectId!==stagedService.projectId||b.environmentId!==stagedService.environmentId||
       b.authIssuer!==stagedService.authIssuer||BUILD_PROVENANCE?.dirty===true)throw Error();
   const db=new Pool(config.db);
   db.on("error",()=>console.error("direct_review_connection_closed"));
   let serving=false;
   try {
-    const check=await preflight(db,config.scope);
-    console.info(JSON.stringify({ok:check.ok,reason:check.reason,reviewRecorded:false,executionAuthority:"NONE"}));
+    const managed=mode==='--service-preflight'||mode==='--serve-managed';
+    const check=managed?await serviceReadiness(db,config.scope):await preflight(db,config.scope);
+    console.info(JSON.stringify(managed?{...check,reviewRecorded:false,executionAuthority:"NONE"}:{ok:check.ok,reason:check.reason,reviewRecorded:false,executionAuthority:"NONE"}));
     if (!check.ok) { process.exitCode=1; return; }
-    if (mode!=="--serve") return;
+    if (mode!=="--serve"&&mode!=="--serve-managed") return;
     const publishable=process.env.STRATA_DIRECT_OWNER_PUBLISHABLE_KEY;
     if(!publishable)throw Error("owner_client_configuration_required");
     const app=reviewApp(db,config.scope,remoteJwks(config.origin),publishable);
+    if(managed)mountPrivateReadiness(app,db,config.scope);
     const server=app.listen(config.port,"127.0.0.1");
     await once(server,"listening");
     serving=true;
+
     const close=()=>server.close(()=>void db.end());
     process.once("SIGINT",close);
     process.once("SIGTERM",close);
+    if(managed){
+      // Railway cannot reach a deliberately loopback-only review listener.
+      // Verify its real HTTP path from the process without opening new ingress.
+      try{
+        const response=await fetch('http://127.0.0.1:'+config.port+'/healthz',{redirect:'error',signal:AbortSignal.timeout(20000)});
+        const health=await response.json() as Record<string,unknown>;
+        if(response.status!==200||health.ok!==true||health.revision!==BUILD_PROVENANCE?.revision||
+           health.reviewRecorded!==false||health.tradingAuthorized!==false)throw Error('private_health_refused');
+        console.info(JSON.stringify({event:'direct_review_listening',revision:BUILD_PROVENANCE?.revision,
+         privateLoopback:true,privateHealthVerified:true,ownerReviewReady:health.ownerReviewReady,
+         ownerReviewReason:health.ownerReviewReason,executionAuthority:'NONE',workerStarted:false}));
+      }catch(error){close();throw error;}
+    }
   } finally {
     if (!serving) await db.end();
   }

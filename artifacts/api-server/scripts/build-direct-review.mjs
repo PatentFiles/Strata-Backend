@@ -11,7 +11,7 @@ if(process.argv.length!==(privateBuild?3:2))throw Error("unknown_direct_build_ta
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const paths = ["artifacts/api-server/src/direct-review","artifacts/api-server/src/lib/buildProvenance.ts",
   "artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts","artifacts/api-server/src/lib/strata/supabaseAuth.ts",
-  "artifacts/api-server/scripts/build-direct-review.mjs","scripts/build-metadata.mjs",
+  "artifacts/api-server/scripts/build-direct-review.mjs","scripts/build-metadata.mjs","scripts/railway-review-launch.mjs",
   "artifacts/api-server/package.json","pnpm-lock.yaml","docs/qualification/direct-rounding-custody.sql",
   "docs/qualification/direct-review-controlled-run.sql","docs/qualification/champion-v2-install.sql",
   "docs/qualification/champion-v2-successor.sql",
@@ -23,10 +23,13 @@ const result = await build({absWorkingDir:root,entryPoints:["artifacts/api-serve
   define:{__STRATA_BUILD__:JSON.stringify(metadata),__STRATA_PRIVATE_OWNER_BUILD__:JSON.stringify(privateBuild)},
   outfile:resolve(root,privateBuild?"artifacts/api-server/dist/direct-owner-private.cjs":"artifacts/api-server/dist/direct-review.cjs")});
 const inputs = Object.keys(result.metafile.inputs).filter(p=>p!=="<define:__STRATA_BUILD__>" && !p.includes("node_modules/"));
-if (inputs.some(p=>!paths.includes(p) && !/^artifacts\/api-server\/src\/direct-review\/(config|decision|main|preflight|service|stagedService|ownerApp|ownerClient|priceReview|pricePreflight)\.ts$/.test(p)))
+if (inputs.some(p=>!paths.includes(p) && !/^artifacts\/api-server\/src\/direct-review\/(config|decision|main|preflight|service|stagedService|ownerApp|ownerClient|priceReview|pricePreflight|readiness)\.ts$/.test(p)))
   throw Error("unexpected_direct_review_dependency");
 await mkdir(resolve(root,"artifacts/api-server/dist"),{recursive:true});
 await writeFile(result.outputFiles[0].path,result.outputFiles[0].contents);
+const stem=privateBuild?'direct-owner-private':'direct-review';
+await writeFile(resolve(root,'artifacts/api-server/dist',stem+'-manifest.json'),JSON.stringify({version:'STRATA_DIRECT_REVIEW_BUNDLE_V1',
+ target:privateBuild?'private-owner':'preflight-only',build:metadata,bundleSha256:createHash('sha256').update(result.outputFiles[0].contents).digest('hex')})+'\n');
 console.log(JSON.stringify({component:"direct-review",revision:metadata.revision,
   target:privateBuild?"private-owner":"preflight-only",tree:metadata.tree,
   bundleDigest:createHash("sha256").update(result.outputFiles[0].contents).digest("hex"),

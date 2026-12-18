@@ -1,3 +1,5 @@
+> **Deployment update — December 17, 2026:** for routine protected-main builds, use the [managed private release procedure](../operations/direct-review-managed-release-20261217.md). It replaces historical operator-maintained commit/tree pins with actual build and bundle verification. Service readiness is distinct from owner review eligibility; no custody, expiry or financial approval is bypassed. The original one-shot and owner-decision boundaries below remain preserved.
+
 # Commissioned owner service setup
 
 The [preflight job](../../artifacts/api-server/railway.direct-review.json) is specific to Strata-Direct-Review in the [pinned production environment](../../artifacts/api-server/src/direct-review/stagedService.ts). It has a separate config path, runs once, opens no port and never restarts. Do not point a backend service at this file. No step starts a worker.

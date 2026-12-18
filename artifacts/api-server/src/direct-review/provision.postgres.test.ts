@@ -98,11 +98,18 @@ test("managed PG17 install, binding and one-shot preflight",async t=>{
   await t.test("real main preflight denies absent binding, accepts exact binding and never serves",async()=>{
     const refusal=run("--preflight");
     assert.equal(refusal.status,1);assert.equal(JSON.parse(refusal.output).reason,"direct_review_scope_unavailable");
+    const managed=run('--service-preflight',{RAILWAY_GIT_BRANCH:'main'});
+    assert.equal(managed.status,0,managed.output);assert.equal(JSON.parse(managed.output).ownerReviewReady,false);
+    assert.equal(JSON.parse(managed.output).executionAuthority,'NONE');
+    assert.equal(run('--service-preflight',{RAILWAY_GIT_BRANCH:'feature'}).status,1);
+    assert.equal(run('--serve-managed',{RAILWAY_GIT_BRANCH:'main',STRATA_DIRECT_OWNER_REVIEW_ENABLED:'true'}).status,1,'preflight-only bundle cannot become a server');
     await db.query(fixture(binding));
     const before=(await db.query("SELECT xmin::text,configured_at,valid_until FROM private.strata_direct_review_custody_v1")).rows;
     await db.query(fixture(binding));await db.query(install);
     assert.deepEqual((await db.query("SELECT xmin::text,configured_at,valid_until FROM private.strata_direct_review_custody_v1")).rows,before);
     const ok=run("--preflight");assert.equal(ok.status,0,ok.output);
+    const managedBound=run('--service-preflight',{RAILWAY_GIT_BRANCH:'main'});assert.equal(managedBound.status,0,managedBound.output);
+    assert.equal(JSON.parse(managedBound.output).ownerReviewReady,true);
     assert.deepEqual(JSON.parse(ok.output),{ok:true,reason:"issuer_preflight_only",reviewRecorded:false,executionAuthority:"NONE"});
     assert.equal(run("--serve",{STRATA_DIRECT_OWNER_REVIEW_ENABLED:"true"}).status,1);
     assert.equal(run("--preflight",{RAILWAY_GIT_COMMIT_SHA:"b".repeat(40)}).status,1);

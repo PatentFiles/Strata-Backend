@@ -9,13 +9,14 @@ type Build = {revision: string | null; dirty: boolean | null; tree?:string|null;
 export function configuration(env: NodeJS.ProcessEnv, build: Build | null, mode: string | undefined) {
   // No socket, pool or identity lookup unless explicitly invoked. Preflight
   // never opens a listener, even if the enable switch is set.
-  if (mode !== "--preflight" && !(mode === "--serve" && env.STRATA_DIRECT_OWNER_REVIEW_ENABLED === "true"))
+  if (mode !== "--preflight" && mode!=="--service-preflight" && !(["--serve","--serve-managed"].includes(mode??"") && env.STRATA_DIRECT_OWNER_REVIEW_ENABLED === "true"))
     return fail();
   if (env.NODE_ENV !== "production" || !build || build.dirty === true ||
       !build.revision || !/^[a-f0-9]{40}$/.test(build.revision) ||
       build.revision !== env.RAILWAY_GIT_COMMIT_SHA || !/^[a-f0-9]{64}$/.test(build.sourceSha256) ||
       !isUser(env.RAILWAY_PROJECT_ID) || !isUser(env.RAILWAY_ENVIRONMENT_ID) || !isUser(env.RAILWAY_SERVICE_ID) ||
       !isUser(env.STRATA_DIRECT_REVIEW_CUSTODY_ID)) return fail();
+  if((mode==='--service-preflight'||mode==='--serve-managed')&&(env.RAILWAY_GIT_BRANCH!=='main'||build.dirty!==false||build.provenance!=='git-at-build'||!/^[a-f0-9]{40}$/.test(build.tree??'')))return fail();
   // Never share the app, worker, wallet or administrative DB environment.
   if (["DATABASE_URL","V13_DISPOSABLE_DATABASE_URL","SUPABASE_SERVICE_ROLE_KEY","PGPASSWORD",
     "KALSHI_PRIVATE_KEY","KALSHI_API_KEY_ID"].some(k=>env[k] !== undefined) ||
