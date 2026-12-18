@@ -1,5 +1,5 @@
 {
-  "baseline": "b5ca99d26b00dde9b715c15fa27502433918ae22",
+  "baseline": "999e05693652347b618aafb31074f27d0f7877ac",
   "files": [
     {
       "path": "lib/v13-strategy/src/index.ts",
@@ -28,7 +28,8 @@
     },
     {
       "path": "artifacts/api-server/src/lib/v13-production/ledger.ts",
-      "sha256": "68272e8b909a12f4f73ece66aed89b406a9357c8d45c110a5fac374e1a9772e8"
+      "sha256": "3fe037ba450b1fac00750ad5df251ed601e65dd433f69ad1798004206236ba68",
+      "previousSha256": "68272e8b909a12f4f73ece66aed89b406a9357c8d45c110a5fac374e1a9772e8"
     },
     {
       "path": "artifacts/api-server/src/lib/v13-production/worker.ts",
@@ -37,8 +38,8 @@
     },
     {
       "path": "artifacts/api-server/src/lib/v13-production/directEntrySource.ts",
-      "sha256": "8786b87858ecbff3528cf6aa839e03347ade60fe0f60dfac281ccf6e5b84bf60",
-      "previousSha256": "fda8f669cf4a8ef788531d8eae60d34cc78057a87deb3efac4fa873c3d9babf8"
+      "sha256": "972d5266ed88deab05e3897e77b264012600f323f33401a32abc505d9db1bbf8",
+      "previousSha256": "8786b87858ecbff3528cf6aa839e03347ade60fe0f60dfac281ccf6e5b84bf60"
     },
     {
       "path": "artifacts/api-server/src/lib/v13ExecutionPlanner.ts",
@@ -58,5 +59,9 @@
     "originalTestedHead": "759bde8692bbdcc9392e341eba51a0da24193d20",
     "scope": "Independent C52 source/refusal/depth diagnostics; no Warren implementation changes",
     "diagnosticIntegration": "Price-bound refusal and exact recross mismatch diagnostics; no cap or freshness change"
+  },
+  "proposedChampionUpdate": {
+    "scope": "Retain terminal zero-fill source evidence and record advisory price observations. No Warren implementation or execution policy changes.",
+    "parent": "999e05693652347b618aafb31074f27d0f7877ac"
   }
 }

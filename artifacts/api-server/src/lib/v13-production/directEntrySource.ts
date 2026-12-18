@@ -2,6 +2,7 @@ import {independentClassCross,renewedClassScope,type ClassRefusal} from "./champ
 import type {ClassExecutionCeiling} from "../v13ClassIocTerms";
 import {currentCross,nativeKey,nativeRecrossSelected,type NativeOrigin} from "./nativeTerminalZero";
 import {directBookDepthAudit} from "./directBookDepthAudit";
+import {seedAskReturn,observeChampionMarket} from "./askReturnObservation";
 import type {CommittedForwardSourceHint} from '../forwardTestSignalWake';
 import {directTargetReadiness} from "./directTargetReadiness";
 import {createHash,createHmac,randomBytes,randomUUID,timingSafeEqual} from "node:crypto";
@@ -318,7 +319,29 @@ export class DirectEntrySource{
   requireProof(result.rows.length===1&&result.rows[0]?.source_id===s.id&&time(at),"class_refusal_missing");
   const r:ClassRefusal=Object.freeze({id:s.id,ticker:s.market_ticker,direction:s.direction,target:s.target,
     open:s.market_open_ms,close:s.market_close_ms,at,event:Object.freeze({...event}),terms:Object.freeze({...c})});
-  return ()=>{if(this.classRefusalPermitted()&&(!this.#lastRefusal||this.#lastRefusal.at<r.at))this.#lastRefusal=r;};
+  return ()=>{
+   if(!this.classRefusalPermitted()||(this.#lastRefusal&&this.#lastRefusal.at>=r.at))return;
+   this.#lastRefusal=r;
+   if(process.env.STRATA_CHAMPION_ASK_RETURN_TELEMETRY!=="true"||(s.direction!=="UP"&&s.direction!=="DOWN"))return;
+   try {
+    seedAskReturn({id:s.id,ticker:s.market_ticker,side:s.direction==="UP"?"YES":"NO",
+     capTicks:c.executionCeilingMicros/100,refusedAt:at,committedAt:Date.now(),
+     originalOldest:s.original_oldest_ms,brtiAt:event.sourceTimestampMs,closesAt:s.market_close_ms,
+     current:()=>decisionBrtiStatus(event)==="current",
+     report:proof=>enqueueLiveDecision({...this.auditPolicy,botId:this.#selectedBot,accountId:c.accountId,
+      ownerId:c.ownerId,releaseSha:c.releaseSha,observedAtMs:proof.at,
+      stage:"OBSERVATION",outcome:"PASS",reasonCode:proof.code,
+      market:s.market_ticker,sourceId:s.id,direction:s.direction,signal:s.signal,facts:{
+       askReturnAuthority:proof.executionAuthority,askReturnReason:proof.reason,askReturnCapTicks:c.executionCeilingMicros/100,
+       askReturnRefusalAtMs:at,askReturnDeadlineMs:proof.deadline,
+       askReturnVisibleQtyHundredths:proof.visibleWithinCap100??null,
+       askReturnTicks:proof.askTicks??null,askReturnBestQtyHundredths:proof.bestAskQty100??null,
+       askReturnSequence:proof.seq??null,askReturnSubscription:proof.sid??null,
+       askReturnSendingAtMs:proof.sendingAt??null,askReturnActionClock:proof.actionClock??null,
+       askReturnQuoteAtMs:proof.quoteAt??null,askReturnConfirmedClock:proof.confirmedClock??null,
+       askReturnConfirmedSequence:proof.confirmedSeq??null}})});
+   }catch{/* telemetry-only, never an input to class continuation */}
+  };
  }
  priceRetryPermitted():boolean{
   if(!this.#priceRetryStorage)return false;
@@ -492,6 +515,14 @@ export class DirectEntrySource{
    }
    requireProof(targetReadiness==='ready',targetReadiness==='unavailable'?'direct_entry_target_unavailable':'direct_entry_target_invalid');
    requireProof(finite(market.target)&&market.target>0,'direct_entry_target_invalid');
+   // Public ticker only, after validating the current market and target.
+   // Never await, refresh, or consume book telemetry on the entry path.
+   if(process.env.STRATA_TRIANGULATED_MARKET_RESEARCH_ENABLED==="true"&&
+      process.env.STRATA_CHAMPION_ASK_RETURN_TELEMETRY==="true"&&
+      process.env.STRATA_RESEARCH_KALSHI_ONLY==="true"&&this.classRefusalPermitted()&&
+      btc.brti&&isCurrentDecisionBrti(btc.brti)){
+    observeChampionMarket(market.ticker,open,close,fetched);
+   }
    this.#lastReadyMarket=market.ticker;
    const point={price:btc.price,provider,received},prior=this.#prior,target=market.target;
    if(prior&&prior.ticker===market.ticker&&(prior.target!==target||prior.open!==open||prior.close!==close))

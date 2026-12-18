@@ -29,6 +29,13 @@ def reference(channel='cfbenchmarks_value_5hz',t=OPEN,seq=1,sid=2):
              'source_ts_ms':t,'value_usd':'50000.00000000','subaccount':'NEVER_RETAIN'}}
 
 class CaptureTests(unittest.TestCase):
+    def test_scout11_plan_requires_both_modes_and_explicit_selection(self):
+        p={**plan(), 'feeModes':['REVIEWED','DURABLE'], 'scoutChallengerUsd':11}
+        self.assertEqual(c.validate_plan(p),p)
+        for change in ({'scoutChallengerUsd':10},{'scoutChallengerUsd':None},{'scoutChallengerUsd':True},{'feeModes':['DURABLE']}):
+            with self.subTest(change=change),self.assertRaisesRegex(c.CaptureError,'PLAN_SCOUT_COMPARISON_INVALID'):
+                c.validate_plan({**p,**change})
+
     def test_plan_fixed_terms_and_no_silent_policy_expansion(self):
         self.assertEqual(c.validate_plan(plan()),plan())
         for change in ({'stakeMicros':'15000001'},{'finalWindowMs':60000},{'captureStartMs':OPEN+1},{'registeredAtMs':OPEN},

@@ -32,7 +32,7 @@ function fixture({dispatchFailure=false,analyticsFailure=false,refusalCode}={}){
     V13_CHAMPION_PARAMETER_SET:{parameters:{fixture:true}}};
    if(p==='../strata/deployedGitSha')return {deployedGitSha:()=>sha,requireIndependentPaperCutover:()=>true};
    if(p==='../strata/ownedFeeFailureDiagnostic')return {getOwnedFeeFailureStage:()=>undefined};
-   if(p==='./boundedAnalyticsQueue'||p==='./entryRefusalAudit'||
+   if(p==='./boundedAnalyticsQueue'||p==='./entryRefusalAudit'||p==='./askReturnObservation'||
       p==='./rejectedCrossDepth'||p==='./nativeRecrossAudit')return load(p);
    if(name==='./worker'&&p==='./liveDecisionAnalytics'){
     const actual=load(p);
@@ -75,6 +75,12 @@ function fixture({dispatchFailure=false,analyticsFailure=false,refusalCode}={}){
 
 test('post-return qualification links rich original observation without creating an order or replacing it',async()=>{
  const {worker,normalize,seen,events}=fixture();
+ // Neither advisory can displace the qualified source before dispatch.
+ for(const reasonCode of ['champion_ask_in_range_observed','champion_ask_return_unmeasured']){
+  const advisory=normalize({...identity,observedAtMs:current-1,stage:'OBSERVATION',outcome:'PASS',reasonCode});
+  assert.equal(advisory?.reason_code,reasonCode);
+  assert.equal(advisory?.direct_source_id,identity.sourceId);
+ }
  try{await worker.tick();}finally{worker.stop();}
  assert.deepEqual(events,['reconcile','held_lookup','observe','prepare','dispatch','analytics']);
  assert.equal(seen.length,1);

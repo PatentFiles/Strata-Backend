@@ -1,3 +1,4 @@
+import {ASK_RETURN,UNMEASURED,ASK_REASONS} from "./askReturnObservation";
 import {isEntryRefusalAuditCode,normalizePrepareEntryPriceFacts,PREPARE_ENTRY_PRICE_REFUSAL} from "./entryRefusalAudit";
 import {isEntryGateBlockReason} from "./entryGateBlockAudit";
 import {BoundedAnalyticsQueue} from './boundedAnalyticsQueue';
@@ -124,12 +125,35 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
    else if(warrenV2Numbers.has(k)&&typeof v==="number"&&Number.isFinite(v))facts[k]=v;
    continue;
   }
+  if(k.startsWith("askReturn")){
+   if(input.botId!==LIVE_CHAMPION_BOT||input.stage!=="OBSERVATION"||
+      input.outcome!=="PASS"||(input.reasonCode!==ASK_RETURN&&input.reasonCode!==UNMEASURED)||
+      !input.sourceId||!UUID.test(input.sourceId))continue;
+   if(k==="askReturnAuthority"&&v==="NONE")facts[k]=v;
+   else if(k==="askReturnReason"&&typeof v==="string"&&ASK_REASONS.has(v))facts[k]=v;
+   else if(["askReturnCapTicks","askReturnRefusalAtMs","askReturnDeadlineMs","askReturnTicks",
+      "askReturnBestQtyHundredths","askReturnVisibleQtyHundredths","askReturnSequence",
+      "askReturnSubscription","askReturnSendingAtMs","askReturnActionClock","askReturnQuoteAtMs",
+      "askReturnConfirmedClock","askReturnConfirmedSequence"].includes(k)&&
+      (v===null||typeof v==="number"&&Number.isSafeInteger(v)&&v>=0))facts[k]=v;
+   continue;
+  }
   if(!observedKeys.has(k))continue;
   if(k==='targetReadiness'){
    if(typeof v==='string'&&['ready','waiting','invalid','unavailable'].includes(v))facts[k]=v;
    continue;
   }
   facts[k]=typeof v==="boolean"?v:numberOrNull(v);
+ }
+ // Preserve the original feed error and its reset behavior. Distinguish a
+ // real provider response from local skips; neither is a qualifying signal.
+ if(input.botId===LIVE_CHAMPION_BOT&&input.stage==="OBSERVATION"&&input.outcome==="ERROR"&&
+    facts.failureStage==="feed_read"&&facts.failureFeedSource==="market"&&
+    facts.failureFeedProvider==="kalshi"&&facts.failureFeedEndpoint==="market_detail"&&
+    (facts.failureFeedThrottlePhase==="provider_429"||facts.failureFeedThrottlePhase==="local_cooldown")){
+  facts.throttleObservation=facts.failureFeedThrottlePhase==="provider_429"?
+   "KALSHI_DETAIL_429":"KALSHI_DETAIL_COOLDOWN";
+  facts.throttleExecutionAuthority="NONE";
  }
  if(input.botId===LIVE_CHAMPION_BOT&&input.stage==="OBSERVATION"&&facts.freshCross===true&&facts.continuous===true&&
     ((input.outcome==="PASS"&&["price_independent_entry_filter_not_met","velocity_unavailable","strategy_pass",
@@ -183,6 +207,8 @@ export function normalizeLinkedLiveDecision(input:LiveDecisionInput):Stored|null
  const row=normalizeLiveDecision(input);if(!row)return null;
  const now=Date.now();
  for(const [key,value] of contexts){if(now-value.at>60_000)contexts.delete(key);else break;}
+ // A post-refusal observation must never replace the qualifying source.
+ if(row.reason_code===ASK_RETURN||row.reason_code===UNMEASURED)return row;
  if(row.direct_source_id){
   const key=contextKey(row);
   if(row.stage==='OBSERVATION'){

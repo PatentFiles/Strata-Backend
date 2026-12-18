@@ -33,7 +33,7 @@ def load_plan(path):
     return validate_plan(json.loads(Path(path).read_text(encoding='utf-8')))
 
 def validate_plan(p):
-    if not isinstance(p, dict) or set(p) != PLAN_KEYS or p['version'] != 'CHAMPION_FINAL_MINUTE_V1':
+    if not isinstance(p, dict) or set(p) not in (PLAN_KEYS, PLAN_KEYS | {'scoutChallengerUsd'}) or p['version'] != 'CHAMPION_FINAL_MINUTE_V1':
         raise CaptureError('PLAN_FIELDS_INVALID')
     if (p['datasetKind'] not in ('EMPIRICAL', 'SYNTHETIC') or p['championParameterHash'] != base.CHAMPION_HASH
         or not isinstance(p['baseCommit'], str) or not re.fullmatch('[a-f0-9]{40}', p['baseCommit'])
@@ -57,6 +57,8 @@ def validate_plan(p):
     if (not isinstance(p['latencyMs'], list) or not 1 <= len(p['latencyMs']) <= 8
         or any(type(x) is not int or not 0 <= x <= 5000 for x in p['latencyMs']) or len(set(p['latencyMs'])) != len(p['latencyMs'])):
         raise CaptureError('PLAN_LATENCIES_INVALID')
+    if 'scoutChallengerUsd' in p and (type(p['scoutChallengerUsd']) is not int or p['scoutChallengerUsd'] != 11 or len(p['feeModes']) != 2):
+        raise CaptureError('PLAN_SCOUT_COMPARISON_INVALID')
     return p
 
 def public_reference(raw):
@@ -245,7 +247,8 @@ def plan_command(args):
     p=validate_plan({'version':'CHAMPION_FINAL_MINUTE_V1','id':args.id,'datasetKind':'EMPIRICAL','baseCommit':base.source_commit(),
       'championParameterHash':base.CHAMPION_HASH,'registeredAtMs':at,'captureStartMs':start,'captureEndMs':start+args.markets*900000,
       'settlementGraceMs':900000,'stakeMicros':'15000000','initialCashMicros':'100000000','latencyMs':[0,250,1000],
-      'liquidityHaircutPpm':500000,'decisionCadenceMs':1000,'finalWindowMs':30000,'finalMaxPriceTick':5300,'feeModes':args.fee_modes.split(',')})
+      'liquidityHaircutPpm':500000,'decisionCadenceMs':1000,'finalWindowMs':30000,'finalMaxPriceTick':5300,'feeModes':args.fee_modes.split(','),
+      **({'scoutChallengerUsd':11} if getattr(args,'compare_scout_11',False) else {})})
     out=Path(args.output).resolve()
     if out.is_relative_to(ROOT):raise CaptureError('OUTPUT_MUST_BE_OUTSIDE_REPOSITORY')
     with out.open('x',encoding='utf-8',newline='\n') as f:f.write(base.canonical(p)+'\n')
@@ -373,6 +376,7 @@ def main():
     ready=sub.add_parser('readiness',help='Check local prerequisites without a provider connection or secret output.')
     ready.add_argument('--fee-export');ready.add_argument('--fee-modes',default='REVIEWED,DURABLE')
     sub.add_parser('check');p=sub.add_parser('plan');p.add_argument('--id',required=True);p.add_argument('--output',required=True)
+    p.add_argument('--compare-scout-11',action='store_true')
     p.add_argument('--start');p.add_argument('--markets',type=int,default=1);p.add_argument('--fee-modes',default='REVIEWED,DURABLE')
     c=sub.add_parser('capture');c.add_argument('--plan',required=True);c.add_argument('--output',required=True);c.add_argument('--fee-export',required=True)
     try:asyncio.run(main_async(parser.parse_args()))

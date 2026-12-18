@@ -24,7 +24,7 @@ async def run(args):
     if output.is_relative_to(c.ROOT):raise c.CaptureError('OUTPUT_MUST_BE_OUTSIDE_REPOSITORY')
     os.umask(0o077);output.mkdir(mode=0o700,parents=False,exist_ok=False)
     plan=output/'plan.json'
-    c.plan_command(argparse.Namespace(id=args.id,output=str(plan),start=args.start,markets=args.markets,fee_modes=args.fee_modes))
+    c.plan_command(argparse.Namespace(compare_scout_11=args.compare_scout_11,id=args.id,output=str(plan),start=args.start,markets=args.markets,fee_modes=args.fee_modes))
     capture=output/'capture.ndjson'
     await c.main_async(argparse.Namespace(command='capture',plan=str(plan),output=str(capture),fee_export=str(fee)))
     # No ambient secrets are needed by replay. Its child additionally fences
@@ -36,6 +36,7 @@ async def run(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--directory',required=True);p.add_argument('--fee-export',required=True)
+    p.add_argument('--compare-scout-11',action='store_true')
     p.add_argument('--id',required=True);p.add_argument('--start');p.add_argument('--markets',type=int,default=1);p.add_argument('--fee-modes',default='REVIEWED,DURABLE')
     try:asyncio.run(run(p.parse_args()))
     except KeyboardInterrupt:raise SystemExit(130) from None

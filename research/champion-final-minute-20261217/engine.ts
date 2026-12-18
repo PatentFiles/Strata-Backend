@@ -1,11 +1,13 @@
 /** Counterfactual replay only: no exchange transport, SQL or signer imports. */
-import {evaluateV13Strategy} from '../../lib/v13-strategy/src/index';
+import {evaluateV13Strategy,evaluateV13StrategyWithParameters,V13_CHAMPION_PARAMETER_SET} from '../../lib/v13-strategy/src/index';
 import {marketStrikeEvidence} from '../../artifacts/api-server/src/lib/rolloverStrikeDiagnostics';
 import {OrderBooks,copyBook,freshBook,offers,visible,type Book} from '../../artifacts/api-server/src/lib/strategies/matchedReplay/book';
 import {parseFees,feesCurrent,fillCash,type FeeTerms,type FeeMode,type Side} from '../../artifacts/api-server/src/lib/strategies/matchedReplay/schema';
-import {parsePlan,parseEvent,isStudyInterval,WINDOW,digest,integer,label,object,reject,TICKER,type Plan,type Event} from './contract';
+import {parsePlan,parseEvent,isStudyInterval,WINDOW,REFERENCE_MAX_AGE,digest,integer,label,object,reject,TICKER,type Plan,type Event} from './contract';
 import {DualReferences,type Tick} from './references';
-type Variant='CHAMPION'|'FINAL_30S'|'COMBINED';type Origin='CHAMPION'|'FINAL_30S';
+type Variant='CHAMPION'|'FINAL_30S'|'COMBINED'|'SCOUT_11'|'COMBINED_SCOUT_11';
+const scout11=Object.freeze({...V13_CHAMPION_PARAMETER_SET.parameters,scoutMinSeparation:11});
+type Origin='CHAMPION'|'FINAL_30S';
 type Market={status:string;providerResult:unknown;ticker:string;open:number;close:number;target:number|null;lastMeta:number;firstMeta:number;lastFast:number|null;lastSlow:number|null;firstFast:number|null;firstSlow:number|null;lastWindow:number|null;
  invalid:Set<string>;result:Side|null;settledAt:number|null;points:Tick[];lastDecision:number};
 type Trade={market:string;origin:Origin;side:Side;decisionAt:number;fillAt:number;quantityHundredths:number;grossMicros:bigint;feeMicros:bigint;roundingMicros:bigint;costMicros:bigint;payoutMicros:bigint|null;netMicros:bigint|null;entryPriceTick:number;proofDigest:string};
@@ -17,9 +19,12 @@ export class FinalMinuteReplay{
  readonly plan:Plan;readonly references=new DualReferences();readonly books=new OrderBooks();
  private markets=new Map<string,Market>();private fees=new Map<string,FeeTerms>();private lanes:Lane[]=[];
  private sequence=0;private lastAt=0;private mono=0n;private clock:{wall:number;mono:bigint}|null=null;private started=false;private ended=false;private global=new Set<string>();
- private gaps:{at:number;reason:string;market:string|null}[]=[];private signals:{market:string;at:number;champion:boolean;final30:boolean;side:Side;championSignal:string|null}[]=[];
+ private gaps:{at:number;reason:string;market:string|null}[]=[];private signals:{market:string;at:number;champion:boolean;final30:boolean;side:Side;championSignal:string|null;scout11Eligible?:boolean}[]=[];
  private metrics={events:0,fastFrames:0,slowFrames:0,bookFrames:0,metadataFrames:0,feeFrames:0};
- constructor(raw:unknown){this.plan=parsePlan(raw);for(const mode of this.plan.feeModes)for(const latency of this.plan.latencyMs)for(const variant of ['CHAMPION','FINAL_30S','COMBINED'] as Variant[])
+ constructor(raw:unknown){this.plan=parsePlan(raw);
+  const variants:Variant[]=['CHAMPION','FINAL_30S','COMBINED'];
+  if(this.plan.scoutChallengerUsd===11)variants.push('SCOUT_11','COMBINED_SCOUT_11');
+  for(const mode of this.plan.feeModes)for(const latency of this.plan.latencyMs)for(const variant of variants)
   this.lanes.push({id:mode+'/'+latency+'/'+variant,mode,latency,variant,cash:BigInt(this.plan.initialCashMicros),pending:null,used:new Set(),trades:[],attempts:{},refusals:{}});}
  private gap(reason:string,now:number,market?:string,resetPrice=true){
   if(this.gaps.length<10000)this.gaps.push({at:now,reason,market:market??null});else this.global.add('GAP_REPORT_BUDGET_EXCEEDED');
@@ -121,18 +126,26 @@ export class FinalMinuteReplay{
    const first=m.points[0]!,velocity=(t.price-first.price)/((t.received-first.received)/60000);
    if(!Number.isFinite(velocity))continue;
    const quote=offers(book);if(!quote)continue;
-   const d=evaluateV13Strategy({marketTicker:m.ticker,btcPrice:t.price,target:m.target,previousBuffer:previous.price-m.target,velocity,
-    freshness:'current',position:null,...quote});
+   const input={marketTicker:m.ticker,btcPrice:t.price,target:m.target,previousBuffer:previous.price-m.target,velocity,
+    freshness:'current' as const,position:null,...quote};
+   const d=evaluateV13Strategy(input);
    const crossed=previous.price<=m.target&&t.price>m.target?'yes':previous.price>=m.target&&t.price<m.target?'no':null;
    const champion=d.qualifyingTrigger&&(d.signal==='SCOUT'||d.signal==='CONFIRM')&&d.direction!=='NONE';
    const final30=!!crossed&&m.close-now<=this.plan.finalWindowMs&&this.references.finalAgreement(m.close,m.target,crossed,now)&&
     Math.round((crossed==='yes'?quote.upOffer:quote.downOffer)*10000)<=this.plan.finalMaxPriceTick;
    if(!champion&&!final30)continue;
+   // The research challenger changes only the SCOUT floor. It cannot create a
+   // new crossing, replace an occupied slot or delay a decision for a better quote.
+   const challenger=this.plan.scoutChallengerUsd===11?evaluateV13StrategyWithParameters(input,scout11):null;
+   if(challenger?.qualifyingTrigger&&(!champion||d.signal!==challenger.signal||d.direction!==challenger.direction))reject('INVALID_CHALLENGER_EXPANSION');
    const side:Side=champion?(d.direction==='UP'?'yes':'no'):crossed!;
-   this.signals.push({market:m.ticker,at:now,champion,final30,side,championSignal:champion?d.signal:null});
+   this.signals.push({market:m.ticker,at:now,champion,final30,side,championSignal:champion?d.signal:null,...(challenger?{scout11Eligible:challenger.qualifyingTrigger}:{})});
    if(this.signals.length>20000)reject('SIGNAL_REPORT_BUDGET_EXCEEDED');
    for(const lane of this.lanes){
-    const origin:Origin|null=lane.variant==='CHAMPION'?(champion?'CHAMPION':null):lane.variant==='FINAL_30S'?(final30?'FINAL_30S':null):champion?'CHAMPION':final30?'FINAL_30S':null;
+    const useChallenger=lane.variant==='SCOUT_11'||lane.variant==='COMBINED_SCOUT_11';
+    const core=lane.variant!=='FINAL_30S'&&(useChallenger?challenger?.qualifyingTrigger===true:champion);
+    const allowFinal=lane.variant!=='CHAMPION'&&lane.variant!=='SCOUT_11';
+    const origin:Origin|null=core?'CHAMPION':allowFinal&&final30?'FINAL_30S':null;
     if(!origin||lane.used.has(m.ticker)||lane.pending)continue;
     if(lane.trades.some(x=>x.payoutMicros===null)){bump(lane.refusals,'UNSETTLED_POSITION');continue;}
     const f=this.fees.get(m.ticker+':'+lane.mode);if(!feesCurrent(f,now)){m.invalid.add('FEE_EVIDENCE_UNAVAILABLE_'+lane.mode);bump(lane.refusals,'FEE_EVIDENCE_UNAVAILABLE');continue;}
@@ -151,7 +164,7 @@ export class FinalMinuteReplay{
   for(const lane of this.lanes){const p=lane.pending;if(!p||p.due>now)continue;lane.pending=null;
    const m=this.markets.get(p.market)!,b=this.books.books.get(p.market),f=this.fees.get(p.market+':'+lane.mode);
    const refusal=(s:string)=>{bump(lane.refusals,s);};
-   if(!['open','active'].includes(m.status)||m.providerResult!==null||p.due-m.lastMeta>5000||p.due>=m.close||p.due-p.sourceAt>5000||!freshBook(b,p.due)){refusal('DISPATCH_EVIDENCE_EXPIRED');continue;}
+   if(!['open','active'].includes(m.status)||m.providerResult!==null||p.due-m.lastMeta>5000||p.due>=m.close||p.due-p.sourceAt>REFERENCE_MAX_AGE||!freshBook(b,p.due)){refusal('DISPATCH_EVIDENCE_EXPIRED');continue;}
    if(!feesCurrent(f,p.due)||feeIdentity(f)!==p.feeKey){refusal('DISPATCH_FEE_CHANGED_OR_STALE');continue;}
    if(b.connection!==p.book.connection||b.sid!==p.book.sid){refusal('DISPATCH_BOOK_CONTINUITY_CHANGED');continue;}
    const before=new Map(visible(p.book,p.side,'BUY',p.limit).map(l=>[l.tick,l.quantityHundredths]));
@@ -196,7 +209,19 @@ export class FinalMinuteReplay{
    const baseline=get('CHAMPION'),combined=get('COMBINED'),alone=get('FINAL_30S');
    const displacement=baseline.trades.filter(t=>eligible.has(t.market)&&!combined.trades.some(c=>c.market===t.market&&c.origin==='CHAMPION'&&c.side===t.side&&c.decisionAt===t.decisionAt))
     .map(t=>({market:t.market,baseline:jsonTrade(t),combined:combined.trades.filter(c=>c.market===t.market).map(jsonTrade),reason:'EARLIER_ADDON_OR_DIFFERENT_CAPITAL_PATH'}));
-   return {mode,latencyMs:latency,eligibleMarkets:eligible.size,championNetMicros:String(total(baseline)),finalOnlyNetMicros:String(total(alone)),combinedNetMicros:String(total(combined)),
+   const compare=this.plan.scoutChallengerUsd===11;
+   const compareFloor=(original:Lane,candidate:Lane)=>{
+    const before=original.trades.filter(t=>eligible.has(t.market)),after=candidate.trades.filter(t=>eligible.has(t.market));
+    const changes=coverage.filter(x=>x.eligible).flatMap(x=>{
+     const a=before.find(t=>t.market===x.market),b=after.find(t=>t.market===x.market);
+     if(a?.proofDigest===b?.proofDigest&&a?.side===b?.side&&a?.origin===b?.origin&&a?.netMicros===b?.netMicros)return [];
+     return [{market:x.market,baseline:a?jsonTrade(a):null,challenger:b?jsonTrade(b):null}];
+    });
+    return {netMicros:String(total(candidate)),deltaFrom8Micros:String(total(candidate)-total(original)),before:before.length,after:after.length,changes};
+   };
+   return {mode,latencyMs:latency,eligibleMarkets:eligible.size,
+    ...(compare?{scout11:{core:compareFloor(baseline,get('SCOUT_11')),combined:compareFloor(combined,get('COMBINED_SCOUT_11')),
+      addonNetDeltaMicros:String(total(get('COMBINED_SCOUT_11'))-total(get('SCOUT_11')))}}:{}),championNetMicros:String(total(baseline)),finalOnlyNetMicros:String(total(alone)),combinedNetMicros:String(total(combined)),
     incrementalAfterFeeMicros:String(total(combined)-total(baseline)),addedMarkets:combined.trades.filter(t=>eligible.has(t.market)&&t.origin==='FINAL_30S'&&!baseline.trades.some(c=>c.market===t.market)).map(t=>t.market),displacedChampionTrades:displacement};
   }));
   return {version:'CHAMPION_FINAL_MINUTE_REPORT_V1',experimentId:this.plan.id,experimentDigest:digest(this.plan),datasetKind:this.plan.datasetKind,plan:this.plan,

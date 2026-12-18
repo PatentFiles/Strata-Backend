@@ -181,3 +181,82 @@ test('valid disagreement is measured abstention, not missing evidence',()=>{
  const r=run(capture({price:()=>49998}));assert.equal(r.coverage[0]!.eligible,true,JSON.stringify(r.coverage));
  for(const lane of r.lanes)assert.equal(lane.trades.length,0);for(const c of r.comparisons)assert.equal(c.eligibleMarkets,1);
 });
+
+test('dispatch uses the original BRTI timestamp through exactly 3000ms, independently of book and fee refresh',()=>{
+ const f=capture({p:plan({latencyMs:[2994,2995,2996]}),price:at=>at<START+328000?50005:49985.6});
+ const r=run(f);
+ for(const lane of r.lanes.filter(l=>l.variant==='CHAMPION')){
+  const late=lane.latencyMs===2996; // source arrives five milliseconds after provider
+  assert.equal(lane.trades.length,late?0:1,lane.id);
+  if(late)assert.equal(lane.refusals.DISPATCH_EVIDENCE_EXPIRED,1);
+ }
+});
+
+test('SCOUT $11 requires preregistration, both fee modes and unchanged original journal',()=>{
+ const p=plan({scoutChallengerUsd:11});
+ for(const delta of [{scoutChallengerUsd:null},{scoutChallengerUsd:10},{feeModes:['DURABLE']}])
+  assert.throws(()=>parsePlan({...p,...delta}),/PLAN_SCOUT_COMPARISON_INVALID/);
+ const engine=new FinalMinuteReplay(p);
+ assert.throws(()=>engine.push(capture().events[0]),/CAPTURE_PLAN_BINDING_INVALID/);
+});
+test('SCOUT $11 changes only the lower boundary, retains class caps and refuses delayed confirmations on either side',()=>{
+ for(const side of ['yes','no'] as const){
+  for(const [diff,ask,base,eleven] of [[7.99,52,false,false],[8,52,true,false],[10.99,52,true,false],[11,52,true,true],
+   [14.4,52,true,true],[15,52,true,true],[15.01,52,false,false],[19.99,52,false,false],[20,53,true,true],[20,54,false,false],[11,53,false,false]] as const){
+   const p=plan({scoutChallengerUsd:11,latencyMs:[250]});
+   const other=(1-ask/100).toFixed(4),s=side==='yes'?1:-1;
+   const r=run(capture({p,price:at=>at<START+328000?50000-5*s:at<START+333000?50000+diff*s:50000+25*s,
+    bookPrice:()=>side==='yes'?{yes:'0.4600',no:other}:{yes:other,no:'0.4600'}}));
+   for(const l of r.lanes){
+    const expected=l.variant==='FINAL_30S'?false:l.variant.endsWith('_11')?eleven:base;
+    assert.equal(l.trades.length,+expected,[side,diff,ask,l.id].join('/'));
+    if(expected){assert.equal(l.trades[0]!.side,side);assert.ok(BigInt(l.trades[0]!.costMicros)<=15000000n);}
+   }
+   for(const c of r.comparisons){
+    assert.equal(c.scout11?.core.changes.length,+(base!==eleven));
+    assert.equal(c.scout11?.combined.changes.length,+(base!==eleven));
+    if(base===eleven)assert.equal(c.scout11?.core.deltaFrom8Micros,'0');
+   }
+   assert.equal(r.qualifyingCapture,false);assert.equal(r.ordersSubmitted,0);
+  }
+ }
+});
+test('synthetic in-band NO SCOUT still takes the slot before an eligible opposing final cross in both fee modes',()=>{
+ const p=plan({scoutChallengerUsd:11}),r=run(capture({p,
+  price:at=>at<START+328000?50005:at<CLOSE-56000?49985.6:at<CLOSE-27000?50005:at<CLOSE-26000?49999:50001,
+  bookPrice:()=>({yes:'0.4800',no:'0.5000'}),result:'yes'}));
+ assert.equal(r.coverage[0]!.eligible,true);assert.equal(r.lanes.length,30);
+ assert.ok(r.signals.some(s=>s.final30&&s.side==='yes'));
+ for(const l of r.lanes.filter(l=>l.variant!=='FINAL_30S')){
+  assert.equal(l.trades.length,1);const t=l.trades[0]!;
+  assert.equal(t.side,'no');assert.equal(t.entryPriceTick,5200);assert.equal(t.decisionAt,START+328005);
+  assert.equal(t.origin,'CHAMPION');assert.ok(BigInt(t.netMicros!)<0n);
+ }
+ for(const c of r.comparisons)assert.equal(c.scout11?.combined.deltaFrom8Micros,'0');
+});
+test('SCOUT $11 keeps independent final-lane eligibility and displaced capital, never scores missing dual evidence',()=>{
+ const p=plan({scoutChallengerUsd:11}),price=(at:number)=>at<START+328000?50005:at<CLOSE-56000?49990:at<CLOSE-27000?50005:at<CLOSE-26000?49999:50001;
+ const r=run(capture({p,price}));
+ for(const c of r.comparisons){
+  assert.equal(c.scout11?.core.after,0);assert.equal(c.scout11?.combined.after,1);
+  const change=c.scout11!.combined.changes[0]!;
+  assert.equal(change.baseline?.side,'no');assert.equal(change.challenger?.side,'yes');assert.equal(change.challenger?.origin,'FINAL_30S');
+ }
+ const missing=run(capture({p,price,alter:e=>e.kind==='FEE'&&e.payload.mode==='REVIEWED'?null:e}));
+ for(const c of missing.comparisons){assert.equal(c.eligibleMarkets,0);assert.equal(c.scout11?.combined.changes.length,0);}
+ assert.ok(missing.coverage[0]?.reasons.includes('FEE_COVERAGE_MISSING_REVIEWED'));
+});
+
+test('sealed SCOUT $11 replay binds the study flag to the exact plan and whole journal',async()=>{
+ const tmp=mkdtempSync(join(tmpdir(),'strata-scout-11-'));
+ try{
+  const f=capture({p:plan({scoutChallengerUsd:11})}),p=join(tmp,'plan.json'),journal=join(tmp,'capture.ndjson');
+  writeFileSync(p,JSON.stringify(f.p));writeFileSync(journal,f.text);
+  const r=await replayCapture(p,journal);
+  assert.equal(r.journalIntegrityVerified,true);assert.equal(r.lanes.length,30);
+  for(const comparison of r.comparisons)assert.ok(comparison.scout11);
+  assert.equal(r.qualifyingCapture,false);assert.equal(r.ordersSubmitted,0);
+  writeFileSync(p,JSON.stringify(plan()));
+  await assert.rejects(replayCapture(p,journal),/CAPTURE_PLAN_BINDING_INVALID/);
+ }finally{rmSync(tmp,{recursive:true,force:true});}
+});
