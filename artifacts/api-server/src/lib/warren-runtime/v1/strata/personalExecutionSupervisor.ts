@@ -1,3 +1,4 @@
+import {transientSignedSnapshotRead} from './transientSignedSnapshotRead';
 import {retryAcknowledgedSnapshot} from './acknowledgedSnapshotRetry';
 import {readActiveAcknowledgedSnapshotScope} from './acknowledgedSnapshotScope';
 import {ownedRuntimeBot,type RuntimeBotId} from './ownedRuntimeScope';
@@ -1082,7 +1083,14 @@ export function createProductionPersonalSession(
         try { latest = await readOwnedKalshiFeeds(material, now(), feedTiming.get, (held||options.boundedHistoryReads===true)&&(apiSource||durableSource)&&!heldRecoveryScope&&!abort&&(!proofTx||currentEntry!==null)?{mode:"bounded_history_reads_v1",signal:heldOpening?.signal}:undefined); }
         finally { feedTiming.finish(); }
         heldOpening?.signal.throwIfAborted();
-        if (!latest.ok) throw new Error(latest.reason);
+        if(!latest.ok){
+          // The collector has completed without a usable snapshot. This narrow
+          // marker is minted only outside transaction/final-send/held-admission
+          // scopes. The next tick must repeat normal lease and signed reads;
+          // no partial evidence reaches the ledger and no order is replayed.
+          const retry=!proofTx&&!held&&!abort?transientSignedSnapshotRead(latest.reason):null;
+          throw retry??new Error(latest.reason);
+        }
         snapshotTiming.mark("load_requests");
         const requests=await loadRequests(snapshotDb, input.accountId);
         heldOpening?.signal.throwIfAborted();

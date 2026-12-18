@@ -1,3 +1,4 @@
+import {transientSnapshotRetry} from '../strata/transientSignedSnapshotRead';
 import {isRecoverableHeldObservation} from './workerRecoveryDisposition';
 import {IndependentWorkerReplay,type IndependentReplayPorts,type IndependentReplayScope} from "./independentWorkerReplay";
 import {signalTraceSourceAgeMs} from "./signalTraceSourceAge";
@@ -462,7 +463,7 @@ export class ProductionWorker {
     const lifecycle = this.lifecycle;
     const current = () => lifecycle === this.lifecycle;
     this.traceSweepsStopped = false;
-    let active=false,pending=false;
+    let active=false,pending=false,consecutiveReadFailures=0,retryNotBeforeMs=0;
     const cycle = async (origin: "normal" | "committed_signal") => {
       if (!current() || !this.timer) return;
       active=true;
@@ -475,6 +476,7 @@ export class ProductionWorker {
         if(this.heldStartupPending)await this.starting;
         if(!current())return;
         await this.tick(origin);
+        consecutiveReadFailures=0;retryNotBeforeMs=0;
       } catch (error) {
         if (!current()) return;
         if(this.heldStartupPending){
@@ -493,7 +495,20 @@ export class ProductionWorker {
             reasonDetail:'Signed exchange history could not be reconciled. New entries remain closed; order outcome must be verified.'}); }
           catch { /* telemetry cannot reopen the entry gate or affect recovery */ }
         }
-        if(isRecoverableHeldObservation(error)){
+        const readRetry=transientSnapshotRetry(error,consecutiveReadFailures+1);
+        if(readRetry){
+          consecutiveReadFailures=Math.min(1_000_000,consecutiveReadFailures+1);
+          retryNotBeforeMs=Date.now()+readRetry.delayMs;
+          // This tick ended at a completed read-only collector; it never used
+          // incomplete evidence. Retain the existing scheduler and entry hold,
+          // including during protective recovery, instead of terminating it.
+          if(this.executor.exchange?.mode==='LIVE'&&this.executor.accountOwnerUserId){
+            try{enqueueLiveDecision({accountId:this.executor.ledger.accountId,ownerId:this.executor.accountOwnerUserId,
+             botId:this.executor.observedBotId??undefined,releaseSha:deployedGitSha(),observedAtMs:Date.now(),
+             stage:'ENTRY_GATE',outcome:'ERROR',reasonCode:'signed_snapshot_read_retrying',
+             reasonDetail:readRetry.reason+'; monitoring stays scheduled; next signed-read attempt in '+readRetry.delayMs+'ms. No order was resent.'});}catch{/* logging has no trading authority */}
+          }
+        }else if(isRecoverableHeldObservation(error)){
           // A fresh exit signal may disappear before any POST. Keep the exact
           // existing protection/reconciliation loop alive; never retry its old
           // intent or reopen entry authority. Next tick takes fresh evidence.
@@ -523,13 +538,13 @@ export class ProductionWorker {
       // AFTER the signed exchange read. Tick itself serializes all actions.
       // After a STOP with protective exposure, finish the owned lease once
       // the real exchange/ledger is flat. Never run this on the entry path.
-      if(current()&&this.timer&&this.onTickFinished){
+      if(current()&&this.timer&&retryNotBeforeMs===0&&this.onTickFinished){
         try{await this.onTickFinished();}
         catch(error){if(current())this.report(error);}
       }
       active=false;
       if (current() && this.timer) this.timer = setTimeout(pending?()=>loop("committed_signal"):()=>loop("normal"),
-        pending?0:nextSequentialPollDelayMs(this.intervalMs, Date.now()-tickStartedAt));
+        Math.max(0,retryNotBeforeMs-Date.now(),pending?0:nextSequentialPollDelayMs(this.intervalMs, Date.now()-tickStartedAt)));
       pending=false;
       }finally{this.scheduledTicksInFlight--;}
     };
@@ -551,7 +566,7 @@ export class ProductionWorker {
         if(this.mandatoryReconcileActive)this.beginMetadata(hint);
       }
       if(active){pending=true;return;}
-      clearTimeout(this.timer);this.timer=setTimeout(()=>loop("committed_signal"),0);
+      clearTimeout(this.timer);this.timer=setTimeout(()=>loop("committed_signal"),Math.max(0,retryNotBeforeMs-Date.now()));
     });
     this.timer = setTimeout(loop, 0);
   }

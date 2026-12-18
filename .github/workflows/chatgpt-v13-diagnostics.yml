@@ -682,6 +682,7 @@ jobs:
           node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenQuoteRefusal.postgres.test.ts
           node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenIncidentSource.postgres.test.ts
           node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenRecoveryContinuity.test.ts
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenTransientMonitoring.test.ts
           node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenKnownSettlement.postgres.test.ts
           node scripts/run-v13-disposable-postgres.mjs src/routes/warrenKnownSettlement.test.ts
           node scripts/run-v13-disposable-postgres.mjs src/direct-review/savedClassRun.postgres.test.ts
