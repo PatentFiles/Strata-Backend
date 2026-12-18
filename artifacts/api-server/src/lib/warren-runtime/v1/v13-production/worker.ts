@@ -1,3 +1,4 @@
+import {isRecoverableHeldObservation} from './workerRecoveryDisposition';
 import {IndependentWorkerReplay,type IndependentReplayPorts,type IndependentReplayScope} from "./independentWorkerReplay";
 import {signalTraceSourceAgeMs} from "./signalTraceSourceAge";
 import {onCommittedForwardSignal,type CommittedForwardSourceHint} from "../forwardTestSignalWake";
@@ -492,7 +493,17 @@ export class ProductionWorker {
             reasonDetail:'Signed exchange history could not be reconciled. New entries remain closed; order outcome must be verified.'}); }
           catch { /* telemetry cannot reopen the entry gate or affect recovery */ }
         }
-        if(error instanceof ProtectivePreparationInterrupted){
+        if(isRecoverableHeldObservation(error)){
+          // A fresh exit signal may disappear before any POST. Keep the exact
+          // existing protection/reconciliation loop alive; never retry its old
+          // intent or reopen entry authority. Next tick takes fresh evidence.
+          if(this.executor.exchange?.mode==='LIVE'&&this.executor.accountOwnerUserId){
+            try{enqueueLiveDecision({accountId:this.executor.ledger.accountId,ownerId:this.executor.accountOwnerUserId,
+             botId:this.executor.observedBotId??undefined,releaseSha:deployedGitSha(),observedAtMs:Date.now(),
+             stage:'ENTRY_GATE',outcome:'PASS',reasonCode:error.message,
+             reasonDetail:'No new exit was sent. The existing worker continues signed reconciliation and protective monitoring.'});}catch{/* diagnostics cannot authorize trading */}
+          }
+        }else if(error instanceof ProtectivePreparationInterrupted){
           // This exact refusal happens before any EXIT intent, reservation or
           // POST. The one-shot UNKNOWN-entry adopter cannot reopen and must
           // not terminate held protection after a deadline or owner STOP.

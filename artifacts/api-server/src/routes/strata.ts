@@ -1,3 +1,5 @@
+import {createKnownFilledSettlementService} from '../lib/warren-runtime/v1/strata/knownFilledSettlementService';
+import {readOwnedKalshiFeeds as readWarrenRecoveryFeeds} from '../lib/warren-runtime/v1/strata/personalExchangeRead';
 import {warrenValueSizingEligible} from '../lib/warren-runtime/v1/experiments/precision';
 import {createWarrenExperimentService} from '../lib/warren-runtime/v1/experiments/selection';
 import {executionRuntimeRole,warrenOwnerBoundary} from '../lib/strata/warrenRuntimeBoundary';
@@ -71,6 +73,8 @@ export default createStrataRouter({
    isScheduled:(owner,account)=>personalTradingSession.isScheduled(owner,account),runtimeRole:executionRuntimeRole,
    valueSizingAvailable:(ownerId,accountId)=>warrenValueSizingEligible(pool,{ownerId,accountId,releaseSha:process.env.RAILWAY_GIT_COMMIT_SHA??''})}),
   warrenRuntimeBoundary:executionRuntimeRole()==='COMBINED'?undefined:warrenOwnerBoundary({db:pool,role:executionRuntimeRole(),origin:process.env.STRATA_WARREN_SERVICE_ORIGIN}),
+  warrenKnownSettlement:createKnownFilledSettlementService({db:pool,now:Date.now,runtimeRole:executionRuntimeRole,
+   isScheduled:(owner,account)=>personalTradingSession.isScheduled(owner,account),material:loadedMaterial,readFeeds:readWarrenRecoveryFeeds}),
   unknownAccountingRecovery: createOwnerUnknownRecoveryService({
     db: pool, now: Date.now,
     isScheduled: (owner, account) => personalTradingSession.isScheduled(owner, account),

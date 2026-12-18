@@ -1,3 +1,5 @@
+import {retryAcknowledgedSnapshot} from './acknowledgedSnapshotRetry';
+import {readActiveAcknowledgedSnapshotScope} from './acknowledgedSnapshotScope';
 import {ownedRuntimeBot,type RuntimeBotId} from './ownedRuntimeScope';
 import {WARREN_BOT} from "../strategies/warrenBotIdentity";
 import {recordWarrenExitRefusal} from "./warrenExitDiagnostics";
@@ -1085,7 +1087,40 @@ export function createProductionPersonalSession(
         const requests=await loadRequests(snapshotDb, input.accountId);
         heldOpening?.signal.throwIfAborted();
         snapshotTiming.mark("snapshot_mapping");
-        const proven = emptySnapshot(identity, latest, requests);
+        let proven = emptySnapshot(identity, latest, requests);
+        if(!('identity' in proven)&&historyMappingDiagnostic(proven)?.stage==='fill_order'&&
+           !held&&!proofTx&&!heldRecoveryScope&&!abort&&state.armRequested===true&&state.entriesAuthorized!==false&&
+           !state.accountKill&&!state.globalKill&&state.presentedToken===claimed.fencingToken){
+          const gap=fillOrderGap(latest);
+          if(gap){
+            // This is a bounded GET-only consistency retry before the existing
+            // persistent STOP-style fallback. It never resends a POST, clears a
+            // reserve or automatically rearms a session which was stopped.
+            const retry=await retryAcknowledgedSnapshot({initial:latest,identity,requests,now,
+             authorize:async signal=>{
+              signal.throwIfAborted();
+              if(state.armRequested!==true||state.entriesAuthorized===false||ownerDisarmRequestedLocally||
+                 state.accountKill||state.globalKill||state.presentedToken!==claimed.fencingToken)return null;
+              return readActiveAcknowledgedSnapshotScope(db,{ownerId:input.userId,accountId:input.accountId,
+               holderId,fencingToken:String(claimed.fencingToken),keyFingerprint:fingerprint,policyHash,...leaseIds},gap,signal);
+             },
+             read:async signal=>{
+              const retryGet:typeof getScopedKalshiJson=(creds,path,query,fetchImpl,host,owner,inner)=>
+               scopedGet(creds,path,query,fetchImpl,host,owner,inner?AbortSignal.any([signal,inner]):signal);
+              return readOwnedKalshiFeeds(material,now(),retryGet,{mode:'bounded_history_reads_v1',signal,admission:'per_request_recovery_v1'});
+             }});
+            if(retry.ok){
+              proven=retry.snapshot;
+              logger.info({event:'warren_acknowledged_history_visibility_recovered',accountId:input.accountId,
+               attempts:retry.attempts,ordersSubmitted:0,leaseRearmed:false});
+            }else if(retry.transportAbandoned){
+              // A timed-out collector may still be unwinding. Never overlap a
+              // fallback collector or make uncertain evidence enterable.
+              state.entriesAuthorized=false;state.presentedToken=-1;
+              throw Error('stale_worker_fence');
+            }
+          }
+        }
         if (!("identity" in proven)) {
           const error=new Error(proven.reason);
           if(historyMappingDiagnostic(proven)?.stage==="fill_order")
