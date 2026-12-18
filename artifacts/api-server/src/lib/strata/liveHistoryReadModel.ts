@@ -314,7 +314,12 @@ WITH accounts AS MATERIALIZED (
   sum(submitted_orders) AS submitted_orders,sum(fill_count) AS fill_count,
   sum(net_pnl) AS net_pnl,sum(fees) AS fees,
   count(*) FILTER(WHERE record_type='LEDGER_INTENT' AND fill_count>0 AND fees IS NULL) AS missing_fees
- FROM filtered GROUP BY record_type,status,decision_stage,reason_code
+ FROM filtered
+ -- Keep post-refusal book samples in the audit page and exports. They
+ -- describe an existing observation and are never new evaluation attempts.
+ WHERE (record_type='LIVE_DECISION' AND decision_stage='OBSERVATION' AND status='PASS'
+   AND reason_code IN ('champion_ask_in_range_observed','champion_ask_return_unmeasured')) IS NOT TRUE
+ GROUP BY record_type,status,decision_stage,reason_code
 ), page_keys AS MATERIALIZED (
  SELECT row_id,observed_at,decision_key FROM (
   (SELECT row_id,observed_at,decision_key FROM filtered WHERE record_type='LEDGER_INTENT'

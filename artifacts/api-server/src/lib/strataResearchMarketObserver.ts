@@ -1,6 +1,6 @@
 /**
  * Optional single-process, READ-ONLY research observers for:
- * - sequenced Kalshi book on the currently paper-tracked KXBTC15M market
+ * - sequenced Kalshi book on the currently observed KXBTC15M market
  * - independent Coinbase Exchange BTC-USD trade ticker
  *
  * Both are disabled by default, require explicit production opt-in,
@@ -10,6 +10,7 @@
  */
 import {performance} from "node:perf_hooks";
 import {setResearchDepthView} from "./v13-production/rejectedCrossDepth";
+import {currentChampionMarket, setAskReturnView, abandonAskReturn, expireAskReturn, observeAskReturnDelta} from "./v13-production/askReturnObservation";
 import {createPrivateKey,createSign,constants} from "node:crypto";
 import {getEngineStatus} from "./forwardTestRepository";
 import {readKalshiBrtiShadowStatus} from "./kalshiBrtiShadowStream";
@@ -74,6 +75,8 @@ export function triangulationConfigured(env:NodeJS.ProcessEnv=process.env){
 export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.env){
  if(running||!triangulationConfigured(env))return {stop:()=>{}};
  running=true;halted=false;
+ const championBook=env.STRATA_RESEARCH_KALSHI_ONLY==="true"&&
+   env.STRATA_CHAMPION_ASK_RETURN_TELEMETRY==="true";
  const keyId=env.KALSHI_INDEX2_API_KEY_ID?.trim();
  const pem=env.KALSHI_INDEX2_PRIVATE_KEY?.trim().replaceAll("\\n","\n");
  const enabledSigner=Boolean(keyId&&pem&&/^[-\w]{8,128}$/.test(keyId));
@@ -95,6 +98,7 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
  };
  const closeBook=()=>{
   bookEpoch++;
+  abandonAskReturn("book_reset",Date.now());
   if(bookRetry){clearTimeout(bookRetry);bookRetry=null;}
   disposeBookTimers?.();disposeBookTimers=null;
   const socket=kalshi;kalshi=null;depth=null;depthTicker=null;
@@ -109,7 +113,8 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
   bookRetry.unref?.();
  };
  const connectBook=(ticker:string)=>{
-  if(halted||depthTicker!==ticker)return;
+  if(halted||depthTicker!==ticker||
+     (championBook&&currentChampionMarket(Date.now())!==ticker))return;
   const attempt=++bookEpoch;depthState="CONNECTING";
   depth=new SequencedKalshiBook(ticker);
   let ws:WebSocket;
@@ -187,13 +192,19 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
    }
    if(f.type!=="orderbook_snapshot"&&f.type!=="orderbook_delta")return;
    if(sid===null||f.sid!==sid)return;
-   const applied=depth?.ingest(frame,Date.now());
+   const observedAt=Date.now();
+   const applied=depth?.ingest(frame,observedAt);
    if(applied){
+     try {
+      if(f.type==="orderbook_snapshot")abandonAskReturn("snapshot_discontinuity",observedAt);
+      else if(depth)observeAskReturnDelta(depth,observedAt);
+     }catch{/* do not let research affect feed updates */}
      lastBookMessageAt=Date.now();
      depthAges.observe(Number(f.sending_ts_ms),lastBookMessageAt);
      depthState="CONNECTED";
      if(f.type==="orderbook_snapshot")clearResync();
    }else if(depth&&!depth.get().ready){
+     abandonAskReturn("book_reset",observedAt);
      depthState="AWAITING_SNAPSHOT";
      // A gap is not repaired with an unordered REST snapshot.
      // Request an authoritative snapshot in the same subscription.
@@ -206,6 +217,7 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
   watchdog=setInterval(()=>{
     if(halted||bookEpoch!==attempt)return;
     const now=Date.now();
+    expireAskReturn(now);
     if(sid===null&&now-connectedAt>12_000){
       lastDepthError="kalshi_subscribe_ack_timeout";
       try{ws.close()}catch{/* fail closed */}
@@ -232,6 +244,7 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
    }
    if(halted||bookEpoch!==attempt)return;
    kalshi=null;depth?.reset("TRANSPORT_CLOSED");
+   abandonAskReturn("book_reset",Date.now());
    depthState="UNAVAILABLE";kalshiReconnects++;
    scheduleBookRetry(ticker);
   });
@@ -316,11 +329,13 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
   const lookupStarted=performance.now();
   let lookupFinished=false;
   try{
-   const engine=await getEngineStatus();
-   lastMarketLookupMs=Math.max(0,performance.now()-lookupStarted);lookupFinished=true;
-   // Only follow PAPER_ONLY market identification. No live account reads.
-   const next=engine?.enabled&&typeof engine.marketTicker==="string"&&
+   // The opt-in Kalshi-only observer follows the current public ticker
+   // from the existing validated read. Never fall back to retained paper rows.
+   const engine=championBook?null:await getEngineStatus();
+   const next=championBook?currentChampionMarket(Date.now()):
+      engine?.enabled&&typeof engine.marketTicker==="string"&&
       tickPattern.test(engine.marketTicker)?engine.marketTicker:null;
+   lastMarketLookupMs=Math.max(0,performance.now()-lookupStarted);lookupFinished=true;
    if(next!==depthTicker){
       closeBook();
       depthTicker=next;
@@ -335,7 +350,9 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
    checking=false;
   }
  };
- connectCoinbase();
+ // This switch can only suppress the second provider. It cannot enable
+ // the observer or initiate an additional Kalshi subscription.
+ if(env.STRATA_RESEARCH_KALSHI_ONLY!=="true")connectCoinbase();
  if(!enabledSigner){depthState="UNAVAILABLE";lastDepthError="restricted_read_signer_missing";}
  else{void refreshMarket();}
  monitor=setInterval(()=>{
@@ -346,8 +363,11 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
  monitor.unref?.();
  // Expose only the existing connected stream. Never refresh for telemetry.
  setResearchDepthView(()=>!halted && depthState==="CONNECTED" ? depth : null);
+ setAskReturnView(()=>!halted && depthState==="CONNECTED"&&
+    (!championBook||currentChampionMarket(Date.now())===depthTicker)?depth:null);
  return {stop:()=>{
   setResearchDepthView(undefined);
+  setAskReturnView(undefined);
   halted=true;running=false;
   if(monitor){clearInterval(monitor);monitor=null;}
   if(cbRetry){clearTimeout(cbRetry);cbRetry=null;}

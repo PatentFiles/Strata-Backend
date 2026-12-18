@@ -478,3 +478,16 @@ test('legacy Champion attribution requires exact sealed parameter identity, neve
   assert.deepEqual(exported.find(r=>r.row_id==='intent:'+ids[0]),row(ids[0]));
  }finally{await pool.query('DELETE FROM public.v13_production_intent WHERE id=ANY($1::text[])',[ids]);}
 });
+
+test('price-return telemetry remains inspectable without creating evaluations, passes or top reasons',async()=>{
+ const from=new Date(now-75000).toISOString(),to=new Date(now).toISOString();
+ const before=await readLiveHistory(owner,{from,to});
+ const codes=['champion_ask_in_range_observed','champion_ask_return_unmeasured'];
+ const audit=codes.map((reasonCode,n)=>normalizeLiveDecision({...base,observedAtMs:now-40000+n,reasonCode,
+   facts:{askReturnAuthority:'NONE',askReturnCapTicks:5200}})!);
+ assert.equal(await writeLiveDecisionBatch(pool,audit),2);
+ const after=await readLiveHistory(owner,{from,to});
+ assert.deepEqual(after.rows.filter(r=>codes.includes(String(r.reason_code))).map(r=>r.reason_code).sort(),codes);
+ assert.deepEqual(after.summary,before.summary);
+ assert.deepEqual(after.reasons,before.reasons);
+});

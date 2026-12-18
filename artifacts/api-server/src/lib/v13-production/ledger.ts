@@ -714,11 +714,17 @@ export class ProductionLedger {
           [a.id, insertedEventId, i.id, insertedDigest, JSON.stringify(f), String(delta), String(pnl), new Date(f.occurredAtMs)]);
           eventDigests.inserted(insertedEventId,insertedDigest);
         }
+        // Under the original account + intent locks, retain one preimage per
+        // reconciliation containing a first observed, terminal zero-fill order.
+        // Neither a local timeout nor a later poll can trigger this capture.
+        const firstZeroIds: string[] = [];
         for (const o of snapshot.orders) {
           const i = byClient.get(o.request.clientOrderId)!;
           // Terminal status without complete exact fill totals cannot release funds.
           requireProof(money(o.filledHundredths) === money(i.filled_hundredths), "production_order_fill_total_incomplete");
           if (i.terminal && !o.terminal) block("terminal_order_reopened");
+          if (o.terminal === true && !i.terminal && o.filledHundredths === "0" && a.owner_user_id)
+            firstZeroIds.push(i.id);
           if (o.terminal) { i.terminal = true; i.state = "TERMINAL"; }
         }
         for (const s of snapshot.settlements) {
@@ -874,7 +880,19 @@ export class ProductionLedger {
         if (held) requireProof(a.blocked_reason === originalFreeze,
           "production_held_reconciliation_freeze_changed");
         await this.assertConservation(tx, a);
-        const observationId = await this.observe(tx, "RECONCILIATION", reconciliationObservation(snapshot));
+        const summary = reconciliationObservation(snapshot);
+        const observationId = await this.observe(tx, "RECONCILIATION", summary);
+        if (firstZeroIds.length) {
+          // Evidence only, never an operator archive, a signed current read
+          // or a no-send receipt. Keep the original order of all arrays.
+          // This append and the terminal transition must commit together.
+          await this.observe(tx, "TERMINAL_ZERO_FILL_SOURCE_V1", {
+            version: 1, authority: "NONE", tradingAuthorized: false,
+            accountId: a.id, ownerId: a.owner_user_id, intentIds: firstZeroIds,
+            sourceObservationId: observationId, sourceObservationDigest: digest(summary),
+            sourceSnapshotDigest: summary.fullSnapshotDigest, snapshot,
+          });
+        }
         // The same account row remains locked. Persist reconciliation state and
         // its evidence together: no check/read separated these adjacent writes.
         // Keep the single revision increment and observation-before-write order.
