@@ -22,6 +22,8 @@ import {createBoundedUnknownEntryReadRunner} from "./boundedUnknownEntryReadRunn
 import {acknowledgedEntryGapResolved,acknowledgedEntryGapStillMissing,fillOrderGap,readAcknowledgedEntry,
   type AcknowledgedEntry,type FillOrderGap} from "./acknowledgedEntryHistoryGap";
 import {historyMappingDiagnostic} from "./personalHistoryMappingDiagnostic";
+import {retryChampionAcknowledgedSnapshot} from "./championAcknowledgedSnapshotRetry";
+import {readChampionAcknowledgedSnapshotScope} from "./championAcknowledgedSnapshotScope";
 import {FinalPublicMetadataPhases} from "./finalPublicMetadataPhases";
 import {createFeeVerificationTiming} from "./feeVerificationTiming";
 import {createOwnedFeedReadTiming,recordOwnedFeedReadTiming,createOwnedSnapshotTiming} from "./ownedFeedReadTiming";
@@ -833,6 +835,7 @@ export function createProductionPersonalSession(
     let protectivePreparationControl:AbortController|null=null;
     let protectivePreparationScope:ProtectivePreparationDeadline|null=null;
     let recoveryAbort:AbortController|null=null;
+    let championAckRetryAbort:AbortController|null=null;
     const metadataScope=()=>({accountId:input.accountId,ownerId:input.userId,releaseSha:deployedGitSha(),
       holderId,fence:String(state.fencingToken),policyHash});
     let heldRecoveryScope:RecoveryHoldScope|null=null;
@@ -1084,7 +1087,53 @@ export function createProductionPersonalSession(
         const requests=await loadRequests(snapshotDb, input.accountId);
         heldOpening?.signal.throwIfAborted();
         snapshotTiming.mark("snapshot_mapping");
-        const proven = emptySnapshot(identity, latest, requests);
+        let proven = emptySnapshot(identity, latest, requests);
+        const championRetryCurrent=()=>selectedBot===CHAMPION_BOT&&directAllowed&&!!directSource&&
+          !!(apiSource||durableSource)&&!holdRunEntries&&!held&&!proofTx&&
+          !finalLedger?.currentTransaction()&&!finalLedger?.currentWireScopeToken()&&!heldRecoveryScope&&!abort&&
+          state.armRequested===true&&state.entriesAuthorized!==false&&!ownerDisarmRequestedLocally&&
+          !workerLeaseReportedDisarmed&&!protectiveExitFailureLatched&&!protectiveExitPending&&
+          !state.accountKill&&!state.globalKill&&state.presentedToken===claimed.fencingToken&&
+          state.fencingToken===claimed.fencingToken&&deployedGitSha()===startupSha;
+        if(!("identity" in proven)&&historyMappingDiagnostic(proven)?.stage==="fill_order"&&
+           !championAckRetryAbort&&championRetryCurrent()){
+          const controller=new AbortController();
+          championAckRetryAbort=controller;
+          try{
+            const retry=await retryChampionAcknowledgedSnapshot({initial:latest,identity,requests,now,
+              externalSignal:controller.signal,map:emptySnapshot,
+              isFillOrderError:r=>historyMappingDiagnostic(r)?.stage==="fill_order",
+              authorize:async (gap,signal)=>{
+                signal.throwIfAborted();
+                if(!championRetryCurrent())return null;
+                const ack=await readChampionAcknowledgedSnapshotScope(db,{ownerId:input.userId,accountId:input.accountId,
+                  holderId,fencingToken:String(claimed.fencingToken),keyFingerprint:fingerprint,policyHash,...leaseIds},gap,signal);
+                return championRetryCurrent()?ack:null;
+              },
+              read:async signal=>{
+                const retryGet:typeof getScopedKalshiJson=async(creds,path,query,fetchImpl,host,owner,inner)=>{
+                  const guard=inner?AbortSignal.any([signal,inner]):signal;
+                  guard.throwIfAborted();
+                  if(!championRetryCurrent())throw Error("champion_ack_retry_scope_changed");
+                  const out=await scopedGet(creds,path,query,fetchImpl,host,owner,guard);
+                  guard.throwIfAborted();
+                  if(!championRetryCurrent())throw Error("champion_ack_retry_scope_changed");
+                  return out;
+                };
+                return readOwnedKalshiFeeds(material,now(),retryGet,{mode:"bounded_history_reads_v1",signal,admission:"per_request_recovery_v1"});
+              }});
+            if(retry.ok&&championRetryCurrent()){
+              proven=retry.snapshot;
+              logger.info({event:"champion_acknowledged_history_visibility_recovered",accountId:input.accountId,
+                attempts:retry.attempts,ordersSubmitted:0,leaseRearmed:false});
+            }else if(!retry.ok&&retry.transportAbandoned){
+              // A timed-out GET can still unwind. Do not overlap it with held
+              // fallback or let stale lease evidence reopen entries.
+              state.entriesAuthorized=false;state.presentedToken=-1;
+              throw Error("stale_worker_fence");
+            }
+          }finally{if(championAckRetryAbort===controller)championAckRetryAbort=null;}
+        }
         if (!("identity" in proven)) {
           const error=new Error(proven.reason);
           if(historyMappingDiagnostic(proven)?.stage==="fill_order")
@@ -1488,7 +1537,7 @@ export function createProductionPersonalSession(
           }
         },
       } : undefined,
-      disarm: (action) => {protectivePreparationControl?.abort(new ProtectivePreparationInterrupted(action==="KILL"?"kill":"stop"));if(action==="STOP")ownerDisarmRequestedLocally=true;if(action==="KILL")recoveryAbort?.abort();finalPublicMetadata?.discardAll();return disarmWorkerLease(db, input.userId, input.accountId, action, new Date(now()).toISOString());},
+      disarm: (action) => {protectivePreparationControl?.abort(new ProtectivePreparationInterrupted(action==="KILL"?"kill":"stop"));if(action==="STOP")ownerDisarmRequestedLocally=true;championAckRetryAbort?.abort();if(action==="KILL")recoveryAbort?.abort();finalPublicMetadata?.discardAll();return disarmWorkerLease(db, input.userId, input.accountId, action, new Date(now()).toISOString());},
     };
   },(owner,account,action)=>disarmWorkerLease(db,owner,account,action,new Date().toISOString()));
   const {startTransferred,control,reserveRelease}=supervisor;
