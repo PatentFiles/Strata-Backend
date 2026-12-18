@@ -1088,6 +1088,7 @@ export function createProductionPersonalSession(
         heldOpening?.signal.throwIfAborted();
         snapshotTiming.mark("snapshot_mapping");
         let proven = emptySnapshot(identity, latest, requests);
+        const initialFillOrderFailure=!("identity" in proven)&&historyMappingDiagnostic(proven)?.stage==="fill_order";
         const championRetryCurrent=()=>selectedBot===CHAMPION_BOT&&directAllowed&&!!directSource&&
           !!(apiSource||durableSource)&&!holdRunEntries&&!held&&!proofTx&&
           !finalLedger?.currentTransaction()&&!finalLedger?.currentWireScopeToken()&&!heldRecoveryScope&&!abort&&
@@ -1095,8 +1096,7 @@ export function createProductionPersonalSession(
           !workerLeaseReportedDisarmed&&!protectiveExitFailureLatched&&!protectiveExitPending&&
           !state.accountKill&&!state.globalKill&&state.presentedToken===claimed.fencingToken&&
           state.fencingToken===claimed.fencingToken&&deployedGitSha()===startupSha;
-        if(!("identity" in proven)&&historyMappingDiagnostic(proven)?.stage==="fill_order"&&
-           !championAckRetryAbort&&championRetryCurrent()){
+        if(initialFillOrderFailure&&!championAckRetryAbort&&championRetryCurrent()){
           const controller=new AbortController();
           championAckRetryAbort=controller;
           try{
@@ -1136,7 +1136,7 @@ export function createProductionPersonalSession(
         }
         if (!("identity" in proven)) {
           const error=new Error(proven.reason);
-          if(historyMappingDiagnostic(proven)?.stage==="fill_order")
+          if(initialFillOrderFailure)
             fillOrderFailures.set(error,held||proofTx?null:latest);
           throw error;
         }

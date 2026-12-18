@@ -122,6 +122,9 @@ function fixture(scans: Scan[], options: {acks?: readonly AckRow[]; ownerMatches
     claimed: {fencingToken: 4}, holderId: "fixture-holder", policyHash: "fixture-policy", leaseIds: {},
     held: undefined, heldOpening: undefined, heldRecoveryScope: null, recoveryAbort: null,
     finalLedger: null, activeMetadata: null, finalPublicMetadata: null, directRounding: null,
+    // Older disarmed recovery is intentionally exercised without entry authority
+    // for the distinct post-ACK retry in a currently armed Champion session.
+    selectedBot: "CHAMPION", CHAMPION_BOT: "CHAMPION", directAllowed: false, directSource: null, championAckRetryAbort: null,
     options: {}, apiSource: false, durableSource: false, workerLeaseReportedDisarmed: false,
     technicalRelease: {beginReconciliation() {}},
     createOwnedSnapshotTiming: () => ({mark() {}, finish() {}}),
