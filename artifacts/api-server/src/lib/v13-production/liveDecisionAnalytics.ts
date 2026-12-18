@@ -133,7 +133,8 @@ export function normalizeLiveDecision(input:LiveDecisionInput):Stored|null{
    else if(k==="askReturnReason"&&typeof v==="string"&&ASK_REASONS.has(v))facts[k]=v;
    else if(["askReturnCapTicks","askReturnRefusalAtMs","askReturnDeadlineMs","askReturnTicks",
       "askReturnBestQtyHundredths","askReturnVisibleQtyHundredths","askReturnSequence",
-      "askReturnSubscription","askReturnSendingAtMs"].includes(k)&&
+      "askReturnSubscription","askReturnSendingAtMs","askReturnActionClock","askReturnQuoteAtMs",
+      "askReturnConfirmedClock","askReturnConfirmedSequence"].includes(k)&&
       (v===null||typeof v==="number"&&Number.isSafeInteger(v)&&v>=0))facts[k]=v;
    continue;
   }

@@ -6,21 +6,24 @@ export const ASK_REASONS = new Set([
  "observer_reset","book_reset","snapshot_discontinuity","invalid_refusal_clock",
  "expired_before_observation","observation_capacity","no_same_market_sequenced_observer",
  "no_contemporaneous_sequenced_anchor","capture_failed","window_ended_no_observed_return",
- "sequence_or_book_invalid","depth_invalid","brti_continuity_lost","contiguous_post_refusal_observation"
+ "sequence_or_book_invalid","depth_invalid","brti_continuity_lost","contiguous_post_refusal_completed_action"
 ]);
 type Observation = Readonly<{
  code:typeof ASK_RETURN|typeof UNMEASURED; reason:string; at:number; deadline:number;
  sid?:number; seq?:number; sendingAt?:number; askTicks?:number; bestAskQty100?:number;
- visibleWithinCap100?:number; executionAuthority:"NONE";
+ visibleWithinCap100?:number; actionClock?:number; quoteAt?:number;
+ confirmedClock?:number; confirmedSeq?:number; executionAuthority:"NONE";
 }>;
 type Seed = Readonly<{
  id:string; ticker:string; side:"YES"|"NO"; capTicks:number; refusedAt:number;
  committedAt:number; originalOldest:number; brtiAt:number; closesAt:number;
  current:()=>boolean; report:(e:Observation)=>void;
 }>;
+type ActionSample = {clock:number;seq:number;sendingAt:number;quoteAt:number;ask:number;
+ depth:Readonly<{best:number;visible:number}>|null};
 type Watch = Seed & {
  stream:SequencedKalshiBook; sid:number; seq:number; lastSent:number; lastReceived:number;
- above:boolean;
+ above:boolean; sample:ActionSample;
 };
 let view:(()=>SequencedKalshiBook|null)|undefined;
 const pending=new Map<string,Watch>();
@@ -67,10 +70,31 @@ export function seedAskReturn(s:Seed) {
   const b=stream.get(at);
   if(!coherent(b)||b.seq===null||b.sid===null||b.exchangeSendingAtMs===null||b.receivedAtMs===null)
    return missing(s,"no_contemporaneous_sequenced_anchor",at);
-  const ask=s.side==="YES"?b.yesAskTicks:b.noAskTicks;
+  const sample=stageAction(s,stream,b,at);
+  if(!sample)return missing(s,"no_contemporaneous_sequenced_anchor",at);
+  // A snapshot supplies continuity, not a completed action by itself.
   pending.set(s.id,{...s,stream,sid:b.sid,seq:b.seq,lastSent:b.exchangeSendingAtMs,
-   lastReceived:b.receivedAtMs,above:ask!==null&&ask>s.capTicks&&b.exchangeSendingAtMs>=s.refusedAt});
+   lastReceived:b.receivedAtMs,above:false,sample});
  }catch{missing(s,"capture_failed",at);}
+}
+function stageAction(s:Seed,stream:SequencedKalshiBook,b:MarketDepthState,at:number):ActionSample|null {
+ const ask=s.side==="YES"?b.yesAskTicks:b.noAskTicks;
+ if(ask===null||b.clock===null||b.seq===null||b.exchangeSendingAtMs===null||b.receivedAtMs===null)return null;
+ let depth:ActionSample["depth"]=null;
+ if(ask<=s.capTicks){
+  const book=stream.asResearchBook(at);
+  const levels=s.side==="YES"?book?.noBids:book?.yesBids;
+  if(levels&&levels.length<=1000){
+   let best=0,visible=0;
+   for(const {priceTicks,contractsHundredths:q} of levels) {
+    if(10000-priceTicks===ask)best=q;
+    if(10000-priceTicks<=s.capTicks)visible+=q;
+   }
+   if(Number.isSafeInteger(best)&&best>0&&Number.isSafeInteger(visible)&&visible>=best)
+    depth={best,visible};
+  }
+ }
+ return {clock:b.clock,seq:b.seq,sendingAt:b.exchangeSendingAtMs,quoteAt:b.receivedAtMs,ask,depth};
 }
 export function observeAskReturnDelta(stream:SequencedKalshiBook,at:number) {
  if(!pending.size)return;
@@ -82,33 +106,34 @@ export function observeAskReturnDelta(stream:SequencedKalshiBook,at:number) {
   try {
    const ask=s.side==="YES"?b.yesAskTicks:b.noAskTicks;
    if(!coherent(b)||b.sid!==s.sid||b.seq!==s.seq+1||b.exchangeSendingAtMs===null||
-      b.receivedAtMs!==at||at<s.lastReceived||at<s.committedAt||
+      b.clock===null||b.clock<s.sample.clock||b.receivedAtMs!==at||at<s.lastReceived||at<s.committedAt||
       b.exchangeSendingAtMs<s.lastSent||ask===null) {
     fail("sequence_or_book_invalid");continue;
    }
    if(view?.()!==stream){fail("no_same_market_sequenced_observer");continue;}
    if(!s.current()){fail("brti_continuity_lost");continue;}
-   const wasAbove=s.above;
+   const prior=s.sample;
    s.seq=b.seq;s.lastReceived=at;s.lastSent=b.exchangeSendingAtMs;
-   // An older, delayed return must also disarm the edge. A subsequent
-   // quantity-only update in range does not prove another price return.
-   s.above=ask>s.capTicks&&s.lastSent>=s.refusedAt;
-   if(!wasAbove||ask>s.capTicks||s.lastSent<=s.committedAt)continue;
-   const book=stream.asResearchBook(at);
-   const levels=s.side==="YES"?book?.noBids:book?.yesBids;
-   if(!levels||levels.length>1000){fail("depth_invalid");continue;}
-   let best=0,visible=0;
-   for(const {priceTicks,contractsHundredths:q} of levels) {
-    if(10000-priceTicks===ask)best=q;
-    if(10000-priceTicks<=s.capTicks)visible+=q;
+   // Frames sharing an exchange clock may be one action. The next higher
+   // clock confirms the last prior state, not its own partially applied depth.
+   // expireAskReturn above uses the confirmation receipt and the original cutoff.
+   if(b.clock>prior.clock) {
+    const wasAbove=s.above;
+    s.above=prior.ask>s.capTicks&&prior.sendingAt>=s.refusedAt;
+    // A delayed in-range action disarms the edge without publishing a return.
+    if(wasAbove&&prior.ask<=s.capTicks&&prior.sendingAt>s.committedAt){
+     if(!prior.depth){fail("depth_invalid");continue;}
+     pending.delete(id);
+     emit(s,{code:ASK_RETURN,reason:"contiguous_post_refusal_completed_action",at,
+      sid:b.sid,seq:prior.seq,sendingAt:prior.sendingAt,askTicks:prior.ask,
+      bestAskQty100:prior.depth.best,visibleWithinCap100:prior.depth.visible,
+      actionClock:prior.clock,quoteAt:prior.quoteAt,confirmedClock:b.clock,confirmedSeq:b.seq});
+     continue;
+    }
    }
-   if(!Number.isSafeInteger(best)||best<=0||!Number.isSafeInteger(visible)||visible<best){
-    fail("depth_invalid");continue;
-   }
-   pending.delete(id);
-   emit(s,{code:ASK_RETURN,reason:"contiguous_post_refusal_observation",at,
-    sid:b.sid,seq:b.seq,sendingAt:s.lastSent,askTicks:ask,bestAskQty100:best,
-    visibleWithinCap100:visible});
+   const sample=stageAction(s,stream,b,at);
+   if(!sample){fail("sequence_or_book_invalid");continue;}
+   s.sample=sample;
   }catch{fail("capture_failed");}
  }
 }

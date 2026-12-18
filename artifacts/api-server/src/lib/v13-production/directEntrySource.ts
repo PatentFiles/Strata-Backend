@@ -337,7 +337,9 @@ export class DirectEntrySource{
        askReturnVisibleQtyHundredths:proof.visibleWithinCap100??null,
        askReturnTicks:proof.askTicks??null,askReturnBestQtyHundredths:proof.bestAskQty100??null,
        askReturnSequence:proof.seq??null,askReturnSubscription:proof.sid??null,
-       askReturnSendingAtMs:proof.sendingAt??null}})});
+       askReturnSendingAtMs:proof.sendingAt??null,askReturnActionClock:proof.actionClock??null,
+       askReturnQuoteAtMs:proof.quoteAt??null,askReturnConfirmedClock:proof.confirmedClock??null,
+       askReturnConfirmedSequence:proof.confirmedSeq??null}})});
    }catch{/* telemetry-only, never an input to class continuation */}
   };
  }
