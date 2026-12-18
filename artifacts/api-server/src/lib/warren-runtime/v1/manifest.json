@@ -839,7 +839,7 @@
       "source": "artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts",
       "path": "strata/personalExecutionSupervisor.ts",
       "sourceSha256": "128aab8e0c9132911c207b11ea2e65c8725cd0bd3dafdd842208d97ca8e651a8",
-      "forkSha256": "85036b3130159c275d7bb09d89127683e82d363401bc50e7936866fd32e81e63"
+      "forkSha256": "03d2a8c64dd1d75d601ed708f758b0de52c241919e1cf1284a9ab2214233a5dd"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/personalHistoryMappingDiagnostic.ts",
@@ -1289,7 +1289,7 @@
       "source": "artifacts/api-server/src/lib/v13-production/worker.ts",
       "path": "v13-production/worker.ts",
       "sourceSha256": "bd3b94f36f4e7792bf695f4470690bc397faa261e464071b3edd99b4ddb70b3a",
-      "forkSha256": "0d41bda5de4ff0d736a7538157bd8064bd496f67b79c33ee716ecaf9800a00ba"
+      "forkSha256": "be7290fe918d0c816e79adf2693f11a47a586e35c3d47b2b651f5b725efdd768"
     },
     {
       "source": "artifacts/api-server/src/lib/v13ClassIocTerms.ts",
@@ -1410,11 +1410,18 @@
       "path": "strata/knownFilledSettlementService.ts",
       "sourceSha256": null,
       "forkSha256": "076d3af1f5638904137c2edf1e25cc025a73d10e89bb8f72be329ad9622b986d"
+    },
+    {
+      "source": null,
+      "path": "strata/transientSignedSnapshotRead.ts",
+      "sourceSha256": null,
+      "forkSha256": "3c7fd1ed0ff8f7ac5112c8bf7a0e3d22ce6610ba3936cb228fb2411311902335"
     }
   ],
   "reviewedDeltas": [
     "Owner-selected runtime rechecked before signer use and before lease claim.",
     "Owner-scoped immutable experiment selection, persistent exit proofs and calibrated value mode, opt-in only.",
-    "Warren-only typed no-send monitoring continuity, bounded acknowledged GET consistency retry, and owner-confirmed known-filled settlement accounting. No Champion logic, financial limits or exchange POST retries changed."
+    "Warren-only typed no-send monitoring continuity, bounded acknowledged GET consistency retry, and owner-confirmed known-filled settlement accounting. No Champion logic, financial limits or exchange POST retries changed.",
+    "Completed GET-only transient snapshot reads retain Warren monitoring with bounded backoff; auth, financial proof, startup, fencing, STOP/KILL and C52 remain unchanged."
   ]
 }
