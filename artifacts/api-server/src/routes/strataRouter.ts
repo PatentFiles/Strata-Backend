@@ -1,3 +1,5 @@
+import {warrenKnownSettlementRouter} from './warrenKnownSettlement';
+import type {createKnownFilledSettlementService} from '../lib/warren-runtime/v1/strata/knownFilledSettlementService';
 import {warrenExperimentsRouter} from './warrenExperiments';
 import type {WarrenExperimentService} from '../lib/warren-runtime/v1/experiments/selection';
 import type {RequestHandler} from 'express';
@@ -35,6 +37,7 @@ export interface StrataHttpDeps extends ProductionHttpDeps, StrataAccessDeps {
   commissioning?: CommissioningPort;
   userScope?: UserScopePort;
   unknownAccountingRecovery?: OwnerUnknownRecoveryPort;
+  warrenKnownSettlement?:ReturnType<typeof createKnownFilledSettlementService>;
   warrenExperiments?:WarrenExperimentService;
   warrenRuntimeBoundary?:RequestHandler;
   warrenOnlyRuntime?:boolean;
@@ -169,6 +172,7 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
    res.status(404).json({error:'Route unavailable on isolated Warren runtime'});
   });
   if(deps.warrenRuntimeBoundary)router.use('/me',access.requireUser,deps.warrenRuntimeBoundary);
+  router.use('/me/warren-settled-position',warrenKnownSettlementRouter(access.requireUser,deps.warrenKnownSettlement));
   router.use('/me/warren-experiments',warrenExperimentsRouter(access.requireUser,deps.warrenExperiments));
   router.use(createProductionRouter(deps, access.requireDeveloper));
   // All-account financial analytics is ADMIN-only; an authenticated standard

@@ -839,7 +839,7 @@
       "source": "artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts",
       "path": "strata/personalExecutionSupervisor.ts",
       "sourceSha256": "128aab8e0c9132911c207b11ea2e65c8725cd0bd3dafdd842208d97ca8e651a8",
-      "forkSha256": "8163eabc1e9637b3654e57b16ef7a176279d5768de411fc1ee3b9d06747f6ee9"
+      "forkSha256": "85036b3130159c275d7bb09d89127683e82d363401bc50e7936866fd32e81e63"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/personalHistoryMappingDiagnostic.ts",
@@ -1289,7 +1289,7 @@
       "source": "artifacts/api-server/src/lib/v13-production/worker.ts",
       "path": "v13-production/worker.ts",
       "sourceSha256": "bd3b94f36f4e7792bf695f4470690bc397faa261e464071b3edd99b4ddb70b3a",
-      "forkSha256": "0ba01fe68d9a7f88ff343fc801fe3d3d2aa3ad9ecdf3c1596bdd4b52e44db146"
+      "forkSha256": "0d41bda5de4ff0d736a7538157bd8064bd496f67b79c33ee716ecaf9800a00ba"
     },
     {
       "source": "artifacts/api-server/src/lib/v13ClassIocTerms.ts",
@@ -1380,10 +1380,41 @@
       "path": "experiments/precision.ts",
       "sourceSha256": null,
       "forkSha256": "a2f3e52410ffb3ead3ea5c60dc592eb58a8725075a7bbfa247b82d88e087ad9e"
+    },
+    {
+      "source": null,
+      "path": "v13-production/workerRecoveryDisposition.ts",
+      "sourceSha256": null,
+      "forkSha256": "70cd92a49e9afe72bfd6b81f338c44945a19eef4714371edf5d062058531f86f"
+    },
+    {
+      "source": null,
+      "path": "strata/acknowledgedSnapshotRetry.ts",
+      "sourceSha256": null,
+      "forkSha256": "1d30d0461ba224a1f3e876070cfb6deaa9d3e313ff85aa66988429d5413b915a"
+    },
+    {
+      "source": null,
+      "path": "strata/acknowledgedSnapshotScope.ts",
+      "sourceSha256": null,
+      "forkSha256": "1533699d9db856681cca6397c23e1bca190a564b0f7b191ea026973530dcb75f"
+    },
+    {
+      "source": null,
+      "path": "strata/knownFilledSettlementProof.ts",
+      "sourceSha256": null,
+      "forkSha256": "49a95d466e13a25813705fb711f25e835d3dbd13215f04b4095fe207f858445c"
+    },
+    {
+      "source": null,
+      "path": "strata/knownFilledSettlementService.ts",
+      "sourceSha256": null,
+      "forkSha256": "076d3af1f5638904137c2edf1e25cc025a73d10e89bb8f72be329ad9622b986d"
     }
   ],
   "reviewedDeltas": [
     "Owner-selected runtime rechecked before signer use and before lease claim.",
-    "Owner-scoped immutable experiment selection, persistent exit proofs and calibrated value mode, opt-in only."
+    "Owner-scoped immutable experiment selection, persistent exit proofs and calibrated value mode, opt-in only.",
+    "Warren-only typed no-send monitoring continuity, bounded acknowledged GET consistency retry, and owner-confirmed known-filled settlement accounting. No Champion logic, financial limits or exchange POST retries changed."
   ]
 }
