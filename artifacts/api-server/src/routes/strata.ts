@@ -1,3 +1,4 @@
+import {createIndependentWarrenStatus} from '../lib/warren-value/v3/ownerStatus';
 import {createKnownFilledSettlementService} from '../lib/warren-runtime/v1/strata/knownFilledSettlementService';
 import {readOwnedKalshiFeeds as readWarrenRecoveryFeeds} from '../lib/warren-runtime/v1/strata/personalExchangeRead';
 import {warrenValueSizingEligible} from '../lib/warren-runtime/v1/experiments/precision';
@@ -69,6 +70,7 @@ export default createStrataRouter({
   commissioning: createDatabaseCommissioningPort(() => supervisor().view().workerRunning),
   userScope: personalTradingControls,
   warrenOnlyRuntime:executionRuntimeRole()==='WARREN',
+  warrenIndependent:createIndependentWarrenStatus({db:pool,runtimeRole:executionRuntimeRole}),
   warrenExperiments:createWarrenExperimentService({db:pool,
    isScheduled:(owner,account)=>personalTradingSession.isScheduled(owner,account),runtimeRole:executionRuntimeRole,
    valueSizingAvailable:(ownerId,accountId)=>warrenValueSizingEligible(pool,{ownerId,accountId,releaseSha:process.env.RAILWAY_GIT_COMMIT_SHA??''})}),
