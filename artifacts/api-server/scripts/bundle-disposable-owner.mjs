@@ -61,7 +61,7 @@ if(preflight){
       }`}));
   }};
   await build({...common,entryPoints:["src/direct-review/main.ts"],outfile:preflight,plugins:[fixture,transport],
-    define:{__STRATA_BUILD__:JSON.stringify({dirty:false,revision:env.STRATA_DISPOSABLE_REVISION,sourceSha256:hash("fixture source")})}});
+    define:{__STRATA_BUILD__:JSON.stringify({dirty:false,revision:env.STRATA_DISPOSABLE_REVISION,sourceSha256:hash("fixture source"),tree:"a".repeat(40),provenance:"git-at-build"})}});
   if(count!==1)throw Error("preflight_fixture_missing");
   if(transportBindings!==1)throw Error("preflight_loopback_transport_missing_or_ambiguous");
 }

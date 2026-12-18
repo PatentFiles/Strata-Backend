@@ -84,7 +84,7 @@ jobs:
           /usr/lib/postgresql/16/bin/pg_ctl --version
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
       - name: Pin-free Railway release and enabled-feature continuity
-        run: node --test scripts/railway-release.test.mjs
+        run: node --test scripts/railway-release.test.mjs scripts/railway-review-launch.test.mjs
       - name: Audit remediation regression checks (offline)
         run: pnpm --filter @workspace/api-server run test:audit-remediation
       - name: Typecheck workspace

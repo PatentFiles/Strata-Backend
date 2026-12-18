@@ -1,3 +1,4 @@
+import {serviceReadiness,mountPrivateReadiness} from './readiness';
 import test from "node:test";
 import assert from "node:assert/strict";
 import {once} from "node:events";
@@ -30,13 +31,24 @@ test("commissioned owner's AAL2 decision through the restricted worker read",asy
     (SELECT count(*)::int FROM private.strata_direct_rounding_review_audit) AS audits`)).rows[0];
   const zero=async()=>assert.deepEqual(await counts(),{records:0,audits:0});
   assert.equal((await preflight(service,scope)).ok,true);
+  await t.test('managed readiness never invents missing or changed custody and cannot write authority',async()=>{
+    const before=await counts();const unknown={...scope,custodyId:randomUUID()};
+    const status=await serviceReadiness(service,unknown);
+    assert.equal(status.ok,true);assert.equal(status.ownerReviewReady,false);assert.equal(status.tradingAuthorized,false);
+    assert.equal((await preflight(service,unknown)).ok,false);
+    const drift={...scope,binding:{...scope.binding,issuerRevision:'e'.repeat(40)}};
+    assert.equal((await serviceReadiness(service,drift)).ownerReviewReady,false);
+    assert.equal((await preflight(service,drift)).ok,false);assert.deepEqual(await counts(),before);
+    assert.equal((await serviceReadiness(runtime,scope)).ok,false,'worker DB role cannot pass issuer readiness');
+  });
   const pair=await generateKeyPair("RS256");
   const keys=createLocalJWKSet({keys:[{...await exportJWK(pair.publicKey),alg:"RS256",use:"sig"}]});
   const sign=(sub:string,aal="aal2",exp="60s")=>new SignJWT({aal,role:"authenticated"})
     .setProtectedHeader({alg:"RS256"}).setIssuer(origin+"/auth/v1").setAudience("authenticated")
     .setSubject(sub).setIssuedAt().setExpirationTime(exp).sign(pair.privateKey);
   const token=await sign(owner),other=await sign(actor);
-  const server=reviewApp(service,scope,keys).listen(0,"127.0.0.1");
+  const app=reviewApp(service,scope,keys);mountPrivateReadiness(app,service,scope);
+  const server=app.listen(0,"127.0.0.1");
   await once(server,"listening");
   t.after(async()=>{server.close();await once(server,"close");});
   const url="http://127.0.0.1:"+(server.address() as AddressInfo).port+"/rounding/direct/owner/";
@@ -50,6 +62,14 @@ test("commissioned owner's AAL2 decision through the restricted worker read",asy
     if(status!==200)assert.equal(result.reviewRecorded,false);
     return result;
   };
+  await t.test('private health exposes no identity and proxy headers cannot authorize a read',async()=>{
+   const health=new URL('/healthz',url);const before=await counts();const response=await fetch(health);
+   assert.equal(response.status,200);const status=await response.json() as Record<string,unknown>;assert.equal(status.ok,true);assert.equal(status.ownerReviewReady,true);
+   assert.equal(status.tradingAuthorized,false);assert.equal(status.reviewRecorded,false);
+   const raw=JSON.stringify(status);for(const secret of [scope.custodyId,owner,account,execution,verification,provider])assert.ok(!raw.includes(secret));
+   for(const headers of [{'x-forwarded-for':'127.0.0.1'},{forwarded:'for=127.0.0.1'}])assert.equal((await fetch(health,{headers})).status,403);
+   assert.equal((await fetch(health+'?owner=foreign')).status,403);assert.deepEqual(await counts(),before);
+  });
   const lookup={accountId:account};
   const preview=async()=>{
     let view=await call("preview",lookup,200);
@@ -100,7 +120,12 @@ test("commissioned owner's AAL2 decision through the restricted worker read",asy
         "UPDATE private.strata_direct_review_custody_v1 SET configured_at=now(),valid_until=now()+interval '1 hour'"],
     ]){
       await admin.query(change!);
-      try{await call("confirm",request,403);}finally{await admin.query(restore!);}
+      try{await call("confirm",request,403);
+        if(change!.includes('strata_direct_review_custody_v1')){
+         const status=await serviceReadiness(service,scope);assert.equal(status.ok,true);assert.equal(status.ownerReviewReady,false);
+         assert.equal((await preflight(service,scope)).ok,false);await zero();
+        }
+      }finally{await admin.query(restore!);}
     }
     // Even restoring the original keys does not revalidate a preview from before reverification.
     await call("confirm",request,403);
