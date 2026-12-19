@@ -1,0 +1,1 @@
+{"extends":"../../tsconfig.base.json","compilerOptions":{"noEmit":true,"incremental":false,"types":["node"],"typeRoots":["../../artifacts/api-server/node_modules/@types"]},"include":["*.ts"]}

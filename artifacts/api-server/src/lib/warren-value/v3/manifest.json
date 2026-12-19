@@ -1,0 +1,64 @@
+{
+  "version": "WARREN_INDEPENDENT_SOURCE_MANIFEST_V3",
+  "strategyId": "warren-independent-value-v3",
+  "semanticVersion": "1.0.0",
+  "implementationSha256": "0af9db2c8be0184edb33e5614d9012063ac84a496c89d14054f8806b5e5ab449",
+  "financialAuthority": "NONE",
+  "nativeLiveBinding": "NOT_IMPLEMENTED",
+  "baselineBackendCommit": "555b9ae18a989ac5fe314f54d893c63bd1ef8af7",
+  "files": [
+    {
+      "path": "book.ts",
+      "sha256": "154b9e655b6ae2745f8218084363599a280c52460fc9ebd0c2675c27239cd714"
+    },
+    {
+      "path": "economics.ts",
+      "sha256": "0a7fe0d787d344d741a7e861c35457d64711108387c6e997016c6af20dd53291"
+    },
+    {
+      "path": "fees.ts",
+      "sha256": "d0fffc0eef62e74002c85f056021017d85dfa1e660d612f566e176f62f78b7e1"
+    },
+    {
+      "path": "implementation.ts",
+      "sha256": "fd78fe96dae38fa29d803b6f1db15ebc76e3de154c26fbc9dbe2ffd2ea86157e"
+    },
+    {
+      "path": "journal.ts",
+      "sha256": "a5da27ff2f972a5684c8f7ec52f58cc05fd2d95dc7202f035be777f2c27d2dbb"
+    },
+    {
+      "path": "lifecycle.ts",
+      "sha256": "83e3f2fb300be1052919c695f02f0ad815d66c1456c14ec35dd0bf8709746bf1"
+    },
+    {
+      "path": "model.ts",
+      "sha256": "aa9c955e9f73a32982aba51b0905cd474cbd970aa8f20cdb8cbdac7b6931a4ff"
+    },
+    {
+      "path": "ownerStatus.ts",
+      "sha256": "b69a44bfad7678cec148e231e0ee97063b09b30858971bfb2b04c16065ca5e56"
+    },
+    {
+      "path": "qualification.ts",
+      "sha256": "02a0b6574e129e751608061c201ab0d64c9f70df5079d0ede8f774a71e3cf17f"
+    },
+    {
+      "path": "runtimeStatus.ts",
+      "sha256": "34d8e659ad38e4d258b40c634b9aef4e0982b4167db7fe723e198efa623c9cb3"
+    },
+    {
+      "path": "spec.ts",
+      "sha256": "bf4234db68639fa4ec1e3637fdcf61b678ae7f4a236cdbd161e0f9c0caab4213"
+    },
+    {
+      "path": "telemetry.ts",
+      "sha256": "19f337c3a53ac6fc3e28a883e4887a4153db9df37cc29d68a5a5e53f3e18811f"
+    }
+  ],
+  "sharedStrategyDependencies": [],
+  "allowedExternalPackages": [
+    "node:crypto",
+    "node:fs"
+  ]
+}

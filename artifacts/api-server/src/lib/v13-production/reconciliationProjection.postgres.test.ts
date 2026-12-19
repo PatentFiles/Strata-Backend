@@ -13,11 +13,15 @@ assert.match(disposableUrl ?? "", /^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v1
   "fresh disposable PostgreSQL required for projection concurrency tests");
 assert.equal(process.env.DATABASE_URL, disposableUrl);
 
-const originalSql = "SELECT * FROM v13_production_intent WHERE account_id=$1 ORDER BY created_at,id FOR UPDATE";
 const intentColumns = ["id", "account_id", "evaluation_id", "direct_source_id", "crossing_key", "parent_id", "kind", "market", "side",
   "state", "request", "decision", "policy_hash", "fee_fingerprint", "capability_digest", "client_order_id",
   "exchange_order_id", "reserved_micros", "exit_fee_micros", "filled_hundredths", "terminal", "cancel_attempted",
   "dispatch_at", "created_at"];
+// The legacy reader intentionally returns these same 24 columns even when
+// an additive strategy migration adds metadata. Compare its complete original
+// contract, not SELECT *'s unrelated future columns. Locks and JSONB behavior
+// are still exercised against the real current schema below.
+const originalSql = "SELECT "+intentColumns.join(",")+" FROM v13_production_intent WHERE account_id=$1 ORDER BY created_at,id FOR UPDATE";
 
 /** Capture the SQL from the real method, without executing other ledger work.
  * A copied SQL literal could keep passing after the production query changes.
@@ -59,8 +63,13 @@ async function captureReconciliationSql(): Promise<string> {
 
 type Row = Record<string, unknown>;
 function projected(row: Row, variant: string): Row {
+  // Projection drops only additive metadata; no legacy field may disappear.
+  const legacy = Object.fromEntries(intentColumns.map(column => {
+    assert.ok(Object.hasOwn(row, column), "missing legacy intent field: "+column);
+    return [column, row[column]];
+  }));
   return variant === "projected" && row.state === "BLOCKED" && row.terminal === true
-    ? { ...row, decision: null } : row;
+    ? { ...legacy, decision: null } : legacy;
 }
 
 test("reconciliation projection preserves PostgreSQL rows, locks and concurrent tuple versions", async t => {

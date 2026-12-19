@@ -1,3 +1,5 @@
+import {warrenIndependentRouter} from './warrenIndependent';
+import type {IndependentWarrenStatusService} from '../lib/warren-value/v3/ownerStatus';
 import {warrenKnownSettlementRouter} from './warrenKnownSettlement';
 import type {createKnownFilledSettlementService} from '../lib/warren-runtime/v1/strata/knownFilledSettlementService';
 import {warrenExperimentsRouter} from './warrenExperiments';
@@ -39,6 +41,7 @@ export interface StrataHttpDeps extends ProductionHttpDeps, StrataAccessDeps {
   unknownAccountingRecovery?: OwnerUnknownRecoveryPort;
   warrenKnownSettlement?:ReturnType<typeof createKnownFilledSettlementService>;
   warrenExperiments?:WarrenExperimentService;
+  warrenIndependent?:IndependentWarrenStatusService;
   warrenRuntimeBoundary?:RequestHandler;
   warrenOnlyRuntime?:boolean;
 }
@@ -173,6 +176,7 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
   });
   if(deps.warrenRuntimeBoundary)router.use('/me',access.requireUser,deps.warrenRuntimeBoundary);
   router.use('/me/warren-settled-position',warrenKnownSettlementRouter(access.requireUser,deps.warrenKnownSettlement));
+  router.use('/me/warren-independent',warrenIndependentRouter(access.requireUser,deps.warrenIndependent));
   router.use('/me/warren-experiments',warrenExperimentsRouter(access.requireUser,deps.warrenExperiments));
   router.use(createProductionRouter(deps, access.requireDeveloper));
   // All-account financial analytics is ADMIN-only; an authenticated standard
