@@ -8,7 +8,7 @@ import {DualReferences,type Tick} from './references';
 type Variant='CHAMPION'|'FINAL_30S'|'COMBINED'|'SCOUT_11'|'COMBINED_SCOUT_11';
 const scout11=Object.freeze({...V13_CHAMPION_PARAMETER_SET.parameters,scoutMinSeparation:11});
 type Origin='CHAMPION'|'FINAL_30S';
-type Market={status:string;providerResult:unknown;ticker:string;open:number;close:number;target:number|null;lastMeta:number;firstMeta:number;lastFast:number|null;lastSlow:number|null;firstFast:number|null;firstSlow:number|null;lastWindow:number|null;
+type Market={eventTicker:string|null;status:string;providerResult:unknown;ticker:string;open:number;close:number;target:number|null;strikeUsable:boolean;lastMeta:number;firstMeta:number;lastFast:number|null;lastSlow:number|null;firstFast:number|null;firstSlow:number|null;lastWindow:number|null;
  invalid:Set<string>;result:Side|null;settledAt:number|null;points:Tick[];lastDecision:number};
 type Trade={market:string;origin:Origin;side:Side;decisionAt:number;fillAt:number;quantityHundredths:number;grossMicros:bigint;feeMicros:bigint;roundingMicros:bigint;costMicros:bigint;payoutMicros:bigint|null;netMicros:bigint|null;entryPriceTick:number;proofDigest:string};
 type Pending={market:string;origin:Origin;side:Side;at:number;due:number;sourceAt:number;limit:number;quantity:number;book:Book;fee:FeeTerms;feeKey:string};
@@ -18,6 +18,8 @@ const bump=(m:Record<string,number>,key:string)=>m[key]=(m[key]??0)+1;
 export class FinalMinuteReplay{
  readonly plan:Plan;readonly references=new DualReferences();readonly books=new OrderBooks();
  private markets=new Map<string,Market>();private fees=new Map<string,FeeTerms>();private lanes:Lane[]=[];
+ private feeLifecycleReady=false;private feeLifecycleReadyTimes:number[]=[];private feeLifecycleGapAt=0;
+ private feeOverrideAt=new Map<string,number>();private feeLifecycleGaps:number[]=[];private retiredFeeIds=new Map<string,Set<string>>();
  private sequence=0;private lastAt=0;private mono=0n;private clock:{wall:number;mono:bigint}|null=null;private started=false;private ended=false;private global=new Set<string>();
  private gaps:{at:number;reason:string;market:string|null}[]=[];private signals:{market:string;at:number;champion:boolean;final30:boolean;side:Side;championSignal:string|null;scout11Eligible?:boolean}[]=[];
  private metrics={events:0,fastFrames:0,slowFrames:0,bookFrames:0,metadataFrames:0,feeFrames:0};
@@ -37,7 +39,7 @@ export class FinalMinuteReplay{
   this.clock??={wall:e.availableAtMs,mono};if(Math.abs(e.availableAtMs-this.clock.wall-Number((mono-this.clock.mono)/1000000n))>250)reject('CAPTURE_CLOCK_JUMP');
   // All due decisions execute against ONLY evidence strictly preceding the
   // next arriving message. Same-millisecond favorable depth cannot fill them.
-  this.dispatchDue(e.availableAtMs);this.sequence=e.seq;this.lastAt=e.availableAtMs;this.mono=mono;this.metrics.events++;
+  this.dispatchDue(e.availableAtMs-(e.kind==='FEE_LIFECYCLE'?1:0));this.sequence=e.seq;this.lastAt=e.availableAtMs;this.mono=mono;this.metrics.events++;
   if(this.metrics.events>2000000)reject('CAPTURE_EVENT_BUDGET_EXCEEDED');
   if(e.kind==='START'){
    if(this.started||e.seq!==1||e.payload.experimentDigest!==digest(this.plan)||e.payload.sourceCommit!==this.plan.baseCommit||e.payload.ordersEnabled!==false||
@@ -57,9 +59,13 @@ export class FinalMinuteReplay{
    return;
   }
   if(e.kind==='MARKET'){this.market(e);return;}
+  if(e.kind==='FEE_LIFECYCLE'){
+   this.feeLifecycle(e);this.dispatchDue(e.availableAtMs);return;
+  }
   if(e.kind==='FEE'){
    this.metrics.feeFrames++;const f=parseFees(e.payload,e.availableAtMs);
    if(this.plan.datasetKind==='EMPIRICAL'&&f.provenance!=='SUPPLIED_AUTHORITY_EXPORT')reject('SYNTHETIC_FEES_IN_EMPIRICAL_CAPTURE');
+   const market=this.markets.get(f.market);if(f.marketVerifiedAtMs<=this.feeInvalidatedAt(market)||this.retiredFeeIds.get(f.market)?.has(f.receiptId))return;
    const key=f.market+':'+f.mode,old=this.fees.get(key);if(old&&f.observedAtMs<old.observedAtMs)reject('FEE_EVIDENCE_REGRESSION');
    this.fees.set(key,f);return;
   }
@@ -71,11 +77,47 @@ export class FinalMinuteReplay{
   if(this.references.window)for(const m of this.markets.values())if(m.close===this.references.window.quarterCloseTimestampMs&&e.availableAtMs<m.close)m.lastWindow=this.references.window.receivedAtMs;
   if(r.fastTick)this.evaluate(r.fastTick,e.availableAtMs);
  }
+ private feeInvalidatedAt(m?:Market){
+  if(!m)return this.feeLifecycleGapAt;
+  return Math.max(this.feeLifecycleGapAt,m.eventTicker?this.feeOverrideAt.get(m.eventTicker)??0:0);
+ }
+ private retireFeeRows(market?:string){
+  for(const [key,f] of this.fees)if(!market||market===f.market){
+   const retired=this.retiredFeeIds.get(f.market)??new Set<string>();
+   retired.add(f.receiptId);if(retired.size>10000)reject('FEE_LIFECYCLE_RETIREMENT_BUDGET');
+   this.retiredFeeIds.set(f.market,retired);this.fees.delete(key);
+  }
+ }
+ private feeLifecycle(e:Event){
+  const action=e.payload.action,at=e.availableAtMs;
+  if(action==='READY'&&Object.keys(e.payload).length===1){
+   if(this.feeLifecycleReady)reject('FEE_LIFECYCLE_DUPLICATE_READY');
+   this.feeLifecycleReady=true;this.feeLifecycleReadyTimes.push(at);return;
+  }
+  if(action==='GAP'&&Object.keys(e.payload).length===1){
+   this.feeLifecycleReady=false;this.feeLifecycleGapAt=at;
+   if(this.feeLifecycleGaps.length>=10000)reject('FEE_LIFECYCLE_GAP_BUDGET');
+   this.feeLifecycleGaps.push(at);this.retireFeeRows();
+   this.gap('FEE_LIFECYCLE_CONTINUITY_UNPROVEN',at);return;
+  }
+  if(action!=='OVERRIDE'||Object.keys(e.payload).length!==2)reject('FEE_LIFECYCLE_EVENT_INVALID');
+  const eventTicker=label(e.payload.eventTicker,/^KXBTC15M-[A-Z0-9-]{1,86}$/);
+  if(!this.feeOverrideAt.has(eventTicker)&&this.feeOverrideAt.size>=10000)reject('FEE_LIFECYCLE_OVERRIDE_BUDGET');
+  this.feeOverrideAt.set(eventTicker,at);
+  for(const m of this.markets.values())if(m.eventTicker===eventTicker){
+   this.retireFeeRows(m.ticker);
+   // The override does not establish new fees or cancel other markets.
+   for(const lane of this.lanes)if(lane.pending?.market===m.ticker){
+    lane.pending=null;bump(lane.refusals,'DISPATCH_FEE_OVERRIDE_INVALIDATED');
+   }
+  }
+ }
  private market(e:Event){
   if(e.payload.source!=='KALSHI_EXACT_MARKET')reject('MARKET_SOURCE_INVALID');this.metrics.metadataFrames++;
   const raw=object(e.payload.market),ticker=label(raw.ticker,TICKER),open=Date.parse(String(raw.open_time)),close=Date.parse(String(raw.close_time));
   if(!isStudyInterval(this.plan,open,close))return;
   if(raw.market_type!=='binary')reject('MARKET_NOT_BINARY');
+  const eventTicker=typeof raw.event_ticker==='string'&&/^KXBTC15M-[A-Z0-9-]{1,86}$/.test(raw.event_ticker)?raw.event_ticker:null;
   const strike=marketStrikeEvidence(raw),target=strike.valid?strike.value:null;
   // Public Kalshi metadata represents an unresolved outcome as an empty
   // string; execution adapters normalize it to null. Do the same narrowly,
@@ -84,11 +126,16 @@ export class FinalMinuteReplay{
   let m=this.markets.get(ticker);
   if(!m){
    if([...this.markets.values()].some(x=>x.open===open))reject('AMBIGUOUS_MARKET_FOR_REGISTERED_WINDOW');
-   m={status:String(raw.status),providerResult,ticker,open,close,target,lastMeta:e.receivedAtMs,firstMeta:e.availableAtMs,lastFast:null,lastSlow:null,firstFast:null,firstSlow:null,lastWindow:null,invalid:new Set(),result:null,settledAt:null,points:[],lastDecision:0};this.markets.set(ticker,m);
+   m={eventTicker,status:String(raw.status),providerResult,ticker,open,close,target,strikeUsable:target!==null,lastMeta:target===null?0:e.receivedAtMs,firstMeta:e.availableAtMs,lastFast:null,lastSlow:null,firstFast:null,firstSlow:null,lastWindow:null,invalid:new Set(),result:null,settledAt:null,points:[],lastDecision:0};this.markets.set(ticker,m);
   }else{
-   if(m.open!==open||m.close!==close||m.target!==null&&target!==null&&m.target!==target)m.invalid.add('OFFICIAL_MARKET_IDENTITY_CHANGED');
-   if(target!==null)m.target=target;m.lastMeta=e.receivedAtMs;m.status=String(raw.status);m.providerResult=providerResult;
+   const contradicted=m.open!==open||m.close!==close||m.eventTicker!==null&&eventTicker!==null&&m.eventTicker!==eventTicker||m.target!==null&&target!==null&&m.target!==target;
+   m.status=String(raw.status);m.providerResult=providerResult;m.eventTicker??=eventTicker;
+   m.strikeUsable=target!==null&&!contradicted&&!m.invalid.has('OFFICIAL_MARKET_IDENTITY_CHANGED');
+   if(contradicted){this.gap('OFFICIAL_MARKET_IDENTITY_CHANGED',e.availableAtMs,ticker);m.invalid.add('OFFICIAL_MARKET_IDENTITY_CHANGED');}
+   if(m.strikeUsable){m.target=target;m.lastMeta=e.receivedAtMs;}
   }
+  // An invalid active frame cannot refresh or authorize the canonical strike.
+  if(target===null&&['open','active'].includes(m.status))this.gap('OFFICIAL_ACTIVE_STRIKE_INVALID',e.availableAtMs,ticker);
   // An unrecognized result/status is missing protocol evidence, not a known
   // non-trading market. Preserve the row but exclude it from matched totals.
   if(providerResult!==null&&providerResult!=='yes'&&providerResult!=='no')m.invalid.add('OFFICIAL_MARKET_OUTCOME_INVALID');
@@ -108,15 +155,28 @@ export class FinalMinuteReplay{
    }
   }
  }
+ private matchedFees(market:string,now:number){
+  const m=this.markets.get(market);
+  if(this.plan.datasetKind==='EMPIRICAL'&&(!this.feeLifecycleReady||!m?.eventTicker))return false;
+  const threshold=this.feeInvalidatedAt(m);
+  const rows=this.plan.feeModes.map(mode=>this.fees.get(market+':'+mode));
+  if(rows.some(row=>!row||row.marketVerifiedAtMs<=threshold))return false;
+  if(!rows.every(row=>feesCurrent(row,now)))return false;
+  const first=rows[0]!;
+  return rows.every(row=>row!.marketVerifiedAtMs===first.marketVerifiedAtMs&&row!.apiEvidenceDigest===first.apiEvidenceDigest)
+   &&new Set(rows.map(row=>row!.receiptId)).size===rows.length;
+ }
  private evaluate(t:Tick,now:number){
   for(const m of this.markets.values()){
    if(now<m.open||now>=m.close||now-m.lastDecision<this.plan.decisionCadenceMs)continue;
    m.lastDecision=now;
    if(!['open','active'].includes(m.status)||m.providerResult!==null){m.points=[];continue;}
-   if(m.target===null||now-m.lastMeta>5000){m.points=[];if(now>=m.open+5000)this.gap('OFFICIAL_STRIKE_OR_METADATA_UNAVAILABLE',now,m.ticker);continue;}
+   if(m.target===null||!m.strikeUsable||now-m.lastMeta>5000){m.points=[];if(now>=m.open+5000)this.gap('OFFICIAL_STRIKE_OR_METADATA_UNAVAILABLE',now,m.ticker);continue;}
    if(m.close-now<=this.plan.finalWindowMs&&!this.references.finalEvidenceAvailable(m.close,now))
     m.invalid.add('FINAL_MINUTE_REFERENCE_EVIDENCE_MISSING');
    for(const mode of this.plan.feeModes)if(!feesCurrent(this.fees.get(m.ticker+':'+mode),now))m.invalid.add('FEE_COVERAGE_MISSING_'+mode);
+   const matchedFees=this.matchedFees(m.ticker,now);
+   if(!matchedFees)m.invalid.add('MATCHED_FEE_BATCH_UNAVAILABLE');
    const previous=m.points.at(-1);
    const continuous=!!previous&&t.provider>previous.provider&&t.received>previous.received&&t.provider-previous.provider<=5000&&t.received-previous.received<=5000;
    m.points=[...(continuous?m.points.filter(p=>t.received-p.received<=30000):[]),t].slice(-180);
@@ -148,7 +208,7 @@ export class FinalMinuteReplay{
     const origin:Origin|null=core?'CHAMPION':allowFinal&&final30?'FINAL_30S':null;
     if(!origin||lane.used.has(m.ticker)||lane.pending)continue;
     if(lane.trades.some(x=>x.payoutMicros===null)){bump(lane.refusals,'UNSETTLED_POSITION');continue;}
-    const f=this.fees.get(m.ticker+':'+lane.mode);if(!feesCurrent(f,now)){m.invalid.add('FEE_EVIDENCE_UNAVAILABLE_'+lane.mode);bump(lane.refusals,'FEE_EVIDENCE_UNAVAILABLE');continue;}
+    const f=this.fees.get(m.ticker+':'+lane.mode);if(!matchedFees||!feesCurrent(f,now)){m.invalid.add('FEE_EVIDENCE_UNAVAILABLE_'+lane.mode);bump(lane.refusals,'FEE_EVIDENCE_UNAVAILABLE');continue;}
     const selectedSide:Side=origin==='CHAMPION'?(d.direction==='UP'?'yes':'no'):crossed!;
     const limit=Math.round((selectedSide==='yes'?quote.upOffer:quote.downOffer)*10000),cap=origin==='CHAMPION'?(d.signal==='SCOUT'?5200:5300):this.plan.finalMaxPriceTick;
     if(limit>cap)continue;
@@ -164,8 +224,8 @@ export class FinalMinuteReplay{
   for(const lane of this.lanes){const p=lane.pending;if(!p||p.due>now)continue;lane.pending=null;
    const m=this.markets.get(p.market)!,b=this.books.books.get(p.market),f=this.fees.get(p.market+':'+lane.mode);
    const refusal=(s:string)=>{bump(lane.refusals,s);};
-   if(!['open','active'].includes(m.status)||m.providerResult!==null||p.due-m.lastMeta>5000||p.due>=m.close||p.due-p.sourceAt>REFERENCE_MAX_AGE||!freshBook(b,p.due)){refusal('DISPATCH_EVIDENCE_EXPIRED');continue;}
-   if(!feesCurrent(f,p.due)||feeIdentity(f)!==p.feeKey){refusal('DISPATCH_FEE_CHANGED_OR_STALE');continue;}
+   if(!['open','active'].includes(m.status)||m.providerResult!==null||!m.strikeUsable||p.due-m.lastMeta>5000||p.due>=m.close||p.due-p.sourceAt>REFERENCE_MAX_AGE||!freshBook(b,p.due)){refusal('DISPATCH_EVIDENCE_EXPIRED');continue;}
+   if(!this.matchedFees(p.market,p.due)||!feesCurrent(f,p.due)||feeIdentity(f)!==p.feeKey){refusal('DISPATCH_FEE_CHANGED_OR_STALE');continue;}
    if(b.connection!==p.book.connection||b.sid!==p.book.sid){refusal('DISPATCH_BOOK_CONTINUITY_CHANGED');continue;}
    const before=new Map(visible(p.book,p.side,'BUY',p.limit).map(l=>[l.tick,l.quantityHundredths]));
    let left=p.quantity,quantity=0,cost=0n,fees=0n,rounding=0n,gross=0n;
@@ -189,6 +249,9 @@ export class FinalMinuteReplay{
    const m=[...this.markets.values()].find(x=>x.open===open),reasons=new Set(this.global);
    if(!m)reasons.add('PLANNED_MARKET_MISSING');else{
     for(const r of m.invalid)reasons.add(r);
+    if(this.plan.datasetKind==='EMPIRICAL'&&(!m.eventTicker||(this.feeLifecycleReadyTimes.filter(at=>at<=open).at(-1)??0)<=(this.feeLifecycleGaps.filter(at=>at<=open).at(-1)??0)))
+     reasons.add('FEE_LIFECYCLE_HEAD_OR_IDENTITY_UNPROVEN');
+    if(this.feeLifecycleGaps.some(t=>open<=t&&t<m.close))reasons.add('FEE_LIFECYCLE_CONTINUITY_UNPROVEN');
     if(m.target===null)reasons.add('OFFICIAL_STRIKE_MISSING');
     if(m.firstMeta>open+5000||m.firstFast===null||m.firstFast>open+5000||m.firstSlow===null||m.firstSlow>open+5000)reasons.add('CAPTURE_HEAD_MISSING');
     if(m.lastFast===null||m.close-m.lastFast>1000||m.lastSlow===null||m.close-m.lastSlow>1500)reasons.add('CAPTURE_FEED_TAIL_MISSING');

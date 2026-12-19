@@ -22,7 +22,8 @@ spec = importlib.util.spec_from_file_location('strata_readonly_capture', LEGACY)
 base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
 CaptureError, Journal, ReadOnlyAuthentication = base.CaptureError, base.Journal, base.ReadOnlyAuthentication
-CHANNELS = ('cfbenchmarks_value', 'cfbenchmarks_value_5hz', 'orderbook_delta')
+LIFECYCLE = 'market_lifecycle_v2'
+CHANNELS = ('cfbenchmarks_value', 'cfbenchmarks_value_5hz', 'orderbook_delta', LIFECYCLE)
 PLAN_KEYS = {'version', 'id', 'datasetKind', 'baseCommit', 'championParameterHash', 'registeredAtMs',
  'captureStartMs', 'captureEndMs', 'settlementGraceMs', 'stakeMicros', 'initialCashMicros', 'latencyMs',
  'liquidityHaircutPpm', 'decisionCadenceMs', 'finalWindowMs', 'finalMaxPriceTick', 'feeModes'}
@@ -118,6 +119,25 @@ class StreamCursor:
             self.provider[sid] = t
         return gap
 
+def lifecycle_notice(cursor, raw, received):
+    """Advance a global lifecycle subscription before inspecting any message."""
+    sid = raw.get('sid')
+    first = sid not in cursor.seq
+    gap = cursor.check(raw, LIFECYCLE, received)
+    msg = raw.get('msg')
+    # Treat content as invalidation-only; never persist reported fee values.
+    if raw.get('type') == 'event_fee_update':
+        ticker = msg.get('event_ticker') if isinstance(msg, dict) else None
+        if not isinstance(ticker, str) or not re.fullmatch(r'[A-Z0-9-]{1,96}',ticker):
+            raise CaptureError('FEE_LIFECYCLE_EVENT_IDENTITY_INVALID')
+        return first, gap, ticker if ticker.startswith('KXBTC15M-') else None
+    # Known messages have no authority to change a fee receipt. Unknown
+    # messages could carry unrecognized fee information, so stop the window.
+    if raw.get('type') not in ('market_lifecycle_v2','event_lifecycle','event_finalized',
+                               'milestone_updated','ok','unsubscribed'):
+        raise CaptureError('FEE_LIFECYCLE_MESSAGE_UNKNOWN')
+    return first, gap, None
+
 class FinalMinuteCollector(base.Collector):
     async def btc(self):
         raise CaptureError('COINBASE_DISABLED_FOR_THIS_STUDY')
@@ -125,6 +145,25 @@ class FinalMinuteCollector(base.Collector):
         await super().discover()
         # The registered set is fixed by time, not selected after seeing results.
         self.markets = {t:m for t,m in self.markets.items() if m['open'] >= self.exp['captureStartMs'] and m['close'] <= self.exp['captureEndMs']}
+    async def fees(self):
+        # One bounded exporter snapshot per poll. Journal nothing from a partial
+        # pair; live market and BRTI clocks remain independent and unchanged.
+        try:
+            _, rows = await asyncio.to_thread(current_fee_batch, self.fee_file, self.exp['feeModes'])
+            for row in rows:
+                if row['market'] not in self.markets:
+                    continue
+                key = base.digest(row)
+                if key not in self.fee_seen:
+                    self.journal.emit('FEE', row)
+                    self.fee_seen.add(key)
+            if len(self.fee_seen) > 500_000:
+                raise CaptureError('FEE_EXPORT_RETENTION_LIMIT')
+        except CaptureError as error:
+            if str(error).startswith('JOURNAL_'):
+                raise
+            self.gap('FEE_EXPORT_UNAVAILABLE')
+
     async def websocket(self):
         from websockets.asyncio.client import connect
         class NoRedirect(connect):
@@ -142,7 +181,7 @@ class FinalMinuteCollector(base.Collector):
                     async def send(channel, tickers=None, action=None):
                         nonlocal command
                         command += 1
-                        params = {'index_ids':['BRTI']} if channel in CHANNELS[:2] else {'market_tickers':sorted(tickers or [])}
+                        params = {'index_ids':['BRTI']} if channel in CHANNELS[:2] else {} if channel==LIFECYCLE else {'market_tickers':sorted(tickers or [])}
                         if action:
                             params.update(sids=[book_sid],action=action); cmd='update_subscription'
                         else:
@@ -152,10 +191,10 @@ class FinalMinuteCollector(base.Collector):
                         # get_snapshot responds with a snapshot, not necessarily
                         # an ok acknowledgment. Track only initial subscribe IDs.
                         if not action:
-                            if len(commands)>=3:raise CaptureError('WS_COMMAND_ACK_BUDGET')
+                            if len(commands)>=4:raise CaptureError('WS_COMMAND_ACK_BUDGET')
                             commands[command]=channel
                         await ws.send(base.canonical({'id':command,'cmd':cmd,'params':params}))
-                    for channel in CHANNELS[:2]:
+                    for channel in (*CHANNELS[:2],LIFECYCLE):
                         await send(channel)
                     while not self.stop.is_set() and base.now_ms() < self.exp['captureEndMs']+1500:
                         desired={t for t,m in self.markets.items() if m['close']>base.now_ms()-1500}
@@ -187,6 +226,15 @@ class FinalMinuteCollector(base.Collector):
                         channel=channels.get(raw.get('sid'))
                         if channel is None:
                             raise CaptureError('UNACKNOWLEDGED_CHANNEL_FRAME')
+                        if channel==LIFECYCLE:
+                            first, gap, ticker = lifecycle_notice(cursor,raw,received)
+                            if gap or raw.get('type')=='unsubscribed':
+                                raise CaptureError('FEE_LIFECYCLE_SEQUENCE_GAP')
+                            if first:
+                                self.journal.emit('FEE_LIFECYCLE',{'action':'READY'},received)
+                            if ticker:
+                                self.journal.emit('FEE_LIFECYCLE',{'action':'OVERRIDE','eventTicker':ticker},received)
+                            continue
                         if raw.get('type') in ('ok','unsubscribed'):
                             commands.pop(raw.get('id'),None)
                             if type(raw.get('seq')) is int:
@@ -217,6 +265,7 @@ class FinalMinuteCollector(base.Collector):
             except Exception as error:
                 if isinstance(error,CaptureError) and (str(error).startswith('JOURNAL_') or str(error)=='CAPTURE_CLOCK_JUMP'):
                     raise
+                self.journal.emit('FEE_LIFECYCLE',{'action':'GAP'})
                 self.gap('WEBSOCKET_DISCONNECTED_REQUIRES_NEW_COVERAGE')
                 try:await asyncio.wait_for(self.stop.wait(),timeout=backoff)
                 except TimeoutError:pass
@@ -254,7 +303,7 @@ def plan_command(args):
     with out.open('x',encoding='utf-8',newline='\n') as f:f.write(base.canonical(p)+'\n')
     print(base.canonical({'ok':True,'planDigest':base.digest(p),'ordersEnabled':False,'captureRun':False}))
 
-def fee_export_preflight(path, modes, now=None):
+def current_fee_batch(path, modes, now=None):
     """Validate original supplied evidence locally, never restamp it or create
     authority. A fresh row for every requested mode must share one market.
     The live exporter must continue refreshing rows during capture."""
@@ -268,7 +317,11 @@ def fee_export_preflight(path, modes, now=None):
         p = Path(path).resolve(strict=True)
         if p.is_relative_to(ROOT) or not p.is_file() or p.stat().st_size > base.MAX_BODY:
             raise CaptureError('CAPTURE_AND_AUTHORITY_FILES_MUST_BE_EXTERNAL')
-        rows = json.loads(p.read_text(encoding='utf-8'))
+        with p.open('rb') as handle:
+            raw = handle.read(base.MAX_BODY + 1)
+        if len(raw) > base.MAX_BODY:
+            raise CaptureError('FEE_EXPORT_TOO_LARGE')
+        rows = json.loads(raw)
     except CaptureError:
         raise
     except (OSError, ValueError, UnicodeError):
@@ -301,10 +354,32 @@ def fee_export_preflight(path, modes, now=None):
         if row['termsDigest'] != base.digest({k:v for k,v in row.items() if k != 'termsDigest'}):
             raise CaptureError('FEE_EXPORT_DIGEST_INVALID')
         if row['validFromMs'] <= checked < row['validUntilMs'] and checked-row['marketVerifiedAtMs'] <= 5000:
-            fresh.setdefault(row['market'], set()).add(row['mode'])
-    if not any(set(modes).issubset(available) for available in fresh.values()):
+            if row['mode'] not in modes:
+                continue
+            key = (row['market'], row['marketVerifiedAtMs'], row['apiEvidenceDigest'])
+            batch = fresh.setdefault(key, {})
+            if row['mode'] in batch and batch[row['mode']] != row:
+                raise CaptureError('FEE_EXPORT_DUPLICATE_MODE')
+            batch[row['mode']] = row
+    latest = {}
+    for key, batch in sorted(fresh.items()):
+        if set(batch) == set(modes) and len({r['receiptId'] for r in batch.values()}) == len(modes):
+            previous = latest.get(key[0])
+            if previous and previous[0][1] == key[1] and previous[0] != key:
+                raise CaptureError('FEE_EXPORT_BATCH_CONFLICT')
+            latest[key[0]] = (key, batch)
+    if not latest:
         raise CaptureError('CURRENT_MATCHED_FEE_MODES_REQUIRED')
-    return p
+    # No superseded same-ticker pair is published if a newer pair is incomplete.
+    for key in fresh:
+        if key[0] in latest and key[1] >= latest[key[0]][0][1] and key != latest[key[0]][0]:
+            del latest[key[0]]
+    if not latest:
+        raise CaptureError('CURRENT_MATCHED_FEE_MODES_REQUIRED')
+    return p, tuple(batch[mode] for _, batch in latest.values() for mode in modes)
+
+def fee_export_preflight(path, modes, now=None):
+    return current_fee_batch(path, modes, now)[0]
 
 
 def local_readiness(fee_export=None, modes=('REVIEWED', 'DURABLE')):
