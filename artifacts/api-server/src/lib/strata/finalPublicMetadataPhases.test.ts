@@ -84,18 +84,21 @@ test('supervisor STOP and KILL disarm the normal and held-only workers', async t
     {path: 'heldOnly', action: 'STOP', stage: 'stop', latched: false, calls: ['preparation', 'lease']},
     {path: 'heldOnly', action: 'KILL', stage: 'kill', latched: false, calls: ['preparation', 'lease']},
   ] as const;
-  for (const {path, action, stage, latched, calls: expected} of cases) {
-    await t.test(`${path === 'heldOnly' ? 'held-only' : 'normal'} ${action}`, async () => {
+  for (const {path, action, stage, latched, calls: expected} of cases) for (const retryActive of [false,true]) {
+    await t.test(`${path === 'heldOnly' ? 'held-only' : 'normal'} ${action}; retry ${retryActive?'active':'idle'}`, async () => {
       const calls: string[] = [];
       const protectivePreparationControl = new AbortController();
       const recoveryAbort = new AbortController();
+      const retryController = retryActive ? new AbortController() : null;
+      let retryAbortCalls = 0;
+      const championAckRetryAbort = retryController ? {abort: () => {retryAbortCalls++; retryController.abort();}} : null;
       const db = Object.freeze({});
       const input = Object.freeze({userId: scope.ownerId, accountId: scope.accountId});
       const now = () => 1100;
       const result = {entriesBlocked: true, managingExposure: false};
 
       const worker: {disarm: (action: 'STOP' | 'KILL') => Promise<unknown>; readLatch: () => boolean} = callbacks[path].runInNewContext({
-        protectivePreparationControl, ProtectivePreparationInterrupted, recoveryAbort, db, input, now,
+        protectivePreparationControl, ProtectivePreparationInterrupted, recoveryAbort, championAckRetryAbort, db, input, now,
         finalPublicMetadata: {discardAll: () => calls.push('metadata')},
         disarmWorkerLease: async (...args: unknown[]) => {
           assert.equal(args[0], db);
@@ -111,9 +114,18 @@ test('supervisor STOP and KILL disarm the normal and held-only workers', async t
         calls.push('preparation');
       });
       recoveryAbort.signal.addEventListener('abort', () => calls.push('recovery'));
+      let latchAtRetryAbort: boolean | undefined;
+      retryController?.signal.addEventListener('abort', () => {
+        latchAtRetryAbort = worker.readLatch();
+        calls.push('ack-retry');
+      });
 
       assert.equal(await worker.disarm(action), result);
-      assert.deepEqual(calls, expected);
+      const abortsRetry = path==='normal'&&retryActive;
+      assert.deepEqual(calls, abortsRetry ? [expected[0], 'ack-retry', ...expected.slice(1)] : expected);
+      assert.equal(retryAbortCalls, abortsRetry?1:0);
+      assert.equal(retryController?.signal.aborted??false, abortsRetry);
+      assert.equal(latchAtRetryAbort, abortsRetry?latched:undefined, 'STOP latch before post-ACK retry abort');
       assert.equal(latchAtPreparationAbort, false, 'local STOP latch when protective preparation aborts');
       assert.equal(worker.readLatch(), latched);
       const reason: unknown = protectivePreparationControl.signal.reason;

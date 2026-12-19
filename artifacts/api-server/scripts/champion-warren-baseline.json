@@ -1,5 +1,5 @@
 {
-  "baseline": "999e05693652347b618aafb31074f27d0f7877ac",
+  "baseline": "555b9ae18a989ac5fe314f54d893c63bd1ef8af7",
   "files": [
     {
       "path": "lib/v13-strategy/src/index.ts",
@@ -15,7 +15,8 @@
     },
     {
       "path": "artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts",
-      "sha256": "83c220967ede0272a104845bd8a1ffbb571a0f070cbb8e96454c2a1213eb75eb"
+      "sha256": "66595ec4969479b0481bd9e021c7c59da1025d3625a5d2376c84f22bd98c1327",
+      "previousSha256": "83c220967ede0272a104845bd8a1ffbb571a0f070cbb8e96454c2a1213eb75eb"
     },
     {
       "path": "artifacts/api-server/src/lib/strata/accountProductionSession.ts",
@@ -61,7 +62,7 @@
     "diagnosticIntegration": "Price-bound refusal and exact recross mismatch diagnostics; no cap or freshness change"
   },
   "proposedChampionUpdate": {
-    "scope": "Retain terminal zero-fill source evidence and record advisory price observations. No Warren implementation or execution policy changes.",
-    "parent": "999e05693652347b618aafb31074f27d0f7877ac"
+    "scope": "Retry only a proven post-ACK fill-order visibility gap before Champion disarms. No change to Warren, strategy parameters, or live execution authority. CODEOWNER review and release checks remain required.",
+    "parent": "555b9ae18a989ac5fe314f54d893c63bd1ef8af7"
   }
 }
