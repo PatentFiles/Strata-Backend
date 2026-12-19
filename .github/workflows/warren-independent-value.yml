@@ -4,6 +4,11 @@ on:
     branches: [main]
     paths:
       - 'artifacts/api-server/src/lib/warren-value/v3/**'
+      - 'artifacts/api-server/src/lib/warren-execution/v3/**'
+      - 'artifacts/api-server/src/lib/v13-production/reconciliationProjection.postgres.test.ts'
+      - 'artifacts/api-server/scripts/warren-native-boundaries.test.mjs'
+      - 'scripts/update-warren-native-manifest.mjs'
+      - 'sql/strata_warren_v3_native_execution.sql'
       - 'artifacts/api-server/src/lib/strata/warrenIndependentStatus.postgres.test.ts'
       - 'artifacts/api-server/src/routes/warrenIndependent.ts'
       - 'artifacts/api-server/src/routes/strata.ts'
@@ -17,6 +22,11 @@ on:
     branches: [main]
     paths:
       - 'artifacts/api-server/src/lib/warren-value/v3/**'
+      - 'artifacts/api-server/src/lib/warren-execution/v3/**'
+      - 'artifacts/api-server/src/lib/v13-production/reconciliationProjection.postgres.test.ts'
+      - 'artifacts/api-server/scripts/warren-native-boundaries.test.mjs'
+      - 'scripts/update-warren-native-manifest.mjs'
+      - 'sql/strata_warren_v3_native_execution.sql'
       - 'artifacts/api-server/src/lib/strata/warrenIndependentStatus.postgres.test.ts'
       - 'artifacts/api-server/src/routes/warrenIndependent.ts'
       - 'scripts/update-warren-independent-manifest.mjs'
@@ -46,10 +56,11 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: node scripts/update-warren-independent-manifest.mjs --check
+      - run: node scripts/update-warren-native-manifest.mjs --check
       - run: pnpm run typecheck
       - name: Independently versioned runtime and original engines
         working-directory: artifacts/api-server
-        run: node --test scripts/warren-independent-boundaries.test.mjs scripts/warren-runtime-boundaries.test.mjs scripts/champion-warren-nonregression.test.mjs
+        run: node --test scripts/warren-native-boundaries.test.mjs scripts/warren-independent-boundaries.test.mjs scripts/warren-runtime-boundaries.test.mjs scripts/champion-warren-nonregression.test.mjs
       - name: No-network value, fee, book, uncertainty, lifecycle and replay tests
         run: node research/warren-value-v3/run.mjs test
       - name: End-to-end CLI restart, output persistence and tamper denial
@@ -87,3 +98,32 @@ jobs:
       - name: Read-only owner scope and no mutation route
         working-directory: artifacts/api-server
         run: node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenIndependentStatus.postgres.test.ts
+  native-execution-candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install isolated PostgreSQL tools
+        run: |
+          python3 scripts/ci_native_apt_sources.py --self-test
+          python3 scripts/ci_native_apt_sources.py
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16
+          sudo systemctl stop postgresql
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - name: Native reservation, commit uncertainty, crash, partial fill and signed wire tests
+        working-directory: artifacts/api-server
+        run: node scripts/run-v13-disposable-postgres.mjs src/lib/warren-execution/v3/native.postgres.test.ts
+      - name: Existing ledger acceptance with additive V3 schema
+        working-directory: artifacts/api-server
+        run: node scripts/run-v13-disposable-postgres.mjs src/lib/warren-execution/v3/legacyCompatibility.postgres.test.ts
