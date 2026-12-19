@@ -73,6 +73,17 @@ class CaptureTests(unittest.TestCase):
             cursor=c.StreamCursor();cursor.check(c.public_reference(reference()),'cfbenchmarks_value_5hz',OPEN+5)
             self.assertTrue(cursor.check(c.public_reference(reference(t=at,seq=seq)),'cfbenchmarks_value_5hz',at+5))
         with self.assertRaises(c.CaptureError):c.StreamCursor().check(c.public_reference(reference()),'cfbenchmarks_value_5hz',OPEN-1)
+    def test_lifecycle_invalidation_scope_and_global_ordering_before_filter(self):
+        cursor=c.StreamCursor()
+        def packet(seq,ticker):
+            return {'type':'event_fee_update','sid':4,'seq':seq,'msg':{'event_ticker':ticker,'fee_multiplier_override':3}}
+        self.assertEqual(c.lifecycle_notice(cursor,packet(1,'OTHER-TEST'),OPEN),(True,False,None))
+        self.assertEqual(c.lifecycle_notice(cursor,packet(2,'KXBTC15M-TEST'),OPEN+200),(False,False,'KXBTC15M-TEST'))
+        self.assertEqual(c.lifecycle_notice(cursor,packet(4,'OTHER-TEST'),OPEN+400),(False,True,None))
+        with self.assertRaisesRegex(c.CaptureError,'EVENT_IDENTITY_INVALID'):
+            c.lifecycle_notice(cursor,packet(5,''),OPEN+600)
+        with self.assertRaisesRegex(c.CaptureError,'STREAM_SEQUENCE_INVALID'):
+            c.lifecycle_notice(cursor,{'type':'event_fee_update','sid':4},OPEN+800)
     def test_1hz_averages_are_preserved_and_5hz_never_substitutes_them(self):
         r=reference('cfbenchmarks_value',t=CLOSE-30000,sid=1)
         r['msg']['last_60s_windowed_average_15min']={'value':'50000.25','window_size':30,'window_start_ts_ms':CLOSE-60000,'window_end_ts_exclusive':CLOSE-30000,'arbitrary':'secret'}
@@ -108,11 +119,12 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
                 if self.commands:
                     msg=self.commands.pop(0)
                     if msg['cmd']=='subscribe':
-                        channel=msg['params']['channels'][0];sid={'cfbenchmarks_value':1,'cfbenchmarks_value_5hz':2,'orderbook_delta':3}[channel]
+                        channel=msg['params']['channels'][0];sid={'cfbenchmarks_value':1,'cfbenchmarks_value_5hz':2,'orderbook_delta':3,'market_lifecycle_v2':4}[channel]
                         return json.dumps({'id':msg['id'],'type':'subscribed','msg':{'channel':channel,'sid':sid}})
                 if not self.queue and not self.done:
                     self.done=True
-                    self.queue=[reference('cfbenchmarks_value',OPEN-500,1,1),reference(t=OPEN-500,seq=1,sid=2),
+                    self.queue=[{'type':'event_fee_update','sid':4,'seq':1,'msg':{'event_ticker':'UNRELATED-TEST','fee_multiplier_override':99}},
+                     {'type':'event_fee_update','sid':4,'seq':2,'msg':{'event_ticker':'KXBTC15M-SYNTHETIC','fee_multiplier_override':99}},reference('cfbenchmarks_value',OPEN-500,1,1),reference(t=OPEN-500,seq=1,sid=2),
                      {'type':'orderbook_snapshot','sid':3,'seq':1,'sending_ts_ms':OPEN-498,'msg':{'market_ticker':MARKET,'clock':1,'yes_dollars_fp':[['0.49','10.00']],'no_dollars_fp':[['0.50','10.00']]}}]
                     state['now']=OPEN-495
                 if self.queue:return json.dumps(self.queue.pop(0))
@@ -125,12 +137,14 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         fake=types.ModuleType('websockets.asyncio.client');fake.connect=Connect
         collector=c.FinalMinuteCollector(plan(),Journal(),Auth());collector.markets={MARKET:{'open':OPEN,'close':CLOSE}};holder['collector']=collector
         with patch.dict(sys.modules,{'websockets':types.ModuleType('websockets'),'websockets.asyncio':types.ModuleType('websockets.asyncio'),'websockets.asyncio.client':fake}),patch.object(c.base,'now_ms',side_effect=lambda:state['now']):
-            try:await collector.websocket()
+            try:await asyncio.wait_for(collector.websocket(),timeout=2)
             except asyncio.CancelledError:pass
         initial=[x for x in sent if x['cmd']=='subscribe'];self.assertEqual({x['params']['channels'][0] for x in initial},set(c.CHANNELS))
         for m in initial:
             if m['params']['channels'][0]=='orderbook_delta':self.assertEqual(m['params']['update_interval_ms'],0);self.assertIs(m['params']['use_yes_price'],False)
+            elif m['params']['channels'][0]=='market_lifecycle_v2':self.assertEqual(m['params'],{'channels':['market_lifecycle_v2']})
             else:self.assertEqual(m['params']['index_ids'],['BRTI']);self.assertNotIn('market_tickers',m['params'])
+        self.assertEqual([e[1] for e in events if e[0]=='FEE_LIFECYCLE'],[{'action':'READY'},{'action':'OVERRIDE','eventTicker':'KXBTC15M-SYNTHETIC'}])
         self.assertEqual(sum(e[0]=='REFERENCE' for e in events),2);self.assertEqual(sum(e[0]=='WS' for e in events),1)
         self.assertFalse(any(x['cmd'] not in ('subscribe','update_subscription') for x in sent))
 
@@ -162,6 +176,32 @@ class ReadinessTests(unittest.TestCase):
             with self.assertRaisesRegex(c.CaptureError,'CURRENT_MATCHED_FEE_MODES_REQUIRED'):c.fee_export_preflight(p,['REVIEWED','DURABLE'],OPEN+5001)
             rows[1]['market']='KXBTC15M-DIFFERENT-00';rehash(rows[1]);p.write_text(c.base.canonical(rows),encoding='utf-8')
             with self.assertRaisesRegex(c.CaptureError,'CURRENT_MATCHED_FEE_MODES_REQUIRED'):c.fee_export_preflight(p,['REVIEWED','DURABLE'],OPEN)
+    def test_split_fresh_receipts_on_same_market_do_not_count_as_a_pair(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'fees.json'
+            for name,value in (('marketVerifiedAtMs',OPEN-1),('apiEvidenceDigest','e'*64),('receiptId','fixture-REVIEWED')):
+                rows=authority_rows()
+                rows[1][name]=value
+                rehash(rows[1])
+                p.write_text(c.base.canonical(rows),encoding='utf-8')
+                with self.subTest(name=name), self.assertRaisesRegex(c.CaptureError,'CURRENT_MATCHED_FEE_MODES_REQUIRED'):
+                    c.fee_export_preflight(p,['REVIEWED','DURABLE'],OPEN)
+    def test_poller_never_backdates_late_pair_or_emits_a_partial_pair(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'fees.json'; events=[]; gaps=[]
+            fake=types.SimpleNamespace(fee_file=p,exp=plan(),markets={MARKET:{}},fee_seen=set(),
+                        journal=types.SimpleNamespace(emit=lambda kind,row:events.append((kind,row))),gap=gaps.append)
+            p.write_text(c.base.canonical(authority_rows(OPEN)[:1]))
+            with patch.object(c.base,'now_ms',return_value=OPEN):
+                asyncio.run(c.FinalMinuteCollector.fees(fake))
+            self.assertEqual(events,[])
+            self.assertEqual(gaps,['FEE_EXPORT_UNAVAILABLE'])
+            p.write_text(c.base.canonical(authority_rows(OPEN+1000)))
+            with patch.object(c.base,'now_ms',return_value=OPEN+1000):
+                asyncio.run(c.FinalMinuteCollector.fees(fake))
+                asyncio.run(c.FinalMinuteCollector.fees(fake))
+            self.assertEqual(len(events),2)
+            self.assertEqual({r['marketVerifiedAtMs'] for _,r in events},{OPEN+1000})
     def test_future_malformed_or_unverified_terms_are_not_accepted_by_preflight(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'fees.json'

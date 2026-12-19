@@ -260,3 +260,74 @@ test('sealed SCOUT $11 replay binds the study flag to the exact plan and whole j
   await assert.rejects(replayCapture(p,journal),/CAPTURE_PLAN_BINDING_INVALID/);
  }finally{rmSync(tmp,{recursive:true,force:true});}
 });
+
+test('first fee pair arriving after the first tradable decision never qualifies a whole window',()=>{
+ const r=run(capture({alter:e=>e.kind==='FEE'&&e.availableAtMs<START+1000?null:e}));
+ assert.equal(r.coverage[0]!.eligible,false);
+ assert.ok(r.coverage[0]!.reasons.includes('MATCHED_FEE_BATCH_UNAVAILABLE'));
+ for(const c of r.comparisons)assert.equal(c.eligibleMarkets,0);
+});
+test('fresh same-ticker receipts from different snapshots do not qualify or simulate orders',()=>{
+ const r=run(capture({alter:e=>e.kind==='FEE'&&e.payload.mode==='DURABLE'?
+   {...e,payload:fee(e.availableAtMs,'DURABLE',{apiEvidenceDigest:'d'.repeat(64)})}:e}));
+ assert.ok(r.coverage[0]!.reasons.includes('MATCHED_FEE_BATCH_UNAVAILABLE'));
+ for(const lane of r.lanes)assert.equal(lane.trades.length,0);
+});
+
+test('invalid active strike does not refresh or authorize a prior canonical strike',()=>{
+ const r=run(capture({alter:e=>{if(e.kind==='MARKET'&&e.availableAtMs>=CLOSE-40000&&e.availableAtMs<CLOSE)delete (e.payload.market as any).floor_strike;return e;}}));
+ assert.equal(r.coverage[0]!.eligible,false);assert.ok(r.coverage[0]!.reasons.includes('OFFICIAL_ACTIVE_STRIKE_INVALID'));
+ assert.ok(!r.signals.some(s=>s.at>=CLOSE-35000));for(const l of r.lanes)assert.equal(l.trades.length,0);
+});
+
+test('invalid strike after a modeled decision cancels pending dispatch before recovery',()=>{
+ const r=run(capture({p:plan({latencyMs:[1000]}),bookEveryTick:true,alter:e=>{
+  if(e.kind==='REFERENCE'&&e.payload.channel==='cfbenchmarks_value_5hz'&&e.availableAtMs===CLOSE-25800+5)
+   return {...e,kind:'MARKET',payload:{source:'KALSHI_EXACT_MARKET',market:{ticker:TICKER,open_time:new Date(START).toISOString(),
+    close_time:new Date(CLOSE).toISOString(),market_type:'binary',status:'open',result:''}}};return e;
+ }}));
+ assert.ok(r.coverage[0]!.reasons.includes('OFFICIAL_ACTIVE_STRIKE_INVALID'));
+ const lane=r.lanes.find(l=>l.mode==='REVIEWED'&&l.variant==='FINAL_30S')!;assert.ok(!lane.trades.some(t=>t.decisionAt===CLOSE-26000+5));
+ assert.ok((lane.refusals.GAP_DURING_PENDING_DECISION??0)>0);
+});
+
+const EVENT_TICKER='KXBTC15M-SYNTHETIC';
+function addLifecycle(f:ReturnType<typeof capture>,at:number,payload:Event['payload']){
+ const i=f.events.findIndex(e=>e.availableAtMs>=at),ref=f.events[i]!;
+ f.events.splice(i,0,{...ref,kind:'FEE_LIFECYCLE',availableAtMs:at,receivedAtMs:at,
+  monotonicNs:String(BigInt(at-(START-10000))*1000000n),payload});
+ f.events.forEach((v,idx)=>v.seq=idx+1);f.events.at(-1)!.payload.eventCount=f.events.length-1;
+ return f;
+}
+test('official fee override invalidates pending exact-market dispatch; neither old receipts nor one fresh mode can fill',()=>{
+ const at=CLOSE-25500, f=capture({p:plan({latencyMs:[1000]}),bookEveryTick:true,alter:e=>{
+  if(e.kind==='MARKET')(e.payload.market as any).event_ticker=EVENT_TICKER;
+  if(e.kind==='FEE'&&e.availableAtMs>at&&e.payload.mode==='REVIEWED')e.payload=fee(e.availableAtMs,'REVIEWED',{receiptId:'replacement-reviewed'});
+  return e;
+ }});
+ const r=run(addLifecycle(f,at,{action:'OVERRIDE',eventTicker:EVENT_TICKER}));
+ assert.equal(r.coverage[0]!.eligible,false);
+ assert.ok(r.coverage[0]!.reasons.includes('FEE_COVERAGE_MISSING_DURABLE'));
+ for(const l of r.lanes){assert.equal(l.trades.length,0);if(l.variant==='FINAL_30S')assert.equal(l.refusals.DISPATCH_FEE_OVERRIDE_INVALIDATED,1);}
+});
+test('replacement fee pair permits later evaluation but cannot restore a market with a missing decision interval',()=>{
+ const at=CLOSE-27001, f=capture({alter:e=>{
+  if(e.kind==='MARKET')(e.payload.market as any).event_ticker=EVENT_TICKER;
+  if(e.kind==='FEE'&&e.availableAtMs>=CLOSE-25000)e.payload=fee(e.availableAtMs,String(e.payload.mode),{receiptId:'replacement-'+e.payload.mode});
+  return e;
+ }});
+ const r=run(addLifecycle(f,at,{action:'OVERRIDE',eventTicker:EVENT_TICKER}));
+ assert.ok(r.lanes.some(l=>l.trades.some(t=>t.decisionAt>=CLOSE-25000)));
+ assert.ok(r.coverage[0]!.reasons.includes('MATCHED_FEE_BATCH_UNAVAILABLE'));
+ assert.equal(r.coverage[0]!.eligible,false);
+});
+test('unrelated event override does not affect matched ticker receipts; a lifecycle gap invalidates both',()=>{
+ const make=()=>capture({alter:e=>{if(e.kind==='MARKET')(e.payload.market as any).event_ticker=EVENT_TICKER;return e;}});
+ const at=CLOSE-50000;
+ const unaffected=run(addLifecycle(make(),at,{action:'OVERRIDE',eventTicker:'KXBTC15M-OTHER'}));
+ assert.equal(unaffected.coverage[0]!.eligible,true);
+ const affected=run(addLifecycle(make(),at,{action:'GAP'}));
+ assert.equal(affected.coverage[0]!.eligible,false);
+ assert.ok(affected.coverage[0]!.reasons.includes('FEE_LIFECYCLE_CONTINUITY_UNPROVEN'));
+ for(const l of affected.lanes)assert.equal(l.trades.length,0);
+});

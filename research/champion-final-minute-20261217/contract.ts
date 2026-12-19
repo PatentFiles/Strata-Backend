@@ -5,7 +5,7 @@ export {digest,integer,label,money,object,reject,TICKER};
 export type Plan=Readonly<{version:'CHAMPION_FINAL_MINUTE_V1';id:string;datasetKind:'EMPIRICAL'|'SYNTHETIC';baseCommit:string;championParameterHash:string;
  registeredAtMs:number;captureStartMs:number;captureEndMs:number;settlementGraceMs:number;stakeMicros:'15000000';initialCashMicros:string;
  latencyMs:readonly number[];liquidityHaircutPpm:number;decisionCadenceMs:number;finalWindowMs:30000;finalMaxPriceTick:number;feeModes:readonly FeeMode[];scoutChallengerUsd?:11}>;
-export const CHANNELS=['cfbenchmarks_value','cfbenchmarks_value_5hz','orderbook_delta'] as const;
+export const CHANNELS=['cfbenchmarks_value','cfbenchmarks_value_5hz','orderbook_delta','market_lifecycle_v2'] as const;
 export const WINDOW=900000,REFERENCE_MAX_AGE=3000,BOOK_MAX_AGE=5000;
 export function parsePlan(value:unknown):Plan{
  const p=object(value),keys=['version','id','datasetKind','baseCommit','championParameterHash','registeredAtMs','captureStartMs','captureEndMs','settlementGraceMs','stakeMicros','initialCashMicros','latencyMs','liquidityHaircutPpm','decisionCadenceMs','finalWindowMs','finalMaxPriceTick','feeModes'];
@@ -25,9 +25,9 @@ export function parsePlan(value:unknown):Plan{
   latencyMs:Object.freeze(p.latencyMs.map(v=>integer(v,0,5000))),liquidityHaircutPpm:integer(p.liquidityHaircutPpm,1,1000000),decisionCadenceMs:integer(p.decisionCadenceMs,200,5000),
   finalWindowMs:30000,finalMaxPriceTick:integer(p.finalMaxPriceTick,100,9900),feeModes:Object.freeze(p.feeModes as FeeMode[]),...(compare?{scoutChallengerUsd:11 as const}:{})});
 }
-export type Event={schemaVersion:1;seq:number;kind:'START'|'MARKET'|'REFERENCE'|'WS'|'FEE'|'GAP'|'END';availableAtMs:number;receivedAtMs:number;monotonicNs:string;requestStartedAtMs?:number;payload:JsonObject};
+export type Event={schemaVersion:1;seq:number;kind:'START'|'MARKET'|'REFERENCE'|'WS'|'FEE'|'FEE_LIFECYCLE'|'GAP'|'END';availableAtMs:number;receivedAtMs:number;monotonicNs:string;requestStartedAtMs?:number;payload:JsonObject};
 export function parseEvent(raw:unknown):Event{
- const e=object(raw);if(e.schemaVersion!==1||!['START','MARKET','REFERENCE','WS','FEE','GAP','END'].includes(String(e.kind)))reject('EVENT_KIND_INVALID');
+ const e=object(raw);if(e.schemaVersion!==1||!['START','MARKET','REFERENCE','WS','FEE','FEE_LIFECYCLE','GAP','END'].includes(String(e.kind)))reject('EVENT_KIND_INVALID');
  const available=integer(e.availableAtMs,1),received=integer(e.receivedAtMs,1,available);
  return {schemaVersion:1,seq:integer(e.seq,1),kind:e.kind as Event['kind'],availableAtMs:available,receivedAtMs:received,
   monotonicNs:label(e.monotonicNs,/^[0-9]{1,24}$/),...(e.requestStartedAtMs===undefined?{}:{requestStartedAtMs:integer(e.requestStartedAtMs,1,received)}),payload:object(e.payload)};
