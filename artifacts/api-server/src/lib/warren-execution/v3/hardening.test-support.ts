@@ -6,6 +6,7 @@ import type {PoolClient} from '@workspace/db';
 import {dedicatedSignerFingerprint} from '../../strata/commissioning';
 import {fixture,pool,clone} from './native.test-support';
 import {WarrenV3NativeExecution} from './native';
+import {canonical,digest} from '../../warren-value/v3/spec';
 import {OwnerSignedV3Transport} from './signedTransport';
 import type {NativeAdmission} from './contracts';
 
@@ -156,5 +157,24 @@ export function registerHardeningTests(){
    assert.equal(calls,0);assert.equal((await g.account()).reserved_micros,'0');
    await f.conservation();await g.conservation();
   });
+ });
+
+ test('SQL rejects omitted required JSON identity fields instead of accepting CHECK null',async()=>{
+  const f=await fixture(),plan=f.plan();await f.engine.prepare(plan);
+  const sourceId=randomUUID(),badPlan={...plan} as Partial<typeof plan>;delete badPlan.version;
+  await assert.rejects(pool.query(`INSERT INTO private.strata_warren_v3_source
+   (id,account_id,owner_user_id,crossing_key,plan_bytes,plan_digest) VALUES($1,$2,$3,$4,$5,$6)`,
+   [sourceId,f.scope.accountId,f.scope.ownerId,plan.market+':wv3:'+sourceId,canonical(badPlan),digest(badPlan)]),{code:'23514'});
+  const runtime=(await f.engine.status())!;
+  const badState={...runtime.state,revision:runtime.state.revision+1} as Partial<typeof runtime.state>;
+  delete badState.version;
+  await assert.rejects(pool.query(`UPDATE private.strata_warren_v3_runtime
+   SET revision=revision+1,state_bytes=$2,state_digest=$3 WHERE account_id=$1`,
+   [f.scope.accountId,canonical(badState),digest(badState)]),{code:'23514'});
+  const badEvent={type:'STOP',atMs:f.at};
+  await assert.rejects(pool.query(`INSERT INTO private.strata_warren_v3_event
+   (account_id,event_id,revision,event_bytes,event_digest,state_digest) VALUES($1,$2,900,$3,$4,$5)`,
+   [f.scope.accountId,randomUUID(),canonical(badEvent),digest(badEvent),digest(runtime.state)]),{code:'23514'});
+  assert.equal((await f.engine.status())!.state.revision,runtime.state.revision);await f.conservation();
  });
 }

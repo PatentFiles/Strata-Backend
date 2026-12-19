@@ -18,8 +18,8 @@ CREATE TABLE private.strata_warren_v3_source (
  UNIQUE(id,account_id),
  UNIQUE(account_id,plan_digest),
  CHECK(plan_digest=encode(sha256(convert_to(plan_bytes,'UTF8')),'hex')),
- CHECK((plan_bytes::jsonb)->>'version'='WV3_ORDER_PLAN'),
- CHECK(crossing_key=(plan_bytes::jsonb)->>'market'||':wv3:'||id)
+ CHECK((plan_bytes::jsonb)->>'version' IS NOT DISTINCT FROM 'WV3_ORDER_PLAN'),
+ CHECK(crossing_key IS NOT DISTINCT FROM ((plan_bytes::jsonb)->>'market'||':wv3:'||id))
 );
 
 ALTER TABLE public.v13_production_intent ADD COLUMN warren_v3_source_id text;
@@ -50,8 +50,8 @@ CREATE TABLE private.strata_warren_v3_runtime (
  position_intent_id text REFERENCES public.v13_production_intent(id),
  updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  CHECK(state_digest=encode(sha256(convert_to(state_bytes,'UTF8')),'hex')),
- CHECK((state_bytes::jsonb)->>'version'='WV3_ORDER_STATE'),
- CHECK(((state_bytes::jsonb)->>'revision')::bigint=revision)
+ CHECK((state_bytes::jsonb)->>'version' IS NOT DISTINCT FROM 'WV3_ORDER_STATE'),
+ CHECK(((state_bytes::jsonb)->>'revision')::bigint IS NOT DISTINCT FROM revision)
 );
 
 CREATE TABLE private.strata_warren_v3_event (
@@ -65,7 +65,7 @@ CREATE TABLE private.strata_warren_v3_event (
  PRIMARY KEY(account_id,event_id),
  UNIQUE(account_id,revision),
  CHECK(event_digest=encode(sha256(convert_to(event_bytes,'UTF8')),'hex')),
- CHECK(event_id=((event_bytes::jsonb)->>'id')::uuid)
+ CHECK(event_id IS NOT DISTINCT FROM ((event_bytes::jsonb)->>'id')::uuid)
 );
 
 -- A committed claim is NEVER returned again, including after a process death.
@@ -112,8 +112,8 @@ BEGIN
  IF owner_id IS DISTINCT FROM s.owner_user_id OR NEW.market IS DISTINCT FROM p->>'market'
   OR NEW.side IS DISTINCT FROM p->>'side' OR NEW.policy_hash IS DISTINCT FROM p->>'policyHash'
   OR NEW.request IS DISTINCT FROM p OR NEW.client_order_id !~ '^wv3-[a-f0-9-]{36}$'
-  OR (NEW.kind='ENTRY' AND (p->>'action'<>'BUY' OR NEW.crossing_key IS DISTINCT FROM s.crossing_key))
-  OR (NEW.kind='EXIT' AND (p->>'action'<>'SELL' OR NOT EXISTS(
+  OR (NEW.kind='ENTRY' AND (p->>'action' IS DISTINCT FROM 'BUY' OR NEW.crossing_key IS DISTINCT FROM s.crossing_key))
+  OR (NEW.kind='EXIT' AND (p->>'action' IS DISTINCT FROM 'SELL' OR NOT EXISTS(
    SELECT 1 FROM public.v13_production_intent parent WHERE parent.id=NEW.parent_id
     AND parent.account_id=NEW.account_id AND parent.kind='ENTRY'
     AND parent.warren_v3_source_id IS NOT NULL AND parent.market=NEW.market AND parent.side=NEW.side)))

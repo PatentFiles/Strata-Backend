@@ -44,7 +44,7 @@ node scripts/run-v13-disposable-postgres.mjs src/lib/warren-execution/v3/native.
 node scripts/run-v13-disposable-postgres.mjs src/lib/warren-execution/v3/legacyCompatibility.postgres.test.ts
 ```
 
-The compatibility harness runs the existing production-ledger acceptance suite with the additive schema installed. Its concurrency baseline explicitly compares the unchanged legacy 24-field contract rather than treating new strategy metadata returned by SELECT * as a legacy field. It does not claim to qualify switching a live account containing V3 history back to an IOC-only reconciler.
+The compatibility harness runs the existing production-ledger acceptance suite with the additive schema installed. The shared full-schema test manifest also applies this staged SQL in disposable databases only. Its concurrency baseline explicitly compares the unchanged legacy 24-field contract rather than treating new strategy metadata returned by SELECT * as a legacy field. It does not claim to qualify switching a live account containing V3 history back to an IOC-only reconciler.
 
 ## Deployment and rollback
 
