@@ -5,7 +5,8 @@ import {resolve} from 'node:path';
 import {activityTables,migrationManifest,schemaRoot,sourceManifest} from './ownerUnknownRecoverySchema.fixture';
 
 test('full-schema manifest covers every checked-in migration and sidecar, including both 0043s',()=>{
- const manifest=sourceManifest();assert.equal(manifest.length,72);
+ const manifest=sourceManifest();assert.equal(manifest.length,73);
+ assert.equal(manifest.filter(m=>m.path==='sql/strata_warren_v3_native_execution.sql').length,1);
  assert.equal(manifest.filter(m=>m.path==='lib/db/drizzle/0052_owner_hold_to_settlement.sql').length,1);
  assert.equal(manifest.filter(m=>m.path==='lib/db/drizzle/0051_owner_topup_verified_failed_receipt.sql').length,1);
  assert.equal(manifest.filter(m=>m.path==='lib/db/drizzle/0050_strata_live_decision_history.sql').length,1);
@@ -29,6 +30,8 @@ test('dependency ordering preserves fee, protective and trace function prerequis
  assert.equal(migrationManifest.filter(p=>p==='sql/'+settled).length,1);
  order('0000_reviewed_release_schema.sql',settled);
  order('0013_kalshi_account_worker_lease.sql',settled);
+ order('0046_strata_direct_entry_source.sql','strata_warren_v3_native_execution.sql');
+ order('0052_owner_hold_to_settlement.sql','strata_warren_v3_native_execution.sql');
 });
 test('all independent activity tables have checked-in nondeferred account FKs',()=>{
  const sql=migrationManifest.map(p=>readFileSync(resolve(schemaRoot,p),'utf8')).join('\n');
