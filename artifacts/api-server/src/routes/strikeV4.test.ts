@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -85,7 +85,7 @@ async function reporter(t: TestContext, env: NodeJS.ProcessEnv) {
 }
 
 test("requires verified AAL2, denies methods including HEAD, parameters and uploads", async t => {
-  const { call, a, b, token } = await fixture(t);
+  const { env, call, a, b, token } = await fixture(t);
   for (const jwt of ["", "invalid", await token(a, "aal1")]) {
     assert.equal((await call({ jwt })).status, 401);
   }
@@ -105,8 +105,34 @@ test("requires verified AAL2, denies methods including HEAD, parameters and uplo
   assert.equal(consoleCall.body.profitabilityEstablished, false);
   assert.equal(consoleCall.body.recorder.status, "UNAVAILABLE");
   assert.equal(consoleCall.body.recorder.ordersSubmitted, 0);
+  env.STRATA_STRIKE_RECORDER_ORIGIN = "http://example.invalid";
+  assert.equal((await call({ suffix: "/console" })).body.recorder.status, "UNAVAILABLE");
+  delete env.STRATA_STRIKE_RECORDER_ORIGIN;
   assert.equal((await call({ body: "{}" })).status, 400);
   assert.equal((await call({ body: JSON.stringify(report), type: "text/plain" })).status, 400);
+});
+
+test("console reads a redacted recorder origin and rejects financial claims", async t => {
+  const { env, call } = await fixture(t);
+  const recorder = createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url !== "/health") { res.statusCode = 404; res.end("{}"); return; }
+    res.end(JSON.stringify({
+      stale: false, brti: "MISSING", credentialsStored: false, ordersSubmitted: 0, financialWrites: 0,
+      role: "STRIKE_MARKET_RECORDER",
+    }));
+  });
+  recorder.listen(0, "127.0.0.1");
+  await once(recorder, "listening");
+  t.after(() => new Promise<void>((resolve, reject) => recorder.close(err => err ? reject(err) : resolve())));
+  const address = recorder.address();
+  assert.ok(address && typeof address === "object");
+  env.STRATA_STRIKE_RECORDER_ORIGIN = `http://127.0.0.1:${address.port}`;
+  const missing = await call({ suffix: "/console" });
+  assert.equal(missing.status, 200);
+  assert.equal(missing.body.recorder.status, "MISSING_BRTI");
+  assert.equal(missing.body.liveActivationReady, false);
+  assert.equal(missing.body.confirmed, null);
 });
 
 test("returns the exact research-only contract, or 503 without a valid deployment SHA", async t => {

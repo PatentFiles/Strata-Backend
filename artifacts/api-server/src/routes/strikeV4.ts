@@ -7,33 +7,73 @@ import { PARAMETER_HASH, STRIKE } from "../lib/strike/v4/spec";
 
 const recorderStatuses = new Set(["UNAVAILABLE", "RECORDING", "STALE", "MISSING_BRTI"]);
 
-async function readRecorder(env: NodeJS.ProcessEnv) {
-  const file = env.STRATA_STRIKE_RECORDER_HEALTH;
-  if (!file) return { status: "UNAVAILABLE" as const, credentialsStored: false as const, ordersSubmitted: 0 as const };
+const unavailableRecorder = { status: "UNAVAILABLE" as const, credentialsStored: false as const, ordersSubmitted: 0 as const };
+
+function classifyRecorder(health: Record<string, unknown>) {
+  if (health.credentialsStored !== false || health.ordersSubmitted !== 0 || health.financialWrites !== 0) return unavailableRecorder;
+  if (health.role != null && health.role !== "STRIKE_MARKET_RECORDER") return unavailableRecorder;
+  const status = health.stale === true ? "STALE" : health.brti === "MISSING" || health.brti == null ? "MISSING_BRTI" : "RECORDING";
+  return { status, credentialsStored: false as const, ordersSubmitted: 0 as const };
+}
+
+function recorderOrigin(value: string | undefined, env: NodeJS.ProcessEnv) {
+  if (!value) return null;
+  try {
+    const origin = new URL(value);
+    const local = env.NODE_ENV !== "production" && origin.protocol === "http:"
+      && (origin.hostname === "127.0.0.1" || origin.hostname === "localhost");
+    const railwayPrivate = origin.protocol === "http:" && /^[a-z0-9-]+\.railway\.internal$/.test(origin.hostname);
+    const secure = origin.protocol === "https:";
+    if ((!local && !railwayPrivate && !secure) || origin.username || origin.password
+      || (origin.pathname !== "/" && origin.pathname !== "") || origin.search || origin.hash) return null;
+    return origin;
+  } catch {
+    return null;
+  }
+}
+
+async function readRecorderFile(file: string) {
   try {
     const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
     try {
       const stat = await handle.stat();
-      if (!stat.isFile() || stat.size < 2 || stat.size > 8_192) {
-        return { status: "UNAVAILABLE" as const, credentialsStored: false as const, ordersSubmitted: 0 as const };
-      }
+      if (!stat.isFile() || stat.size < 2 || stat.size > 8_192) return unavailableRecorder;
       const buffer = Buffer.alloc(stat.size);
       const { bytesRead } = await handle.read(buffer);
-      if (bytesRead !== stat.size) {
-        return { status: "UNAVAILABLE" as const, credentialsStored: false as const, ordersSubmitted: 0 as const };
-      }
-      const health = JSON.parse(buffer.toString("utf8")) as Record<string, unknown>;
-      if (health.credentialsStored !== false || health.ordersSubmitted !== 0 || health.financialWrites !== 0) {
-        return { status: "UNAVAILABLE" as const, credentialsStored: false as const, ordersSubmitted: 0 as const };
-      }
-      const status = health.stale === true ? "STALE" : health.brti === "MISSING" || health.brti == null ? "MISSING_BRTI" : "RECORDING";
-      return { status, credentialsStored: false as const, ordersSubmitted: 0 as const };
+      if (bytesRead !== stat.size) return unavailableRecorder;
+      return classifyRecorder(JSON.parse(buffer.toString("utf8")) as Record<string, unknown>);
     } finally {
       await handle.close();
     }
   } catch {
-    return { status: "UNAVAILABLE" as const, credentialsStored: false as const, ordersSubmitted: 0 as const };
+    return unavailableRecorder;
   }
+}
+
+async function readRecorderOrigin(env: NodeJS.ProcessEnv) {
+  if (!env.STRATA_STRIKE_RECORDER_ORIGIN) return null;
+  const origin = recorderOrigin(env.STRATA_STRIKE_RECORDER_ORIGIN, env);
+  if (!origin) return unavailableRecorder;
+  try {
+    const response = await fetch(new URL("/health", origin), {
+      method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(2_500),
+      headers: { accept: "application/json" },
+    });
+    if (response.status !== 200 && response.status !== 503) return unavailableRecorder;
+    const text = await response.text();
+    if (text.length < 2 || text.length > 8_192) return unavailableRecorder;
+    return classifyRecorder(JSON.parse(text) as Record<string, unknown>);
+  } catch {
+    return unavailableRecorder;
+  }
+}
+
+async function readRecorder(env: NodeJS.ProcessEnv) {
+  if (env.STRATA_STRIKE_RECORDER_HEALTH) {
+    const local = await readRecorderFile(env.STRATA_STRIKE_RECORDER_HEALTH);
+    if (local.status !== "UNAVAILABLE") return local;
+  }
+  return (await readRecorderOrigin(env)) ?? unavailableRecorder;
 }
 
 const MAX_REPORT_BYTES = 8 * 1024;

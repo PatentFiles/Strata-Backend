@@ -30,6 +30,15 @@ for(const path of ['/api/healthz','/api/strata/live-history','/api/strata/live-h
  const f=fixture(W);f.req.path=path.split('?')[0];f.req.originalUrl=path;f.req.method='GET';await f.run();assert.equal(f.next(),1);assert.equal(f.sent.length,0);assert.equal(f.queried(),0);
 });
 test('POST cannot use the read-only local history route to bypass original authentication',async()=>{const f=fixture(W);f.req.path=f.req.originalUrl='/api/strata/live-history';await f.run();assert.equal(f.next(),0);assert.equal(f.sent.length,1);});
+for(const path of ['/api/strata/me/strike-v4','/api/strata/me/strike-v4/console'])test('STRIKE research read '+path+' stays on the Router for a Warren owner',async()=>{
+ const f=fixture(W);f.req.path=f.req.originalUrl=path;f.req.method='GET';await f.run();assert.equal(f.next(),1);assert.equal(f.sent.length,0);assert.equal(f.queried(),0);
+});
+test('unauthenticated STRIKE research read never reaches Warren or Champion',async()=>{
+ const f=fixture(W,false);f.req.path=f.req.originalUrl='/api/strata/me/strike-v4/console';f.req.method='GET';await f.run();assert.equal(f.res.code,401);assert.equal(f.next(),0);assert.equal(f.sent.length,0);assert.equal(f.queried(),0);
+});
+test('STRIKE writes are not served locally and still follow the saved bot',async()=>{
+ const f=fixture(W);f.req.path=f.req.originalUrl='/api/strata/me/strike-v4';await f.run();assert.equal(f.next(),0);assert.equal(f.sent.length,1);assert.ok(f.sent[0].url.startsWith('https://isolated-warren.example/'));
+});
 test('only allowlisted short single-value intent headers are forwarded',()=>{
  assert.deepEqual(forwardedIntentHeaders({'x-strata-read-intent':'read','x-strata-action-intent':['a','b'],'x-strata-confirmation':'x\r\ny','x-strata-fee-digest':'x'.repeat(257),authorization:'secret',host:'evil'}),{'x-strata-read-intent':'read'});
 });
