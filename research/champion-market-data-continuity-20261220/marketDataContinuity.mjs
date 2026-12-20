@@ -85,6 +85,14 @@ export class ObservationContinuity {
       const recovered=this.#fromStream(t,checked);
       if(recovered)return recovered;
       if(this.#life?.status==='inactive'||this.#life?.status==='closed'||this.#life?.result!=null)return deny('LIFECYCLE_CONFLICT');
+      // Research-only fallback for a failed REST book read. Require a fresh exact
+      // market-status result and genuinely complete stream depth in the same epoch.
+      if(!cancel.aborted&&result?.bookUnavailable===true&&result.book==null&&
+         active(result.meta,t,checked)&&result.meta.observedAtMs>=now&&complete(this.#book,t,checked)&&
+         (!this.#life||this.#life.strike===result.meta.strike)){
+        return {ready:true,source:'REST_STATUS_STREAM_BOOK',meta:Object.freeze({...result.meta}),
+          book:this.#book,executionAuthority:'NONE'};
+      }
       if(cancel.aborted||!result||!active(result.meta,t,checked)||!complete(result.book,t,checked)||
          result.meta.observedAtMs<now||result.book.observedAtMs<now){
         this.#blockedUntil=Math.max(this.#blockedUntil,checked+1000);
