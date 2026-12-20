@@ -64,12 +64,26 @@ export function recorderDiagnostics(root, extras = {}) {
   }
   const latest = samples.at(-1) ?? null;
   const store = walkBytes(root);
+  const recentCutoff = now - 180_000;
+  const recentGaps = [];
+  let recentMissing = 0;
+  for (let i = 1; i < samples.length; i++) {
+    if (samples[i].observedMs < recentCutoff || samples[i - 1].observedMs < recentCutoff) continue;
+    const gap = samples[i].observedMs - samples[i - 1].observedMs;
+    if (gap === 0) continue;
+    recentGaps.push(gap);
+    if (gap > 1_500) recentMissing += Math.max(0, Math.round(gap / 1000) - 1);
+  }
   return {
     brtiSamples: samples.length,
     brtiFreshMs: latest ? now - latest.observedMs : null,
     cadenceMedianMs: percentile(gaps, 0.5),
     cadenceP95Ms: percentile(gaps, 0.95),
     missingSampleEstimate: missingIntervals,
+    recentCadenceMedianMs: percentile(recentGaps, 0.5),
+    recentCadenceP95Ms: percentile(recentGaps, 0.95),
+    recentMissingSampleEstimate: recentMissing,
+    recentWindowMs: 180_000,
     duplicateTimestamps,
     clockSkewMedianMs: percentile(skews, 0.5),
     clockSkewP95Ms: percentile(skews, 0.95),
@@ -80,6 +94,9 @@ export function recorderDiagnostics(root, extras = {}) {
     brtiPollFailures: extras.brtiPollFailures ?? 0,
     brtiDuplicatesSkipped: extras.brtiDuplicatesSkipped ?? 0,
     reconnects: extras.brtiPollFailures ?? 0,
+    bookFreshMs: extras.bookFreshMs ?? null,
+    bookRecords: extras.bookRecords ?? 0,
+    missingBookRecords: extras.missingBookRecords ?? 0,
     rawBrtiExposed: false,
   };
 }

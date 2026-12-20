@@ -76,10 +76,14 @@ export function qualify(root, extras = {}) {
   const strikes = new Map();
   const recorded = new Set();
   const decisions = new Map();
+  const decisionReasons = {};
   const brti = new Map();
   let observations = 0;
   let errors = 0;
   let duplicateSettlements = 0;
+  let latestBookMs = null;
+  let bookRecords = 0;
+  let missingBookRecords = 0;
   for (const sample of loadBrtiSamples(root)) brti.set(sample.observedMs, sample);
   const recoveredPath = join(root, 'recovered-settlements.json');
   if (existsSync(recoveredPath)) {
@@ -115,6 +119,12 @@ export function qualify(root, extras = {}) {
           }
         }
       }
+      if (record.kind === 'ORDERBOOK') {
+        bookRecords++;
+        if (record.missing || !record.ticker) missingBookRecords++;
+        const bookMs = record.receivedMs ?? record.observedMs;
+        if (!record.missing && Number.isFinite(bookMs) && (latestBookMs == null || bookMs > latestBookMs)) latestBookMs = bookMs;
+      }
       if (record.kind === 'ORDERBOOK' && record.ticker && !record.missing) {
         recorded.add(record.ticker);
         const previous = books.get(record.ticker);
@@ -129,6 +139,8 @@ export function qualify(root, extras = {}) {
         recorded.add(record.ticker);
         if (!decisions.has(record.ticker)) decisions.set(record.ticker, []);
         decisions.get(record.ticker).push(record);
+        const reason = record.missing ? (record.reason ?? 'MISSING') : 'CORE_PROBABILITY';
+        decisionReasons[reason] = (decisionReasons[reason] ?? 0) + 1;
       }
     }
   }
@@ -199,6 +211,7 @@ export function qualify(root, extras = {}) {
     probabilitiesAvailable: scored.length,
     modelEvaluations: scored.length,
     coreDecisionMarkets: [...decisions.keys()].filter(ticker => (decisions.get(ticker) ?? []).some(row => !row.missing)).length,
+    decisionReasons,
     calibration: calibrateMarkets(scored),
     calibrationSampleSize: scored.length,
     marketImpliedComparison: all.marketImpliedBaseline,
@@ -227,7 +240,12 @@ export function qualify(root, extras = {}) {
     storageBytes: bytes(root),
     recorderErrors: errors,
     duplicateSettlements,
-    diagnostics: recorderDiagnostics(root, extras),
+    diagnostics: recorderDiagnostics(root, {
+      ...extras,
+      bookFreshMs: latestBookMs == null ? null : Date.now() - latestBookMs,
+      bookRecords,
+      missingBookRecords,
+    }),
     strategyId: 'strike-quantitative-v4',
     strategyVersion: '4.0.0',
     decisionImplementation: 'CORE_EVALUATE',

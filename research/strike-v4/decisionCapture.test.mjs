@@ -53,6 +53,34 @@ test('recorded books and BRTI produce a core decision without orders or financia
   assert.equal(loadBrtiTicks(root, nowMs).length, 121);
 });
 
+test('a two-second BRTI gap stays a rejected core decision', t => {
+  const root = mkdtempSync(join(tmpdir(), 'strike-decision-gap-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const nowMs = closeMs - 90_000;
+  mkdirSync(join(root, 'brti', '2026-12-19'), { recursive: true });
+  const lines = [];
+  for (let i = 122; i >= 1; i--) {
+    if (i === 40) continue;
+    const observedMs = nowMs - i * 1000;
+    lines.push(JSON.stringify({
+      source: 'EXISTING_BRTI_PUBLISHER', indexId: 'BRTI', priceUsd: 100100,
+      observedMs, receivedMs: observedMs,
+    }));
+  }
+  writeFileSync(join(root, 'brti', '2026-12-19', 'samples.jsonl'), `${lines.join('\n')}\n`);
+  const decision = evaluateRecordedMarket({
+    root,
+    market: { ticker, openTime: new Date(openMs).toISOString(), closeTime: new Date(closeMs).toISOString(), floorStrike: 100000 },
+    book: { orderbook_fp: { yes_dollars: [['0.5900', '20']], no_dollars: [['0.4000', '8.5']] } },
+    bookReceivedMs: nowMs,
+    nowMs,
+    seq: 1,
+  });
+  assert.equal(decision.missing, true);
+  assert.match(String(decision.reason), /volatility_history_gap/);
+  assert.equal(decision.yesProbability, undefined);
+});
+
 test('missing BRTI stays a rejected decision rather than a simplified probability', t => {
   const root = mkdtempSync(join(tmpdir(), 'strike-decision-missing-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
