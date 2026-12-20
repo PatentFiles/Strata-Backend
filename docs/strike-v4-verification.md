@@ -1,3 +1,11 @@
+# Strike V4 verification — backend regressions, 2026-12-20 phase 3 router console
+
+- Parameter hash remains `052de6269548d1cd4f041da469ca3c74f76997dcbeef22456018eb7222f0443e`.
+- Implementation hash remains `88fd8f7a2c60919a024e7f71d2d612fe08e6bef5e29d9daf4804f9f684a38d5d`. The Router console path is outside the strategy core.
+- The production owner selection is Warren. Router `/api/strata/me/*` forwards to the saved bot, and the running Warren release does not host STRIKE routes. Authenticated GET `/api/strata/me/strike-v4` and `/console` are now served by the Router process and are not forwarded.
+- Console recorder status may be read from a redacted recorder health origin. Invalid origins, credentials, or financial writes stay `UNAVAILABLE`.
+- Live activation remains disabled. Warren and Champion release identities are unchanged by this routing change.
+
 # Strike V4 verification — backend regressions, 2026-12-20 phase 3 recorder
 
 - Parameter hash remains `052de6269548d1cd4f041da469ca3c74f76997dcbeef22456018eb7222f0443e`.
