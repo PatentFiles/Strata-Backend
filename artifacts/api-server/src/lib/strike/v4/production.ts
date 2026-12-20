@@ -96,6 +96,22 @@ export function sizingComparison(kellyContracts: number, fixedContracts: number,
   };
 }
 
+/** Controlled live-trial gate. Preparation is local. Activation stays refused. */
+export function closedLiveTrial(input: { ownerId?: string; capitalMicros?: string; marketCapMicros?: string } = {}) {
+  return {
+    ...productionDispatch(),
+    ownerSpecific: Boolean(input.ownerId),
+    explicitStrategySelectionRequired: true,
+    boundedPerMarketExposure: input.marketCapMicros ?? null,
+    ownerConfiguredCapital: input.capitalMicros ?? null,
+    orderSubmissionVerified: false,
+    automaticReconciliation: "READ_ONLY_UNTIL_AUTHORIZED",
+    stopAndKill: "REQUIRED",
+    activated: false as const,
+    reason: STRIKE_PRODUCTION.reason,
+  };
+}
+
 /** Restart recovery may replay custody state. It never transmits or writes cash. */
 export function closedRestartRecovery(phase: string) {
   return {

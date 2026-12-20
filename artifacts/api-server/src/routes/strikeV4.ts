@@ -68,6 +68,27 @@ async function readRecorderOrigin(env: NodeJS.ProcessEnv) {
   }
 }
 
+async function readQualification(env: NodeJS.ProcessEnv) {
+  const origin = recorderOrigin(env.STRATA_STRIKE_RECORDER_ORIGIN, env);
+  const token = env.STRATA_STRIKE_RECORDER_TOKEN;
+  if (!origin || !token || token.length < 32) return null;
+  try {
+    const response = await fetch(new URL("/qualification", origin), {
+      method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(2_500),
+      headers: { accept: "application/json", authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) return null;
+    const text = await response.text();
+    if (text.length < 2 || text.length > 65_536) return null;
+    const report = JSON.parse(text) as Record<string, unknown>;
+    if (report.rawBrtiExposed !== false || report.credentialsStored !== false || report.ordersSubmitted !== 0
+      || report.financialWrites !== 0 || report.profitabilityEstablished !== false) return null;
+    return report;
+  } catch {
+    return null;
+  }
+}
+
 async function readRecorder(env: NodeJS.ProcessEnv) {
   if (env.STRATA_STRIKE_RECORDER_HEALTH) {
     const local = await readRecorderFile(env.STRATA_STRIKE_RECORDER_HEALTH);
@@ -172,6 +193,31 @@ export function strikeV4Status(env: NodeJS.ProcessEnv = process.env): RequestHan
       estimate: report?.estimate ?? null,
       calibration: report?.calibration ?? null,
       confirmed: null,
+    });
+  };
+}
+
+/** Aggregate qualification only. Raw BRTI samples and licensed books stay on the recorder volume. */
+export function strikeV4Qualification(env: NodeJS.ProcessEnv = process.env): RequestHandler {
+  return async (req, res) => {
+    if (!res.locals.strata?.subject) return void res.status(401).json({ error: "Unauthorized" });
+    if (req.path !== "/") return void res.status(404).json({ error: "Not found" });
+    if (req.method !== "GET") return void res.set("Allow", "GET").status(405).json({ error: "GET only" });
+    if (req.originalUrl.includes("?") || req.body !== undefined || req.headers["transfer-encoding"]
+      || Number(req.headers["content-length"] ?? 0) !== 0) {
+      return void res.status(400).json({ error: "No parameters accepted" });
+    }
+    const report = await readQualification(env);
+    res.json({
+      version: "STRIKE_QUALIFICATION_V1",
+      strategyId: STRIKE.id,
+      executionAuthority: "NONE",
+      liveActivationReady: false,
+      selectionEnabled: false,
+      profitabilityEstablished: false,
+      confirmedClass: "UNAVAILABLE",
+      qualification: report,
+      status: report ? "AVAILABLE" : "UNAVAILABLE",
     });
   };
 }

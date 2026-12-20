@@ -1,8 +1,12 @@
 import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
+import { timingSafeEqual } from 'node:crypto';
 import { assertRecorderIsolation, captureOnce, health } from './recorder.mjs';
-import { writeQualification } from './qualification.mjs';
+import { publicQualification, qualify, writeQualification } from './qualification.mjs';
+import { appendBrtiSample, fetchBrtiObservation } from './brtiConsume.mjs';
+import { recoverSettlements } from './settlementRecovery.mjs';
+import { existsSync, writeFileSync } from 'node:fs';
 
 const forbidden = assertRecorderIsolation();
 const root = process.env.STRIKE_RECORDER_ROOT;
@@ -12,9 +16,48 @@ if (!Number.isInteger(port) || port <= 0) throw new Error('recorder_port_invalid
 
 let lastError = null;
 let cycles = 0;
+let brtiCycles = 0;
+let previousBrti = null;
+const startedAt = Date.now();
+
+function authorized(req) {
+  const expected = process.env.STRIKE_QUALIFICATION_TOKEN ?? '';
+  const header = req.headers.authorization ?? '';
+  if (expected.length < 32 || !header.startsWith('Bearer ')) return false;
+  const given = Buffer.from(header.slice(7));
+  const want = Buffer.from(expected);
+  return given.length === want.length && timingSafeEqual(given, want);
+}
+
+function storage() {
+  try {
+    const stats = statfsSync(root);
+    return { bytes: stats.bavail * stats.bsize, blocks: stats.blocks, freeBlocks: stats.bavail };
+  } catch {
+    return { bytes: null, blocks: null, freeBlocks: null };
+  }
+}
 
 const server = createServer((req, res) => {
-  if (req.method !== 'GET' || (req.url !== '/healthz' && req.url !== '/health')) {
+  const url = req.url ?? '';
+  if (req.method === 'GET' && url === '/qualification') {
+    if (!authorized(req)) {
+      res.writeHead(401, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    const report = publicQualification(qualify(root), {
+      recorderUptimeMs: Date.now() - startedAt,
+      cycles,
+      brtiCycles,
+      lastError,
+      storage: storage(),
+    });
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(JSON.stringify(report));
+    return;
+  }
+  if (req.method !== 'GET' || (url !== '/healthz' && url !== '/health')) {
     res.writeHead(404, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify({ error: 'not_found', ...forbidden }));
     return;
@@ -25,17 +68,48 @@ const server = createServer((req, res) => {
     if (saved?.brti === 'PRESENT' || saved?.brti === 'MISSING') brti = saved.brti;
   } catch { /* first cycle has not written health yet */ }
   const state = { ...health(root), brti, cycles, lastError, role: 'STRIKE_MARKET_RECORDER', ...forbidden };
-  const code = req.url === '/healthz' ? 200 : (state.stale || lastError ? 503 : 200);
+  const code = url === '/healthz' ? 200 : (state.stale || lastError ? 503 : 200);
   res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(JSON.stringify(state));
 });
 
 server.listen(port, '0.0.0.0');
 
+async function pollBrti() {
+  for (;;) {
+    try {
+      const read = await fetchBrtiObservation({
+        origin: process.env.STRIKE_BRTI_ORIGIN,
+        token: process.env.STRIKE_BRTI_EXPORT_TOKEN,
+        previous: previousBrti,
+      });
+      if (read.ok && !read.duplicate) {
+        appendBrtiSample(root, read.observation);
+        previousBrti = { sourceAtMs: read.observation.observedMs, priceUsd: read.observation.priceUsd };
+      } else if (read.ok) {
+        previousBrti = { sourceAtMs: read.observation.observedMs, priceUsd: read.observation.priceUsd };
+      }
+      brtiCycles++;
+    } catch {
+      /* missing sample stays missing; the next poll may recover */
+    }
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+  }
+}
+
 async function run() {
+  void pollBrti();
   for (;;) {
     try {
       await captureOnce({ root });
+      const current = qualify(root);
+      const recovered = await recoverSettlements(current.unresolvedTickers ?? []);
+      if (recovered.length) {
+        const path = join(root, 'recovered-settlements.json');
+        const previous = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : [];
+        const merged = new Map([...previous, ...recovered].map(row => [row.ticker, row]));
+        writeFileSync(path, JSON.stringify([...merged.values()]), { mode: 0o600 });
+      }
       writeQualification(root);
       lastError = null;
       cycles++;
