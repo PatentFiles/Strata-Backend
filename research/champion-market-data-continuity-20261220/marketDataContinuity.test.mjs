@@ -24,3 +24,31 @@ test('deactivation vetoes a conflicting REST response without a read',async()=>{
 test('cancel-ignoring transport holds the single-flight gate until it actually settles',async()=>{const r=rig(),stop=new AbortController();let resolve;const first=r.x.observe(()=>new Promise(ok=>resolve=ok),stop.signal);await Promise.resolve();stop.abort();assert.equal((await first).reason,'WINDOW_CHANGED_OR_ABORTED');assert.equal((await r.x.observe(()=>assert.fail('no overlapping REST'))).reason,'REST_IN_FLIGHT');resolve(null);await new Promise(setImmediate);assert.equal((await r.x.observe(r.rest)).source,'REST')});
 
 test('future or regressed stream clocks invalidate the epoch',async()=>{const r=rig();r.seed('lifecycle',3);r.seed('book',1);assert.equal(r.seed('book',2,{observedAtMs:20000}),false);r.at(20000);assert.equal((await r.x.observe(()=>null)).ready,false);const b=rig();b.seed('lifecycle',1);assert.equal(b.seed('lifecycle',2,{observedAtMs:10999}),false)});
+
+
+for(const [name,make,bookOptions,ready] of [
+ ['fresh status',x=>({meta:x.meta,bookUnavailable:true}),{},true],
+ ['metadata timeout',()=>{throw Error('metadata unavailable')},{},false],
+ ['stale status',x=>({meta:{...x.meta,observedAtMs:16999},bookUnavailable:true}),{},false],
+ ['wrong market',x=>({meta:{...x.meta,ticker:'KXBTC15M-OTHER-30'},bookUnavailable:true}),{},false],
+ ['changed strike',x=>({meta:{...x.meta,strike:25001},bookUnavailable:true}),{},false],
+ ['closed status',x=>({meta:{...x.meta,status:'closed'},bookUnavailable:true}),{},false],
+ ['stale stream book',x=>({meta:x.meta,bookUnavailable:true}),{observedAtMs:11999},false],
+ ['incomplete stream book',x=>({meta:x.meta,bookUnavailable:true}),{complete:false},false],
+ ['conflicting REST book',x=>({meta:x.meta,book:{...x.book,ticker:'KXBTC15M-OTHER-30'},bookUnavailable:true}),{},false],
+ ['untyped missing book',x=>({meta:x.meta}),{},false],
+])test('split read recovery: '+name,async()=>{
+ const r=rig();
+ assert.equal(r.seed('lifecycle',1),true);
+ r.at(17000);
+ r.seed('book',10,bookOptions);
+ const a=await r.x.observe(()=>make(r.rest()));
+ assert.equal(a.ready,ready);
+ assert.equal(a.executionAuthority,'NONE');
+ if(ready){assert.equal(a.source,'REST_STATUS_STREAM_BOOK');assert.equal(a.meta.observedAtMs,17000);assert.equal(a.book.observedAtMs,17000);}
+});
+test('split read recovery cannot outlive its subscription epoch',async()=>{
+ const r=rig();r.seed('lifecycle',1);r.at(17000);r.seed('book',10);
+ const a=await r.x.observe(()=>{const {meta}=r.rest();r.x.disconnected(r.x.epoch);return {meta,bookUnavailable:true};});
+ assert.equal(a.ready,false);assert.equal(a.executionAuthority,'NONE');
+});
