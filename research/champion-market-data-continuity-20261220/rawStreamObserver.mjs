@@ -12,7 +12,7 @@ const sameTarget=(message,t)=>message.market_ticker===t.ticker
 /** Orders-off raw-frame boundary. The caller must authenticate subscriptions;
  * this module does not open a socket or sign anything. */
 export class RawStreamObserver {
-  #data; #books; #clock; #target; #channels; #last={}; #lifecycle;
+  #data; #books; #clock; #target; #channels; #last={}; #lifecycle; #terminalBook=false;
   constructor(clock=Date.now){this.#clock=clock;this.#data=new ObservationContinuity(clock)}
   start(target,{lifecycleSid,bookSid}){
     if(!safe(lifecycleSid)||!safe(bookSid)||lifecycleSid<1||bookSid<1||lifecycleSid===bookSid)
@@ -21,18 +21,18 @@ export class RawStreamObserver {
     this.#target=Object.freeze({...target});
     this.#channels={lifecycle:lifecycleSid,book:bookSid};
     this.#books=new OrderBooks();
-    this.#last={};
+    this.#last={};this.#terminalBook=false;
     this.#lifecycle=undefined;
     return this.#data.epoch;
   }
   disconnect(epoch){
-    if(epoch!==this.#data.epoch)return false;
+    if(epoch!==this.#data.epoch||this.#terminalBook)return false;
     this.#data.disconnected(epoch);this.#channels=undefined;this.#books=undefined;this.#lifecycle=undefined;
     return false;
   }
   observe(readRest,signal){return this.#data.observe(readRest,signal)}
   onFrame(epoch,raw,receivedAtMs){
-    if(epoch!==this.#data.epoch||!this.#channels)return false;
+    if(epoch!==this.#data.epoch||!this.#channels||this.#terminalBook)return false;
     const fail=()=>this.disconnect(epoch);
     if(!payloadObject(raw)||!payloadObject(raw.msg)||!safe(raw.seq)||raw.seq<1||
         !boundedTime(raw.sending_ts_ms,receivedAtMs)||!boundedTime(receivedAtMs,this.#clock()))
@@ -84,16 +84,30 @@ export class RawStreamObserver {
     }
     if(!['orderbook_snapshot','orderbook_delta','ok'].includes(raw.type))return fail();
     if(raw.type!=='ok'&&m.market_ticker!==t.ticker)return fail();
+    if(this.#terminalBook)return false;
     const before=this.#books.books.get(t.ticker);
     const frame=raw.type==='orderbook_snapshot'?{...raw,msg:{yes_dollars_fp:[],no_dollars_fp:[],...m}}:raw;
     const update=this.#books.apply({connection:String(epoch),frame},receivedAtMs,receivedAtMs);
     if(update.resnapshotRequired)return fail();
     const after=this.#books.books.get(t.ticker);
+    // A full snapshot replaces prior depth; it is not a heartbeat for the last quote.
+    // Losing either required side revokes old depth even inside a pending clock group.
+    // Depth becomes usable again only after a coherent new group is confirmed.
+    const invalidateBook=(book,terminalBook=false)=>deliver({...t,exchangeIndex:2,complete:false,terminalBook,observedAtMs:book.providerAtMs});
+    // Both explicitly supplied empty sides on a full exact-market snapshot
+    // terminate this book epoch. A missing side or a one-sided book does not.
+    if(raw.type==='orderbook_snapshot'&&after&&Array.isArray(m.yes_dollars_fp)&&!m.yes_dollars_fp.length&&
+       Array.isArray(m.no_dollars_fp)&&!m.no_dollars_fp.length){
+      this.#terminalBook=true;
+      return invalidateBook(after,true);
+    }
+    if(after&&(raw.type==='orderbook_snapshot'||(raw.type==='orderbook_delta'&&!offers(after))))
+      return invalidateBook(after);
     // Only a higher exchange clock proves all updates at the previous clock
     // arrived. This does not re-time the older book to this confirmation.
     if(raw.type!=='orderbook_delta'||!before||!after||after.clock<=before.clock)return deliver();
     const quote=offers(before);
     return quote?deliver({...t,exchangeIndex:2,complete:true,observedAtMs:before.providerAtMs,
-      confirmedAtMs:receivedAtMs,bookSequence:before.seq,bookClock:before.clock,...quote}):deliver();
+      confirmedAtMs:receivedAtMs,bookSequence:before.seq,bookClock:before.clock,...quote}):invalidateBook(before);
   }
 }

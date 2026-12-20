@@ -12,13 +12,13 @@ const complete = (b,t,now) => matches(b,t) && b.exchangeIndex===2 && b.complete=
 const deny = reason => ({ready:false,reason,executionAuthority:'NONE'});
 
 export class ObservationContinuity {
-  #epoch=0; #target; #life; #book; #states={}; #request; #blockedUntil=0; #clock; #statusConflict=false;
+  #epoch=0; #target; #life; #book; #states={}; #request; #bookRevision=0; #terminalBook=false; #blockedUntil=0; #clock; #statusConflict=false;
   constructor(clock=Date.now){this.#clock=clock}
   get epoch(){return this.#epoch}
   reset(target){
     if(!tickerOK(target?.ticker)||!integer(target.openMs)||!integer(target.closeMs)||target.closeMs-target.openMs!==900000)
       throw Error('invalid_target');
-    this.#epoch++;this.#statusConflict=false;this.#target=Object.freeze({...target});this.#life=undefined;this.#book=undefined;
+    this.#epoch++;this.#statusConflict=false;this.#terminalBook=false;this.#target=Object.freeze({...target});this.#life=undefined;this.#book=undefined;
     this.#states={lifecycle:{seq:0,valid:true},book:{seq:0,valid:true}};
     this.#request?.controller.abort();
     return this.#epoch;
@@ -30,7 +30,7 @@ export class ObservationContinuity {
   consume({epoch,stream,sequence,ticker,value}){
     if(epoch!==this.#epoch||!this.#states[stream])return false;
     const state=this.#states[stream];
-    if(!state.valid)return false;
+    if(!state.valid||(stream==='book'&&this.#terminalBook))return false;
     if(!integer(sequence)||sequence<1||(state.seq!==0&&sequence!==state.seq+1)){
       this.disconnected(epoch); return false;
     }
@@ -43,7 +43,11 @@ export class ObservationContinuity {
       this.disconnected(epoch);return false;
     }
     if(stream==='lifecycle')this.#life=Object.freeze({...value});
-    else this.#book=value.complete===true?Object.freeze({...value}):undefined;
+    else if(value.complete===true)this.#book=Object.freeze({...value});
+    else {
+      this.#book=undefined;this.#bookRevision++;
+      if(value.terminalBook===true){this.#terminalBook=true;this.#request?.controller.abort();}
+    }
     return true;
   }
   #window(now){
@@ -55,9 +59,10 @@ export class ObservationContinuity {
       {ready:true,source:'STREAM',meta:this.#life,book:this.#book,executionAuthority:'NONE'}:null;
   }
   async observe(readRest,signal){
-    const now=this.#clock(), t=this.#window(now), epoch=this.#epoch;
+    const now=this.#clock(), t=this.#window(now), epoch=this.#epoch, bookRevision=this.#bookRevision;
     if(signal?.aborted)return deny('ABORTED');
     if(!t)return deny('NO_ACTIVE_WINDOW');
+    if(this.#terminalBook)return deny('TERMINAL_BOOK');
     if(this.#statusConflict)return deny('LIFECYCLE_CONFLICT');
     const stream=this.#fromStream(t,now);
     if(stream)return stream;
@@ -81,6 +86,7 @@ export class ObservationContinuity {
       })]);
       const checked=this.#clock();
       if(epoch!==this.#epoch||this.#window(checked)!==t||signal?.aborted)return deny('WINDOW_CHANGED_OR_ABORTED');
+      if(this.#terminalBook)return deny('TERMINAL_BOOK');
       if(result?.retryAfterMs>0&&integer(result.retryAfterMs))
         this.#blockedUntil=Math.max(this.#blockedUntil,Math.min(Number.MAX_SAFE_INTEGER,checked+result.retryAfterMs));
       // Test-only observation: a missing read can fall back to the stream, but
@@ -96,6 +102,9 @@ export class ObservationContinuity {
       }
       const recovered=this.#fromStream(t,checked);
       if(recovered)return recovered;
+      // A new authoritative book reset or loss of depth invalidates any REST
+      // pair already in flight, even if transport stamps a late local receipt.
+      if(bookRevision!==this.#bookRevision)return deny('BOOK_CHANGED_DURING_REST');
       if(this.#life?.status==='inactive'||this.#life?.status==='closed'||this.#life?.result!=null)return deny('LIFECYCLE_CONFLICT');
       // Research-only fallback for a failed REST book read. Require a fresh exact
       // market-status result and genuinely complete stream depth in the same epoch.
