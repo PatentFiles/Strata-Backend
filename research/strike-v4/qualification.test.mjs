@@ -80,6 +80,7 @@ test('duplicate settlements and delayed results stay one market and do not score
   assert.equal(report.calibrationSampleSize, 1);
   assert.equal(report.markets[0].p, 0.61);
   assert.equal(report.markets[0].entryEligible, false);
+  assert.equal(report.decisionReasons.CORE_PROBABILITY, 2);
 });
 
 test('missing books and incomplete BRTI windows stay ineligible for scoring', t => {
@@ -103,4 +104,37 @@ test('missing books and incomplete BRTI windows stay ineligible for scoring', t 
   assert.equal(published.rawBrtiExposed, false);
   assert.equal(JSON.stringify(published).includes('100010'), false);
   assert.ok(JSON.stringify(published).length < 65_536);
+  assert.equal(published.diagnostics.rawBrtiExposed, false);
+});
+
+test('recent cadence ignores old gaps and book freshness stays aggregate', t => {
+  const root = mkdtempSync(join(tmpdir(), 'strike-qual-cadence-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'brti', '2026-12-20'), { recursive: true });
+  const now = Date.now();
+  const lines = [
+    { observedMs: now - 400_000, receivedMs: now - 399_900 },
+    { observedMs: now - 398_000, receivedMs: now - 397_900 },
+    { observedMs: now - 3_000, receivedMs: now - 2_900 },
+    { observedMs: now - 2_000, receivedMs: now - 1_900 },
+    { observedMs: now - 1_000, receivedMs: now - 900 },
+  ].map(row => JSON.stringify({
+    source: 'EXISTING_BRTI_PUBLISHER', indexId: 'BRTI', priceUsd: 100010, ...row,
+  }));
+  writeFileSync(join(root, 'brti', '2026-12-20', 'samples.jsonl'), `${lines.join('\n')}\n`);
+  writeDay(root, 'book.json', {
+    records: [{
+      kind: 'ORDERBOOK', ticker: 'KXBTC15M-26DEC200615-15', observedMs: now - 400, receivedMs: now - 400,
+      yesBid: 0.4, noBid: 0.5, yesAsk: 0.5, noAsk: 0.6, liquidityContracts: 2,
+    }],
+  });
+  const report = qualify(root);
+  assert.equal(report.diagnostics.cadenceP95Ms > 10_000, true);
+  assert.equal(report.diagnostics.recentCadenceMedianMs, 1000);
+  assert.equal(report.diagnostics.recentCadenceP95Ms, 1000);
+  assert.equal(report.diagnostics.recentMissingSampleEstimate, 0);
+  assert.equal(report.diagnostics.bookRecords, 1);
+  assert.equal(report.diagnostics.missingBookRecords, 0);
+  assert.equal(report.diagnostics.bookFreshMs < 5_000, true);
+  assert.equal(JSON.stringify(publicQualification(report)).includes('100010'), false);
 });

@@ -115,7 +115,9 @@ async function pollBrti() {
       brtiPollFailures++;
       /* missing sample stays missing; the next poll may recover */
     }
-    await new Promise(resolve => setTimeout(resolve, 1_000));
+    // Poll faster than the 1 Hz publisher. A 1 s poll can miss a sample and
+    // leave a 2 s gap, which the frozen model rejects as volatility_history_gap.
+    await new Promise(resolve => setTimeout(resolve, 250));
   }
 }
 
