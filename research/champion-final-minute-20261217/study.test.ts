@@ -360,3 +360,29 @@ test('unrelated event override does not affect matched ticker receipts; a lifecy
  for(const l of affected.lanes)assert.equal(l.trades.length,0);
 });
 
+
+for(const variant of ['delayed','expired','override','wrong-digest'] as const)
+test('fee rotation while a decision is pending: '+variant,()=>{
+ const at=CLOSE-26000+5,due=at+250,batch=due-40;
+ const f=capture({p:plan({latencyMs:[250]}),bookEveryTick:true,alter:e=>{
+   if(e.kind==='MARKET')(e.payload.market as any).event_ticker=EVENT_TICKER;
+   if(variant==='expired'&&e.kind==='FEE'&&e.availableAtMs===at)e.payload=fee(at,String(e.payload.mode),{validUntilMs:due});
+   return e;
+ }});
+ const add=(mode:string,when:number,d:string)=>{
+  const i=f.events.findIndex(e=>e.availableAtMs>=when);
+  f.events.splice(i,0,{...f.events[i]!,kind:'FEE',availableAtMs:when,receivedAtMs:when,
+   monotonicNs:String(BigInt(when-(START-10000))*1000000n),
+   payload:fee(when,mode,{receiptId:'rotate-'+mode,marketVerifiedAtMs:batch,apiEvidenceDigest:d.repeat(64)})});
+ };
+ add('REVIEWED',due-30,'e');
+ add('DURABLE',due+40,variant==='wrong-digest'?'f':'e');
+ f.events.forEach((e,i)=>e.seq=i+1);f.events.at(-1)!.payload.eventCount=f.events.length-1;
+ if(variant==='override')addLifecycle(f,due-10,{action:'OVERRIDE',eventTicker:EVENT_TICKER});
+ const r=run(f), expected=variant==='delayed'||variant==='wrong-digest';
+ assert.equal(r.ordersSubmitted,0);
+ for(const l of r.lanes.filter(l=>l.variant==='FINAL_30S')){
+   assert.equal(l.trades.some(t=>t.decisionAt===at),expected,JSON.stringify(l));
+   if(!expected)assert.equal(l.refusals[variant==='override'?'DISPATCH_FEE_OVERRIDE_INVALIDATED':'DISPATCH_FEE_CHANGED_OR_STALE'],1);
+ }
+});
