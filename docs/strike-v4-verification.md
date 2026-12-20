@@ -1,3 +1,12 @@
+# Strike V4 verification — backend regressions, 2026-12-20 phase 3 recorder
+
+- Parameter hash remains `052de6269548d1cd4f041da469ca3c74f76997dcbeef22456018eb7222f0443e`.
+- Implementation hash after the closed sizing and restart helpers: `88fd8f7a2c60919a024e7f71d2d612fe08e6bef5e29d9daf4804f9f684a38d5d`.
+- `node research/strike-v4/run.mjs test` passed 56/56. API typecheck and build passed.
+- A live public capture of `KXBTC15M-26DEC200845-45` stored strike `47204.76`, an ascending REST book, Coinbase, and eight later-unmatched finalized results. BRTI stayed missing. Orders submitted: 0.
+- Kalshi REST `orderbook_fp` ladders are ascending, so the executable bid is the maximum price. The recorder now selects that price.
+- The recorder service refuses database and Kalshi credentials. Live activation remains disabled.
+
 # Strike V4 verification — backend regressions, 2026-12-20 phase 3
 
 - Parameter hash remains `052de6269548d1cd4f041da469ca3c74f76997dcbeef22456018eb7222f0443e`.

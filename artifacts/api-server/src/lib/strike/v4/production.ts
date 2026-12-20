@@ -80,3 +80,28 @@ export function fixedRiskContracts(limitMicros: bigint, reserveMicros: bigint, c
   const sized = limitMicros / reserveMicros;
   return Number(sized > BigInt(cap) ? BigInt(cap) : sized);
 }
+
+/** Compare uncertainty-adjusted size with a fixed-risk cap. Losses never raise the next stake. */
+export function sizingComparison(kellyContracts: number, fixedContracts: number, previousLoss: boolean) {
+  const kelly = Number.isSafeInteger(kellyContracts) && kellyContracts > 0 ? kellyContracts : 0;
+  const fixed = Number.isSafeInteger(fixedContracts) && fixedContracts > 0 ? fixedContracts : 0;
+  const chosen = Math.min(kelly, fixed);
+  return {
+    kellyContracts: kelly,
+    fixedContracts: fixed,
+    chosenContracts: chosen,
+    martingale: false as const,
+    escalatedAfterLoss: false as const,
+    previousLoss,
+  };
+}
+
+/** Restart recovery may replay custody state. It never transmits or writes cash. */
+export function closedRestartRecovery(phase: string) {
+  return {
+    ...productionDispatch(),
+    phase,
+    dispatched: false as const,
+    recovered: true as const,
+  };
+}

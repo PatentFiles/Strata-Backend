@@ -103,6 +103,8 @@ test("requires verified AAL2, denies methods including HEAD, parameters and uplo
   assert.equal(consoleCall.body.selectionEnabled, false);
   assert.equal(consoleCall.body.confirmed, null);
   assert.equal(consoleCall.body.profitabilityEstablished, false);
+  assert.equal(consoleCall.body.recorder.status, "UNAVAILABLE");
+  assert.equal(consoleCall.body.recorder.ordersSubmitted, 0);
   assert.equal((await call({ body: "{}" })).status, 400);
   assert.equal((await call({ body: JSON.stringify(report), type: "text/plain" })).status, 400);
 });

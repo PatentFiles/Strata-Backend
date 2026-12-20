@@ -5,6 +5,37 @@ import { deployedGitSha } from "../lib/strata/deployedGitSha";
 import { productionDispatch } from "../lib/strike/v4/production";
 import { PARAMETER_HASH, STRIKE } from "../lib/strike/v4/spec";
 
+const recorderStatuses = new Set(["UNAVAILABLE", "RECORDING", "STALE", "MISSING_BRTI"]);
+
+async function readRecorder(env: NodeJS.ProcessEnv) {
+  const file = env.STRATA_STRIKE_RECORDER_HEALTH;
+  if (!file) return { status: "UNAVAILABLE" as const, credentialsStored: false as const, ordersSubmitted: 0 as const };
+  try {
+    const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size < 2 || stat.size > 8_192) {
+        return { status: "UNAVAILABLE" as const, credentialsStored: false as const, ordersSubmitted: 0 as const };
+      }
+      const buffer = Buffer.alloc(stat.size);
+      const { bytesRead } = await handle.read(buffer);
+      if (bytesRead !== stat.size) {
+        return { status: "UNAVAILABLE" as const, credentialsStored: false as const, ordersSubmitted: 0 as const };
+      }
+      const health = JSON.parse(buffer.toString("utf8")) as Record<string, unknown>;
+      if (health.credentialsStored !== false || health.ordersSubmitted !== 0 || health.financialWrites !== 0) {
+        return { status: "UNAVAILABLE" as const, credentialsStored: false as const, ordersSubmitted: 0 as const };
+      }
+      const status = health.stale === true ? "STALE" : health.brti === "MISSING" || health.brti == null ? "MISSING_BRTI" : "RECORDING";
+      return { status, credentialsStored: false as const, ordersSubmitted: 0 as const };
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return { status: "UNAVAILABLE" as const, credentialsStored: false as const, ordersSubmitted: 0 as const };
+  }
+}
+
 const MAX_REPORT_BYTES = 8 * 1024;
 // Accept only dated BTC15M tickers, never a free-form market label or owner ID.
 const market = /^KXBTC15M-\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])(?:00|15|30|45)(?:-(?:00|15|30|45))?$/;
@@ -122,6 +153,8 @@ export function strikeV4Console(env: NodeJS.ProcessEnv = process.env): RequestHa
       ? env.STRATA_STRIKE_V4_IMPLEMENTATION_HASH : null;
     const report = await readReport(env, releaseSha);
     const dispatch = productionDispatch();
+    const recorder = await readRecorder(env);
+    if (!recorderStatuses.has(recorder.status)) return void res.status(503).json({ error: "Recorder unavailable" });
     res.json({
       version: "STRIKE_CONSOLE_V4",
       strategyId: STRIKE.id,
@@ -140,7 +173,7 @@ export function strikeV4Console(env: NodeJS.ProcessEnv = process.env): RequestHa
       calibration: report?.calibration ?? null,
       exposure: null,
       confirmed: null,
-      recorder: { status: "UNAVAILABLE", credentialsStored: false, ordersSubmitted: 0 },
+      recorder,
       profitabilityEstablished: false,
     });
   };

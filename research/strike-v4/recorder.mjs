@@ -7,6 +7,7 @@ const COINBASE = 'https://api.exchange.coinbase.com/products/BTC-USD/ticker';
 const sha = value => createHash('sha256').update(value).digest('hex');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const secret = /(?:api[_-]?key|private[_-]?key|authorization|password|secret|credential)/i;
+const financialEnv = /^(DATABASE_URL|SUPABASE_SERVICE_ROLE_KEY|SUPABASE_SERVICE_KEY|KALSHI_.*|.*PRIVATE_KEY.*)$/i;
 
 function rejectSecrets(value) {
   if (!value || typeof value !== 'object') return;
@@ -14,6 +15,13 @@ function rejectSecrets(value) {
     if (key !== 'credentialsStored' && secret.test(key)) throw new Error('credential_material_rejected');
     rejectSecrets(child);
   }
+}
+
+export function assertRecorderIsolation(env = process.env) {
+  for (const key of Object.keys(env)) {
+    if (financialEnv.test(key) && env[key]) throw new Error('recorder_financial_credential_refused');
+  }
+  return { ordersSubmitted: 0, financialWrites: 0, credentialsStored: false };
 }
 
 function clock(observedMs, receivedMs) {
@@ -43,6 +51,24 @@ function partition(root, receivedMs) {
   return dir;
 }
 
+function depth(levels) {
+  return Array.isArray(levels) ? levels.reduce((sum, level) => sum + Number(level[1] || 0), 0) : null;
+}
+
+const round4 = value => value == null ? null : Math.round(value * 10_000) / 10_000;
+
+function best(levels) {
+  // Kalshi REST orderbook_fp ladders are ascending. The executable bid is the
+  // highest price, not the first level.
+  if (!Array.isArray(levels) || !levels.length) return null;
+  let top = null;
+  for (const level of levels) {
+    const price = Number(level?.[0]);
+    if (Number.isFinite(price) && (top == null || price > top)) top = price;
+  }
+  return top;
+}
+
 export function retain(root, keepDays = 14, now = Date.now()) {
   if (!Number.isInteger(keepDays) || keepDays < 1) throw new Error('retention_invalid');
   let removed = 0;
@@ -54,6 +80,29 @@ export function retain(root, keepDays = 14, now = Date.now()) {
     }
   }
   return removed;
+}
+
+function readBrti(now) {
+  const brtiPath = process.env.STRIKE_BRTI_SNAPSHOT;
+  if (!brtiPath) {
+    return {
+      kind: 'BRTI', missing: true, reconstructed: false,
+      reason: 'Public recorder does not open a second authenticated BRTI subscription. Consume only a redacted snapshot from the existing publisher.',
+    };
+  }
+  try {
+    const snap = JSON.parse(readFileSync(brtiPath, 'utf8'));
+    rejectSecrets(snap);
+    if (snap?.source !== 'EXISTING_BRTI_PUBLISHER' || !Number.isFinite(snap.priceUsd) || !Number.isFinite(snap.sourceAtMs))
+      throw new Error('brti_snapshot_invalid');
+    if (now - snap.sourceAtMs > 3_000) throw new Error('brti_snapshot_stale');
+    return {
+      kind: 'BRTI', missing: false, reconstructed: false, source: 'EXISTING_BRTI_PUBLISHER',
+      priceUsd: snap.priceUsd, observedMs: snap.sourceAtMs, receivedMs: now,
+    };
+  } catch {
+    return { kind: 'BRTI', missing: true, reconstructed: false, reason: 'BRTI snapshot was absent, stale or rejected.' };
+  }
 }
 
 export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = {}) {
@@ -69,20 +118,34 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
     source: open.url, reconstructed: false, ticker: market?.ticker ?? null, openMarkets: selected.length,
   }];
   for (const row of selected) {
+    records.push({
+      kind: 'MARKET', ticker: row.ticker, observedMs: open.receivedMs, receivedMs: open.receivedMs,
+      sha256: open.sha256, source: open.url, reconstructed: false,
+      openTime: row.open_time ?? null, closeTime: row.close_time ?? null,
+      floorStrike: row.floor_strike ?? null, status: row.status ?? null, result: row.result ?? null,
+      yesBid: row.yes_bid ?? null, yesAsk: row.yes_ask ?? null, noBid: row.no_bid ?? null, noAsk: row.no_ask ?? null,
+    });
     const book = await get(`${KALSHI}/markets/${encodeURIComponent(row.ticker)}/orderbook`, fetchImpl);
     const trades = await get(`${KALSHI}/markets/trades?ticker=${encodeURIComponent(row.ticker)}&limit=100`, fetchImpl);
     const yesBids = book.json?.orderbook_fp?.yes_dollars ?? null;
     const noBids = book.json?.orderbook_fp?.no_dollars ?? null;
-    const yesBid = Array.isArray(yesBids) && yesBids.length ? Number(yesBids[0][0]) : null;
-    const noBid = Array.isArray(noBids) && noBids.length ? Number(noBids[0][0]) : null;
-    const yesAsk = noBid == null ? null : 1 - noBid;
+    const yesBid = best(yesBids);
+    const noBid = best(noBids);
+    const yesAsk = noBid == null ? null : round4(1 - noBid);
+    const noAsk = yesBid == null ? null : round4(1 - yesBid);
     records.push(
       { kind: 'ORDERBOOK', ticker: row.ticker, observedMs: book.receivedMs, receivedMs: book.receivedMs,
         sha256: book.sha256, source: book.url, reconstructed: false, yesBids, noBids,
-        yesAsk, spread: yesAsk != null && yesBid != null ? yesAsk - yesBid : null,
-        liquidityContracts: Array.isArray(yesBids) ? yesBids.reduce((sum, level) => sum + Number(level[1] || 0), 0) : null },
+        yesBid, noBid, yesAsk, noAsk, spread: yesAsk != null && yesBid != null ? round4(yesAsk - yesBid) : null,
+        yesLiquidityContracts: depth(yesBids), noLiquidityContracts: depth(noBids),
+        liquidityContracts: depth(yesBids) },
       { kind: 'TRADES', ticker: row.ticker, observedMs: trades.receivedMs, receivedMs: trades.receivedMs,
-        sha256: trades.sha256, source: trades.url, reconstructed: false, count: Array.isArray(trades.json.trades) ? trades.json.trades.length : 0 },
+        sha256: trades.sha256, source: trades.url, reconstructed: false,
+        count: Array.isArray(trades.json.trades) ? trades.json.trades.length : 0,
+        trades: Array.isArray(trades.json.trades) ? trades.json.trades.slice(0, 20).map(trade => ({
+          id: trade.trade_id ?? null, yesPrice: trade.yes_price ?? trade.yes_price_dollars ?? null,
+          count: trade.count ?? trade.count_fp ?? null, createdTime: trade.created_time ?? null,
+        })) : [] },
     );
   }
   try {
@@ -95,36 +158,20 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
     records.push({ kind: 'COINBASE_BTC_USD', missing: true, receivedMs: now(), reconstructed: false });
   }
   try {
-    const settled = await get(`${KALSHI}/markets?series_ticker=KXBTC15M&status=settled&limit=3`, fetchImpl);
+    const settled = await get(`${KALSHI}/markets?series_ticker=KXBTC15M&status=settled&limit=8`, fetchImpl);
     const rows = Array.isArray(settled.json.markets) ? settled.json.markets : [];
     records.push({
       kind: 'SETTLEMENT', observedMs: settled.receivedMs, receivedMs: settled.receivedMs, sha256: settled.sha256,
       source: settled.url, reconstructed: false,
-      markets: rows.map(row => ({ ticker: row.ticker ?? null, result: row.result ?? null, closeTime: row.close_time ?? null })),
+      markets: rows.map(row => ({
+        ticker: row.ticker ?? null, result: row.result ?? null, closeTime: row.close_time ?? null,
+        floorStrike: row.floor_strike ?? null, expirationValue: row.expiration_value ?? null,
+      })),
     });
   } catch {
     records.push({ kind: 'SETTLEMENT', missing: true, reconstructed: false });
   }
-  const brtiPath = process.env.STRIKE_BRTI_SNAPSHOT;
-  if (brtiPath) {
-    try {
-      const snap = JSON.parse(readFileSync(brtiPath, 'utf8'));
-      rejectSecrets(snap);
-      if (snap?.source !== 'EXISTING_BRTI_PUBLISHER' || !Number.isFinite(snap.priceUsd) || !Number.isFinite(snap.sourceAtMs))
-        throw new Error('brti_snapshot_invalid');
-      records.push({
-        kind: 'BRTI', missing: false, reconstructed: false, source: 'EXISTING_BRTI_PUBLISHER',
-        priceUsd: snap.priceUsd, observedMs: snap.sourceAtMs, receivedMs: now(),
-      });
-    } catch {
-      records.push({ kind: 'BRTI', missing: true, reconstructed: false, reason: 'BRTI snapshot was absent or rejected.' });
-    }
-  } else {
-    records.push({
-      kind: 'BRTI', missing: true, reconstructed: false,
-      reason: 'Public recorder does not open a second authenticated BRTI subscription. Consume only a redacted snapshot from the existing publisher.',
-    });
-  }
+  records.push(readBrti(now()));
   records.push({
     kind: 'MODEL', missing: true, reconstructed: false,
     reason: 'Settlement probability requires BRTI observations this public recorder does not possess.',
@@ -133,26 +180,44 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
   for (const row of records) {
     if (row.observedMs != null) clock(row.observedMs, row.receivedMs ?? receivedMs);
   }
+  const missing = {
+    markets: selected.length === 0,
+    books: records.filter(row => row.kind === 'ORDERBOOK').length !== selected.length,
+    trades: records.some(row => row.kind === 'TRADES' && row.count == null),
+    coinbase: records.some(row => row.kind === 'COINBASE_BTC_USD' && row.missing),
+    settlement: records.some(row => row.kind === 'SETTLEMENT' && row.missing),
+    brti: records.some(row => row.kind === 'BRTI' && row.missing),
+    model: true,
+  };
   const body = {
     schema: 'STRIKE_MARKET_INTELLIGENCE_V1', strategyId: 'strike-quantitative-v4',
     recordedMs: receivedMs, credentialsStored: false, ordersSubmitted: 0, financialWrites: 0,
+    missing,
     market: market && {
       ticker: market.ticker, openTime: market.open_time ?? null, closeTime: market.close_time ?? null,
       floorStrike: market.floor_strike ?? null, status: market.status ?? null, result: market.result ?? null,
     },
+    markets: selected.map(row => ({
+      ticker: row.ticker, openTime: row.open_time ?? null, closeTime: row.close_time ?? null,
+      floorStrike: row.floor_strike ?? null, status: row.status ?? null,
+    })),
     records,
   };
   rejectSecrets(body);
-  const digest = sha(records.map(row => row.sha256 ?? `${row.kind}:${row.missing ? 'missing' : 'present'}`).join('|'));
+  const digest = sha(records.map(row => row.sha256 ?? `${row.kind}:${row.missing ? 'missing' : 'present'}:${row.ticker ?? ''}`).join('|'));
   const dir = partition(root, receivedMs);
   const existing = readdirSync(dir).find(name => name.endsWith(`-${digest.slice(0, 12)}.json`));
-  if (existing) return { path: join(dir, existing), digest, duplicate: true, health: health(root) };
+  if (existing) {
+    const state = health(root);
+    writeFileSync(join(root, 'health.json'), JSON.stringify(state), { mode: 0o600 });
+    return { path: join(dir, existing), digest, duplicate: true, health: state };
+  }
   const path = join(dir, `${receivedMs}-${digest.slice(0, 12)}.json`);
   const tmp = `${path}.partial`;
   writeFileSync(tmp, JSON.stringify(body), { mode: 0o600 });
   renameSync(tmp, path);
   retain(root);
-  const state = health(root);
+  const state = { ...health(root), missing, brti: missing.brti ? 'MISSING' : 'PRESENT' };
   writeFileSync(join(root, 'health.json'), JSON.stringify(state), { mode: 0o600 });
   return { path, digest, health: state };
 }
@@ -163,7 +228,7 @@ export function health(root) {
     for (const name of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, name.name);
       if (name.isDirectory()) walk(path);
-      else if (name.name.endsWith('.json')) {
+      else if (name.name.endsWith('.json') && name.name !== 'health.json' && name.name !== 'qualification.json') {
         const st = statSync(path);
         files++; bytes += st.size; newest = Math.max(newest, st.mtimeMs);
       }
