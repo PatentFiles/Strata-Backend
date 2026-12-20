@@ -1,14 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { dirname, join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { bundleTests, childEnvironment, disposableTarget, networkFence, postgresBinaries, withDisposableCluster } from "./run-protective-recovery-deadline.mjs";
 
 for (const [shape, cliBytes] of [["JavaScript launcher", "#!/usr/bin/env node\n"], ["native ELF", "\x7fELF\x02\x01"]]) {
   test(`bundling uses the supported JS API when the installed CLI is a ${shape}`, () => {
     let calls = 0, built;
-    const apiDirectory = "/test/api", packagePath = `${apiDirectory}/node_modules/esbuild`;
+    const apiDirectory = join("/test", "api"), packagePath = join(apiDirectory, "node_modules", "esbuild");
     const files = ["src/lib/strata/protectiveRecoveryDeadline.test.ts"];
-    const modules = { [packagePath]: { buildSync: options => { built = options; } }, [`${packagePath}/bin/esbuild`]: cliBytes };
+    const modules = { [packagePath]: { buildSync: options => { built = options; } }, [join(packagePath, "bin", "esbuild")]: cliBytes };
     bundleTests((command, args) => {
       calls++;assert.equal(command, process.execPath);assert.equal(args[0], "--eval");
       assert.equal(args.length, 3);
@@ -64,7 +65,8 @@ test("network fence admits only the generated PostgreSQL host and port, no HTTP 
 
 test("PostgreSQL tool discovery requires all three installed tools with no fallback", () => {
   assert.throws(() => postgresBinaries("/missing", () => false), /no connected-database fallback/);
-  const bin = postgresBinaries("/test/pg", path => path.startsWith("/test/pg/"));
+  const directory = join("/test", "pg");
+  const bin = postgresBinaries(directory, path => dirname(path) === directory);
   assert.match(bin.initdb, /initdb(?:\.exe)?$/);assert.match(bin.createdb, /createdb(?:\.exe)?$/);
 });
 
