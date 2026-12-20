@@ -62,19 +62,26 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
   const started = now();
   const open = await get(`${KALSHI}/markets?series_ticker=KXBTC15M&status=open&limit=5`, fetchImpl);
   const markets = Array.isArray(open.json.markets) ? open.json.markets : [];
-  const market = markets.find(row => row?.status === 'active' || row?.status === 'open') ?? markets[0] ?? null;
+  const selected = markets.filter(row => row?.ticker && (row.status === 'active' || row.status === 'open')).slice(0, 4);
+  const market = selected[0] ?? markets[0] ?? null;
   const records = [{
     kind: 'MARKET_PAGE', observedMs: started, receivedMs: open.receivedMs, sha256: open.sha256,
-    source: open.url, reconstructed: false, ticker: market?.ticker ?? null,
+    source: open.url, reconstructed: false, ticker: market?.ticker ?? null, openMarkets: selected.length,
   }];
-  if (market?.ticker) {
-    const book = await get(`${KALSHI}/markets/${encodeURIComponent(market.ticker)}/orderbook`, fetchImpl);
-    const trades = await get(`${KALSHI}/markets/trades?ticker=${encodeURIComponent(market.ticker)}&limit=100`, fetchImpl);
+  for (const row of selected) {
+    const book = await get(`${KALSHI}/markets/${encodeURIComponent(row.ticker)}/orderbook`, fetchImpl);
+    const trades = await get(`${KALSHI}/markets/trades?ticker=${encodeURIComponent(row.ticker)}&limit=100`, fetchImpl);
+    const yesBids = book.json?.orderbook_fp?.yes_dollars ?? null;
+    const noBids = book.json?.orderbook_fp?.no_dollars ?? null;
+    const yesBid = Array.isArray(yesBids) && yesBids.length ? Number(yesBids[0][0]) : null;
+    const noBid = Array.isArray(noBids) && noBids.length ? Number(noBids[0][0]) : null;
+    const yesAsk = noBid == null ? null : 1 - noBid;
     records.push(
-      { kind: 'ORDERBOOK', ticker: market.ticker, observedMs: book.receivedMs, receivedMs: book.receivedMs,
-        sha256: book.sha256, source: book.url, reconstructed: false, yesBids: book.json?.orderbook_fp?.yes_dollars ?? null,
-        noBids: book.json?.orderbook_fp?.no_dollars ?? null },
-      { kind: 'TRADES', ticker: market.ticker, observedMs: trades.receivedMs, receivedMs: trades.receivedMs,
+      { kind: 'ORDERBOOK', ticker: row.ticker, observedMs: book.receivedMs, receivedMs: book.receivedMs,
+        sha256: book.sha256, source: book.url, reconstructed: false, yesBids, noBids,
+        yesAsk, spread: yesAsk != null && yesBid != null ? yesAsk - yesBid : null,
+        liquidityContracts: Array.isArray(yesBids) ? yesBids.reduce((sum, level) => sum + Number(level[1] || 0), 0) : null },
+      { kind: 'TRADES', ticker: row.ticker, observedMs: trades.receivedMs, receivedMs: trades.receivedMs,
         sha256: trades.sha256, source: trades.url, reconstructed: false, count: Array.isArray(trades.json.trades) ? trades.json.trades.length : 0 },
     );
   }
@@ -98,10 +105,26 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
   } catch {
     records.push({ kind: 'SETTLEMENT', missing: true, reconstructed: false });
   }
-  records.push({
-    kind: 'BRTI', missing: true, reconstructed: false,
-    reason: 'Authenticated CF Benchmarks observations are not available to this public recorder.',
-  });
+  const brtiPath = process.env.STRIKE_BRTI_SNAPSHOT;
+  if (brtiPath) {
+    try {
+      const snap = JSON.parse(readFileSync(brtiPath, 'utf8'));
+      rejectSecrets(snap);
+      if (snap?.source !== 'EXISTING_BRTI_PUBLISHER' || !Number.isFinite(snap.priceUsd) || !Number.isFinite(snap.sourceAtMs))
+        throw new Error('brti_snapshot_invalid');
+      records.push({
+        kind: 'BRTI', missing: false, reconstructed: false, source: 'EXISTING_BRTI_PUBLISHER',
+        priceUsd: snap.priceUsd, observedMs: snap.sourceAtMs, receivedMs: now(),
+      });
+    } catch {
+      records.push({ kind: 'BRTI', missing: true, reconstructed: false, reason: 'BRTI snapshot was absent or rejected.' });
+    }
+  } else {
+    records.push({
+      kind: 'BRTI', missing: true, reconstructed: false,
+      reason: 'Public recorder does not open a second authenticated BRTI subscription. Consume only a redacted snapshot from the existing publisher.',
+    });
+  }
   records.push({
     kind: 'MODEL', missing: true, reconstructed: false,
     reason: 'Settlement probability requires BRTI observations this public recorder does not possess.',
@@ -129,7 +152,9 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
   writeFileSync(tmp, JSON.stringify(body), { mode: 0o600 });
   renameSync(tmp, path);
   retain(root);
-  return { path, digest, health: health(root) };
+  const state = health(root);
+  writeFileSync(join(root, 'health.json'), JSON.stringify(state), { mode: 0o600 });
+  return { path, digest, health: state };
 }
 
 export function health(root) {
@@ -154,20 +179,21 @@ export function health(root) {
 export async function loop({ root, intervalMs = 5_000, cycles = 1, fetchImpl = fetch } = {}) {
   if (intervalMs < 2_000) throw new Error('interval_below_public_budget');
   const out = [];
-  for (let i = 0; i < cycles; i++) {
+  for (let i = 0; cycles === 0 || i < cycles; i++) {
     try { out.push(await captureOnce({ root, fetchImpl })); }
     catch (error) {
       if (!error?.retry && error?.name !== 'TimeoutError' && error?.cause?.code !== 'ECONNRESET') throw error;
       await sleep(Math.min(30_000, intervalMs * 2 ** Math.min(i, 4)));
     }
-    if (i + 1 < cycles) await sleep(intervalMs);
+    if (cycles === 0 || i + 1 < cycles) await sleep(intervalMs);
+    if (out.length > 8) out.shift();
   }
   return out;
 }
 
 if (process.argv[1] && process.argv[1].endsWith('recorder.mjs')) {
   const root = process.argv[2] || new URL('./tmp/recorder', import.meta.url).pathname;
-  const cycles = Number(process.argv[3] || 1);
+  const cycles = process.argv[3] === 'continuous' ? 0 : Number(process.argv[3] || 1);
   const result = cycles === 1 ? await captureOnce({ root }) : await loop({ root, cycles });
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }

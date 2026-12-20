@@ -9,7 +9,7 @@ import { admit, claimQuote, evaluate, type Snapshot } from "./engine";
 import { appendLifecycle, createLifecycle, replayLifecycle } from "./lifecycle";
 import { classifyRead, intelligence } from "./market";
 import { adoptEnsemble } from "./models";
-import { productionDispatch, refuseStrikeSelection } from "./production";
+import { closedProductionBinding, fixedRiskContracts, productionDispatch, readinessReport, refuseStrikeSelection } from "./production";
 import { digest, PARAMETER_HASH, STRIKE, verifyConfig } from "./spec";
 
 const closeMs = Date.UTC(2026, 11, 19, 19, 30), openMs = closeMs - 900_000;
@@ -313,5 +313,11 @@ test("admit finishes a durable plan after a crash before claim", t => {
   assert.equal(replayLifecycle(path, scope).phase, "UNKNOWN");
   assert.equal(refuseStrikeSelection(STRIKE.id)?.ordersSubmitted, false);
   assert.equal(productionDispatch().liveActivationReady, false);
+  const bound = closedProductionBinding(scope, admit(path, x, implementation, w, atMs).decision.intent!, x.costs.fees);
+  assert.equal(bound.dispatched, false);
+  assert.equal(bound.ordersSubmitted, 0);
+  assert.match(bound.clientOrderId, /^sv4-/);
+  assert.equal(fixedRiskContracts(20_000_000n, 500_000n, 3), 3);
+  assert.equal(readinessReport({ matchedMarkets: 3 }).liveActivation, "DISABLED");
   assert.equal(adoptEnsemble({ A_SETTLEMENT: { markets: 12, brier: 0.2 } }).reason, "INSUFFICIENT_MARKETS");
 });

@@ -43,7 +43,7 @@ try {
     const child = spawnSync(process.execPath, ['--test', join(core, 'engine.test.cjs'),
       join(core, 'lifecycle.test.cjs'), join(out, 'routes/strikeV4.test.cjs'),
       join(here, 'validate.test.mjs'), join(here, 'recorder.test.mjs'),
-      join(here, 'calibration.test.mjs')], { stdio: 'inherit', cwd: api });
+      join(here, 'calibration.test.mjs'), join(here, 'qualification.test.mjs')], { stdio: 'inherit', cwd: api });
     process.exitCode = child.status ?? 1;
   } else if (command === 'evaluate' && args.length === 1) {
     emit(evaluate(load(args[0]), implementationHash));

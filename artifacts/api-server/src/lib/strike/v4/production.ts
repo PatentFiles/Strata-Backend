@@ -1,4 +1,6 @@
-import { STRIKE } from "./spec";
+import { cashReservation, type FeeEvidence } from "../../warren-value/v3/fees";
+import { clientOrderId, type LifecycleScope, type OrderIntent } from "./lifecycle";
+import { PARAMETER_HASH, STRIKE } from "./spec";
 
 /** Production binding stays closed. This module never signs, submits, reserves
  * cash in the ledger, or schedules a worker. */
@@ -29,4 +31,52 @@ export function productionDispatch() {
     financialWrites: 0,
     workerStarted: false,
   };
+}
+
+/** Prepare the identifiers the existing custody path would use, then refuse
+ * before any reservation, dispatch or ledger write. */
+export function closedProductionBinding(scope: LifecycleScope, intent: OrderIntent, fees: FeeEvidence) {
+  const clientOrderIdValue = clientOrderId(scope, intent);
+  const reserve = intent.action === "BUY"
+    ? cashReservation(fees, "IOC", intent.priceMicros, intent.centicontracts)
+    : null;
+  return {
+    ...productionDispatch(),
+    parameterHash: PARAMETER_HASH,
+    clientOrderId: clientOrderIdValue,
+    modeledReserveMicros: reserve?.allInMicros ?? "0",
+    reusedInfrastructure: [
+      "account_ownership", "durable_reservations", "order_custody", "client_order_id",
+      "worker_fencing", "exchange_dispatch", "ack_recovery", "partial_fills",
+      "cancellation_reconciliation", "settlement", "financial_ledger",
+    ],
+    dispatched: false as const,
+  };
+}
+
+export function readinessReport(input: {
+  recorderFresh?: boolean;
+  matchedMarkets?: number;
+  implementationHash?: string | null;
+}) {
+  const markets = input.matchedMarkets ?? 0;
+  return {
+    softwareImplementation: "COMPLETE_RESEARCH_PATH",
+    database: "NO_STRIKE_MIGRATION_REQUIRED",
+    marketData: input.recorderFresh ? "RECORDING" : "RECORDER_NOT_FRESH",
+    executionInfrastructure: "BOUND_CLOSED",
+    account: "UNCHANGED",
+    quantitativeEvidence: markets >= 200 ? "SAMPLE_PRESENT_NOT_ADOPTED" : "INSUFFICIENT_MARKETS",
+    liveActivation: "DISABLED",
+    liveActivationReady: false as const,
+    profitabilityEstablished: false as const,
+    implementationHash: input.implementationHash ?? null,
+  };
+}
+
+/** Fixed-risk size uses the same reservation, without Kelly escalation. */
+export function fixedRiskContracts(limitMicros: bigint, reserveMicros: bigint, cap: number) {
+  if (limitMicros <= 0n || reserveMicros <= 0n || cap <= 0) return 0;
+  const sized = limitMicros / reserveMicros;
+  return Number(sized > BigInt(cap) ? BigInt(cap) : sized);
 }

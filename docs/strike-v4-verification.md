@@ -1,3 +1,11 @@
+# Strike V4 verification — backend regressions, 2026-12-20 phase 3
+
+- Parameter hash remains `052de6269548d1cd4f041da469ca3c74f76997dcbeef22456018eb7222f0443e`.
+- Implementation hash after the closed production binding: `b85ac6976e2ed1b95ba7b1e20fd2a8b69a1e43a6838d6171f6fcfa90ceda75e6`.
+- `node research/strike-v4/run.mjs test` passed 55/55. Typecheck passed. Production dependency audit reported no known vulnerabilities.
+- Public KXBTC15M series record still reports `fee_type=quadratic` and `fee_multiplier=1`.
+- Live activation remains disabled. No production migration was applied.
+
 # Strike V4 verification — backend regressions, 2026-12-20
 
 Phase 2 local checks, Node 24 via `fnm exec --using=24`:
