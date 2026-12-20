@@ -17,7 +17,7 @@ const feeIdentity=(f:FeeTerms)=>digest({...f,receiptId:null,observedAtMs:null,ma
 const bump=(m:Record<string,number>,key:string)=>m[key]=(m[key]??0)+1;
 export class FinalMinuteReplay{
  readonly plan:Plan;readonly references=new DualReferences();readonly books=new OrderBooks();
- private markets=new Map<string,Market>();private fees=new Map<string,FeeTerms>();private lanes:Lane[]=[];
+ private markets=new Map<string,Market>();private fees=new Map<string,FeeTerms>();private stagedFees=new Map<string,{verifiedAt:number;evidence:string;rows:Map<FeeMode,FeeTerms>}>();private lanes:Lane[]=[];
  private feeLifecycleReady=false;private feeLifecycleReadyTimes:number[]=[];private feeLifecycleGapAt=0;
  private feeOverrideAt=new Map<string,number>();private feeLifecycleGaps:number[]=[];private retiredFeeIds=new Map<string,Set<string>>();
  private sequence=0;private lastAt=0;private mono=0n;private clock:{wall:number;mono:bigint}|null=null;private started=false;private ended=false;private global=new Set<string>();
@@ -66,8 +66,7 @@ export class FinalMinuteReplay{
    this.metrics.feeFrames++;const f=parseFees(e.payload,e.availableAtMs);
    if(this.plan.datasetKind==='EMPIRICAL'&&f.provenance!=='SUPPLIED_AUTHORITY_EXPORT')reject('SYNTHETIC_FEES_IN_EMPIRICAL_CAPTURE');
    const market=this.markets.get(f.market);if(f.marketVerifiedAtMs<=this.feeInvalidatedAt(market)||this.retiredFeeIds.get(f.market)?.has(f.receiptId))return;
-   const key=f.market+':'+f.mode,old=this.fees.get(key);if(old&&f.observedAtMs<old.observedAtMs)reject('FEE_EVIDENCE_REGRESSION');
-   this.fees.set(key,f);return;
+   this.stageFee(f,e.availableAtMs);return;
   }
   const r=this.references.push(e),fast=r.channel==='cfbenchmarks_value_5hz';if(fast)this.metrics.fastFrames++;else this.metrics.slowFrames++;
   if(r.gap)this.gap(r.gap,e.availableAtMs,undefined,fast);
@@ -81,7 +80,34 @@ export class FinalMinuteReplay{
   if(!m)return this.feeLifecycleGapAt;
   return Math.max(this.feeLifecycleGapAt,m.eventTicker?this.feeOverrideAt.get(m.eventTicker)??0:0);
  }
+ private stageFee(f:FeeTerms,availableAt:number){
+  if(!this.plan.feeModes.includes(f.mode)||!feesCurrent(f,availableAt))return;
+  const current=this.fees.get(f.market+':'+f.mode);
+  if(current&&f.observedAtMs<current.observedAtMs)reject('FEE_EVIDENCE_REGRESSION');
+  if(current&&f.marketVerifiedAtMs<=current.marketVerifiedAtMs)return;
+  let stage=this.stagedFees.get(f.market);
+  if(stage&&f.marketVerifiedAtMs<stage.verifiedAt)return;
+  if(!stage||f.marketVerifiedAtMs>stage.verifiedAt){
+   stage={verifiedAt:f.marketVerifiedAtMs,evidence:f.apiEvidenceDigest,rows:new Map()};
+   this.stagedFees.set(f.market,stage);
+  }
+  if(stage.evidence!==f.apiEvidenceDigest)return;
+  const previous=stage.rows.get(f.mode);
+  if(previous&&f.observedAtMs<previous.observedAtMs)reject('FEE_EVIDENCE_REGRESSION');
+  stage.rows.set(f.mode,f);
+  const rows=this.plan.feeModes.map(mode=>stage.rows.get(mode));
+  if(!rows.every(row=>feesCurrent(row,availableAt))||
+     new Set(rows.map(row=>row!.receiptId)).size!==rows.length)return;
+  for(const row of rows)this.fees.set(f.market+':'+row!.mode,row!);
+  this.stagedFees.delete(f.market);
+ }
  private retireFeeRows(market?:string){
+  for(const [ticker,stage] of this.stagedFees)if(!market||market===ticker){
+   const retired=this.retiredFeeIds.get(ticker)??new Set<string>();
+   for(const f of stage.rows.values())retired.add(f.receiptId);
+   if(retired.size>10000)reject('FEE_LIFECYCLE_RETIREMENT_BUDGET');
+   this.retiredFeeIds.set(ticker,retired);this.stagedFees.delete(ticker);
+  }
   for(const [key,f] of this.fees)if(!market||market===f.market){
    const retired=this.retiredFeeIds.get(f.market)??new Set<string>();
    retired.add(f.receiptId);if(retired.size>10000)reject('FEE_LIFECYCLE_RETIREMENT_BUDGET');
