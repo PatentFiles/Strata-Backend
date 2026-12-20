@@ -16,8 +16,9 @@ fnm exec --using=24 node research/strike-v4/collect.mjs 100
 
 Install, typecheck and build passed (dashboard sourcemap and chunk warnings).
 No known production dependency vulnerabilities reported. No root lint script;
-IDE diagnostics clean for changed code. 46/46 STRIKE tests passed including
-admission, settlement, event replay, two-user AAL2 HTTP and validation. During
+IDE diagnostics clean for changed code. 47/47 STRIKE tests passed including
+admission, settlement, event replay, two-user AAL2 HTTP, validation and the
+end-to-end local CLI study/report and monetary precision regression. During
 development fixed a readonly mutation in a fixture and a mistaken assertion:
 a 41¢ NO offer with p≈0.5 need not abstain. Added regression coverage for late
 risk/fee receipts and marginal fill-adjusted edge. No live evidence in tests.

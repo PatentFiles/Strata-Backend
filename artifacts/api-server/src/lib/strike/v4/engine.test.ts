@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { feeTermsDigest, fillCash } from "../../warren-value/v3/fees";
 import { admit, claimQuote, evaluate, type Snapshot } from "./engine";
@@ -49,6 +50,43 @@ export function fixture(spot = 100100, left = 90): Snapshot {
   };
 }
 const run = (x: Snapshot) => evaluate(x, implementation);
+
+test("runner joins scoped observations without outcomes, preserves missing evidence and rejects precision loss", t => {
+  const dir = mkdtempSync(join(tmpdir(), "strike-study-"));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const cli = resolve("../../research/strike-v4/run.mjs");
+  const invoke = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8" });
+  const exec = (...args: string[]) => {
+    const child = invoke(...args);
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+  const { strategyId, version, parameterHash, implementationHash } = exec("identity");
+  const x = fixture();
+  const decisionMs = x.market.settlement.nowMs;
+  const plan = { strategyId, version, parameterHash, implementationHash, warmupMarkets: 1,
+    testMarkets: 1, purgeMs: 60_000, bankrollCents: 1000, datasetKind: "SYNTHETIC",
+    markets: [{ ticker: "KXBTC15M-FIXTURE", decisionMs: decisionMs - 900000, closeMs: openMs },
+      { ticker, decisionMs, closeMs }] };
+  const p = join(dir, "plan.json"), snapshots = join(dir, "snapshots.json"), single = join(dir, "single.json");
+  writeFileSync(p, JSON.stringify(plan));
+  writeFileSync(snapshots, JSON.stringify([x]));
+  writeFileSync(single, JSON.stringify(x));
+  const d = exec("evaluate", single);
+  const report = exec("study", p, snapshots);
+  assert.deepEqual(report.rows[1].observation, d.observation);
+  assert.equal(report.test.ACTUAL.netCents, null);
+  assert.equal(report.test.forecasts.n, 0);
+  const file = join(dir, "report.json");
+  exec("report", single, "b".repeat(40), file);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+    parameterHash, releaseSha: "b".repeat(40), estimate: d.estimate, calibration: null,
+  });
+  writeFileSync(p, JSON.stringify(plan).replace('"bankrollCents":1000', '"bankrollCents":1000.0000000000000001'));
+  const invalid = invoke("study", p, snapshots);
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /lost financial precision/);
+});
 
 test("independent, frozen strategy without crossing or 53 cent gate; both sides, entire ladder", () => {
   assert.equal(verifyConfig(JSON.parse(JSON.stringify(STRIKE))), STRIKE);

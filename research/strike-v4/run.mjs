@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkJsonPrecision } from './cash.mjs';
 import { validateStudy } from './validate.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -13,7 +14,7 @@ const { buildSync } = require('esbuild');
 const dir = 'src/lib/strike/v4';
 const files = ['spec', 'market', 'economics', 'engine', 'lifecycle'].map(name => `${dir}/${name}.ts`);
 const [command, ...args] = process.argv.slice(2);
-const load = path => JSON.parse(readFileSync(path, 'utf8'));
+const load = path => JSON.parse(readFileSync(path, 'utf8'), checkJsonPrecision);
 const emit = x => process.stdout.write(`${JSON.stringify(x)}\n`);
 const sha = x => createHash('sha256').update(x).digest('hex');
 const scratch = join(api, 'dist');
