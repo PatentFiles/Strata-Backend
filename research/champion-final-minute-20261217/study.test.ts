@@ -21,6 +21,21 @@ test('matched shadow additions are report-only and no common evidence means UNSC
  const missing=run(capture({price,alter:e=>e.kind==='FEE'&&e.payload.mode==='DURABLE'?null:e}));
  for(const c of missing.comparisons){assert.equal(c.comparisonStatus,'UNSCORED');assert.deepEqual(c.shadowHandoffs,[]);}
 });
+test('after-fee edge attributes late additions and overlap separately, never scoring missing data',()=>{
+ const addition=(at:number)=>CLOSE-at>27000?50002:CLOSE-at>26000?49999:50001;
+ for(const result of [run(capture({price:addition})),run(capture())]){
+  for(const c of result.comparisons){
+   const e=c.afterFeeEvidence!;assert.ok(e);
+   const p=e.plusBreakdown;
+   assert.equal(BigInt(p.plusOnly.deltaMicros)+BigInt(p.championOnly.deltaMicros)+BigInt(p.bothFilled.deltaMicros),BigInt(c.incrementalAfterFeeMicros));
+   assert.equal(e.finalOnlyVersusChampionMicros,String(BigInt(c.finalOnlyNetMicros)-BigInt(c.championNetMicros)));
+   assert.equal(p.plusOnly.marketCount,c.shadowHandoffs.length);
+  }
+ }
+ for(const c of run(capture({price:addition,alter:e=>e.kind==='FEE'&&e.payload.mode==='DURABLE'?null:e})).comparisons){
+  assert.equal(c.comparisonStatus,'UNSCORED');assert.equal(c.afterFeeEvidence,null);
+ }
+});
 test('Champion keeps tie priority, with one entry per market and no delayed replacement',()=>{
  const r=run(capture({price:at=>CLOSE-at>26000?50002:CLOSE-at>25000?49990:50010}));
  assert.ok(r.signals.some(s=>s.champion&&s.final30));
