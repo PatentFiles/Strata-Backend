@@ -80,7 +80,27 @@ test('duplicate settlements and delayed results stay one market and do not score
   assert.equal(report.calibrationSampleSize, 1);
   assert.equal(report.markets[0].p, 0.61);
   assert.equal(report.markets[0].entryEligible, false);
+  assert.equal(report.economicEligibleMarkets, 0);
+  assert.notEqual(report.markets[0].primaryConstraint, 'ENTRY_ELIGIBLE');
+  assert.equal(report.rejectionAttribution.markets.ENTRY_ELIGIBLE ?? 0, 0);
   assert.equal(report.decisionReasons.CORE_PROBABILITY, 2);
+});
+
+test('a finalized market without a core decision is missing evaluation, not missing market data', t => {
+  const root = mkdtempSync(join(tmpdir(), 'strike-qual-nodecision-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeDay(root, '1.json', {
+    records: [
+      { kind: 'ORDERBOOK', ticker: 'KXBTC15M-26DEC200700-00', observedMs: Date.parse('2026-12-20T11:59:20Z'),
+        yesBid: 0.4, noBid: 0.55, yesAsk: 0.45, noAsk: 0.6, yesLiquidityContracts: 4, noLiquidityContracts: 4 },
+      { kind: 'SETTLEMENT', markets: [{ ticker: 'KXBTC15M-26DEC200700-00', result: 'no', closeTime: '2026-12-20T12:00:00Z' }] },
+    ],
+  });
+  const report = qualify(root);
+  assert.equal(report.matchedMarkets, 1);
+  assert.equal(report.markets[0].primaryConstraint, 'MISSING_CORE_EVALUATION');
+  assert.equal(report.rejectionAttribution.markets.MISSING_MARKET_DATA ?? 0, 0);
+  assert.equal(report.opportunityFunnel.missingEvidenceMarkets, 1);
 });
 
 test('missing books and incomplete BRTI windows stay ineligible for scoring', t => {
@@ -128,6 +148,7 @@ test('a later empty book does not erase an earlier executable midpoint', t => {
   assert.notEqual(report.markets[0].marketImplied, report.markets[0].yesAsk);
   assert.equal(report.opportunityFunnel.marketsSuccessfullyEvaluated, 1);
   assert.equal(report.horizonReports['30s'].missingMarkets + report.horizonReports['30s'].scoredMarkets, 1);
+  assert.equal(report.remainingTimeCoverage.successful['30s_window'] ?? 0, 0);
 });
 
 test('recent cadence ignores old gaps and book freshness stays aggregate', t => {

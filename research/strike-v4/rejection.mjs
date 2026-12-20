@@ -66,14 +66,27 @@ export function countBy(rows, key) {
   return counts;
 }
 
-export function primaryConstraint(decisions) {
-  if (!decisions?.length) return 'MISSING_MARKET_DATA';
-  if (decisions.some(row => row.entryEligible)) return 'ENTRY_ELIGIBLE';
-  const classes = decisions.map(classifyEvaluation);
-  const missing = classes.filter(label => label !== 'ENTRY_ELIGIBLE'
-    && ['MISSING_MARKET_DATA', 'MISSING_BRTI', 'VOLATILITY_HISTORY_GAP', 'STALE_OR_MISSING_BOOK', 'INVALID_MARKET_STATE'].includes(label));
-  const economic = classes.filter(label => !missing.includes(label) && label !== 'ENTRY_ELIGIBLE');
+const MISSING_EVIDENCE = new Set([
+  'MISSING_CORE_EVALUATION', 'MISSING_MARKET_DATA', 'MISSING_BRTI', 'VOLATILITY_HISTORY_GAP',
+  'STALE_OR_MISSING_BOOK', 'INVALID_MARKET_STATE',
+]);
+
+/** Market eligibility follows the scored close-30s decision, not an earlier observation. */
+export function primaryConstraint(decisions, scoreDecision = null) {
+  if (scoreDecision && scoreDecision.missing !== true
+    && Number.isFinite(scoreDecision.yesProbability ?? scoreDecision.p)) {
+    return classifyEvaluation({
+      ...scoreDecision,
+      missing: false,
+      yesProbability: scoreDecision.yesProbability ?? scoreDecision.p,
+    });
+  }
+  if (!decisions?.length) return 'MISSING_CORE_EVALUATION';
+  const classes = decisions.map(classifyEvaluation).filter(label => label !== 'ENTRY_ELIGIBLE');
+  const missing = classes.filter(label => MISSING_EVIDENCE.has(label));
+  const economic = classes.filter(label => !MISSING_EVIDENCE.has(label));
   const pool = economic.length ? economic : missing.length ? missing : classes;
+  if (!pool.length) return 'EXECUTION_ELIGIBILITY';
   const counts = countBy(pool, label => label);
   return Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0] ?? 'INVALID_MARKET_STATE';
 }

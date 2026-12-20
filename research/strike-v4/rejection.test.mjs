@@ -16,4 +16,11 @@ test('missing evidence and economic refusals stay distinct', () => {
     { missing: true, reason: 'BRTI_WINDOW_INCOMPLETE' },
     { missing: false, entryEligible: false, yesProbability: 0.5, yesAsk: 0.52, noAsk: 0.52, remainingMs: 90_000 },
   ]), 'NEGATIVE_GROSS_EXPECTED_VALUE');
+  assert.equal(primaryConstraint([]), 'MISSING_CORE_EVALUATION');
+  assert.equal(primaryConstraint([
+    { missing: false, entryEligible: true, yesProbability: 0.8, yesAsk: 0.5, noAsk: 0.52, remainingMs: 20_000 },
+  ], {
+    missing: false, entryEligible: false, yesProbability: 0.61, yesAsk: 0.5, noAsk: 0.52, remainingMs: 40_000,
+    uncertainty: 0.2,
+  }), 'EXCESSIVE_MODEL_UNCERTAINTY');
 });
