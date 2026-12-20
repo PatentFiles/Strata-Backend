@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { assertRecorderIsolation, captureOnce, health } from './recorder.mjs';
 import { publicQualification, qualify, writeQualification } from './qualification.mjs';
+import { loadDecisionCore } from './decisionCore.mjs';
 import { appendBrtiSample, fetchBrtiObservation } from './brtiConsume.mjs';
 import { recoverSettlements } from './settlementRecovery.mjs';
 import { existsSync, writeFileSync } from 'node:fs';
@@ -17,8 +18,15 @@ if (!Number.isInteger(port) || port <= 0) throw new Error('recorder_port_invalid
 let lastError = null;
 let cycles = 0;
 let brtiCycles = 0;
+let brtiPollFailures = 0;
+let brtiDuplicatesSkipped = 0;
 let previousBrti = null;
+let cachedQualification = null;
+let cachedQualificationMs = 0;
 const startedAt = Date.now();
+try { loadDecisionCore(); } catch (error) {
+  lastError = error instanceof Error ? error.message : 'core_unavailable';
+}
 
 function authorized(req) {
   const expected = process.env.STRIKE_QUALIFICATION_TOKEN ?? '';
@@ -46,13 +54,20 @@ const server = createServer((req, res) => {
       res.end(JSON.stringify({ error: 'Unauthorized' }));
       return;
     }
-    const report = publicQualification(qualify(root), {
+    const extras = {
       recorderUptimeMs: Date.now() - startedAt,
       cycles,
       brtiCycles,
+      brtiPollFailures,
+      brtiDuplicatesSkipped,
       lastError,
       storage: storage(),
-    });
+    };
+    const fresh = cachedQualification && Date.now() - cachedQualificationMs < 15_000
+      ? cachedQualification : writeQualification(root, extras);
+    cachedQualification = fresh;
+    cachedQualificationMs = Date.now();
+    const report = publicQualification(fresh, extras);
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify(report));
     return;
@@ -86,13 +101,18 @@ async function pollBrti() {
         previous: previousBrti,
       });
       if (read.ok && !read.duplicate) {
-        appendBrtiSample(root, read.observation);
+        const stored = appendBrtiSample(root, read.observation);
+        if (stored.duplicate) brtiDuplicatesSkipped++;
         previousBrti = { sourceAtMs: read.observation.observedMs, priceUsd: read.observation.priceUsd };
       } else if (read.ok) {
+        brtiDuplicatesSkipped++;
         previousBrti = { sourceAtMs: read.observation.observedMs, priceUsd: read.observation.priceUsd };
+      } else {
+        brtiPollFailures++;
       }
       brtiCycles++;
     } catch {
+      brtiPollFailures++;
       /* missing sample stays missing; the next poll may recover */
     }
     await new Promise(resolve => setTimeout(resolve, 1_000));
@@ -112,7 +132,8 @@ async function run() {
         const merged = new Map([...previous, ...recovered].map(row => [row.ticker, row]));
         writeFileSync(path, JSON.stringify([...merged.values()]), { mode: 0o600 });
       }
-      writeQualification(root);
+      cachedQualification = writeQualification(root, { brtiPollFailures, brtiDuplicatesSkipped });
+      cachedQualificationMs = Date.now();
       lastError = null;
       cycles++;
     } catch (error) {

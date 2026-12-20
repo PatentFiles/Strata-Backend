@@ -45,7 +45,8 @@ try {
       join(here, 'validate.test.mjs'), join(here, 'recorder.test.mjs'),
       join(here, 'calibration.test.mjs'), join(here, 'qualification.test.mjs'),
       join(here, 'service.test.mjs'), join(here, 'brtiConsume.test.mjs'),
-      join(here, 'marketEvaluation.test.mjs')], { stdio: 'inherit', cwd: api });
+      join(here, 'marketEvaluation.test.mjs'), join(here, 'decisionCapture.test.mjs'),
+      join(here, 'economicsAudit.test.mjs'), join(here, 'performance.test.mjs')], { stdio: 'inherit', cwd: api });
     process.exitCode = child.status ?? 1;
   } else if (command === 'evaluate' && args.length === 1) {
     emit(evaluate(load(args[0]), implementationHash));

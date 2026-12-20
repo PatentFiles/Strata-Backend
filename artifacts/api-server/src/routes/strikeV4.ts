@@ -75,7 +75,7 @@ async function readQualification(env: NodeJS.ProcessEnv) {
   if (!origin || !token || token.length < 32) return null;
   try {
     const response = await fetch(new URL("/qualification", origin), {
-      method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(2_500),
+      method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
       headers: { accept: "application/json", authorization: `Bearer ${token}` },
     });
     if (!response.ok) return null;

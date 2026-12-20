@@ -61,7 +61,11 @@ function levels(value: unknown) {
   const rows: [string, string][] = [];
   for (const item of value) {
     if (!Array.isArray(item) || item.length < 2) return null;
-    rows.push([String(item[0]), String(item[1])]);
+    const quantity = Number(item[1]);
+    if (!Number.isFinite(quantity) || quantity <= 0) return null;
+    // The frozen book parser accepts at most 1,000,000 contracts per level.
+    // Genuine Kalshi dust levels can exceed that. Cap size, keep the price.
+    rows.push([String(item[0]), Math.min(quantity, 1_000_000).toFixed(2)]);
   }
   return rows;
 }
@@ -94,6 +98,26 @@ export function marketTerms(input: { ticker: string; openMs: number; closeMs: nu
   return { terms, officialTermsDigest: digest(terms) };
 }
 
+/** Build the provisional final-minute accumulator from genuine BRTI samples.
+ * Missing seconds stay missing. The start-boundary sample is excluded. */
+export function provisionalSettlementWindow(ticks: BrtiTick[], closeMs: number) {
+  const last = ticks.at(-1);
+  if (!last) return null;
+  const startMs = closeMs - STRIKE.windowMs;
+  if (last.sourceAtMs <= startMs) return null;
+  const values = ticks.filter(tick => tick.sourceAtMs > startMs && tick.sourceAtMs <= last.sourceAtMs);
+  const count = Math.ceil((last.sourceAtMs - startMs) / 1000);
+  const slots = values.map(tick => Math.ceil((tick.sourceAtMs - startMs) / 1000));
+  if (count < 1 || count > 59 || values.length !== count || new Set(slots).size !== count
+    || slots.some((slot, index) => slot !== index + 1)) return undefined;
+  const sum = values.reduce((total, tick) => total + Number(tick.priceUsd), 0);
+  if (!Number.isFinite(sum) || sum <= 0) return undefined;
+  return {
+    startMs, closeMs, sourceAtMs: last.sourceAtMs, receivedAtMs: last.receivedAtMs,
+    averageUsd: (sum / count).toFixed(8), count, status: "PROVISIONAL" as const,
+  };
+}
+
 export function buildMarketInput(input: {
   ticker: string; openMs: number; closeMs: number; targetUsd: string; nowMs: number;
   ticks: BrtiTick[]; book: unknown; bookReceivedMs: number; seq: number;
@@ -103,7 +127,10 @@ export function buildMarketInput(input: {
   if (input.ticks.length < 121) return { ok: false, reason: "BRTI_WINDOW_INCOMPLETE" };
   const frame = bookFrame(input.ticker, input.book, input.bookReceivedMs, input.seq);
   if (!frame) return { ok: false, reason: "BOOK_MISSING" };
-  const last = input.ticks.at(-1)!;
+  const ticks = input.ticks.slice(-121).map(tick => ({ sourceAtMs: tick.sourceAtMs, receivedAtMs: tick.receivedAtMs, priceUsd: tick.priceUsd }));
+  const last = ticks.at(-1)!;
+  const window = provisionalSettlementWindow(ticks, input.closeMs);
+  if (window === undefined) return { ok: false, reason: "SETTLEMENT_WINDOW_INCOMPLETE" };
   return {
     ok: true,
     market: {
@@ -113,8 +140,7 @@ export function buildMarketInput(input: {
       settlement: {
         market: input.ticker, openMs: input.openMs, closeMs: input.closeMs, nowMs: input.nowMs,
         targetUsd: input.targetUsd, reference: "BRTI_1HZ", officialTermsDigest: built.officialTermsDigest,
-        ticks: input.ticks.slice(-121).map(tick => ({ sourceAtMs: tick.sourceAtMs, receivedAtMs: tick.receivedAtMs, priceUsd: tick.priceUsd })),
-        window: null,
+        ticks, window,
       },
       frames: [frame],
     },

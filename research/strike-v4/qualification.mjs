@@ -2,7 +2,10 @@ import { readdirSync, readFileSync, writeFileSync, statSync, existsSync } from '
 import { join } from 'node:path';
 import { calibrateMarkets } from './calibration.mjs';
 import { attribute } from './attribution.mjs';
-import { evaluateMarket } from './marketEvaluation.mjs';
+import { loadBrtiSamples, recorderDiagnostics } from './diagnostics.mjs';
+import { rollingPerformance } from './performance.mjs';
+
+const SCORE_HORIZON_MS = 30_000;
 
 function walk(dir, files = []) {
   if (!existsSync(dir)) return files;
@@ -24,39 +27,68 @@ function bytes(dir) {
   return total;
 }
 
-function loadBrtiSamples(root) {
-  const samples = [];
-  const base = join(root, 'brti');
-  if (!existsSync(base)) return samples;
-  for (const day of readdirSync(base, { withFileTypes: true })) {
-    if (!day.isDirectory()) continue;
-    const path = join(base, day.name, 'samples.jsonl');
-    if (!existsSync(path)) continue;
-    for (const line of readFileSync(path, 'utf8').split('\n')) {
-      if (!line) continue;
-      const row = JSON.parse(line);
-      if (row?.source === 'EXISTING_BRTI_PUBLISHER' && row.indexId === 'BRTI' && Number.isFinite(row.observedMs)) samples.push(row);
-    }
+function completeWindow(samples, closeMs) {
+  const window = samples.filter(sample => Number.isFinite(closeMs)
+    && sample.observedMs > closeMs - 60_000 && sample.observedMs <= closeMs)
+    .sort((a, b) => a.observedMs - b.observedMs);
+  if (window.length < 60) return { complete: false, samples: window.length };
+  for (let i = 1; i < window.length; i++) {
+    const gap = window[i].observedMs - window[i - 1].observedMs;
+    if (gap < 500 || gap > 1_500) return { complete: false, samples: window.length };
   }
-  return samples;
+  return { complete: true, samples: window.length };
+}
+
+function executableBook(book, closeMs) {
+  if (!book || !Number.isFinite(closeMs) || (book.observedMs ?? 0) > closeMs) return false;
+  const yesAsk = Number.isFinite(book.yesAsk) ? book.yesAsk : (Number.isFinite(book.noBid) ? 1 - book.noBid : null);
+  const noAsk = Number.isFinite(book.noAsk) ? book.noAsk : (Number.isFinite(book.yesBid) ? 1 - book.yesBid : null);
+  const liquidity = Number(book.yesLiquidityContracts ?? book.liquidityContracts ?? 0)
+    + Number(book.noLiquidityContracts ?? 0);
+  return Number.isFinite(book.yesBid) && Number.isFinite(book.noBid) && Number.isFinite(yesAsk) && Number.isFinite(noAsk)
+    && yesAsk > 0 && noAsk > 0 && liquidity > 0;
+}
+
+function chooseDecision(decisions, closeMs) {
+  const eligible = decisions.filter(row => !row.missing && Number.isFinite(row.yesProbability)
+    && Number.isFinite(row.observedMs) && row.observedMs < closeMs)
+    .sort((a, b) => a.observedMs - b.observedMs);
+  const horizon = eligible.filter(row => row.observedMs <= closeMs - SCORE_HORIZON_MS);
+  return (horizon.length ? horizon : eligible).at(-1) ?? null;
+}
+
+function modeledOutcome(decision, result) {
+  if (!decision?.entryEligible) return { realizedGross: null, realizedNet: null };
+  const yes = result === 'yes';
+  const sideYes = decision.entryReason === 'YES_IOC';
+  const ask = (sideYes ? decision.yesAskMicros : decision.noAskMicros) / 1_000_000;
+  const payout = sideYes === yes ? 1 : 0;
+  const fee = Number.isFinite(decision.feeMicros) ? decision.feeMicros / 1_000_000 : 0;
+  const friction = 0.0045;
+  return { realizedGross: payout - ask, realizedNet: payout - ask - fee - friction };
 }
 
 /** Join recorded observations to later finalized results. Missing books and BRTI stay missing. */
-export function qualify(root) {
+export function qualify(root, extras = {}) {
   const settlements = new Map();
   const books = new Map();
   const bookHistory = new Map();
   const strikes = new Map();
   const recorded = new Set();
+  const decisions = new Map();
   const brti = new Map();
   let observations = 0;
   let errors = 0;
+  let duplicateSettlements = 0;
   for (const sample of loadBrtiSamples(root)) brti.set(sample.observedMs, sample);
   const recoveredPath = join(root, 'recovered-settlements.json');
   if (existsSync(recoveredPath)) {
     try {
       for (const market of JSON.parse(readFileSync(recoveredPath, 'utf8'))) {
-        if (market?.ticker && (market.result === 'yes' || market.result === 'no')) settlements.set(market.ticker, market);
+        if (market?.ticker && (market.result === 'yes' || market.result === 'no')) {
+          if (settlements.has(market.ticker)) duplicateSettlements++;
+          settlements.set(market.ticker, market);
+        }
       }
     } catch { errors++; }
   }
@@ -77,7 +109,10 @@ export function qualify(root) {
     for (const record of row.records ?? []) {
       if (record.kind === 'SETTLEMENT') {
         for (const market of record.markets ?? []) {
-          if (market?.ticker && (market.result === 'yes' || market.result === 'no')) settlements.set(market.ticker, market);
+          if (market?.ticker && (market.result === 'yes' || market.result === 'no')) {
+            if (settlements.has(market.ticker)) duplicateSettlements++;
+            settlements.set(market.ticker, market);
+          }
         }
       }
       if (record.kind === 'ORDERBOOK' && record.ticker && !record.missing) {
@@ -90,47 +125,72 @@ export function qualify(root) {
       if (record.kind === 'BRTI' && !record.missing && Number.isFinite(record.priceUsd) && record.source === 'EXISTING_BRTI_PUBLISHER') {
         brti.set(record.observedMs ?? record.receivedMs, record);
       }
+      if (record.kind === 'DECISION' && record.ticker) {
+        recorded.add(record.ticker);
+        if (!decisions.has(record.ticker)) decisions.set(record.ticker, []);
+        decisions.get(record.ticker).push(record);
+      }
     }
   }
-  const matched = [...settlements.values()].map(market => {
+  const recordedFinalized = [...recorded].filter(ticker => settlements.has(ticker));
+  const historicalFinalizedOnly = [...settlements.keys()].filter(ticker => !recorded.has(ticker));
+  const matched = recordedFinalized.map(ticker => {
+    const market = settlements.get(ticker);
     const closeMs = Date.parse(market.closeTime);
-    const book = books.get(market.ticker);
+    const book = books.get(ticker);
+    const window = completeWindow([...brti.values()], closeMs);
+    const decision = Number.isFinite(closeMs) ? chooseDecision(decisions.get(ticker) ?? [], closeMs) : null;
     const bookBeforeClose = Boolean(book && Number.isFinite(closeMs) && (book.observedMs ?? 0) <= closeMs);
-    const window = [...brti.values()].filter(sample => Number.isFinite(closeMs)
-      && sample.observedMs > closeMs - 60_000 && sample.observedMs <= closeMs);
-    const evaluation = Number.isFinite(closeMs) ? evaluateMarket({
-      closeMs,
-      floorStrike: strikes.get(market.ticker) ?? market.floorStrike,
-      books: bookHistory.get(market.ticker) ?? [],
-      brti: [...brti.values()],
-    }) : { p: null, marketImplied: null, remainingMs: null, reason: 'INCOMPLETE_EVIDENCE' };
+    const yesAsk = book && Number.isFinite(book.yesAsk) ? book.yesAsk : (book && Number.isFinite(book.noBid) ? 1 - book.noBid : null);
+    const yesBid = book && Number.isFinite(book.yesBid) ? book.yesBid : null;
+    const economics = decision ? modeledOutcome(decision, market.result) : { realizedGross: null, realizedNet: null };
     return {
-      market: market.ticker,
+      market: ticker,
       closeMs,
       outcome: { result: market.result },
       bookObserved: bookBeforeClose,
-      executableBook: Boolean(book && Number.isFinite(book.yesBid) && Number.isFinite(book.noBid)),
-      brtiObserved: window.length > 0,
-      brtiWindowSamples: window.length,
-      p: evaluation.p,
-      marketImplied: evaluation.marketImplied ?? null,
-      remainingMs: evaluation.remainingMs ?? null,
-      regime: evaluation.regime ?? null,
-      priceMicros: evaluation.priceMicros ?? null,
-      noAskMicros: evaluation.noAskMicros ?? null,
-      evaluationReason: evaluation.reason,
+      executableBook: executableBook(book, closeMs),
+      brtiObserved: window.samples > 0,
+      completeBrtiWindow: window.complete,
+      brtiWindowSamples: window.samples,
+      p: decision?.yesProbability ?? null,
+      marketImplied: Number.isFinite(yesBid) && Number.isFinite(yesAsk) ? (yesBid + yesAsk) / 2 : null,
+      remainingMs: decision?.remainingMs ?? null,
+      regime: decision?.regime ?? null,
+      priceMicros: decision?.yesAskMicros ?? (Number.isFinite(yesAsk) ? Math.round(yesAsk * 1_000_000) : null),
+      noAskMicros: decision?.noAskMicros ?? null,
+      yesAskMicros: decision?.yesAskMicros ?? null,
+      spreadMicros: Number.isFinite(yesAsk) && Number.isFinite(yesBid) ? Math.round((yesAsk - yesBid) * 1_000_000) : null,
+      liquidityContracts: book ? Number(book.yesLiquidityContracts ?? book.liquidityContracts ?? 0) : null,
+      momentum: decision?.momentum ?? null,
+      normalizedDistance: decision?.normalizedDistance ?? null,
+      entryEligible: Boolean(decision?.entryEligible),
+      evaluationReason: decision ? decision.reason : (decisions.get(ticker)?.length ? 'CORE_DECISION_INCOMPLETE' : 'NO_CORE_DECISION'),
+      realizedGross: economics.realizedGross,
+      realizedNet: economics.realizedNet,
       strategyId: 'strike-quantitative-v4',
+      parameterHash: decision?.parameterHash ?? null,
+      implementationHash: decision?.implementationHash ?? null,
     };
   });
   const scored = matched.filter(row => Number.isFinite(row.p));
   const latestBrti = [...brti.values()].sort((a, b) => (b.observedMs ?? 0) - (a.observedMs ?? 0))[0] ?? null;
+  const performance = rollingPerformance(scored);
+  const all = performance.windows.all;
   return {
     matchedMarkets: matched.length,
     distinctMarkets: recorded.size,
-    finalizedMarkets: settlements.size,
-    completeBrtiMarkets: matched.filter(row => row.brtiObserved).length,
+    recordedMarkets: recorded.size,
+    finalizedMarkets: recordedFinalized.length,
+    historicalFinalizedOnly: historicalFinalizedOnly.length,
+    recoveredOrHistoricalFinalized: settlements.size,
+    recordedFinalizedMarkets: recordedFinalized.length,
+    completeBrtiMarkets: matched.filter(row => row.completeBrtiWindow).length,
     executableBookMarkets: matched.filter(row => row.executableBook).length,
+    probabilityEligibleMarkets: scored.length,
+    economicEligibleMarkets: scored.filter(row => row.entryEligible).length,
     independentUnit: 'MARKET',
+    scoreHorizonMs: SCORE_HORIZON_MS,
     recordedObservations: observations,
     booksObserved: matched.filter(row => row.bookObserved).length,
     booksMissing: matched.filter(row => !row.bookObserved).length,
@@ -138,59 +198,47 @@ export function qualify(root) {
     missingBrtiMarkets: matched.filter(row => !row.brtiObserved).length,
     probabilitiesAvailable: scored.length,
     modelEvaluations: scored.length,
+    coreDecisionMarkets: [...decisions.keys()].filter(ticker => (decisions.get(ticker) ?? []).some(row => !row.missing)).length,
     calibration: calibrateMarkets(scored),
     calibrationSampleSize: scored.length,
-    marketImpliedComparison: scored.length ? {
-      markets: scored.length,
-      modelBrier: scored.reduce((sum, row) => sum + (row.p - Number(row.outcome.result === 'yes')) ** 2, 0) / scored.length,
-      marketBrier: scored.filter(row => Number.isFinite(row.marketImplied)).length
-        ? scored.filter(row => Number.isFinite(row.marketImplied)).reduce((sum, row) => sum + (row.marketImplied - Number(row.outcome.result === 'yes')) ** 2, 0)
-          / scored.filter(row => Number.isFinite(row.marketImplied)).length
-        : null,
+    marketImpliedComparison: all.marketImpliedBaseline,
+    feeAdjustedModeledExpectancy: all.economics.opportunityMarkets ? {
+      markets: all.economics.opportunityMarkets,
+      meanNetPerContract: all.economics.feeAdjustedModeledExpectancy,
+      class: 'MODELED_NOT_EXCHANGE_CONFIRMED',
+      feeClass: 'quadratic',
+      feeMultiplier: 1,
     } : null,
-    feeAdjustedModeledExpectancy: modeledExpectancy(scored),
     modeledRisk: modeledRisk(scored),
     expectedVersusActual: scored.length ? {
       markets: scored.length,
-      meanModelProbability: scored.reduce((sum, row) => sum + row.p, 0) / scored.length,
-      observedYesRate: scored.reduce((sum, row) => sum + Number(row.outcome.result === 'yes'), 0) / scored.length,
+      meanModelProbability: all.calibration.meanProbability,
+      observedYesRate: all.calibration.observedYesRate,
       class: 'MODELED_NOT_EXCHANGE_CONFIRMED',
     } : null,
+    rollingReports: performance.windows,
+    conditionAnalysis: performance.outOfSample,
+    exchangeConfirmedResults: false,
     attribution: attribute([]),
     executableValidation: false,
     profitabilityEstablished: false,
     modeledResults: scored.length > 0,
-    exchangeConfirmedResults: matched.length > 0,
     dataFreshnessMs: latestBrti ? Date.now() - latestBrti.observedMs : null,
     storageBytes: bytes(root),
     recorderErrors: errors,
+    duplicateSettlements,
+    diagnostics: recorderDiagnostics(root, extras),
     strategyId: 'strike-quantitative-v4',
     strategyVersion: '4.0.0',
-    note: 'Public recorder rows do not contain BRTI-based probabilities. Adjacent quarter-hour contracts are not independent trials. Calibration stays unavailable until those observations exist.',
+    decisionImplementation: 'CORE_EVALUATE',
+    note: 'Recorded markets, recovered historical settlements, complete BRTI windows and scored probabilities are separate populations. Adjacent quarter-hour contracts are not independent trials. Repeated observations of one contract are not independent outcomes.',
     unresolvedTickers: [...recorded].filter(ticker => !settlements.has(ticker)),
     markets: matched,
   };
 }
 
-function takerFee(price) {
-  const raw = 0.07 * price * (1 - price);
-  return Math.ceil(raw * 10_000) / 10_000;
-}
-
 function modeledRisk(rows) {
-  const trades = [];
-  for (const row of rows) {
-    if (!Number.isFinite(row.p) || !Number.isFinite(row.priceMicros)) continue;
-    const yesAsk = row.priceMicros / 1_000_000;
-    const yesFee = takerFee(yesAsk);
-    const yes = row.outcome.result === 'yes' ? 1 : 0;
-    if (row.p - yesAsk - yesFee > 0.01) trades.push(yes - yesAsk - yesFee);
-    else if (Number.isFinite(row.noAskMicros)) {
-      const noAsk = row.noAskMicros / 1_000_000;
-      const noFee = takerFee(noAsk);
-      if ((1 - row.p) - noAsk - noFee > 0.01) trades.push((1 - yes) - noAsk - noFee);
-    }
-  }
+  const trades = rows.filter(row => row.entryEligible && Number.isFinite(row.realizedNet)).map(row => row.realizedNet);
   if (!trades.length) return null;
   let equity = 0, peak = 0, drawdown = 0;
   for (const trade of trades) {
@@ -198,13 +246,12 @@ function modeledRisk(rows) {
     if (equity > peak) peak = equity;
     drawdown = Math.max(drawdown, peak - equity);
   }
-  const yesRate = rows.filter(row => Number.isFinite(row.p)).length
-    ? rows.filter(row => row.outcome.result === 'yes').length / rows.filter(row => Number.isFinite(row.p)).length
-    : null;
-  const n = rows.filter(row => Number.isFinite(row.p)).length;
+  const scored = rows.filter(row => Number.isFinite(row.p));
+  const yesRate = scored.length ? scored.filter(row => row.outcome.result === 'yes').length / scored.length : null;
+  const n = scored.length;
   const z = 1.96;
   const center = yesRate == null ? null : (yesRate + z * z / (2 * n)) / (1 + z * z / n);
-  const margin = yesRate == null ? null : z * Math.sqrt((yesRate * (1 - yesRate) + z * z / (4 * n)) / n) / (1 + z * z / n);
+  const margin = yesRate == null || !n ? null : z * Math.sqrt((yesRate * (1 - yesRate) + z * z / (4 * n)) / n) / (1 + z * z / n);
   return {
     markets: trades.length,
     maxDrawdownPerContract: drawdown,
@@ -213,31 +260,6 @@ function modeledRisk(rows) {
     serialDependence: 'ADJACENT_MARKETS_NOT_INDEPENDENT',
     class: 'MODELED_NOT_EXCHANGE_CONFIRMED',
     riskOfRuin: trades.length < 200 ? 'INSUFFICIENT_MARKETS' : 'NOT_ESTIMATED_FROM_MODELED_TRADES_ALONE',
-  };
-}
-
-function modeledExpectancy(rows) {
-  const trades = [];
-  for (const row of rows) {
-    if (!Number.isFinite(row.p) || !Number.isFinite(row.priceMicros)) continue;
-    const yesAsk = row.priceMicros / 1_000_000;
-    const yesFee = takerFee(yesAsk);
-    const yesEdge = row.p - yesAsk - yesFee;
-    const yes = row.outcome.result === 'yes' ? 1 : 0;
-    if (yesEdge > 0.01) trades.push(yes - yesAsk - yesFee);
-    else if (Number.isFinite(row.noAskMicros)) {
-      const noAsk = row.noAskMicros / 1_000_000;
-      const noFee = takerFee(noAsk);
-      if ((1 - row.p) - noAsk - noFee > 0.01) trades.push((1 - yes) - noAsk - noFee);
-    }
-  }
-  if (!trades.length) return null;
-  return {
-    markets: trades.length,
-    meanNetPerContract: trades.reduce((sum, value) => sum + value, 0) / trades.length,
-    class: 'MODELED_NOT_EXCHANGE_CONFIRMED',
-    feeClass: 'quadratic',
-    feeMultiplier: 1,
   };
 }
 
@@ -256,8 +278,8 @@ export function publicQualification(report, extras = {}) {
   };
 }
 
-export function writeQualification(root) {
-  const report = qualify(root);
+export function writeQualification(root, extras = {}) {
+  const report = qualify(root, extras);
   writeFileSync(join(root, 'qualification.json'), JSON.stringify(report), { mode: 0o600 });
   return report;
 }
