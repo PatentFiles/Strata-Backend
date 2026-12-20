@@ -12,13 +12,13 @@ const complete = (b,t,now) => matches(b,t) && b.exchangeIndex===2 && b.complete=
 const deny = reason => ({ready:false,reason,executionAuthority:'NONE'});
 
 export class ObservationContinuity {
-  #epoch=0; #target; #life; #book; #states={}; #request; #blockedUntil=0; #clock;
+  #epoch=0; #target; #life; #book; #states={}; #request; #blockedUntil=0; #clock; #statusConflict=false;
   constructor(clock=Date.now){this.#clock=clock}
   get epoch(){return this.#epoch}
   reset(target){
     if(!tickerOK(target?.ticker)||!integer(target.openMs)||!integer(target.closeMs)||target.closeMs-target.openMs!==900000)
       throw Error('invalid_target');
-    this.#epoch++;this.#target=Object.freeze({...target});this.#life=undefined;this.#book=undefined;
+    this.#epoch++;this.#statusConflict=false;this.#target=Object.freeze({...target});this.#life=undefined;this.#book=undefined;
     this.#states={lifecycle:{seq:0,valid:true},book:{seq:0,valid:true}};
     this.#request?.controller.abort();
     return this.#epoch;
@@ -58,6 +58,7 @@ export class ObservationContinuity {
     const now=this.#clock(), t=this.#window(now), epoch=this.#epoch;
     if(signal?.aborted)return deny('ABORTED');
     if(!t)return deny('NO_ACTIVE_WINDOW');
+    if(this.#statusConflict)return deny('LIFECYCLE_CONFLICT');
     const stream=this.#fromStream(t,now);
     if(stream)return stream;
     if(now<this.#blockedUntil)return deny('REST_COOLDOWN');
@@ -82,6 +83,17 @@ export class ObservationContinuity {
       if(epoch!==this.#epoch||this.#window(checked)!==t||signal?.aborted)return deny('WINDOW_CHANGED_OR_ABORTED');
       if(result?.retryAfterMs>0&&integer(result.retryAfterMs))
         this.#blockedUntil=Math.max(this.#blockedUntil,Math.min(Number.MAX_SAFE_INTEGER,checked+result.retryAfterMs));
+      // Test-only observation: a missing read can fall back to the stream, but
+      // a fresh contradictory status for this exact market cannot.
+      const status=result?.meta;
+      if(!cancel.aborted&&matches(status,t)&&status.exchangeIndex===2&&
+         timeOK(status.observedAtMs,checked,5000)&&status.observedAtMs>=now&&
+         (['inactive','closed','settled','determined','finalized'].includes(status.status)||
+          status.result!=null||
+          (this.#life&&active(status,t,checked)&&status.strike!==this.#life.strike))){
+        this.#statusConflict=true;
+        return deny('LIFECYCLE_CONFLICT');
+      }
       const recovered=this.#fromStream(t,checked);
       if(recovered)return recovered;
       if(this.#life?.status==='inactive'||this.#life?.status==='closed'||this.#life?.result!=null)return deny('LIFECYCLE_CONFLICT');
