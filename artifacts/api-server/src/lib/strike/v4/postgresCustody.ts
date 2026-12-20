@@ -11,15 +11,42 @@ import { productionRequest } from "./wire";
  * and ledger tables. It does not use Champion crossing, ceilings or executor. */
 export class PostgresStrikeCustody {
   readonly ledger: ProductionLedger;
+  holder: string | null = null;
+  fence = 0;
   constructor(readonly pool: Pool, readonly accountId: string, readonly policyHash: string) {
     this.ledger = new ProductionLedger(pool, accountId);
+  }
+
+  async claimFence(holder: string) {
+    const row = await this.pool.query(`INSERT INTO private.strata_strike_worker_fence(execution_account_id, holder_id, fencing_token, updated_at)
+      VALUES($1,$2,1,now())
+      ON CONFLICT (execution_account_id) DO UPDATE
+        SET holder_id=EXCLUDED.holder_id,
+            fencing_token=private.strata_strike_worker_fence.fencing_token+1,
+            updated_at=now()
+      RETURNING fencing_token`, [this.accountId, holder]);
+    this.holder = holder;
+    this.fence = Number(row.rows[0].fencing_token);
+    return this.fence;
+  }
+
+  async assertFence(tx: { query: Pool["query"] }, holder: string, fence: number) {
+    const row = (await tx.query("SELECT holder_id, fencing_token FROM private.strata_strike_worker_fence WHERE execution_account_id=$1 FOR UPDATE", [this.accountId])).rows[0];
+    if (!row || row.holder_id !== holder || Number(row.fencing_token) !== fence) throw new Error("strike_worker_fence_mismatch");
+  }
+
+  async unresolved() {
+    const row = (await this.pool.query("SELECT id, state, client_order_id, request FROM v13_production_intent WHERE account_id=$1 AND terminal IS NOT TRUE ORDER BY created_at LIMIT 1", [this.accountId])).rows[0];
+    return row as { id: string; state: string; client_order_id: string; request: Request } | undefined;
   }
 
   async prepare(scope: LifecycleScope, intent: OrderIntent, fees: FeeEvidence, parentId: string | null, nowMs: number) {
     const request = productionRequest(scope, intent);
     return this.ledger.transaction(async (tx, account) => {
       if (account.kill_switch) throw new Error("strike_kill_switch");
+      if (!account.execution_enabled && intent.action === "BUY") throw new Error("strike_stop");
       if (account.blocked_reason) throw new Error("strike_account_blocked");
+      if (this.holder && this.fence) await this.assertFence(tx, this.holder, this.fence);
       const open = await tx.query("SELECT id FROM v13_production_intent WHERE account_id=$1 AND terminal IS NOT TRUE LIMIT 1", [account.id]);
       if (open.rows.length) throw new Error("strike_unresolved_intent");
       const existing = await tx.query("SELECT id FROM v13_production_intent WHERE client_order_id=$1", [request.clientOrderId]);
@@ -83,6 +110,7 @@ export class PostgresStrikeCustody {
 
   async markDispatched(id: string, nowMs: number) {
     return this.ledger.transaction(async (tx, account) => {
+      if (this.holder && this.fence) await this.assertFence(tx, this.holder, this.fence);
       const row = (await tx.query("SELECT state FROM v13_production_intent WHERE id=$1 AND account_id=$2 FOR UPDATE", [id, account.id])).rows[0];
       if (!row || row.state !== "PREPARED") return false;
       await tx.query("UPDATE v13_production_intent SET state='DISPATCHED', dispatch_at=$2 WHERE id=$1", [id, new Date(nowMs)]);

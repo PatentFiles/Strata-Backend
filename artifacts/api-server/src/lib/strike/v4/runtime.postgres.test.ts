@@ -6,7 +6,7 @@ import { feeTermsDigest, fillCash } from "../../warren-value/v3/fees";
 import type { Exchange, Fill, Identity, MarketEvidence, Request, Snapshot as ExchangeSnapshot } from "../../v13-production/types";
 import { evaluate, type Snapshot } from "./engine";
 import { PostgresStrikeCustody } from "./postgresCustody";
-import { runStrikePostgresCycle } from "./postgresRuntime";
+import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgresRuntime";
 import { digest, PARAMETER_HASH } from "./spec";
 
 process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = "true";
@@ -57,6 +57,9 @@ class FixtureExchange implements Exchange {
   settlements: ExchangeSnapshot["settlements"] = [];
   positions: ExchangeSnapshot["positions"] = [];
   throwPost = false;
+  acceptThenTimeout = false;
+  partial = false;
+  fillOnSubmit = true;
   constructor(readonly fees: Snapshot["costs"]["fees"]) {}
   async market(): Promise<MarketEvidence> { throw new Error("unused"); }
   async snapshot(): Promise<ExchangeSnapshot> {
@@ -68,28 +71,36 @@ class FixtureExchange implements Exchange {
     await finalCheck();
     this.posts.push(structuredClone(request));
     if (this.throwPost) throw new Error("simulated_timeout_after_acceptance");
-    const quantity = request.action === "BUY" ? String(request.contracts! * 100) : request.quantityHundredths!;
+    const quantity = !this.fillOnSubmit ? "0" : request.action === "BUY"
+      ? String((this.partial ? request.contracts! / 2 : request.contracts!) * 100) : request.quantityHundredths!;
     const orderId = `order-${request.clientOrderId}`;
-    const cash = fillCash(this.fees, "IOC", request.action, request.limitMicros, Number(quantity));
-    const gross = String(BigInt(quantity) * BigInt(request.limitMicros) / 100n);
-    this.fills.push({ id: randomUUID(), orderId, clientOrderId: request.clientOrderId, market: request.market, side: request.side,
-      action: request.action, quantityHundredths: quantity, priceMicros: request.limitMicros, grossMicros: gross,
-      feeMicros: request.action === "BUY" ? String(BigInt(cash.cashMicros) - BigInt(gross)) : String(BigInt(gross) - BigInt(cash.cashMicros)),
-      occurredAtMs: this.now });
+    if (this.fillOnSubmit && quantity !== "0") {
+      const cash = fillCash(this.fees, "IOC", request.action, request.limitMicros, Number(quantity));
+      const gross = String(BigInt(quantity) * BigInt(request.limitMicros) / 100n);
+      this.fills.push({ id: randomUUID(), orderId, clientOrderId: request.clientOrderId, market: request.market, side: request.side,
+        action: request.action, quantityHundredths: quantity, priceMicros: request.limitMicros, grossMicros: gross,
+        feeMicros: request.action === "BUY" ? String(BigInt(cash.cashMicros) - BigInt(gross)) : String(BigInt(gross) - BigInt(cash.cashMicros)),
+        occurredAtMs: this.now });
+      this.cash += request.action === "BUY" ? -BigInt(cash.cashMicros) : BigInt(cash.cashMicros);
+      const pos = this.positions.find(item => item.market === request.market && item.side === request.side);
+      const next = BigInt(pos?.quantityHundredths ?? "0") + (request.action === "BUY" ? BigInt(quantity) : -BigInt(quantity));
+      if (pos) pos.quantityHundredths = String(next);
+      else this.positions.push({ market: request.market, side: request.side, quantityHundredths: String(next) });
+      this.positions = this.positions.filter(item => item.quantityHundredths !== "0");
+    }
     this.orders.push({ orderId, request, filledHundredths: quantity, terminal: true });
-    this.cash += request.action === "BUY" ? -BigInt(cash.cashMicros) : BigInt(cash.cashMicros);
-    const pos = this.positions.find(item => item.market === request.market && item.side === request.side);
-    const next = BigInt(pos?.quantityHundredths ?? "0") + (request.action === "BUY" ? BigInt(quantity) : -BigInt(quantity));
-    if (pos) pos.quantityHundredths = String(next);
-    else this.positions.push({ market: request.market, side: request.side, quantityHundredths: String(next) });
-    this.positions = this.positions.filter(item => item.quantityHundredths !== "0");
+    if (this.acceptThenTimeout) throw new Error("simulated_timeout_after_acceptance");
     return { orderId };
   }
   async cancel() {}
 }
 
 async function seed() {
-  await pool.query("TRUNCATE v13_production_observation,v13_production_event,v13_production_position,v13_production_intent,v13_production_account,forward_test_evaluations,v13_live_money_policy CASCADE");
+  await pool.query("CREATE SCHEMA IF NOT EXISTS private");
+  await pool.query(`CREATE TABLE IF NOT EXISTS private.strata_strike_worker_fence (
+    execution_account_id text PRIMARY KEY REFERENCES public.v13_production_account(id),
+    holder_id text NOT NULL, fencing_token bigint NOT NULL CHECK (fencing_token > 0), updated_at timestamptz NOT NULL DEFAULT now())`);
+  await pool.query("TRUNCATE private.strata_strike_worker_fence, v13_production_observation,v13_production_event,v13_production_position,v13_production_intent,v13_production_account,forward_test_evaluations,v13_live_money_policy CASCADE");
   await pool.query(`INSERT INTO v13_live_money_policy(id,version,state,strategy_version,strategy_parameter_set_id,strategy_parameter_hash,
     champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,champion_selected_at,
     capital_limit_cents,max_entry_stake_cents,max_entry_all_in_cents,max_open_positions,max_daily_loss_cents,max_total_loss_cents,
@@ -103,6 +114,7 @@ async function seed() {
     kill_switch,execution_enabled,cash_micros,initial_cash_micros)
     VALUES('strike-account','strike-policy',1,2,$1,$2,400000,$2,true,true,false,true,100000000,100000000)`,
   [identity.keyFingerprint, "c".repeat(64)]);
+  await pool.query("UPDATE v13_production_account SET owner_user_id='11111111-1111-4111-8111-111111111111' WHERE id='strike-account'");
 }
 
 test("authorized disposable postgres lifecycle reserves, fills, reconciles and refuses a replay", async () => {
@@ -187,4 +199,77 @@ test("disabled flag refuses the postgres path before any reservation", async () 
   assert.equal(exchange.posts.length, 0);
   const reserved = (await pool.query("SELECT reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
   assert.equal(reserved.reserved_micros, "0");
+});
+
+test("postgres partial fill, unfilled IOC, stop, kill and restart recovery stay isolated", async () => {
+  await seed();
+  const partialExchange = new FixtureExchange(fixture().costs.fees);
+  partialExchange.partial = true;
+  const partialCustody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  const partial = await runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: partialCustody,
+    exchange: partialExchange, identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs });
+  assert.equal(partial.reconciled, true);
+  const partialQty = (await pool.query("SELECT quantity_hundredths::text AS quantity FROM v13_production_position WHERE account_id='strike-account' AND quantity_hundredths>0")).rows[0];
+  assert.ok(partialQty && BigInt(partialQty.quantity) > 0n);
+  const partialIntent = await partialCustody.intent(partial.intentId!);
+  const partialAccount = await partialCustody.ledger.readAccount();
+  assert.equal(partialIntent?.terminal, true);
+  assert.ok(BigInt(partialIntent!.filled_hundredths) > 0n);
+  assert.equal(partialAccount.reserved_micros, (await pool.query("SELECT exit_fee_micros::text FROM v13_production_intent WHERE id=$1", [partial.intentId])).rows[0].exit_fee_micros);
+  assert.ok(BigInt(partialAccount.reserved_micros) > 0n);
+
+  await seed();
+  const cancelExchange = new FixtureExchange(fixture().costs.fees);
+  cancelExchange.fillOnSubmit = false;
+  const cancelCustody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  const canceled = await runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: cancelCustody,
+    exchange: cancelExchange, identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs });
+  assert.equal(canceled.reconciled, true);
+  assert.equal((await cancelCustody.ledger.readAccount()).reserved_micros, "0");
+  assert.equal((await pool.query("SELECT coalesce(sum(quantity_hundredths),0)::text AS quantity FROM v13_production_position WHERE account_id='strike-account'")).rows[0].quantity, "0");
+
+  await seed();
+  await pool.query("UPDATE v13_production_account SET execution_enabled=false WHERE id='strike-account'");
+  const stopped = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  await assert.rejects(() => runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: stopped,
+    exchange: new FixtureExchange(fixture().costs.fees), identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs }), /strike_stop/);
+  assert.equal((await stopped.ledger.readAccount()).reserved_micros, "0");
+
+  await seed();
+  await pool.query("UPDATE v13_production_account SET kill_switch=true WHERE id='strike-account'");
+  const killed = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  await assert.rejects(() => runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: killed,
+    exchange: new FixtureExchange(fixture().costs.fees), identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs }), /strike_kill_switch/);
+
+  await seed();
+  const crashExchange = new FixtureExchange(fixture().costs.fees);
+  const crashCustody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  await crashCustody.claimFence("strike-worker");
+  const crashIntent = evaluate(fixture(), implementation).intent!;
+  const prepared = await crashCustody.prepare(scope, crashIntent, fixture().costs.fees, null, fixture().market.settlement.nowMs);
+  assert.equal(await crashCustody.markDispatched(prepared.id, fixture().market.settlement.nowMs), true);
+  await crashExchange.submit(prepared.request, async () => undefined);
+  assert.equal(crashExchange.posts.length, 1);
+  const restarted = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  const recovered = await recoverStrikePostgresDispatch({ custody: restarted, exchange: crashExchange, identity, nowMs: fixture().market.settlement.nowMs });
+  assert.equal(recovered.reason, "RECOVERED");
+  assert.equal(recovered.ordersSubmitted, 0);
+  assert.equal(crashExchange.posts.length, 1);
+  assert.equal((await restarted.intent(prepared.id))?.terminal, true);
+
+  await seed();
+  await pool.query(`INSERT INTO v13_production_account(id,owner_user_id,policy_id,subaccount,exchange_index,key_fingerprint,
+    commissioning_digest,minimum_exit_micros,fee_artifact_digest,cash_precision_verified,commissioned,
+    kill_switch,execution_enabled,cash_micros,initial_cash_micros)
+    VALUES('strike-account-b','22222222-2222-4222-8222-222222222222','strike-policy',1,2,$1,$2,400000,$2,true,true,false,true,100000000,100000000)`,
+  ["d".repeat(64), "c".repeat(64)]);
+  const ownerA = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  const held = new FixtureExchange(fixture().costs.fees);
+  held.throwPost = true;
+  const left = await runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: ownerA,
+    exchange: held, identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs });
+  const ownerB = new PostgresStrikeCustody(pool, "strike-account-b", scope.policyHash);
+  assert.equal(await ownerB.intent(left.intentId!), undefined);
+  assert.equal(await ownerB.unresolved(), undefined);
+  assert.equal((await ownerA.unresolved())?.id, left.intentId);
 });

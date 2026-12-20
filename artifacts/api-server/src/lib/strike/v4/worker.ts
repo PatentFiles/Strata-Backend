@@ -26,5 +26,9 @@ export function strikeWorkerState() {
 }
 
 export function startStrikeRuntimeIfAuthorized(env: NodeJS.ProcessEnv = process.env) {
-  return startStrikeWorker("strike-worker", env);
+  const started = startStrikeWorker("strike-worker", env);
+  if (!started.started) return { ...started, ordersSubmitted: 0 as const, mode: "DISABLED" as const };
+  // Authorization starts the worker fence only. Market ingestion and order
+  // submission stay outside process startup and remain separately gated.
+  return { ...started, ordersSubmitted: 0 as const, mode: "AUTHORIZED_IDLE" as const };
 }

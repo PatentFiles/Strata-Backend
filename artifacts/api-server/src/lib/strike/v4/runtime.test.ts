@@ -6,6 +6,7 @@ import type { Exchange, Fill, Identity, MarketEvidence, Request, Snapshot as Exc
 import { wireClientOrderId } from "./wire";
 import { evaluate, type Snapshot } from "./engine";
 import { MemoryStrikeCustody } from "./memoryCustody";
+import { matchDispatchHistory, proposeFromHistory } from "./dispatchHistory";
 import { classifyDispatchedIntent, proposeTerminalCorrection } from "./recovery";
 import { runStrikeMemoryCycle } from "./runtime";
 import { selectStrikeStrategy, STRIKE_SELECT_CONFIRM } from "./selection";
@@ -199,6 +200,34 @@ test("partial fill keeps the owned quantity and stale fence cannot dispatch", as
   assert.ok((custody.openPosition()?.quantity ?? 0n) > 0n);
   custody.start("other");
   assert.throws(() => custody.assertFence("worker", fence), /fence/);
+});
+
+test("STOP blocks entries and KILL blocks every new reservation", async () => {
+  authorize();
+  const x = fixture();
+  const custody = new MemoryStrikeCustody(1_000_000_000n);
+  const fence = custody.start("worker");
+  custody.stop = true;
+  assert.throws(() => custody.prepare(scope, evaluate(x, implementation).intent!, x.costs.fees, null, "worker", fence), /strike_stop/);
+  custody.stop = false;
+  custody.kill = true;
+  assert.throws(() => custody.prepare(scope, evaluate(x, implementation).intent!, x.costs.fees, null, "worker", fence), /strike_kill_switch/);
+  assert.equal(custody.reservedMicros, 0n);
+});
+
+test("incomplete exchange history cannot propose a terminal correction", () => {
+  const local = { id: "60c26aba-437d-4695-9248-ac238e9efabc", clientOrderId: "v13p-60c26aba-437d-4695-9248-ac238e9efabc",
+    state: "DISPATCHED", terminal: false, exchangeOrderId: null, filledHundredths: "0", kind: "EXIT" as const };
+  const incomplete = matchDispatchHistory({ clientOrderId: local.clientOrderId, market: "KXBTC15M-26NOV251345-45", orders: [], fills: [], pagesComplete: false });
+  const proposal = proposeFromHistory(local, incomplete, true, true);
+  assert.equal(proposal.reason, "exchange_history_incomplete");
+  assert.equal(proposal.proposedTerminal, false);
+  assert.equal(proposal.writesAuthorized, false);
+  const absent = matchDispatchHistory({ clientOrderId: local.clientOrderId, market: "KXBTC15M-26NOV251345-45",
+    orders: [{ clientOrderId: "v13p-other", orderId: "o", status: "canceled", filledHundredths: "0", ticker: "KXBTC15M-26NOV251345-45" }],
+    fills: [], pagesComplete: true });
+  assert.equal(absent.hit, null);
+  assert.equal(proposeFromHistory(local, absent, true, true).reason, "ACK_ABSENT_AFTER_FINAL_SETTLEMENT");
 });
 
 test("selection stays refused without activation and recovery never resends", async () => {
