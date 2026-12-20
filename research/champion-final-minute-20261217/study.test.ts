@@ -8,6 +8,19 @@ test('same-market comparison uses unchanged Champion classifier, counts displace
  for(const l of r.lanes){assert.equal(l.trades.length,1,JSON.stringify(l));const t=l.trades[0]!;assert.ok(t.quantityHundredths>0&&BigInt(t.costMicros)<=15000000n);assert.equal(t.modeledFill,true);assert.ok(t.payoutMicros!==null);assert.equal(BigInt(t.netMicros!),BigInt(t.payoutMicros!)-BigInt(t.costMicros));if(l.variant==='COMBINED')assert.equal(t.origin,'FINAL_30S');}
  assert.equal(r.executionAuthority,'NONE');assert.equal(r.qualifyingCapture,false,'synthetic fixtures are not empirical proof');assert.equal(r.profitabilityEstablished,false);
 });
+test('matched shadow additions are report-only and no common evidence means UNSCORED',()=>{
+ const price=(at:number)=>CLOSE-at>27000?50002:CLOSE-at>26000?49999:50001;
+ const r=run(capture({price}));assert.equal(r.ordersSubmitted,0);
+ for(const c of r.comparisons){
+  assert.equal(c.comparisonStatus,'SCORED');
+  assert.deepEqual(c.addedMarkets,[TICKER]);
+  assert.deepEqual(c.shadowHandoffs,[{kind:'CHAMPION_PLUS_SHADOW_HANDOFF_V1',source:'FINAL_30S',destination:'CHAMPION_AUDIT',market:TICKER,side:'yes',
+    qualifiedAtMs:CLOSE-26000+5,executionAuthority:'NONE',delivery:'REPORT_ONLY'}]);
+ }
+ for(const c of run(capture()).comparisons)assert.deepEqual(c.shadowHandoffs,[]);
+ const missing=run(capture({price,alter:e=>e.kind==='FEE'&&e.payload.mode==='DURABLE'?null:e}));
+ for(const c of missing.comparisons){assert.equal(c.comparisonStatus,'UNSCORED');assert.deepEqual(c.shadowHandoffs,[]);}
+});
 test('Champion keeps tie priority, with one entry per market and no delayed replacement',()=>{
  const r=run(capture({price:at=>CLOSE-at>26000?50002:CLOSE-at>25000?49990:50010}));
  assert.ok(r.signals.some(s=>s.champion&&s.final30));
@@ -331,3 +344,4 @@ test('unrelated event override does not affect matched ticker receipts; a lifecy
  assert.ok(affected.coverage[0]!.reasons.includes('FEE_LIFECYCLE_CONTINUITY_UNPROVEN'));
  for(const l of affected.lanes)assert.equal(l.trades.length,0);
 });
+
