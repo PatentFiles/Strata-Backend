@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { evaluateRecordedMarket } from './decisionCapture.mjs';
 
 const KALSHI = 'https://external-api.kalshi.com/trade-api/v2';
 const COINBASE = 'https://api.exchange.coinbase.com/products/BTC-USD/ticker';
@@ -146,6 +147,7 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
     kind: 'MARKET_PAGE', observedMs: started, receivedMs: open.receivedMs, sha256: open.sha256,
     source: open.url, reconstructed: false, ticker: market?.ticker ?? null, openMarkets: selected.length,
   }];
+  let seq = 0;
   for (const row of selected) {
     records.push({
       kind: 'MARKET', ticker: row.ticker, observedMs: open.receivedMs, receivedMs: open.receivedMs,
@@ -168,6 +170,10 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
         yesBid, noBid, yesAsk, noAsk, spread: yesAsk != null && yesBid != null ? round4(yesAsk - yesBid) : null,
         yesLiquidityContracts: depth(yesBids), noLiquidityContracts: depth(noBids),
         liquidityContracts: depth(yesBids) },
+      evaluateRecordedMarket({
+        root, market: { ticker: row.ticker, openTime: row.open_time, closeTime: row.close_time, floorStrike: row.floor_strike },
+        book: book.json, bookReceivedMs: book.receivedMs, nowMs: now(), seq: ++seq,
+      }),
       { kind: 'TRADES', ticker: row.ticker, observedMs: trades.receivedMs, receivedMs: trades.receivedMs,
         sha256: trades.sha256, source: trades.url, reconstructed: false,
         count: Array.isArray(trades.json.trades) ? trades.json.trades.length : 0,
@@ -201,10 +207,12 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
     records.push({ kind: 'SETTLEMENT', missing: true, reconstructed: false });
   }
   records.push(readBrti(now(), root));
-  records.push({
-    kind: 'MODEL', missing: true, reconstructed: false,
-    reason: 'Settlement probability requires BRTI observations this public recorder does not possess.',
-  });
+  if (!selected.length) {
+    records.push({
+      kind: 'DECISION', missing: true, reconstructed: false,
+      reason: 'NO_OPEN_MARKET', ordersSubmitted: 0, financialWrites: 0,
+    });
+  }
   const receivedMs = now();
   for (const row of records) {
     if (row.observedMs != null) clock(row.observedMs, row.receivedMs ?? receivedMs);
@@ -216,7 +224,7 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
     coinbase: records.some(row => row.kind === 'COINBASE_BTC_USD' && row.missing),
     settlement: records.some(row => row.kind === 'SETTLEMENT' && row.missing),
     brti: records.some(row => row.kind === 'BRTI' && row.missing),
-    model: true,
+    model: !records.some(row => row.kind === 'DECISION' && row.missing === false && Number.isFinite(row.yesProbability)),
   };
   const body = {
     schema: 'STRIKE_MARKET_INTELLIGENCE_V1', strategyId: 'strike-quantitative-v4',
@@ -233,7 +241,7 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
     records,
   };
   rejectSecrets(body);
-  const digest = sha(records.map(row => row.sha256 ?? `${row.kind}:${row.missing ? 'missing' : 'present'}:${row.ticker ?? ''}`).join('|'));
+  const digest = sha(records.map(row => row.sha256 ?? `${row.kind}:${row.missing ? 'missing' : 'present'}:${row.ticker ?? ''}:${row.observedMs ?? ''}:${row.decisionDigest ?? row.reason ?? ''}`).join('|'));
   const dir = partition(root, receivedMs);
   const existing = readdirSync(dir).find(name => name.endsWith(`-${digest.slice(0, 12)}.json`));
   if (existing) {
