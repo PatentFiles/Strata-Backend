@@ -62,7 +62,10 @@
        AND previous.service_binding->>'issuerRevision' ~ '^[0-9a-f]{40}$'
        AND previous.service_binding->>'issuerSourceDigest' ~ '^[0-9a-f]{64}$'
        AND previous.service_binding->>'issuerRevision'<>binding->>'issuerRevision'
-       AND previous.service_binding->>'issuerSourceDigest'<>binding->>'issuerSourceDigest'
+       -- Strategy-only releases may retain identical issuer code. The exact
+       -- predecessor, changed revision, account, signer, unused scope and
+       -- unchanged deadline still bind this metadata-only transition.
+       AND binding->>'issuerSourceDigest' ~ '^[a-f0-9]{64}$'
        AND previous.service_binding-ARRAY['issuerRevision','issuerSourceDigest']
           =binding-ARRAY['issuerRevision','issuerSourceDigest']) IS NOT TRUE
     THEN RAISE EXCEPTION 'custody_predecessor_drift'; END IF;
