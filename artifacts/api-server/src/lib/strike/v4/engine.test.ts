@@ -9,7 +9,7 @@ import { admit, claimQuote, evaluate, type Snapshot } from "./engine";
 import { appendLifecycle, createLifecycle, replayLifecycle } from "./lifecycle";
 import { classifyRead, intelligence } from "./market";
 import { adoptEnsemble } from "./models";
-import { closedProductionBinding, closedRestartRecovery, fixedRiskContracts, productionDispatch, readinessReport, refuseStrikeSelection, sizingComparison } from "./production";
+import { closedLiveTrial, closedProductionBinding, closedRestartRecovery, fixedRiskContracts, productionDispatch, readinessReport, refuseStrikeSelection, sizingComparison } from "./production";
 import { digest, PARAMETER_HASH, STRIKE, verifyConfig } from "./spec";
 
 const closeMs = Date.UTC(2026, 11, 19, 19, 30), openMs = closeMs - 900_000;
@@ -322,5 +322,6 @@ test("admit finishes a durable plan after a crash before claim", t => {
   assert.equal(sizingComparison(8, 3, true).chosenContracts, 3);
   assert.equal(sizingComparison(8, 3, true).escalatedAfterLoss, false);
   assert.equal(closedRestartRecovery("UNKNOWN").dispatched, false);
+  assert.equal(closedLiveTrial({ ownerId: "owner", capitalMicros: "1000000" }).activated, false);
   assert.equal(adoptEnsemble({ A_SETTLEMENT: { markets: 12, brier: 0.2 } }).reason, "INSUFFICIENT_MARKETS");
 });

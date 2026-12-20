@@ -39,12 +39,13 @@ try {
   if (command === 'identity') {
     emit({ ...identity, inputs, executionAuthority: STRIKE.executionAuthority });
   } else if (command === 'test') {
-    bundle([`${dir}/engine.test.ts`, `${dir}/lifecycle.test.ts`, 'src/routes/strikeV4.test.ts'], ['express']);
+    bundle([`${dir}/engine.test.ts`, `${dir}/lifecycle.test.ts`, `${dir}/runtime.test.ts`, 'src/routes/strikeV4.test.ts'], ['express']);
     const child = spawnSync(process.execPath, ['--test', join(core, 'engine.test.cjs'),
-      join(core, 'lifecycle.test.cjs'), join(out, 'routes/strikeV4.test.cjs'),
+      join(core, 'lifecycle.test.cjs'), join(core, 'runtime.test.cjs'), join(out, 'routes/strikeV4.test.cjs'),
       join(here, 'validate.test.mjs'), join(here, 'recorder.test.mjs'),
       join(here, 'calibration.test.mjs'), join(here, 'qualification.test.mjs'),
-      join(here, 'service.test.mjs')], { stdio: 'inherit', cwd: api });
+      join(here, 'service.test.mjs'), join(here, 'brtiConsume.test.mjs'),
+      join(here, 'marketEvaluation.test.mjs')], { stdio: 'inherit', cwd: api });
     process.exitCode = child.status ?? 1;
   } else if (command === 'evaluate' && args.length === 1) {
     emit(evaluate(load(args[0]), implementationHash));

@@ -1,0 +1,147 @@
+import { digest, STRIKE } from "./spec";
+import type { MarketInput } from "./market";
+
+const KALSHI = "https://external-api.kalshi.com/trade-api/v2";
+const TICKER = /^KXBTC15M-\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])(?:00|15|30|45)(?:-(?:00|15|30|45))?$/;
+
+export type BrtiTick = { sourceAtMs: number; receivedAtMs: number; priceUsd: string };
+
+export type BrtiObservation = {
+  source: "EXISTING_BRTI_PUBLISHER";
+  indexId: "BRTI";
+  channel: "cfbenchmarks_value";
+  priceUsd: number;
+  sourceAtMs: number;
+  receivedAtMs: number;
+  tradingAuthority: false;
+  credentialsStored: false;
+};
+
+/** Accepts only the existing authenticated BRTI publisher. Coinbase is never BRTI. */
+export function acceptWorkerBrti(value: unknown, nowMs: number, previous: BrtiTick | null):
+  { ok: true; duplicate: boolean; tick: BrtiTick } | { ok: false; reason: string } {
+  if (!value || typeof value !== "object") return { ok: false, reason: "BRTI_MISSING" };
+  const row = value as Record<string, unknown>;
+  if (row.source !== "EXISTING_BRTI_PUBLISHER" || row.indexId !== "BRTI" || row.channel !== "cfbenchmarks_value") {
+    return { ok: false, reason: "NOT_BRTI" };
+  }
+  if (row.tradingAuthority !== false || row.credentialsStored !== false) return { ok: false, reason: "BRTI_AUTHORITY" };
+  if (typeof row.priceUsd !== "number" || !Number.isFinite(row.priceUsd) || row.priceUsd <= 0) return { ok: false, reason: "BRTI_PRICE" };
+  if (typeof row.sourceAtMs !== "number" || typeof row.receivedAtMs !== "number"
+    || !Number.isFinite(row.sourceAtMs) || !Number.isFinite(row.receivedAtMs)) return { ok: false, reason: "BRTI_CLOCK" };
+  if (row.sourceAtMs > nowMs + 2_000 || nowMs - row.sourceAtMs > 5_000) return { ok: false, reason: "BRTI_STALE" };
+  if (previous && row.sourceAtMs < previous.sourceAtMs) return { ok: false, reason: "BRTI_SEQUENCE" };
+  if (previous && row.sourceAtMs === previous.sourceAtMs && String(row.priceUsd) !== previous.priceUsd) {
+    return { ok: false, reason: "BRTI_DUPLICATE_CONFLICT" };
+  }
+  const duplicate = Boolean(previous && row.sourceAtMs === previous.sourceAtMs);
+  return {
+    ok: true,
+    duplicate,
+    tick: { sourceAtMs: row.sourceAtMs, receivedAtMs: row.receivedAtMs, priceUsd: String(row.priceUsd) },
+  };
+}
+
+export function appendBrtiTick(ticks: BrtiTick[], tick: BrtiTick, limit = 180) {
+  const last = ticks.at(-1);
+  if (last && tick.sourceAtMs === last.sourceAtMs) return ticks;
+  if (last && tick.sourceAtMs < last.sourceAtMs) throw new Error("strike_brti_sequence");
+  const next = [...ticks, tick];
+  return next.length > limit ? next.slice(next.length - limit) : next;
+}
+
+export function settlementWindowComplete(ticks: BrtiTick[], closeMs: number) {
+  const start = closeMs - STRIKE.windowMs;
+  const window = ticks.filter(tick => tick.sourceAtMs > start && tick.sourceAtMs <= closeMs);
+  return window.length >= 60;
+}
+
+function levels(value: unknown) {
+  if (!Array.isArray(value)) return null;
+  const rows: [string, string][] = [];
+  for (const item of value) {
+    if (!Array.isArray(item) || item.length < 2) return null;
+    rows.push([String(item[0]), String(item[1])]);
+  }
+  return rows;
+}
+
+export function bookFrame(ticker: string, book: unknown, receivedAtMs: number, seq: number) {
+  if (!TICKER.test(ticker) || !book || typeof book !== "object") return null;
+  const fp = (book as { orderbook_fp?: { yes_dollars?: unknown; no_dollars?: unknown } }).orderbook_fp;
+  const yes = levels(fp?.yes_dollars);
+  const no = levels(fp?.no_dollars);
+  if (!yes || !no || yes.length === 0 || no.length === 0) return null;
+  return {
+    connection: "strike-worker",
+    receivedAtMs,
+    updateIntervalMs: 0 as const,
+    frame: {
+      sid: 1, seq, type: "orderbook_snapshot" as const,
+      msg: { market_ticker: ticker, clock: seq, ts_ms: receivedAtMs, yes_dollars_fp: yes, no_dollars_fp: no },
+    },
+  };
+}
+
+export function marketTerms(input: { ticker: string; openMs: number; closeMs: number; targetUsd: string }) {
+  if (!TICKER.test(input.ticker) || input.closeMs !== input.openMs + STRIKE.durationMs) return null;
+  if (!/^\d{1,9}(\.\d{1,2})?$/.test(input.targetUsd)) return null;
+  const terms = {
+    market: input.ticker, openMs: input.openMs, closeMs: input.closeMs, targetUsd: input.targetUsd,
+    source: "CF_BRTI" as const, roundDigits: 2 as const, comparison: "greater_or_equal" as const,
+    windowMs: 60000 as const, rulesDigest: digest({ series: STRIKE.series, source: "CF_BRTI" }), tickMicros: 100,
+  };
+  return { terms, officialTermsDigest: digest(terms) };
+}
+
+export function buildMarketInput(input: {
+  ticker: string; openMs: number; closeMs: number; targetUsd: string; nowMs: number;
+  ticks: BrtiTick[]; book: unknown; bookReceivedMs: number; seq: number;
+}): { ok: true; market: MarketInput } | { ok: false; reason: string } {
+  const built = marketTerms(input);
+  if (!built) return { ok: false, reason: "MARKET_TERMS" };
+  if (input.ticks.length < 121) return { ok: false, reason: "BRTI_WINDOW_INCOMPLETE" };
+  const frame = bookFrame(input.ticker, input.book, input.bookReceivedMs, input.seq);
+  if (!frame) return { ok: false, reason: "BOOK_MISSING" };
+  const last = input.ticks.at(-1)!;
+  return {
+    ok: true,
+    market: {
+      terms: built.terms,
+      status: { market: input.ticker, state: "active", result: null, readStartMs: input.nowMs, observedMs: last.sourceAtMs, receivedMs: input.nowMs },
+      discovery: null,
+      settlement: {
+        market: input.ticker, openMs: input.openMs, closeMs: input.closeMs, nowMs: input.nowMs,
+        targetUsd: input.targetUsd, reference: "BRTI_1HZ", officialTermsDigest: built.officialTermsDigest,
+        ticks: input.ticks.slice(-121).map(tick => ({ sourceAtMs: tick.sourceAtMs, receivedAtMs: tick.receivedAtMs, priceUsd: tick.priceUsd })),
+        window: null,
+      },
+      frames: [frame],
+    },
+  };
+}
+
+export async function fetchPublicMarket(fetchImpl: typeof fetch = fetch) {
+  const response = await fetchImpl(`${KALSHI}/markets?series_ticker=KXBTC15M&status=open&limit=5`, {
+    method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
+    headers: { accept: "application/json" },
+  });
+  if (!response.ok) return { ok: false as const, reason: "MARKET_UNAVAILABLE" };
+  const body = await response.json() as { markets?: Array<Record<string, unknown>> };
+  const row = (body.markets ?? []).find(item => typeof item.ticker === "string" && TICKER.test(item.ticker)
+    && (item.status === "active" || item.status === "open"));
+  if (!row || typeof row.ticker !== "string") return { ok: false as const, reason: "MARKET_UNAVAILABLE" };
+  const openMs = Date.parse(String(row.open_time ?? ""));
+  const closeMs = Date.parse(String(row.close_time ?? ""));
+  const targetUsd = String(row.floor_strike ?? "");
+  if (!Number.isFinite(openMs) || !Number.isFinite(closeMs)) return { ok: false as const, reason: "MARKET_CLOCK" };
+  const bookResponse = await fetchImpl(`${KALSHI}/markets/${encodeURIComponent(row.ticker)}/orderbook`, {
+    method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
+    headers: { accept: "application/json" },
+  });
+  if (!bookResponse.ok) return { ok: false as const, reason: "BOOK_UNAVAILABLE" };
+  return {
+    ok: true as const, ticker: row.ticker, openMs, closeMs, targetUsd,
+    book: await bookResponse.json(), bookReceivedMs: Date.now(),
+  };
+}

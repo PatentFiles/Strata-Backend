@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const KALSHI = 'https://external-api.kalshi.com/trade-api/v2';
@@ -79,10 +79,39 @@ export function retain(root, keepDays = 14, now = Date.now()) {
       removed++;
     }
   }
+  const brti = join(root, 'brti');
+  if (existsSync(brti)) {
+    for (const name of readdirSync(brti, { withFileTypes: true })) {
+      if (!name.isDirectory() || !/^\d{4}-\d{2}-\d{2}$/.test(name.name)) continue;
+      if (now - Date.parse(`${name.name}T00:00:00Z`) > keepDays * 86_400_000) {
+        rmSync(join(brti, name.name), { recursive: true, force: true });
+        removed++;
+      }
+    }
+  }
   return removed;
 }
 
-function readBrti(now) {
+function latestStoredBrti(root, now) {
+  const day = new Date(now).toISOString().slice(0, 10);
+  const path = join(root, 'brti', day, 'samples.jsonl');
+  if (!existsSync(path)) return null;
+  const lines = readFileSync(path, 'utf8').trim().split('\n').filter(Boolean);
+  if (!lines.length) return null;
+  const row = JSON.parse(lines[lines.length - 1]);
+  if (row?.source !== 'EXISTING_BRTI_PUBLISHER' || row.indexId !== 'BRTI' || !Number.isFinite(row.priceUsd)
+    || !Number.isFinite(row.observedMs) || now - row.observedMs > 3_000) return null;
+  return {
+    kind: 'BRTI', missing: false, reconstructed: false, source: 'EXISTING_BRTI_PUBLISHER',
+    indexId: 'BRTI', priceUsd: row.priceUsd, observedMs: row.observedMs, receivedMs: row.receivedMs ?? now,
+    sequence: row.sequence ?? row.observedMs, finalMinuteAverageUsd: row.finalMinuteAverageUsd ?? null,
+    finalMinuteWindowSize: row.finalMinuteWindowSize ?? null,
+  };
+}
+
+function readBrti(now, root) {
+  const latest = root ? latestStoredBrti(root, now) : null;
+  if (latest) return latest;
   const brtiPath = process.env.STRIKE_BRTI_SNAPSHOT;
   if (!brtiPath) {
     return {
@@ -171,7 +200,7 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
   } catch {
     records.push({ kind: 'SETTLEMENT', missing: true, reconstructed: false });
   }
-  records.push(readBrti(now()));
+  records.push(readBrti(now(), root));
   records.push({
     kind: 'MODEL', missing: true, reconstructed: false,
     reason: 'Settlement probability requires BRTI observations this public recorder does not possess.',

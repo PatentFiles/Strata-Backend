@@ -2,8 +2,8 @@ import { cashReservation, type FeeEvidence } from "../../warren-value/v3/fees";
 import { clientOrderId, type LifecycleScope, type OrderIntent } from "./lifecycle";
 import { PARAMETER_HASH, STRIKE } from "./spec";
 
-/** Production binding stays closed. This module never signs, submits, reserves
- * cash in the ledger, or schedules a worker. */
+/** Default production binding stays closed. The live-capable runtime is separate
+ * and remains disabled until explicit activation authorization. */
 export const STRIKE_PRODUCTION = Object.freeze({
   strategyId: STRIKE.id,
   version: STRIKE.version,
@@ -64,7 +64,7 @@ export function readinessReport(input: {
     softwareImplementation: "COMPLETE_RESEARCH_PATH",
     database: "NO_STRIKE_MIGRATION_REQUIRED",
     marketData: input.recorderFresh ? "RECORDING" : "RECORDER_NOT_FRESH",
-    executionInfrastructure: "BOUND_CLOSED",
+    executionInfrastructure: "IMPLEMENTED_DISABLED",
     account: "UNCHANGED",
     quantitativeEvidence: markets >= 200 ? "SAMPLE_PRESENT_NOT_ADOPTED" : "INSUFFICIENT_MARKETS",
     liveActivation: "DISABLED",
@@ -93,6 +93,22 @@ export function sizingComparison(kellyContracts: number, fixedContracts: number,
     martingale: false as const,
     escalatedAfterLoss: false as const,
     previousLoss,
+  };
+}
+
+/** Controlled live-trial gate. Preparation is local. Activation stays refused. */
+export function closedLiveTrial(input: { ownerId?: string; capitalMicros?: string; marketCapMicros?: string } = {}) {
+  return {
+    ...productionDispatch(),
+    ownerSpecific: Boolean(input.ownerId),
+    explicitStrategySelectionRequired: true,
+    boundedPerMarketExposure: input.marketCapMicros ?? null,
+    ownerConfiguredCapital: input.capitalMicros ?? null,
+    orderSubmissionVerified: false,
+    automaticReconciliation: "READ_ONLY_UNTIL_AUTHORIZED",
+    stopAndKill: "REQUIRED",
+    activated: false as const,
+    reason: STRIKE_PRODUCTION.reason,
   };
 }
 

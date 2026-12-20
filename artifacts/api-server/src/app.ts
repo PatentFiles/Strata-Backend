@@ -2,6 +2,7 @@ import {executionRouterSurface} from './lib/strata/executionRouterSurface';
 import {createStrataAccess,verifySupabaseAccessToken,remoteJwks} from './lib/strata/supabaseAuth';
 import {pool} from '@workspace/db';
 import {executionRuntimeRole,isolatedWarrenSurface} from './lib/strata/warrenRuntimeBoundary';
+import {strikeBrtiExportHandler} from './lib/strikeBrtiExport';
 import {ownerUnknownRecoveryCandidateCache} from "./middlewares/ownerUnknownRecoveryCandidateCache";
 import express, { type Express } from "express";
 import cors from "cors";
@@ -28,6 +29,7 @@ import {
 } from "./routes/pairCommissioningApproval";
 
 const app: Express = express();
+app.get("/internal/strike-brti", strikeBrtiExportHandler());
 app.use(isolatedWarrenSurface(executionRuntimeRole()));
 if(executionRuntimeRole()==='ROUTER'){
  const origins=(process.env.STRATA_WEB_ORIGIN??'').split(',').map(x=>x.trim());

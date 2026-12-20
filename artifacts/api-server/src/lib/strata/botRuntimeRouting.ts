@@ -20,6 +20,10 @@ export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessio
    if(pending.has(input.accountId))return refused('bot_runtime_start_in_progress');
    const pin:Pending={owner:input.userId,cancelled:false};pending.set(input.accountId,pin);
    try{
+    if(process.env.STRATA_STRIKE_V4_LIVE_ENABLED==='true'){
+     const strike=await db.query(`SELECT strategy_id FROM private.strata_owner_strike_selection WHERE owner_user_id=$1::uuid AND execution_account_id=$2`,[input.userId,input.accountId]).catch(()=>({rows:[]}));
+     if(strike.rows[0]?.strategy_id==='strike-quantitative-v4')return refused('strike_runtime_selected');
+    }
     const chosen=select(await ownedRuntimeBot(db,input.userId,input.accountId));
     if(pin.cancelled)return refused('bot_runtime_start_cancelled');
     const scheduled=active(input.userId,input.accountId);

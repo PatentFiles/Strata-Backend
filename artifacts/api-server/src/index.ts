@@ -8,6 +8,7 @@ import { logger } from "./lib/logger";
 import { REVIEWED_RELEASE } from "./lib/strata/reviewedRelease";
 import { isV13DevelopmentStaged } from "./lib/v13DevelopmentStaging";
 import { startKalshiBrtiShadowFeed } from "./lib/kalshiBrtiShadowStream";
+import { startStrikeRuntimeIfAuthorized } from "./lib/strike/v4/worker";
 import { startTriangulatedMarketObserver } from "./lib/strataResearchMarketObserver";
 import { startShadowObserver } from "./lib/shadowLive";
 import { startFeeArtifactMonitor } from "./lib/microLiveFeeApproval";
@@ -104,6 +105,8 @@ const server=app.listen(port, "0.0.0.0", (err) => {
   startHeldPrimaryBalanceProbe();
   // GET-only reference monitor, default OFF; no order capability or live gate.
   startKalshiBrtiShadowFeed();
+  // STRIKE worker starts only when every live activation gate is present.
+  startStrikeRuntimeIfAuthorized();
   // Research-only market-data sockets: default OFF; no trade/order authority.
   startTriangulatedMarketObserver();
 });
