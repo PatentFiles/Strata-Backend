@@ -43,8 +43,11 @@ export class RawStreamObserver {
     const t=this.#target,m=raw.msg;
     const deliver=value=>this.#data.consume({epoch,stream,sequence:raw.seq,ticker:value?t.ticker:'other',value});
     if(stream==='lifecycle'){
-      if(raw.type==='event_lifecycle'||raw.type==='event_fee_update'){
-        if(raw.type==='event_fee_update'&&m.event_ticker===t.ticker.replace(/-[0-9]{2}$/,''))return fail();
+      const eventTicker=t.ticker.replace(/-[0-9]{2}$/,'');
+      if(raw.type==='milestone_updated')return deliver();
+      if(['event_lifecycle','event_fee_update','event_finalized'].includes(raw.type)){
+        if(typeof m.event_ticker!=='string')return fail();
+        if(raw.type!=='event_lifecycle'&&m.event_ticker===eventTicker)return fail();
         return deliver();
       }
       if(raw.type!=='market_lifecycle_v2')return fail();
@@ -56,6 +59,14 @@ export class RawStreamObserver {
         return deliver({...t,exchangeIndex:2,status:'inactive',result:m.result??null,observedAtMs:raw.sending_ts_ms});
       }
       if(!['created','activated','metadata_updated'].includes(m.event_type))return fail();
+      if(m.event_type==='metadata_updated'){
+        // The documented metadata frame need not repeat active state or identity
+        // fields. Compare its strike to existing exact state, without extending it.
+        if(m.strike_type!=='greater_or_equal'||!Number.isFinite(m.floor_strike)||
+           m.floor_strike<=0||m.cap_strike!=null)return fail();
+        if(this.#lifecycle&&this.#lifecycle.strike!==m.floor_strike)return fail();
+        return deliver();
+      }
       const fields=m.event_type==='created'?m.additional_metadata:m;
       const complete=payloadObject(fields)&&m.exchange_index===2&&m.open_ts===t.openMs/1000&&m.close_ts===t.closeMs/1000
         &&fields.strike_type==='greater_or_equal'&&Number.isFinite(fields.floor_strike)&&fields.floor_strike>0
