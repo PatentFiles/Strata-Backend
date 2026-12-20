@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -11,6 +12,13 @@ import { SignJWT } from "jose";
 import { createStrataAccess, verifySupabaseAccessToken } from "../lib/strata/supabaseAuth";
 import { PARAMETER_HASH } from "../lib/strike/v4/spec";
 import { strikeV4Console, strikeV4NoStore, strikeV4Status } from "./strikeV4";
+
+test("STRIKE handlers stay ahead of the Warren runtime boundary", () => {
+  const source = readFileSync("src/routes/strataRouter.ts", "utf8");
+  const strike = source.indexOf('router.use("/me/strike-v4", access.requireUser, strikeV4Status())');
+  const boundary = source.indexOf("if(deps.warrenRuntimeBoundary)router.use('/me',access.requireUser,deps.warrenRuntimeBoundary)");
+  assert.ok(strike > 0 && boundary > strike);
+});
 
 const path = "/api/strata/me/strike-v4";
 const releaseSha = "ab".repeat(20);

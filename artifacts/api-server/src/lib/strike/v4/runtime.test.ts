@@ -10,8 +10,9 @@ import { matchDispatchHistory, proposeFromHistory } from "./dispatchHistory";
 import { classifyDispatchedIntent, proposeTerminalCorrection } from "./recovery";
 import { runStrikeMemoryCycle } from "./runtime";
 import { selectStrikeStrategy, STRIKE_SELECT_CONFIRM } from "./selection";
+import { acceptWorkerBrti, appendBrtiTick, bookFrame, settlementWindowComplete } from "./marketFeed";
 import { digest, PARAMETER_HASH } from "./spec";
-import { startStrikeWorker, stopStrikeWorker } from "./worker";
+import { startStrikeRuntimeIfAuthorized, startStrikeWorker, stopStrikeWorker } from "./worker";
 
 const closeMs = Date.UTC(2026, 11, 19, 19, 30), openMs = closeMs - 900_000;
 const ticker = "KXBTC15M-26DEC191930-30", implementation = digest("fixture");
@@ -247,4 +248,27 @@ test("selection stays refused without activation and recovery never resends", as
     id: "x", clientOrderId: "v13p-x", state: "DISPATCHED", terminal: false, exchangeOrderId: null,
     filledHundredths: "0", kind: "EXIT",
   }, { clientOrderId: "v13p-x", orderId: "ord", status: "canceled", filledHundredths: "0", fills: 0 }, true, true).classification, "CANCELED");
+});
+
+test("worker BRTI ingestion preserves milliseconds and rejects Coinbase, duplicates and gaps", () => {
+  const now = 1_800_000_000_000;
+  const observation = {
+    source: "EXISTING_BRTI_PUBLISHER", indexId: "BRTI", channel: "cfbenchmarks_value",
+    priceUsd: 100100.25, sourceAtMs: now - 250, receivedAtMs: now - 200,
+    tradingAuthority: false, credentialsStored: false,
+  };
+  const accepted = acceptWorkerBrti(observation, now, null);
+  assert.equal(accepted.ok, true);
+  if (!accepted.ok) return;
+  assert.equal(accepted.tick.sourceAtMs, now - 250);
+  assert.equal(acceptWorkerBrti({ ...observation, source: "COINBASE_BTC_USD" }, now, null).ok, false);
+  assert.equal(acceptWorkerBrti(observation, now, accepted.tick).ok, true);
+  assert.equal(acceptWorkerBrti({ ...observation, sourceAtMs: now - 400 }, now, accepted.tick).ok, false);
+  const ticks = appendBrtiTick([], accepted.tick);
+  assert.equal(appendBrtiTick(ticks, accepted.tick).length, 1);
+  const window = Array.from({ length: 60 }, (_, i) => ({ sourceAtMs: closeMs - 59_000 + i * 1000, receivedAtMs: closeMs - 59_000 + i * 1000, priceUsd: "100100" }));
+  assert.equal(settlementWindowComplete(window, closeMs), true);
+  assert.equal(settlementWindowComplete(window.slice(1), closeMs), false);
+  assert.equal(bookFrame(ticker, { orderbook_fp: { yes_dollars: [["0.59", "2"]], no_dollars: [["0.40", "2"]] } }, now, 1)?.frame.msg.ts_ms, now);
+  assert.equal(startStrikeRuntimeIfAuthorized({ NODE_ENV: "production" }).mode, "DISABLED");
 });

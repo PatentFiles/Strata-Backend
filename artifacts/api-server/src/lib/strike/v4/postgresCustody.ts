@@ -40,6 +40,12 @@ export class PostgresStrikeCustody {
     return row as { id: string; state: string; client_order_id: string; request: Request } | undefined;
   }
 
+  async held() {
+    const row = (await this.pool.query(`SELECT id, market, side, quantity_hundredths::text AS quantity_hundredths
+      FROM v13_production_position WHERE account_id=$1 AND quantity_hundredths>0 ORDER BY market LIMIT 1`, [this.accountId])).rows[0];
+    return row as { id: string; market: string; side: "YES" | "NO"; quantity_hundredths: string } | undefined;
+  }
+
   async prepare(scope: LifecycleScope, intent: OrderIntent, fees: FeeEvidence, parentId: string | null, nowMs: number) {
     const request = productionRequest(scope, intent);
     return this.ledger.transaction(async (tx, account) => {
