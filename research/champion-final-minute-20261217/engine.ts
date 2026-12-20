@@ -272,6 +272,10 @@ export class FinalMinuteReplay{
    const baseline=get('CHAMPION'),combined=get('COMBINED'),alone=get('FINAL_30S');
    const displacement=baseline.trades.filter(t=>eligible.has(t.market)&&!combined.trades.some(c=>c.market===t.market&&c.origin==='CHAMPION'&&c.side===t.side&&c.decisionAt===t.decisionAt))
     .map(t=>({market:t.market,baseline:jsonTrade(t),combined:combined.trades.filter(c=>c.market===t.market).map(jsonTrade),reason:'EARLIER_ADDON_OR_DIFFERENT_CAPITAL_PATH'}));
+   // Counterfactual post-settlement report only. Never route this to an order path.
+   const shadowHandoffs=combined.trades.filter(t=>eligible.has(t.market)&&t.origin==='FINAL_30S'&&!baseline.used.has(t.market))
+    .map(t=>({kind:'CHAMPION_PLUS_SHADOW_HANDOFF_V1' as const,source:'FINAL_30S' as const,destination:'CHAMPION_AUDIT' as const,
+     market:t.market,side:t.side,qualifiedAtMs:t.decisionAt,executionAuthority:'NONE' as const,delivery:'REPORT_ONLY' as const}));
    const compare=this.plan.scoutChallengerUsd===11;
    const compareFloor=(original:Lane,candidate:Lane)=>{
     const before=original.trades.filter(t=>eligible.has(t.market)),after=candidate.trades.filter(t=>eligible.has(t.market));
@@ -282,10 +286,10 @@ export class FinalMinuteReplay{
     });
     return {netMicros:String(total(candidate)),deltaFrom8Micros:String(total(candidate)-total(original)),before:before.length,after:after.length,changes};
    };
-   return {mode,latencyMs:latency,eligibleMarkets:eligible.size,
+   return {mode,latencyMs:latency,eligibleMarkets:eligible.size,comparisonStatus:eligible.size?'SCORED':'UNSCORED',
     ...(compare?{scout11:{core:compareFloor(baseline,get('SCOUT_11')),combined:compareFloor(combined,get('COMBINED_SCOUT_11')),
       addonNetDeltaMicros:String(total(get('COMBINED_SCOUT_11'))-total(get('SCOUT_11')))}}:{}),championNetMicros:String(total(baseline)),finalOnlyNetMicros:String(total(alone)),combinedNetMicros:String(total(combined)),
-    incrementalAfterFeeMicros:String(total(combined)-total(baseline)),addedMarkets:combined.trades.filter(t=>eligible.has(t.market)&&t.origin==='FINAL_30S'&&!baseline.trades.some(c=>c.market===t.market)).map(t=>t.market),displacedChampionTrades:displacement};
+    incrementalAfterFeeMicros:String(total(combined)-total(baseline)),addedMarkets:shadowHandoffs.map(t=>t.market),shadowHandoffs,displacedChampionTrades:displacement};
   }));
   return {version:'CHAMPION_FINAL_MINUTE_REPORT_V1',experimentId:this.plan.id,experimentDigest:digest(this.plan),datasetKind:this.plan.datasetKind,plan:this.plan,
    executionAuthority:'NONE',ordersSubmitted:0,productionWrites:0,livePerformanceVerified:false,profitabilityEstablished:false,
@@ -298,3 +302,4 @@ export class FinalMinuteReplay{
  }
 }
 const tradeSettlementFees=new WeakMap<Trade,bigint>();
+
