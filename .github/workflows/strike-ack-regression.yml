@@ -1,0 +1,116 @@
+name: STRIKE research and Champion ACK regression
+
+on:
+  pull_request:
+    branches: [main]
+    paths: &ack_paths
+      - '.github/workflows/strike-ack-regression.yml'
+      - 'research/strike-v4/**'
+      - 'artifacts/api-server/src/lib/strike/v4/**'
+      - 'artifacts/api-server/src/lib/warren-value/v3/**'
+      - 'artifacts/api-server/src/routes/strikeV4*'
+      - 'artifacts/api-server/src/routes/strataRouter.ts'
+      - 'artifacts/api-server/src/lib/strata/supabaseAuth.ts'
+      - 'artifacts/api-server/src/lib/strata/acknowledgedEntryHistoryGap*'
+      - 'artifacts/api-server/src/lib/strata/boundedUnknownEntryReadRunner*'
+      - 'artifacts/api-server/src/lib/strata/championAcknowledgedSnapshot*'
+      - 'artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts'
+      - 'artifacts/api-server/src/lib/strata/personalExchangeRead.ts'
+      - 'artifacts/api-server/src/lib/strata/personalHistoryMappingDiagnostic.ts'
+      - 'artifacts/api-server/src/lib/v13-production/**'
+      - 'artifacts/api-server/scripts/run-v13-disposable-postgres.mjs'
+      - 'artifacts/api-server/package.json'
+      - 'lib/db/**'
+      - 'lib/v13-strategy/**'
+      - 'scripts/ci_native_apt_sources.py'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+  push:
+    branches: [main]
+    paths: *ack_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  strike:
+    name: STRIKE research only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
+      - run: node research/strike-v4/run.mjs identity
+      - run: node research/strike-v4/run.mjs test
+      - run: pnpm --dir artifacts/api-server run test:warren-runtime-isolation
+
+  champion-ack:
+    name: Champion ACK (PG${{ matrix.postgres }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [16, 17]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install disposable PostgreSQL tools
+        run: |
+          python3 scripts/ci_native_apt_sources.py --self-test
+          python3 scripts/ci_native_apt_sources.py
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsS -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-${{ matrix.postgres }}
+          sudo systemctl stop postgresql
+          echo "/usr/lib/postgresql/${{ matrix.postgres }}/bin" >> "$GITHUB_PATH"
+      - name: Verify harness tool selection
+        shell: bash
+        run: |
+          for tool in initdb pg_ctl createdb postgres; do
+            test "$(command -v "$tool")" = "/usr/lib/postgresql/${{ matrix.postgres }}/bin/$tool"
+            "$tool" --version
+          done
+      # The harness bundles only argv[2]; each file needs a separate cluster/run.
+      - name: Check signed snapshot retry, scope loss and cancellation
+        working-directory: artifacts/api-server
+        shell: bash
+        run: |
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/championAcknowledgedSnapshotRetry.test.ts | tee "$RUNNER_TEMP/retry.log"
+          result=$(<"$RUNNER_TEMP/retry.log")
+          [[ $result == *"fill-order gap: original 27 NO"* && $result == *"skipped 0"* && $result == *"todo 0"* ]]
+      - name: Check native worker reconciliation and settlement without repost
+        working-directory: artifacts/api-server
+        shell: bash
+        run: |
+          node scripts/run-v13-disposable-postgres.mjs src/lib/v13-production/championPostAckWorker.postgres.test.ts | tee "$RUNNER_TEMP/worker.log"
+          result=$(<"$RUNNER_TEMP/worker.log")
+          [[ $result == *"Champion post-ACK read retry reconciles exactly once"* && $result == *"skipped 0"* && $result == *"todo 0"* ]]

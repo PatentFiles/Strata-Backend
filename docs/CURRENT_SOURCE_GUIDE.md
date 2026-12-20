@@ -1,8 +1,9 @@
 # Current Strata source and verification guide
 
-Reviewed against backend main `0bdbf1da76da1919f88f3278a883e4646548d8d1`
-on November 4, 2026. This is a source map, not a production health check or
-permission to trade, deploy, change account state, or issue an approval.
+Reviewed against backend main `2982c822c608beaccfd2142c4b4cc9e665aacb41`
+on December 19, 2026. This is a source map, not evidence of a deployed build,
+active strategy, account state or permission to trade. Start with
+[AGENTS.md](../AGENTS.md) for current product and release constraints.
 
 ## Verified execution layers
 
@@ -19,21 +20,43 @@ permission to trade, deploy, change account state, or issue an approval.
   [`microLive.ts`](../artifacts/api-server/src/lib/microLive.ts).
   Its development-only guard is not a description of the separate production
   execution path and must not be relaxed to enable production.
-- Owner-scoped production sessions are constructed in
-  [`sharedPersonalTradingControls.ts`](../artifacts/api-server/src/lib/strata/sharedPersonalTradingControls.ts)
-  and [`personalExecutionSupervisor.ts`](../artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts).
-  The actual executor and durable ledger are
-  [`executor.ts`](../artifacts/api-server/src/lib/v13-production/executor.ts)
-  and [`ledger.ts`](../artifacts/api-server/src/lib/v13-production/ledger.ts).
 - Current Strata authentication is implemented in
   [`supabaseAuth.ts`](../artifacts/api-server/src/lib/strata/supabaseAuth.ts).
   Legacy Clerk routes elsewhere in this repository do not define the current
   owner authentication or authorization contract.
+- The [router](../artifacts/api-server/src/lib/strata/executionRouterSurface.ts)
+  forwards authenticated owner requests according to the DB-owned bot selection.
+  It does not schedule trading. [Session composition](../artifacts/api-server/src/lib/strata/sharedPersonalTradingControls.ts)
+  and [runtime routing](../artifacts/api-server/src/lib/strata/botRuntimeRouting.ts)
+  keep Champion and Warren independently configured, with shared owner-account
+  custody and cash conservation.
+- **Champion C52/C53** uses [V1.3 parameters and classification](../lib/v13-strategy/src),
+  the [Champion supervisor](../artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts)
+  and [production modules](../artifacts/api-server/src/lib/v13-production).
+- **Warren Buffett** uses [its own frozen runtime](../artifacts/api-server/src/lib/warren-runtime/v1),
+  including its own supervisor, worker, direct source, executor, protective exits
+  and ledger. V1 delays crossing confirmation; V2 valuation is normally
+  diagnostic. The separately selected calibrated value experiment is not the
+  default. [Independent V3](../artifacts/api-server/src/lib/warren-value/v3)
+  is evaluation-only; its [native candidate](../research/warren-value-v3/NATIVE-EXECUTION.md)
+  is not installed into live execution.
+- **[STRIKE V4](../research/strike-v4/README.md)** is separately versioned offline
+  research. Only its authenticated, read-only status is mounted; neither the engine
+  nor its local scenario journal is connected to a production worker.
+
+For either live engine, trace `strata/personalExecutionSupervisor.ts` →
+`strata/accountProductionSession.ts` → `v13-production/worker.ts` under its
+own library root. Follow `directEntrySource.ts` for observations, `executor.ts`
+for locked preparation and dispatch, and `strata/personalExchangeRead.ts` plus
+`v13-production/ledger.ts` for signed reconciliation. An acknowledgment is not a
+fill. See the [Strike V4 source audit](strike-v4-audit.md) for parameter identity,
+settlement, post-ACK handling, refusal codes and the deployment-revision comparison.
 
 ## Current process and data boundaries
 
-The current API entrypoint activates the paper-free runtime. The separately deployed
-paper entrypoint runs research with a restricted role; owner live evaluation uses its
+The [API entrypoint](../artifacts/api-server/src/index.ts) activates the paper-free
+runtime. The separate [paper entrypoint](../artifacts/api-server/src/paperWorkerMain.ts)
+runs research with a restricted role; owner live evaluation uses its
 own producer and execution lifecycle. Shared pure strategy calculations do not make
 paper decisions live orders. Read [the November 25 remediation](operations/audit-remediation-20261125.md)
 and source entrypoints before changing these relationships.
@@ -46,8 +69,9 @@ by a cache refresh, a source merge, or an expired local worker heartbeat.
 
 ## Safety and release references
 
-- [Continuous owner-grant review](reviews/continuous-grant-20261027.md):
-  standing consent, short technical renewal, revocation, and exact-SHA scope.
+- [Historical continuous owner-grant review](reviews/continuous-grant-20261027.md):
+  standing consent, short technical renewal and revocation. Its release
+  procedure is historical, not current configuration guidance.
 - [Owner renewal history](commissioned-never-posted-release-renewal.md) and
   [`reconciledReleaseRenewalHistory.ts`](../artifacts/api-server/src/lib/strata/reconciledReleaseRenewalHistory.ts):
   never-posted and reconciled historical activity are distinct proofs.
@@ -61,34 +85,44 @@ by a cache refresh, a source merge, or an expired local worker heartbeat.
   public read overlap is not authority, cached order-book permission, or a
   freshness extension.
 
-Do not merge or deploy cleanup while a live validation session relies on the
-current exact-SHA approvals. Even documentation-only commits change the Git SHA.
-Use an isolated candidate, then a separately authorized stopped/flat release
-procedure with fresh reconciliation and the required exact-SHA qualification.
-Never copy historical consent or modify financial records to make a release
-appear eligible.
+Release from tested protected main using the repository
+[build](../scripts/railway-build.mjs) and [launch](../scripts/railway-launch.mjs)
+entrypoints. They derive compatibility identities from the actual image.
+Verify each service's build, stopped/reconciled state and applicable candidate
+checks independently. Do not force revision alignment, maintain manual SHA
+allowlists, request cross-owner deployment approvals or copy financial consent.
+Build provenance alone cannot activate a feature, authorize an order or resolve
+exposure.
 
 ## Local checks
 
-Use the repository's pinned pnpm version and installed dependencies.
+Use Node 24, pnpm 9.15.9 and installed workspace dependencies from the backend
+root. For database tests use only disposable PostgreSQL tools on PATH.
 
 ```sh
 pnpm run typecheck
 pnpm --filter @workspace/api-server run test:offline-regression-gaps
-pnpm --filter @workspace/api-server run test:v13-safety-all
+node artifacts/api-server/scripts/run-v13-disposable-postgres.mjs src/lib/strata/championAcknowledgedSnapshotRetry.test.ts
+node artifacts/api-server/scripts/run-v13-disposable-postgres.mjs src/lib/v13-production/championPostAckWorker.postgres.test.ts
 ```
 
 The offline regression runner uses synthetic credentials, an inert database
 stub, and loopback-only network access for local HTTP route tests. It does not
 start a database or read the shell's database/exchange credentials.
 
-The full safety aggregate includes database-backed tests. Use only the existing
-disposable PostgreSQL harness or its pinned GitHub Actions database. Never point
-it, a schema-push command, or a test migration at a connected production database.
+Each ACK command creates and tears down a separate loopback PostgreSQL cluster.
+The runner takes **one** test path relative to `artifacts/api-server` per invocation.
+The [ACK workflow](../.github/workflows/strike-ack-regression.yml) runs both
+on PostgreSQL 16 and 17. For the broader database-backed safety aggregate,
+`node artifacts/api-server/scripts/run-v13-disposable-postgres.mjs --full-suite`
+requires an unused local port 5432. Do not point tests, schema pushes or
+migrations at an existing account database.
 
-The existing [V13 workflow](../.github/workflows/chatgpt-v13-diagnostics.yml)
-runs the safety aggregate in its ordinary job and PostgreSQL 16/17 BOTH-prefetch
-jobs. The [CI usage policy](GITHUB_ACTIONS_RUNNER_COST_POLICY.md) explains path
+The [V13 workflow](../.github/workflows/chatgpt-v13-diagnostics.yml)
+includes the safety aggregate, PostgreSQL 16/17 BOTH-prefetch jobs and isolated
+Warren checks. The [independent V3 workflow](../.github/workflows/warren-independent-value.yml)
+checks the separate research and native candidate. These do not substitute for
+the ACK workflow. The [CI usage policy](GITHUB_ACTIONS_RUNNER_COST_POLICY.md) explains path
 filters. A skipped workflow is not a passing check. Inspect every relevant job
 for the exact candidate SHA before release.
 

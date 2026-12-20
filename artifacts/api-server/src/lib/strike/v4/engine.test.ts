@@ -1,0 +1,232 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { feeTermsDigest, fillCash } from "../../warren-value/v3/fees";
+import { admit, claimQuote, evaluate, type Snapshot } from "./engine";
+import { appendLifecycle, createLifecycle, replayLifecycle } from "./lifecycle";
+import { classifyRead, intelligence } from "./market";
+import { digest, PARAMETER_HASH, STRIKE, verifyConfig } from "./spec";
+
+const closeMs = Date.UTC(2026, 11, 19, 19, 30), openMs = closeMs - 900_000;
+const ticker = "KXBTC15M-26DEC191930-30", implementation = digest("fixture");
+const scope = { accountBinding: digest("fixture-owner"), policyHash: digest("policy") };
+export function fixture(spot = 100100, left = 90): Snapshot {
+  const nowMs = closeMs - left * 1000;
+  const terms = { market: ticker, openMs, closeMs, targetUsd: "100000.00", source: "CF_BRTI",
+    roundDigits: 2, comparison: "greater_or_equal", windowMs: 60000,
+    rulesDigest: digest("rules"), tickMicros: 100 } as const;
+  const fees = { version: "WV3_FEE_EVIDENCE", market: ticker, accountBinding: scope.accountBinding,
+    verifiedAtMs: nowMs, validUntilMs: nowMs + 5000, scheduleDigest: digest("schedule"),
+    marketMetadataDigest: digest(terms), precision: "DIRECT_0_0001", makerRatePpm: 0,
+    takerRatePpm: 70000, settlementFeeMicrosPerHundredth: "0" } as const;
+  const scenario = { fillPpm: 900000, queueHaircutPpm: 0, adverseMicros: 1000,
+    latencyMicros: 1000, cancellationRiskMicros: 0 };
+  const friction = { IOC: scenario, POST_ONLY_GTC: { ...scenario, queueHaircutPpm: 500000 } };
+  return {
+    scope, market: { terms, status: { market: ticker, state: "active", result: null,
+      readStartMs: nowMs, observedMs: nowMs, receivedMs: nowMs }, discovery: null,
+      settlement: { market: ticker, openMs, closeMs, nowMs, targetUsd: terms.targetUsd,
+        reference: "BRTI_1HZ", officialTermsDigest: digest(terms),
+        ticks: Array.from({ length: 121 }, (_, i) => {
+          const t = nowMs - (120 - i) * 1000;
+          return { sourceAtMs: t, receivedAtMs: t, priceUsd: String(spot) };
+        }),
+        window: left >= 60 ? null : { startMs: closeMs - 60000, closeMs, sourceAtMs: nowMs,
+          receivedAtMs: nowMs, averageUsd: String(spot), count: 60 - left, status: "PROVISIONAL" } },
+      frames: [{ connection: "fixture", receivedAtMs: nowMs, updateIntervalMs: 0,
+        frame: { sid: 1, seq: 1, type: "orderbook_snapshot", msg: { market_ticker: ticker,
+          clock: 1, ts_ms: nowMs, yes_dollars_fp: [["0.5900", "20"]],
+          no_dollars_fp: [["0.4000", "1.5"], ["0.3900", "8.5"], ["0.0100", "10"]] } } }],
+    },
+    risk: { ...scope, observedMs: nowMs, receivedMs: nowMs, cash: "1000000000", equity: "1000000000", reserved: "0",
+      stakeLimit: "20000000", allocationRemaining: "20000000", marketRisk: "0", correlatedRisk: "0",
+      exchangeRemaining: 100, stop: false, kill: false, unresolved: 0, reconciled: true, held: null },
+    costs: { receivedMs: nowMs, fees: { ...fees, termsDigest: feeTermsDigest(fees) }, friction: { YES: friction, NO: friction },
+      feeClass: "quadratic", multiplier: 1, override: false },
+    assumptions: { observedMs: nowMs, receivedMs: nowMs, sha256: digest({ YES: friction, NO: friction }) },
+  };
+}
+const run = (x: Snapshot) => evaluate(x, implementation);
+
+test("independent, frozen strategy without crossing or 53 cent gate; both sides, entire ladder", () => {
+  assert.equal(verifyConfig(JSON.parse(JSON.stringify(STRIKE))), STRIKE);
+  assert.throws(() => verifyConfig({ ...STRIKE, kellyDivisor: 1 }));
+  const x = fixture(), d = run(x);
+  assert.equal(d.executionAuthority, "NONE");
+  assert.equal(d.observation.action, "YES");
+  assert.equal(d.intent?.priceMicros, 610000);
+  assert.equal(d.intent.centicontracts, 1000);
+  assert.equal(d.sides[0]!.levelsEvaluated, 3);
+  assert.equal(d.sides[0]!.best!.sweepCostMicros, "85000");
+  assert.equal(d.sides[0]!.passive.eligible, false);
+  assert.equal(d.observation.parameterHash, PARAMETER_HASH);
+  assert.deepEqual(d, run(x));
+  assert.equal(run(fixture(99900)).observation.action, "NO");
+  const neutral = fixture(100000);
+  assert.equal(run(neutral).intent?.side, "NO"); // 41¢ NO is not a neutral book.
+  neutral.market.frames[0]!.frame.msg.yes_dollars_fp = [["0.49", "20"]];
+  assert.equal(run(neutral).intent, null);
+});
+
+test("final-minute membership, rounding-adjusted threshold and accumulator verification", () => {
+  const x = fixture(100001, 30);
+  const m = intelligence(x.market);
+  assert.equal(m.observedSamples, 30);
+  assert.equal(m.remainingSamples, 30);
+  assert.ok(Math.abs(m.requiredRemainingAverageUsd - 99998.99) < 1e-7);
+  assert.equal(intelligence(fixture(100000, 60).market).observedSamples, 0);
+  assert.ok(intelligence(fixture(100000, 30).market).yesProbability > 0.5);
+  x.market.settlement.window!.averageUsd = "100002";
+  assert.throws(() => run(x), /accumulator_mismatch/);
+  x.market.settlement.window = null;
+  assert.throws(() => run(x), /accumulator_missing/);
+  assert.equal(run(fixture(100100, 5)).observation.reason, "CLOSE_GUARD");
+});
+
+test("external basis affects stress only; never substitutes for the benchmark", () => {
+  const x = fixture(100000), base = run(x);
+  const now = x.market.settlement.nowMs;
+  x.market.discovery = { venue: "COINBASE_BTC_USD", priceUsd: 100100, observedMs: now, receivedMs: now };
+  const d = run(x);
+  assert.equal(d.estimate.yesProbability, base.estimate.yesProbability);
+  assert.ok(d.estimate.uncertainty > base.estimate.uncertainty);
+  x.market.discovery.observedMs -= 1001;
+  assert.throws(() => run(x), /discovery_clock/);
+});
+
+test("fee arithmetic independently reproduces the reported loss, without posting anything", () => {
+  const f = fixture().costs.fees;
+  const buy = fillCash(f, "IOC", "BUY", 510000, 2200);
+  const sell = fillCash(f, "IOC", "SELL", 500000, 2200);
+  assert.equal(BigInt(buy.netFeeMicros) + BigInt(sell.netFeeMicros), 769900n);
+  assert.equal(BigInt(sell.cashMicros) - BigInt(buy.cashMicros), -989900n);
+  assert.equal(fillCash({ ...f, precision: "NON_DIRECT_0_01" }, "IOC", "BUY", 510000, 2200).netFeeMicros, "390000");
+});
+
+test("invalid, stale, cross-account, changed or future evidence never generates an intent", () => {
+  const mutations: ((x: Snapshot) => void)[] = [
+    x => x.market.settlement.ticks.at(-1)!.receivedAtMs++,
+    x => x.market.settlement.ticks.splice(-5, 1),
+    x => x.market.frames[0]!.receivedAtMs -= 2000,
+    x => x.market.frames.push(x.market.frames[0]!),
+    x => x.market.terms.targetUsd = "90000",
+    x => x.risk.observedMs -= 1500,
+    x => x.risk = { ...x.risk, accountBinding: digest("foreign") }, x => x.risk.kill = true,
+    x => x.risk.unresolved++, x => x.risk.reconciled = false,
+    x => x.costs.fees.takerRatePpm = 0, x => x.costs.fees.validUntilMs = x.risk.observedMs,
+    x => x.assumptions.receivedMs++, x => x.costs.friction.YES.IOC.fillPpm--,
+  ];
+  for (const mutate of mutations) {
+    const x = fixture();
+    mutate(x);
+    assert.throws(() => run(x), String(mutate));
+  }
+});
+
+test("do not backdate late financial evidence or discard original receipt times", () => {
+  const x = fixture();
+  x.risk.observedMs -= 500;
+  const risk = run(x).observation.sources.find(s => s.kind === "RISK")!;
+  assert.equal(risk.receivedMs - risk.observedMs, 500);
+  x.risk.receivedMs += 10000;
+  assert.throws(() => run(x), /risk_unverified/);
+  x.risk.receivedMs -= 10000;
+  x.costs.receivedMs++;
+  assert.throws(() => run(x), /schedule_changed/);
+});
+
+test("strong first unit cannot subsidize a marginal unit below the fill-adjusted floor", () => {
+  const x = fixture();
+  x.market.frames[0]!.frame.msg.no_dollars_fp = [["0.4000", "1"], ["0.0800", "1"]];
+  x.costs.friction.YES.IOC.fillPpm = 250000;
+  x.assumptions.sha256 = digest(x.costs.friction);
+  assert.equal(run(x).intent?.centicontracts, 100);
+  x.costs.friction.YES.IOC.fillPpm = 1000000;
+  x.assumptions.sha256 = digest(x.costs.friction);
+  assert.equal(run(x).intent?.centicontracts, 200);
+});
+
+test("expiry during a single current read is discarded, not a lease or generic feed failure", () => {
+  const code = "direct_entry_exact_market_expired_during_read";
+  assert.equal(classifyRead(code, openMs, closeMs - 1, closeMs), "ROLLOVER_DISCARD");
+  assert.equal(classifyRead(code, openMs, closeMs - 1, closeMs + 900000), "INVALID_EVIDENCE");
+  assert.equal(classifyRead("direct_entry_market_or_feed_invalid", openMs, openMs, closeMs), "INVALID_EVIDENCE");
+  assert.equal(classifyRead("direct_live_worker_lease_changed", openMs, openMs, closeMs), "CUSTODY_REFUSED");
+  const x = fixture();
+  x.market.settlement.nowMs = closeMs;
+  x.market.status.receivedMs = closeMs;
+  assert.throws(() => run(x), /rollover_discard/);
+});
+
+test("owner caps, aggregate exposure, reservations, exchange limits and fill risk bind", () => {
+  for (const patch of [{ reserved: "999990000" }, { stakeLimit: "1" }, { allocationRemaining: "0" },
+    { correlatedRisk: "50000000" }, { marketRisk: "10000000" }, { exchangeRemaining: 0 }, { stop: true }]) {
+    const x = fixture();
+    Object.assign(x.risk, patch);
+    assert.equal(run(x).intent, null);
+  }
+  const x = fixture();
+  x.risk.exchangeRemaining = 2;
+  assert.equal(run(x).intent?.centicontracts, 200);
+  x.costs.friction.YES.IOC.fillPpm = 0;
+  x.assumptions.sha256 = digest(x.costs.friction);
+  assert.equal(run(x).intent, null);
+});
+
+test("protective exits compare proceeds to remaining settlement, reject mixed history and thin bids", () => {
+  const x = fixture(99900);
+  x.risk.held = { ...scope, strategyId: STRIKE.id, parameterHash: PARAMETER_HASH,
+    market: ticker, side: "YES", centicontracts: 125 };
+  x.risk.stop = true;
+  const d = run(x);
+  assert.equal(d.intent?.action, "SELL");
+  assert.equal(d.intent.centicontracts, 125);
+  assert.equal(d.observation.action, "ABSTAIN");
+  assert.equal(d.exit!.reason, "EXIT");
+  x.risk.held.centicontracts = 3000;
+  assert.equal(run(x).exit!.reason, "MONITOR");
+  x.risk.held.centicontracts = 125;
+  x.risk.held.side = "NO";
+  assert.equal(run(x).exit!.reason, "HOLD");
+  x.risk.held.strategyId = "warren-buffett-delayed-cross-v1";
+  assert.throws(() => run(x), /position_scope/);
+});
+
+test("admission persists modeled reserve across ambiguous outcome without duplicate dispatch", t => {
+  const x = fixture(), atMs = x.market.settlement.nowMs;
+  const dir = mkdtempSync(join(tmpdir(), "strike-"));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const path = join(dir, "journal");
+  createLifecycle(path, scope);
+  const w = { holder: "worker", fence: 1 };
+  appendLifecycle(path, scope, { ...w, atMs, type: "LEASE", id: "l", expiresAtMs: closeMs });
+  const first = admit(path, x, implementation, w, atMs);
+  assert.equal(first.claimed, true);
+  assert.equal(admit(path, x, implementation, w, atMs).claimed, false);
+  appendLifecycle(path, scope, { atMs, type: "STOP", id: "stop" });
+  const state = replayLifecycle(path, scope);
+  assert.equal(state.phase, "UNKNOWN");
+  assert.equal(state.scenarioReserveMicros, first.decision.reserveMicros);
+  assert.ok(BigInt(state.scenarioReserveMicros!) > 0n);
+});
+
+test("one deterministic multi-level IOC claim survives replay and refuses changed depth", t => {
+  const x = fixture(), intent = run(x).intent!;
+  const dir = mkdtempSync(join(tmpdir(), "strike-"));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const path = join(dir, "journal");
+  createLifecycle(path, scope);
+  const w = { atMs: intent.decisionAtMs, holder: "worker", fence: 1 };
+  appendLifecycle(path, scope, { ...w, type: "LEASE", id: "l", expiresAtMs: closeMs });
+  const { state } = appendLifecycle(path, scope, { ...w, type: "PLAN", id: "p", intent });
+  const quote = claimQuote(x, implementation, intent, w.atMs);
+  const claim = { ...w, type: "CLAIM" as const, id: "c", clientOrderId: state.order!.clientOrderId, ...quote };
+  assert.throws(() => appendLifecycle(path, scope, { ...claim, sweep: quote.sweep.slice(0, 1) }));
+  assert.equal(appendLifecycle(path, scope, claim).claimed, true);
+  assert.equal(replayLifecycle(path, scope).phase, "UNKNOWN");
+  assert.equal(appendLifecycle(path, scope, claim).claimed, false);
+  x.market.frames[0]!.frame.msg.no_dollars_fp = [["0.4", "2"]];
+  assert.throws(() => claimQuote(x, implementation, intent, w.atMs), /decision_changed/);
+});
