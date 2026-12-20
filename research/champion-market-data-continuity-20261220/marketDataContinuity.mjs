@@ -1,0 +1,102 @@
+// Orders-disabled observation core. Adapters supply normalized provider evidence.
+// Never synthesize fresh clocks from socket liveness or return execution authority.
+const integer = Number.isSafeInteger;
+const tickerOK = x => typeof x === 'string' && /^KXBTC15M-[A-Z0-9]+-[0-9]{2}$/.test(x);
+const timeOK = (x,now,age) => integer(x) && x > 0 && x <= now && now-x <= age;
+const matches = (m,t) => m?.ticker===t.ticker && m.openMs===t.openMs && m.closeMs===t.closeMs;
+const active = (m,t,now) => matches(m,t) && m.exchangeIndex===2 && m.status==='active' &&
+  Number.isFinite(m.strike) && m.strike>0 && m.strikeType==='greater_or_equal' && m.result===null &&
+  timeOK(m.observedAtMs,now,5000);
+const complete = (b,t,now) => matches(b,t) && b.exchangeIndex===2 && b.complete===true &&
+  timeOK(b.observedAtMs,now,5000);
+const deny = reason => ({ready:false,reason,executionAuthority:'NONE'});
+
+export class ObservationContinuity {
+  #epoch=0; #target; #life; #book; #states={}; #request; #blockedUntil=0; #clock;
+  constructor(clock=Date.now){this.#clock=clock}
+  get epoch(){return this.#epoch}
+  reset(target){
+    if(!tickerOK(target?.ticker)||!integer(target.openMs)||!integer(target.closeMs)||target.closeMs-target.openMs!==900000)
+      throw Error('invalid_target');
+    this.#epoch++;this.#target=Object.freeze({...target});this.#life=undefined;this.#book=undefined;
+    this.#states={lifecycle:{seq:0,valid:true},book:{seq:0,valid:true}};
+    this.#request?.controller.abort();
+    return this.#epoch;
+  }
+  disconnected(epoch){
+    if(epoch!==this.#epoch||!this.#target)return;
+    this.reset(this.#target);
+  }
+  consume({epoch,stream,sequence,ticker,value}){
+    if(epoch!==this.#epoch||!this.#states[stream])return false;
+    const state=this.#states[stream];
+    if(!state.valid)return false;
+    if(!integer(sequence)||sequence<1||(state.seq!==0&&sequence!==state.seq+1)){
+      this.disconnected(epoch); return false;
+    }
+    // Lifecycle subscription is global: unrelated tickers still advance its sequence.
+    state.seq=sequence;
+    if(ticker!==this.#target.ticker) return true;
+    const previous=stream==='lifecycle'?this.#life:this.#book;
+    if(!matches(value,this.#target)||!timeOK(value.observedAtMs,this.#clock(),5000)||
+       (previous&&value.observedAtMs<previous.observedAtMs)){
+      this.disconnected(epoch);return false;
+    }
+    if(stream==='lifecycle')this.#life=Object.freeze({...value});
+    else this.#book=value.complete===true?Object.freeze({...value}):undefined;
+    return true;
+  }
+  #window(now){
+    const t=this.#target;
+    return integer(now)&&t&&t.openMs<=now&&now<t.closeMs?t:null;
+  }
+  #fromStream(t,now){
+    return active(this.#life,t,now)&&complete(this.#book,t,now)?
+      {ready:true,source:'STREAM',meta:this.#life,book:this.#book,executionAuthority:'NONE'}:null;
+  }
+  async observe(readRest,signal){
+    const now=this.#clock(), t=this.#window(now), epoch=this.#epoch;
+    if(signal?.aborted)return deny('ABORTED');
+    if(!t)return deny('NO_ACTIVE_WINDOW');
+    const stream=this.#fromStream(t,now);
+    if(stream)return stream;
+    if(now<this.#blockedUntil)return deny('REST_COOLDOWN');
+    if(this.#request)return deny('REST_IN_FLIGHT');
+    if(this.#life?.status==='inactive'||this.#life?.status==='closed'||this.#life?.result!=null)return deny('LIFECYCLE_CONFLICT');
+    const controller=new AbortController();
+    this.#request={controller};
+    const signals=signal?[controller.signal,signal]:[controller.signal];
+    const cancel=AbortSignal.any([...signals,AbortSignal.timeout(750)]);
+    let onAbort,finished=false;
+    const release=()=>{finished=true;if(this.#request?.controller===controller)this.#request=undefined};
+    try {
+      const read=Promise.resolve().then(()=>cancel.aborted?null:readRest(t,cancel));
+      // A transport that ignores cancellation must not permit a second GET.
+      read.then(release,release);
+      const result=await Promise.race([read,new Promise(resolve=>{
+        onAbort=()=>resolve(null);
+        cancel.addEventListener('abort',onAbort,{once:true});
+        if(cancel.aborted)onAbort();
+      })]);
+      const checked=this.#clock();
+      if(epoch!==this.#epoch||this.#window(checked)!==t||signal?.aborted)return deny('WINDOW_CHANGED_OR_ABORTED');
+      if(result?.retryAfterMs>0&&integer(result.retryAfterMs))
+        this.#blockedUntil=Math.max(this.#blockedUntil,Math.min(Number.MAX_SAFE_INTEGER,checked+result.retryAfterMs));
+      const recovered=this.#fromStream(t,checked);
+      if(recovered)return recovered;
+      if(this.#life?.status==='inactive'||this.#life?.status==='closed'||this.#life?.result!=null)return deny('LIFECYCLE_CONFLICT');
+      if(cancel.aborted||!result||!active(result.meta,t,checked)||!complete(result.book,t,checked)||
+         result.meta.observedAtMs<now||result.book.observedAtMs<now){
+        this.#blockedUntil=Math.max(this.#blockedUntil,checked+1000);
+        return deny('FRESH_REST_PAIR_UNAVAILABLE');
+      }
+      return {ready:true,source:'REST',meta:Object.freeze({...result.meta}),book:Object.freeze({...result.book}),executionAuthority:'NONE'};
+    }catch{
+      if(epoch===this.#epoch&&!signal?.aborted)this.#blockedUntil=Math.max(this.#blockedUntil,this.#clock()+1000);
+      return deny('REST_READ_FAILED');
+    }finally{
+      if(onAbort)cancel.removeEventListener('abort',onAbort);
+      if(finished)release();
+    }
+  }
+}
