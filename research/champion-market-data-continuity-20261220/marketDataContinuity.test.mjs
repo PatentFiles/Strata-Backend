@@ -52,3 +52,28 @@ test('split read recovery cannot outlive its subscription epoch',async()=>{
  const a=await r.x.observe(()=>{const {meta}=r.rest();r.x.disconnected(r.x.epoch);return {meta,bookUnavailable:true};});
  assert.equal(a.ready,false);assert.equal(a.executionAuthority,'NONE');
 });
+
+
+for(const [name,read,want] of [
+ ['closed',r=>({...r.rest(),meta:{...r.rest().meta,status:'closed'}}),false],
+ ['changed strike',r=>({...r.rest(),meta:{...r.rest().meta,strike:25001}}),false],
+ ['settled result',r=>({...r.rest(),meta:{...r.rest().meta,status:'settled',result:'yes'}}),false],
+ ['stale contradiction',r=>({...r.rest(),meta:{...r.rest().meta,status:'closed',observedAtMs:5000}}),true],
+ ['wrong market',r=>({...r.rest(),meta:{...r.rest().meta,status:'closed',ticker:'KXBTC15M-OTHER-30'}}),true],
+ ['agrees',r=>r.rest(),true],
+ ['absent',()=>null,true],
+])test('in-flight status and stream recovery: '+name,async()=>{
+ const r=rig();
+ const a=await r.x.observe(()=>{
+   r.at(12000);r.seed('lifecycle',1);r.seed('book',10);
+   return read(r);
+ });
+ assert.equal(a.ready,want);assert.equal(a.executionAuthority,'NONE');
+ if(want){assert.equal(a.source,'STREAM');return;}
+ assert.equal(a.reason,'LIFECYCLE_CONFLICT');
+ r.at(13000);r.seed('lifecycle',2);r.seed('book',11);
+ const held=await r.x.observe(()=>assert.fail('conflict held until reset'));
+ assert.equal(held.reason,'LIFECYCLE_CONFLICT');
+ r.x.reset(t);r.seed('lifecycle',1);r.seed('book',1);
+ assert.equal((await r.x.observe(()=>assert.fail('fresh epoch is ready'))).ready,true);
+});
