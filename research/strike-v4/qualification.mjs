@@ -124,6 +124,47 @@ function attachQuotes(decision, book) {
   };
 }
 
+function remainingBucket(remainingMs) {
+  if (!Number.isFinite(remainingMs)) return 'UNKNOWN';
+  if (remainingMs > 120_000) return '>120s';
+  if (remainingMs > 68_000) return '69-120s';
+  if (remainingMs >= 52_000) return '60s_window';
+  if (remainingMs > 36_000) return '37-51s';
+  if (remainingMs >= 24_000) return '30s_window';
+  if (remainingMs > 20_000) return '21-23s';
+  if (remainingMs >= 10_000) return '15s_window';
+  return '<10s';
+}
+
+function remainingCoverage(decisionMap) {
+  const successful = {};
+  const missing = {};
+  const missingReasons = {};
+  for (const rows of decisionMap.values()) {
+    for (const row of rows) {
+      const bucket = remainingBucket(row.remainingMs);
+      if (!row.missing && Number.isFinite(row.yesProbability)) {
+        successful[bucket] = (successful[bucket] ?? 0) + 1;
+      } else {
+        missing[bucket] = (missing[bucket] ?? 0) + 1;
+        const reason = String(row.reason ?? 'MISSING');
+        missingReasons[reason] = (missingReasons[reason] ?? 0) + 1;
+      }
+    }
+  }
+  return {
+    unit: 'DECISION',
+    windows: {
+      '60s_window': '52-68s remaining, matching the 60s horizon tolerance',
+      '30s_window': '24-36s remaining, matching the 30s horizon tolerance',
+      '15s_window': '10-20s remaining, matching the 15s horizon tolerance',
+    },
+    successful,
+    missing,
+    missingReasons,
+  };
+}
+
 function funnelFrom(matched, recordedSize) {
   const finalized = matched.length;
   const completeEvidence = matched.filter(row => row.completeBrtiWindow && row.executableBook).length;
@@ -310,7 +351,7 @@ export function qualify(root, extras = {}) {
       entryEligible: Boolean(quotedDecision?.entryEligible),
       evaluationReason: quotedDecision ? quotedDecision.reason : (rawDecisions.length ? 'CORE_DECISION_INCOMPLETE' : 'NO_CORE_DECISION'),
       rejectionClass: quotedDecision ? classifyEvaluation(quotedDecision) : primaryConstraint(quotedDecisions),
-      primaryConstraint: primaryConstraint(quotedDecisions),
+      primaryConstraint: primaryConstraint(quotedDecisions, quotedDecision),
       rejectionObservations,
       feeMicros: quotedDecision?.feeMicros ?? null,
       grossEdgeMicros: quotedDecision?.grossEdgeMicros ?? null,
@@ -361,6 +402,7 @@ export function qualify(root, extras = {}) {
       ...derived.filter(row => Number.isFinite(row.score?.p)).map(row => row.ticker),
     ])].length,
     decisionReasons,
+    remainingTimeCoverage: remainingCoverage(decisions),
     rejectionAttribution: {
       observations: countBy(observationRows.length ? observationRows : derivedObservationClasses.map(label => ({ rejectionClass: label })), row => row.rejectionClass ?? classifyEvaluation(row)),
       markets: countBy(matched, row => row.primaryConstraint),
