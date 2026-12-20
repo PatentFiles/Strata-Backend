@@ -107,6 +107,29 @@ test('missing books and incomplete BRTI windows stay ineligible for scoring', t 
   assert.equal(published.diagnostics.rawBrtiExposed, false);
 });
 
+test('a later empty book does not erase an earlier executable midpoint', t => {
+  const root = mkdtempSync(join(tmpdir(), 'strike-qual-book-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeDay(root, '1.json', {
+    records: [
+      { kind: 'ORDERBOOK', ticker: 'KXBTC15M-26DEC200615-15', observedMs: Date.parse('2026-12-20T11:14:20Z'),
+        yesBids: [['0.40', '8']], noBids: [['0.55', '9']] },
+      { kind: 'DECISION', ticker: 'KXBTC15M-26DEC200615-15', missing: false, observedMs: Date.parse('2026-12-20T11:14:20Z'),
+        remainingMs: 40_000, yesProbability: 0.58, yesAskMicros: 450000, noAskMicros: 600000, entryEligible: false, reason: 'NO_NET_EDGE_OR_SIZE' },
+      { kind: 'ORDERBOOK', ticker: 'KXBTC15M-26DEC200615-15', observedMs: Date.parse('2026-12-20T11:15:05Z'),
+        yesBids: [], noBids: [] },
+      { kind: 'SETTLEMENT', markets: [{ ticker: 'KXBTC15M-26DEC200615-15', result: 'yes', closeTime: '2026-12-20T11:15:00Z' }] },
+    ],
+  });
+  const report = qualify(root);
+  assert.equal(report.executableBookMarkets, 1);
+  assert.equal(report.markets[0].marketImplied, 0.425);
+  assert.equal(report.markets[0].yesAsk, 0.45);
+  assert.notEqual(report.markets[0].marketImplied, report.markets[0].yesAsk);
+  assert.equal(report.opportunityFunnel.marketsSuccessfullyEvaluated, 1);
+  assert.equal(report.horizonReports['30s'].missingMarkets + report.horizonReports['30s'].scoredMarkets, 1);
+});
+
 test('recent cadence ignores old gaps and book freshness stays aggregate', t => {
   const root = mkdtempSync(join(tmpdir(), 'strike-qual-cadence-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

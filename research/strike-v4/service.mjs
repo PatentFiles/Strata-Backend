@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { assertRecorderIsolation, captureOnce, health } from './recorder.mjs';
+import { syncEvidence } from './evidence.mjs';
 import { publicQualification, qualify, writeQualification } from './qualification.mjs';
 import { loadDecisionCore } from './decisionCore.mjs';
 import { recoverSettlements } from './settlementRecovery.mjs';
@@ -53,6 +54,7 @@ const server = createServer((req, res) => {
       res.end(JSON.stringify({ error: 'Unauthorized' }));
       return;
     }
+    const space = storage();
     const extras = {
       recorderUptimeMs: Date.now() - startedAt,
       cycles,
@@ -60,7 +62,9 @@ const server = createServer((req, res) => {
       brtiPollFailures,
       brtiDuplicatesSkipped,
       lastError,
-      storage: storage(),
+      storage: space,
+      storageFreeBytes: space.bytes,
+      recorderErrors: lastError ? 1 : 0,
     };
     const fresh = cachedQualification && Date.now() - cachedQualificationMs < 15_000
       ? cachedQualification : writeQualification(root, extras);
@@ -83,7 +87,11 @@ const server = createServer((req, res) => {
   } catch { /* first cycle has not written health yet */ }
   const space = storage();
   const capacityAlert = space.bytes != null && space.bytes < 50_000_000;
-  const state = { ...health(root), brti, cycles, lastError, role: 'STRIKE_MARKET_RECORDER', storage: space, capacityAlert, ...forbidden };
+  const alerts = [];
+  if (brti !== 'PRESENT') alerts.push({ code: 'BRTI_STALE', severity: 'error' });
+  if (capacityAlert) alerts.push({ code: 'STORAGE_LOW', severity: 'error' });
+  if (lastError) alerts.push({ code: 'RECORDER_ERROR', severity: 'error' });
+  const state = { ...health(root), brti, cycles, lastError, role: 'STRIKE_MARKET_RECORDER', storage: space, capacityAlert, alerts, ...forbidden };
   const code = url === '/healthz' ? 200 : (state.stale || lastError ? 503 : 200);
   res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(JSON.stringify(state));
@@ -117,7 +125,7 @@ async function run() {
   for (;;) {
     try {
       await captureOnce({ root });
-      const extras = { brtiPollFailures, brtiDuplicatesSkipped };
+      const extras = { brtiPollFailures, brtiDuplicatesSkipped, storageFreeBytes: storage().bytes, lastError, recorderErrors: lastError ? 1 : 0 };
       const current = qualify(root, extras);
       const recovered = await recoverSettlements(current.unresolvedTickers ?? []);
       if (recovered.length) {
@@ -128,6 +136,7 @@ async function run() {
       }
       cachedQualification = recovered.length ? writeQualification(root, extras) : current;
       if (!recovered.length) writeFileSync(join(root, 'qualification.json'), JSON.stringify(current), { mode: 0o600 });
+      syncEvidence(root, cachedQualification);
       cachedQualificationMs = Date.now();
       lastError = null;
       cycles++;

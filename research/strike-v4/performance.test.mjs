@@ -32,4 +32,17 @@ test('rolling reports use one outcome per market and do not promote candidates',
   assert.equal(report.profitabilityEstablished, false);
   assert.ok(report.windows.all.calibration.brier >= 0);
   assert.equal(report.outOfSample.conditions.holdVersusExit.status, 'UNAVAILABLE_NO_MODELED_POSITIONS');
+  assert.equal(report.outOfSample.promoted, false);
+  assert.equal(report.outOfSample.multipleComparisons.correction, 'BONFERRONI_DESCRIPTIVE');
+});
+
+test('modeled hold versus exit stays isolated from exchange-confirmed results', () => {
+  const rows = [
+    row(0, { entryEligible: true, modeledHoldNet: 0.12, modeledExitNet: 0.04, realizedGross: 0.12, realizedNet: 0.08 }),
+    row(1, { entryEligible: true, modeledHoldNet: -0.2, modeledExitNet: -0.05, realizedGross: -0.2, realizedNet: -0.24 }),
+  ];
+  const report = rollingPerformance(rows, 1_800_000_000_000 + 3 * 900_000);
+  assert.equal(report.holdVersusExit.status, 'MODELED_ISOLATED');
+  assert.equal(report.holdVersusExit.markets, 2);
+  assert.equal(report.exchangeConfirmedTrading.class, 'UNAVAILABLE');
 });

@@ -91,6 +91,9 @@ export function recorderDiagnostics(root, extras = {}) {
     storageFiles: store.files,
     storageBytes: store.bytes,
     retentionDays: 14,
+    rawRetentionDays: 14,
+    derivedRetentionDays: extras.derivedRetentionDays ?? 400,
+    derivedMarkets: extras.derivedMarkets ?? 0,
     brtiPollFailures: extras.brtiPollFailures ?? 0,
     brtiDuplicatesSkipped: extras.brtiDuplicatesSkipped ?? 0,
     reconnects: extras.brtiPollFailures ?? 0,
@@ -98,5 +101,23 @@ export function recorderDiagnostics(root, extras = {}) {
     bookRecords: extras.bookRecords ?? 0,
     missingBookRecords: extras.missingBookRecords ?? 0,
     rawBrtiExposed: false,
+    alerts: operationalAlerts({
+      brtiFreshMs: latest ? now - latest.observedMs : null,
+      recentMissingSampleEstimate: recentMissing,
+      bookFreshMs: extras.bookFreshMs ?? null,
+      storageBytes: extras.storageFreeBytes ?? null,
+      recorderErrors: extras.recorderErrors ?? 0,
+      lastError: extras.lastError ?? null,
+    }),
   };
+}
+
+function operationalAlerts(state) {
+  const alerts = [];
+  if (state.brtiFreshMs == null || state.brtiFreshMs > 3_000) alerts.push({ code: 'BRTI_STALE', severity: 'error' });
+  if ((state.recentMissingSampleEstimate ?? 0) > 0) alerts.push({ code: 'BRTI_CADENCE_GAP', severity: 'warning' });
+  if (state.bookFreshMs == null || state.bookFreshMs > 15_000) alerts.push({ code: 'BOOK_STALE', severity: 'error' });
+  if (state.storageBytes != null && state.storageBytes < 50_000_000) alerts.push({ code: 'STORAGE_LOW', severity: 'error' });
+  if (state.lastError) alerts.push({ code: 'RECORDER_ERROR', severity: 'error' });
+  return alerts;
 }
