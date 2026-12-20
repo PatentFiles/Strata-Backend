@@ -23,7 +23,7 @@ import { createManualProfitWithdrawalRouter } from "./manualProfitWithdrawals";
 import { createProtectiveReleaseRouter } from "./protectiveReleaseRouter";
 import { createStoppedCashDiagnosticRouter } from "./stoppedCashDiagnosticHandler";
 import { readForwardTestBrtiReference } from "./forwardTest";
-import { strikeV4NoStore, strikeV4Status } from "./strikeV4";
+import { strikeV4Console, strikeV4NoStore, strikeV4Status } from "./strikeV4";
 
 export interface StrataHttpDeps extends ProductionHttpDeps, StrataAccessDeps {
   forwardTestStatus: () => Promise<unknown>;
@@ -177,7 +177,9 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
   });
   // Apply only the cache policy before auth so isolated-runtime denials are also private.
   router.use("/me/strike-v4", strikeV4NoStore);
+  router.use("/me/strike-v4/console", strikeV4NoStore);
   if(deps.warrenRuntimeBoundary)router.use('/me',access.requireUser,deps.warrenRuntimeBoundary);
+  router.use("/me/strike-v4/console", access.requireUser, strikeV4Console());
   router.use("/me/strike-v4", access.requireUser, strikeV4Status());
   router.use('/me/warren-settled-position',warrenKnownSettlementRouter(access.requireUser,deps.warrenKnownSettlement));
   router.use('/me/warren-independent',warrenIndependentRouter(access.requireUser,deps.warrenIndependent));

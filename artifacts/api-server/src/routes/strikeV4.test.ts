@@ -10,7 +10,7 @@ import express from "express";
 import { SignJWT } from "jose";
 import { createStrataAccess, verifySupabaseAccessToken } from "../lib/strata/supabaseAuth";
 import { PARAMETER_HASH } from "../lib/strike/v4/spec";
-import { strikeV4NoStore, strikeV4Status } from "./strikeV4";
+import { strikeV4Console, strikeV4NoStore, strikeV4Status } from "./strikeV4";
 
 const path = "/api/strata/me/strike-v4";
 const releaseSha = "ab".repeat(20);
@@ -41,6 +41,7 @@ async function fixture(t: TestContext) {
   });
   const app = express();
   app.use(express.json());
+  app.use(`${path}/console`, strikeV4NoStore, access.requireUser, strikeV4Console(env));
   app.use(path, strikeV4NoStore, access.requireUser, strikeV4Status(env));
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -95,6 +96,13 @@ test("requires verified AAL2, denies methods including HEAD, parameters and uplo
   }
   assert.equal((await call({ suffix: `?owner=${b}` })).status, 400);
   assert.equal((await call({ suffix: `/${b}` })).status, 404);
+  const consoleCall = await call({ suffix: "/console" });
+  assert.equal(consoleCall.status, 200);
+  assert.equal(consoleCall.body.version, "STRIKE_CONSOLE_V4");
+  assert.equal(consoleCall.body.liveActivationReady, false);
+  assert.equal(consoleCall.body.selectionEnabled, false);
+  assert.equal(consoleCall.body.confirmed, null);
+  assert.equal(consoleCall.body.profitabilityEstablished, false);
   assert.equal((await call({ body: "{}" })).status, 400);
   assert.equal((await call({ body: JSON.stringify(report), type: "text/plain" })).status, 400);
 });

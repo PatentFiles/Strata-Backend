@@ -30,7 +30,7 @@ export function classifyRead(code: string, openMs: number, startMs: number, endM
 export function intelligence(input: MarketInput) {
   const { settlement: s, status, terms, discovery, frames } = input;
   const { nowMs: now, market, ticks } = s;
-  check(terms.market === market && /^KXBTC15M-[A-Z0-9-]{5,80}$/.test(market) &&
+  check(terms.market === market && /^KXBTC15M-\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])(?:00|15|30|45)(?:-(?:00|15|30|45))?$/.test(market) &&
     terms.openMs === s.openMs && terms.closeMs === s.closeMs && terms.source === "CF_BRTI" &&
     terms.roundDigits === S.roundingDigits && terms.comparison === S.comparison &&
     terms.windowMs === S.windowMs && terms.targetUsd === s.targetUsd &&
@@ -47,8 +47,10 @@ export function intelligence(input: MarketInput) {
 
   const baseline = valueSettlement(s);
   const last = ticks.at(-1)!;
-  check(ticks.every((t, i) => t.sourceAtMs % 1000 === 0 &&
-    (!i || t.sourceAtMs - ticks[i - 1]!.sourceAtMs === 1000)), "benchmark_cadence");
+  // Preserve original millisecond source clocks. V3 already rejects gaps outside
+  // 0.5–1.5 s and future receipts; do not restamp evidence onto whole seconds.
+  check(ticks.every((t, i) => int(t.sourceAtMs, 1) &&
+    (!i || t.sourceAtMs > ticks[i - 1]!.sourceAtMs)), "benchmark_cadence");
   const books = new SequencedBooks();
   check(Array.isArray(frames) && frames.length > 0, "no_book");
   for (const frame of frames) {

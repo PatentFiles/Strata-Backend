@@ -341,6 +341,25 @@ if (!isMainThread) {
     assert.equal(next.state.phase, "PREPARED");
   });
 
+  test("same-side scale-in adds exposure only after hold, cooldown and a fresh decision", t => {
+    const j = journal(t, "lease");
+    const entry = ioc(10);
+    j.prepare(entry);
+    j.send(iocClaim(entry));
+    j.observe(iocResult(entry, 14, 100));
+    assert.equal(j.read().phase, "HELD");
+    assert.throws(() => j.prepare(ioc(15)), /reentry/);
+    assert.throws(() => j.prepare(ioc(14 + STRIKE.cooldownMs, { side: "NO" })), /reentry/);
+    const at = 14 + STRIKE.cooldownMs;
+    const add = ioc(at, { centicontracts: 50 });
+    const planned = j.prepare(add);
+    assert.equal(planned.state.phase, "PREPARED");
+    j.send(iocClaim(add));
+    j.observe(iocResult(add, at + 4, 50));
+    assert.equal(j.read().position?.centicontracts, 150);
+    assert.equal(j.read().position?.entryClientOrderId, iocClaim(entry).clientOrderId);
+  });
+
   test("expired or superseded lease cannot claim; successor reconciles but never resends", t => {
     const j = journal(t, "plan");
     assert.throws(() => j.send({ ...claim, holder: "other" }), /fenced/);

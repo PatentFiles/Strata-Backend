@@ -8,6 +8,8 @@ import { feeTermsDigest, fillCash } from "../../warren-value/v3/fees";
 import { admit, claimQuote, evaluate, type Snapshot } from "./engine";
 import { appendLifecycle, createLifecycle, replayLifecycle } from "./lifecycle";
 import { classifyRead, intelligence } from "./market";
+import { adoptEnsemble } from "./models";
+import { productionDispatch, refuseStrikeSelection } from "./production";
 import { digest, PARAMETER_HASH, STRIKE, verifyConfig } from "./spec";
 
 const closeMs = Date.UTC(2026, 11, 19, 19, 30), openMs = closeMs - 900_000;
@@ -267,4 +269,49 @@ test("one deterministic multi-level IOC claim survives replay and refuses change
   assert.equal(appendLifecycle(path, scope, claim).claimed, false);
   x.market.frames[0]!.frame.msg.no_dollars_fp = [["0.4", "2"]];
   assert.throws(() => claimQuote(x, implementation, intent, w.atMs), /decision_changed/);
+});
+
+test("millisecond BRTI clocks, fresh books and current friction remain evaluable", () => {
+  const x = fixture();
+  for (const tick of x.market.settlement.ticks) tick.sourceAtMs -= 123;
+  const d = run(x);
+  assert.equal(d.diagnostics.candidates.adopted, "A_SETTLEMENT");
+  assert.equal(d.observation.action, "YES");
+  const again = run(x);
+  assert.equal(claimQuote(x, implementation, again.intent!, x.market.settlement.nowMs).bookAtMs,
+    x.market.settlement.nowMs);
+  x.assumptions.receivedMs -= 10_000;
+  x.assumptions.observedMs -= 10_000;
+  assert.throws(() => run(x), /assumptions/);
+});
+
+test("same-side scale-in requires hold, recorded exposure and independent edge", () => {
+  const x = fixture();
+  x.risk.held = { ...scope, strategyId: STRIKE.id, parameterHash: PARAMETER_HASH,
+    market: ticker, side: "YES", centicontracts: 100 };
+  assert.equal(run(x).intent?.action, undefined);
+  x.risk.marketRisk = "1000000";
+  const scaled = run(x);
+  assert.equal(scaled.exit!.reason, "HOLD");
+  assert.equal(scaled.intent?.action, "BUY");
+  assert.equal(scaled.observation.action, "YES");
+  x.risk.held.side = "NO";
+  assert.notEqual(run(x).intent?.action, "BUY");
+});
+
+test("admit finishes a durable plan after a crash before claim", t => {
+  const x = fixture(), atMs = x.market.settlement.nowMs, intent = run(x).intent!;
+  const dir = mkdtempSync(join(tmpdir(), "strike-"));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const path = join(dir, "journal");
+  createLifecycle(path, scope);
+  const w = { holder: "worker", fence: 1 };
+  appendLifecycle(path, scope, { ...w, atMs, type: "LEASE", id: "l", expiresAtMs: closeMs });
+  appendLifecycle(path, scope, { ...w, atMs, type: "PLAN", id: `plan:${admit.name}`, intent, reserveMicros: run(x).reserveMicros });
+  assert.equal(replayLifecycle(path, scope).phase, "PREPARED");
+  assert.equal(admit(path, x, implementation, w, atMs).claimed, true);
+  assert.equal(replayLifecycle(path, scope).phase, "UNKNOWN");
+  assert.equal(refuseStrikeSelection(STRIKE.id)?.ordersSubmitted, false);
+  assert.equal(productionDispatch().liveActivationReady, false);
+  assert.equal(adoptEnsemble({ A_SETTLEMENT: { markets: 12, brier: 0.2 } }).reason, "INSUFFICIENT_MARKETS");
 });

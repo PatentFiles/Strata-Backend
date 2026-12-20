@@ -95,6 +95,8 @@ function forecasts(rows, detailed) {
       return { lower: i / 10, upper: (i + 1) / 10, n: bin.length,
         meanPYes: mean(bin, r => r.observation.pYes), observedYesRate: mean(bin, yes) };
     });
+    result.ece = scored.length ? result.calibration.reduce((sum, bin) =>
+      sum + (bin.n ? bin.n / scored.length * Math.abs((bin.meanPYes ?? 0) - (bin.observedYesRate ?? 0)) : 0), 0) : null;
   }
   return result;
 }

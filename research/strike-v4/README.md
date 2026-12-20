@@ -5,6 +5,28 @@ Research implementation, **not selectable or qualified for trading**. Source:
 See the [source audit](../../docs/strike-v4-audit.md) and [verification log](../../docs/strike-v4-verification.md).
 No new database objects, financial authority, credentials, scheduler or worker.
 
+## Phase 2 research additions
+
+The settlement baseline remains the adopted probability. Candidates A–G are
+scored independently and are not promoted without chronological out-of-sample
+gain and a separate review. Same-side scale-in is allowed only while the
+research journal is `HELD`, the exit decision is `HOLD`, recorded market risk
+already includes the open position, cooldown has elapsed, and the incremental
+size independently qualifies. Live catalog selection still admits only C52 and
+Warren. `GET /api/strata/me/strike-v4` remains the mixed-rollout status contract.
+`GET /api/strata/me/strike-v4/console` is the expanded research console and
+always reports selection disabled.
+
+```sh
+node research/strike-v4/recorder.mjs <directory> 1
+node research/strike-v4/historical.mjs <settled-ticker>
+```
+
+The public recorder stores no credentials, submits no orders and writes no
+financial ledger. BRTI and model probabilities stay missing unless a licensed
+benchmark observation is supplied by a separate authorized process. Public
+candles, trades and finalized results cannot validate executable depth.
+
 ## Offline engine
 
 After `pnpm install --frozen-lockfile` use Node 24 from the backend root:

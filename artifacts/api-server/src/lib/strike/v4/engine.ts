@@ -1,7 +1,8 @@
-import { fresh, hash, int } from "../../warren-value/v3/spec";
+import { dollars, fresh, hash, int } from "../../warren-value/v3/spec";
 import { capital, entries, manage, type Costs, type Risk } from "./economics";
-import { appendLifecycle, clientOrderId, type LifecycleScope, type OrderIntent } from "./lifecycle";
-import { intelligence, type MarketInput } from "./market";
+import { candidates } from "./models";
+import { appendLifecycle, clientOrderId, replayLifecycle, type LifecycleScope, type OrderIntent } from "./lifecycle";
+import { classifyRead, intelligence, type MarketInput } from "./market";
 import { check, digest, PARAMETER_HASH, STRIKE as S } from "./spec";
 
 export type Snapshot = {
@@ -19,20 +20,29 @@ export function evaluate(x: Snapshot, implementationHash: string) {
   const { scope, risk, market, costs, assumptions } = x;
   const { settlement: s, status, discovery } = market;
   const { nowMs: now, market: ticker, closeMs } = s;
+  const disposition = classifyRead("direct_entry_exact_market_expired_during_read",
+    s.openMs, status.readStartMs, status.receivedMs);
+  check(disposition !== "ROLLOVER_DISCARD" || status.market !== s.market ||
+    s.closeMs !== s.openMs + S.durationMs, "rollover_discard");
   check(hash(implementationHash) && int(assumptions.observedMs, 1, assumptions.receivedMs) &&
-    int(assumptions.receivedMs, 1, now) && digest(costs.friction) === assumptions.sha256, "assumptions");
+    int(assumptions.receivedMs, 1, now) && fresh(assumptions.observedMs, now, S.maxAgeMs) &&
+    fresh(assumptions.receivedMs, now, S.maxAgeMs) && digest(costs.friction) === assumptions.sha256, "assumptions");
   check(costs.fees.marketMetadataDigest === s.officialTermsDigest, "fee_market_terms");
   const m = intelligence(market);
   const funds = capital(scope, risk, costs, m, now);
   const yes = entries(m, costs, risk, funds, "YES");
   const no = entries(m, costs, risk, funds, "NO");
   const exit = risk.held ? manage(m, costs, risk.held) : null;
-  const candidate = [yes.best, no.best].filter(c => c !== null)
+  // Incremental same-side exposure is a new qualification, not an automatic add.
+  // Recorded market risk must already include the open position.
+  const scale = risk.held && exit?.reason === "HOLD" && !risk.stop && dollars(risk.marketRisk) > 0n &&
+    m.remainingMs > S.minRemainingMs ? entries(m, costs, risk, funds, risk.held.side).best : null;
+  const candidate = risk.held ? scale : [yes.best, no.best].filter(c => c !== null)
     .sort((a, b) => b.expectedNetMicros - a.expectedNetMicros)[0] ?? null;
-  const reason = risk.held ? exit!.reason : risk.stop ? "STOP" :
+  const reason = risk.held ? (scale ? `${scale.side}_SCALE` : exit!.reason) : risk.stop ? "STOP" :
     m.remainingMs <= S.minRemainingMs ? "CLOSE_GUARD" : !funds.limit ? "NO_BUDGET" :
     candidate ? `${candidate.side}_IOC` : "NO_NET_EDGE_OR_SIZE";
-  const buy = !risk.held && !risk.stop && m.remainingMs > S.minRemainingMs ? candidate : null;
+  const buy = !risk.stop && m.remainingMs > S.minRemainingMs ? candidate : null;
   const identity = { strategyId: S.id, version: S.version, parameterHash: PARAMETER_HASH, implementationHash };
   const decisionDigest = digest({ ...identity, snapshot: x });
   const common = { decisionDigest, decisionAtMs: now, expiresAtMs: now + 1, closeMs, market: ticker,
@@ -46,7 +56,8 @@ export function evaluate(x: Snapshot, implementationHash: string) {
     noProbability: m.noProbability, uncertainty: m.uncertainty, regime: m.regime,
     yesAskMicros: m.yesAskMicros, noAskMicros: m.noAskMicros, grossEdgeMicros: buy?.grossEdgeMicros ?? null,
     netEdgeMicros: buy?.netEdgeMicros ?? null, feeMicros: buy?.feeMicros ?? null,
-    entryReason: buy ? `${buy.side}_IOC` : "PASS", exitReason: exit?.reason ?? "FLAT",
+    entryReason: buy ? `${buy.side}_IOC` : "PASS",
+    exitReason: risk.held ? exit!.reason : "FLAT",
   };
   const tick = s.ticks.at(-1)!;
   const source = (kind: string, data: unknown, observedMs: number, receivedMs = observedMs) =>
@@ -69,7 +80,7 @@ export function evaluate(x: Snapshot, implementationHash: string) {
   const { book: _book, ...diagnostics } = m;
   return { executionAuthority: S.executionAuthority, decisionDigest, intent, observation, estimate, exit,
     sides: [yes, no], reserveMicros: buy?.reserveMicros ?? "0",
-    diagnostics, profitabilityEstablished: false };
+    diagnostics: { ...diagnostics, candidates: candidates(m) }, profitabilityEstablished: false };
 }
 
 // Re-evaluate from the exact, still-current evidence before a simulated claim.
@@ -79,6 +90,8 @@ export function claimQuote(x: Snapshot, implementationHash: string, intent: Orde
   check(current.intent && digest(current.intent) === digest(intent) &&
     fresh(intent.decisionAtMs, atMs, 0), "decision_changed");
   const book = intelligence(x.market).book;
+  // Evaluation may use a book up to 1 s old. A claim still requires the book
+  // observed at the claim millisecond, matching the one-ms IOC custody rule.
   check(book.observedAtMs === atMs, "refresh_book_before_claim");
   const takeYes = (intent.action === "SELL") === (intent.side === "YES");
   const ladder = takeYes ? book.yesBids : book.noBids;
@@ -104,9 +117,15 @@ export function admit(dir: string, x: Snapshot, implementationHash: string,
   const quote = claimQuote(x, implementationHash, intent, atMs);
   const client = clientOrderId(x.scope, intent);
   const event = { holder: worker.holder, fence: worker.fence, atMs };
-  const plan = appendLifecycle(dir, x.scope, { ...event, type: "PLAN", id: `plan:${client}`, intent,
-    ...(intent.action === "BUY" ? { reserveMicros: decision.reserveMicros } : {}) });
-  if (plan.duplicate) return { decision, claimed: false };
+  const prior = replayLifecycle(dir, x.scope);
+  if (prior.order?.clientOrderId === client && prior.order.claimedAtMs !== null) return { decision, claimed: false };
+  if (!prior.order) {
+    const plan = appendLifecycle(dir, x.scope, { ...event, type: "PLAN", id: `plan:${client}`, intent,
+      ...(intent.action === "BUY" ? { reserveMicros: decision.reserveMicros } : {}) });
+    if (plan.duplicate && replayLifecycle(dir, x.scope).order?.claimedAtMs !== null) return { decision, claimed: false };
+  } else if (prior.order.clientOrderId !== client || prior.phase !== "PREPARED") {
+    return { decision, claimed: false };
+  }
   const result = appendLifecycle(dir, x.scope, { ...event, type: "CLAIM", id: `claim:${client}`,
     clientOrderId: client, ...quote });
   return { decision, claimed: result.claimed };

@@ -12,7 +12,7 @@ const api = resolve(here, '../../artifacts/api-server');
 const require = createRequire(join(api, 'package.json'));
 const { buildSync } = require('esbuild');
 const dir = 'src/lib/strike/v4';
-const files = ['spec', 'market', 'economics', 'engine', 'lifecycle'].map(name => `${dir}/${name}.ts`);
+const files = ['spec', 'market', 'models', 'economics', 'engine', 'lifecycle', 'production'].map(name => `${dir}/${name}.ts`);
 const [command, ...args] = process.argv.slice(2);
 const load = path => JSON.parse(readFileSync(path, 'utf8'), checkJsonPrecision);
 const emit = x => process.stdout.write(`${JSON.stringify(x)}\n`);
@@ -42,7 +42,8 @@ try {
     bundle([`${dir}/engine.test.ts`, `${dir}/lifecycle.test.ts`, 'src/routes/strikeV4.test.ts'], ['express']);
     const child = spawnSync(process.execPath, ['--test', join(core, 'engine.test.cjs'),
       join(core, 'lifecycle.test.cjs'), join(out, 'routes/strikeV4.test.cjs'),
-      join(here, 'validate.test.mjs')], { stdio: 'inherit', cwd: api });
+      join(here, 'validate.test.mjs'), join(here, 'recorder.test.mjs'),
+      join(here, 'calibration.test.mjs')], { stdio: 'inherit', cwd: api });
     process.exitCode = child.status ?? 1;
   } else if (command === 'evaluate' && args.length === 1) {
     emit(evaluate(load(args[0]), implementationHash));
@@ -55,6 +56,8 @@ try {
     const [path, releaseSha, dest] = args;
     if (!/^[a-f0-9]{40}$/.test(releaseSha)) throw new Error('Expected exact candidate SHA');
     const { estimate } = evaluate(load(path), implementationHash);
+    if (!/^KXBTC15M-\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])(?:00|15|30|45)(?:-(?:00|15|30|45))?$/.test(estimate.market))
+      throw new Error('Report ticker is not publishable');
     const data = JSON.stringify({ parameterHash: PARAMETER_HASH, releaseSha, estimate, calibration: null });
     writeFileSync(dest, data, { flag: 'wx', mode: 0o600 });
     emit({ ...identity, sha256: sha(data), researchOnly: true });

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants, open } from "node:fs/promises";
 import type { RequestHandler } from "express";
 import { deployedGitSha } from "../lib/strata/deployedGitSha";
+import { productionDispatch } from "../lib/strike/v4/production";
 import { PARAMETER_HASH, STRIKE } from "../lib/strike/v4/spec";
 
 const MAX_REPORT_BYTES = 8 * 1024;
@@ -100,6 +101,47 @@ export function strikeV4Status(env: NodeJS.ProcessEnv = process.env): RequestHan
       estimate: report?.estimate ?? null,
       calibration: report?.calibration ?? null,
       confirmed: null,
+    });
+  };
+}
+
+/** Expanded research console. The V4 status contract stays unchanged for mixed rollout. */
+export function strikeV4Console(env: NodeJS.ProcessEnv = process.env): RequestHandler {
+  return async (req, res) => {
+    if (!res.locals.strata?.subject) return void res.status(401).json({ error: "Unauthorized" });
+    if (req.path !== "/") return void res.status(404).json({ error: "Not found" });
+    if (req.method !== "GET") return void res.set("Allow", "GET").status(405).json({ error: "GET only" });
+    if (req.originalUrl.includes("?") || req.body !== undefined || req.headers["transfer-encoding"]
+      || Number(req.headers["content-length"] ?? 0) !== 0) {
+      return void res.status(400).json({ error: "No parameters accepted" });
+    }
+    const releaseSha = deployedGitSha(env).toLowerCase();
+    if (!/^[a-f0-9]{40}$/.test(releaseSha)) return void res.status(503).json({ error: "Release unavailable" });
+    const implementationHash = typeof env.STRATA_STRIKE_V4_IMPLEMENTATION_HASH === "string"
+      && /^[a-f0-9]{64}$/.test(env.STRATA_STRIKE_V4_IMPLEMENTATION_HASH)
+      ? env.STRATA_STRIKE_V4_IMPLEMENTATION_HASH : null;
+    const report = await readReport(env, releaseSha);
+    const dispatch = productionDispatch();
+    res.json({
+      version: "STRIKE_CONSOLE_V4",
+      strategyId: STRIKE.id,
+      strategyVersion: STRIKE.version,
+      parameterHash: PARAMETER_HASH,
+      implementationHash,
+      releaseSha,
+      mode: "RESEARCH_ONLY",
+      executionAuthority: "NONE",
+      liveActivationReady: false,
+      selectionEnabled: false,
+      selectionReason: dispatch.reason,
+      estimateClass: report?.estimate ? "ESTIMATED" : "UNAVAILABLE",
+      confirmedClass: "UNAVAILABLE",
+      estimate: report?.estimate ?? null,
+      calibration: report?.calibration ?? null,
+      exposure: null,
+      confirmed: null,
+      recorder: { status: "UNAVAILABLE", credentialsStored: false, ordersSubmitted: 0 },
+      profitabilityEstablished: false,
     });
   };
 }

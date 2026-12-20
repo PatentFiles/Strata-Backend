@@ -92,6 +92,8 @@ type ActiveOrder = {
   cancelRequired: boolean;
   filledCenticontracts: number;
   fills: readonly FixtureFill[];
+  baseCenticontracts: number;
+  baseEntryClientOrderId: string | null;
 };
 type Position = Pick<OrderIntent, "market" | "side" | "closeMs" | "centicontracts"> & {
   entryClientOrderId: string;
@@ -247,8 +249,8 @@ function observe(h: History, f: OrderFixture) {
   check(total === f.filledCenticontracts && o.fills.every(row => ids.has(row.id)), "coverage");
   const delta = total - o.filledCenticontracts;
   if (delta && p.action === "BUY") {
-    s.position = { entryClientOrderId: o.clientOrderId, market: p.market, side: p.side,
-      closeMs: p.closeMs, centicontracts: total };
+    s.position = { entryClientOrderId: o.baseEntryClientOrderId ?? o.clientOrderId, market: p.market, side: p.side,
+      closeMs: p.closeMs, centicontracts: o.baseCenticontracts + total };
   } else if (delta) {
     check(s.position && delta <= s.position.centicontracts, "over_exit");
     const remaining = s.position.centicontracts - delta;
@@ -291,12 +293,15 @@ function apply(h: History, e: LifecycleEvent) {
           p.decisionAtMs <= now && now < p.expiresAtMs && !h.decisions.has(p.decisionDigest) &&
           (!h.closes.has(p.market) || h.closes.get(p.market) === p.closeMs), "plan_blocked");
         if (p.action === "BUY") {
-          check(s.phase === "FLAT" && !s.position && (s.flatAtMs === null ||
-            (p.decisionAtMs > s.flatAtMs && p.decisionAtMs - s.flatAtMs >= STRIKE.cooldownMs)), "reentry");
+          const scale = s.phase === "HELD" && s.position && p.market === s.position.market &&
+            p.side === s.position.side && p.decisionAtMs >= s.lastAtMs + STRIKE.cooldownMs;
+          check(scale || (s.phase === "FLAT" && !s.position && (s.flatAtMs === null ||
+            (p.decisionAtMs > s.flatAtMs && p.decisionAtMs - s.flatAtMs >= STRIKE.cooldownMs))), "reentry");
           if (e.reserveMicros !== undefined) {
             check(typeof e.reserveMicros === "string" && /^[1-9]\d{0,15}$/.test(e.reserveMicros) &&
               BigInt(e.reserveMicros) * 100n >= BigInt(p.priceMicros) * BigInt(p.centicontracts), "reserve");
-            s.scenarioReserveMicros = e.reserveMicros;
+            s.scenarioReserveMicros = scale && s.scenarioReserveMicros
+              ? String(BigInt(s.scenarioReserveMicros) + BigInt(e.reserveMicros)) : e.reserveMicros;
           }
         } else {
           check(e.reserveMicros === undefined && s.position && p.market === s.position.market && p.side === s.position.side &&
@@ -305,7 +310,9 @@ function apply(h: History, e: LifecycleEvent) {
         h.closes.set(p.market, p.closeMs);
         h.decisions.add(p.decisionDigest);
         s.order = { clientOrderId: client, intent: p, orderId: null, claimedAtMs: null,
-          cancelAtMs: null, cancelRequired: false, filledCenticontracts: 0, fills: [] };
+          cancelAtMs: null, cancelRequired: false, filledCenticontracts: 0, fills: [],
+          baseCenticontracts: p.action === "BUY" ? (s.position?.centicontracts ?? 0) : 0,
+          baseEntryClientOrderId: p.action === "BUY" ? (s.position?.entryClientOrderId ?? null) : null };
         s.phase = "PREPARED";
         break;
       }

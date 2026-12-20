@@ -137,8 +137,11 @@ export function manage(m: Intelligence, costs: Costs, h: NonNullable<Risk["held"
   }
   const size = BigInt(h.centicontracts);
   const net = cash - ceilDiv(ioc.cost * size, 100n);
+  const holdFair = fair * size / 100n;
   const holdUpper = ceilDiv(upper * size, 100n);
-  const advantage = (net - holdUpper) * ioc.fill / unit - ceilDiv(ioc.risk * size, 100n);
+  // Exit only when liquidation beats expected settlement after costs. A small
+  // BTC reversal alone is not an exit. Do not hold solely to avoid a fee.
+  const advantage = (net - holdFair) * ioc.fill / unit - ceilDiv(ioc.risk * size, 100n);
   const unavailable = left > 0 || m.remainingMs <= S.minRemainingMs || !ioc.fill;
   const exit = !unavailable && advantage > ceilDiv(BigInt(S.exitBufferMicros) * size, 100n);
   return { reason: unavailable ? "MONITOR" : exit ? "EXIT" : "HOLD", priceMicros: exit ? priceMicros : null,

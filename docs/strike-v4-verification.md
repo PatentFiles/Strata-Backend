@@ -1,3 +1,14 @@
+# Strike V4 verification — backend regressions, 2026-12-20
+
+Phase 2 local checks, Node 24 via `fnm exec --using=24`:
+
+- `pnpm run typecheck` passed.
+- `node research/strike-v4/run.mjs test` passed 54/54, including review-defect regressions, scale-in, recorder, calibration and attribution.
+- Implementation hash after the phase 2 source set: `77ddc9d758341bccdee17038f4ec6ad7cfd07a88366d08004a2a67b3f5032037`. Parameter hash unchanged: `052de6269548d1cd4f041da469ca3c74f76997dcbeef22456018eb7222f0443e`.
+- One public recorder capture stored market `KXBTC15M-26DEC200630-30` with order book, 100 trades, Coinbase BTC and three finalized results. BRTI and model fields were recorded missing. No credentials, orders or financial writes.
+- Public historical survey of finalized `KXBTC15M-26DEC200615-15` returned result `yes` and 13 one-minute candles. Order-book history and BRTI history remained unavailable, so executable-price validation is unsupported.
+- No matched out-of-sample STRIKE decisions with costs exist, so calibration scores and fee-adjusted expectancy are not established.
+
 # Strike V4 verification — backend regressions, 2026-12-19
 
 ## Candidate results
