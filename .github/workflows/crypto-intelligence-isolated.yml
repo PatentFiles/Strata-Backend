@@ -1,0 +1,22 @@
+name: Isolated crypto intelligence
+on:
+  pull_request:
+    paths:
+      - 'services/crypto-intelligence/**'
+      - '.github/workflows/crypto-intelligence-isolated.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'services/crypto-intelligence/**'
+      - '.github/workflows/crypto-intelligence-isolated.yml'
+permissions:
+  contents: read
+jobs:
+  research-only-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test services/crypto-intelligence/*.test.mjs
