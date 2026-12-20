@@ -102,13 +102,56 @@ function conditions(rows) {
     priceRange: slice(rows, row => row.yesAskMicros == null ? 'UNKNOWN' : row.yesAskMicros < 350_000 ? '<35c' : row.yesAskMicros < 650_000 ? '35-65c' : '>=65c'),
     spread: slice(rows, row => row.spreadMicros == null ? 'UNKNOWN' : row.spreadMicros <= 20_000 ? 'NARROW' : 'WIDE'),
     liquidity: slice(rows, row => row.liquidityContracts == null ? 'UNKNOWN' : row.liquidityContracts >= 50 ? 'HIGH' : 'LOW'),
-    settlementWindow: slice(rows, row => row.remainingMs == null ? 'UNKNOWN' : row.remainingMs <= 60_000 ? 'FINAL_MINUTE' : 'BEFORE_FINAL_MINUTE'),
-    holdVersusExit: { status: 'UNAVAILABLE_NO_MODELED_POSITIONS', class: 'MODELED_NOT_EXCHANGE_CONFIRMED' },
+    settlementWindow: slice(rows, row => row.completeBrtiWindow == null ? 'UNKNOWN' : row.completeBrtiWindow ? 'COMPLETE' : 'INCOMPLETE'),
+    holdVersusExit: holdVersusExit(rows),
   };
 }
 
+function holdVersusExit(rows) {
+  const paired = rows.filter(row => Number.isFinite(row.modeledHoldNet) && Number.isFinite(row.modeledExitNet));
+  if (!paired.length) return { status: 'UNAVAILABLE_NO_MODELED_POSITIONS', class: 'MODELED_NOT_EXCHANGE_CONFIRMED' };
+  return {
+    status: 'MODELED_ISOLATED',
+    markets: paired.length,
+    meanHoldNet: mean(paired.map(row => row.modeledHoldNet)),
+    meanExitNet: mean(paired.map(row => row.modeledExitNet)),
+    holdMinusExit: mean(paired.map(row => row.modeledHoldNet - row.modeledExitNet)),
+    class: 'MODELED_NOT_EXCHANGE_CONFIRMED',
+  };
+}
+
+export function scoreHorizons(rows) {
+  const ids = ['15m', '10m', '5m', '3m', '2m', '60s', '30s', '15s'];
+  return Object.fromEntries(ids.map(id => {
+    const scored = [];
+    let missing = 0;
+    for (const row of rows) {
+      const horizon = row.horizons?.[id];
+      if (!horizon || horizon.status !== 'SCORED' || !Number.isFinite(horizon.p) || !row.outcome) {
+        missing++;
+        continue;
+      }
+      scored.push({
+        p: horizon.p,
+        marketImplied: Number.isFinite(horizon.marketImplied) ? horizon.marketImplied : null,
+        outcome: row.outcome,
+      });
+    }
+    return [id, {
+      unit: 'MARKET',
+      serialDependence: 'ADJACENT_BTC_MARKETS_NOT_INDEPENDENT',
+      observationIndependence: 'ONE_HORIZON_DECISION_PER_CONTRACT',
+      scoredMarkets: scored.length,
+      missingMarkets: missing,
+      calibration: scores(scored),
+      marketImpliedBaseline: marketBaseline(scored),
+      profitabilityEstablished: false,
+    }];
+  }));
+}
+
 /** One settled contract is one outcome. Rolling windows use close time. */
-export function rollingPerformance(rows, nowMs = Date.now()) {
+export function rollingPerformance(rows, nowMs = Date.now(), finalized = rows) {
   const markets = [...rows].filter(row => Number.isFinite(row.p) && row.outcome && Number.isFinite(row.closeMs))
     .sort((a, b) => a.closeMs - b.closeMs);
   const windows = {
@@ -120,8 +163,11 @@ export function rollingPerformance(rows, nowMs = Date.now()) {
   };
   const holdoutStart = Math.floor(markets.length * 0.6);
   const holdout = markets.slice(holdoutStart);
+  const conditionCount = 8;
   return {
     windows: Object.fromEntries(Object.entries(windows).map(([name, subset]) => [name, windowReport(subset)])),
+    horizonReports: scoreHorizons([...finalized].filter(row => row.outcome && Number.isFinite(row.closeMs))),
+    holdVersusExit: holdVersusExit(markets),
     outOfSample: {
       method: 'CHRONOLOGICAL_LAST_40_PERCENT',
       trainMarkets: holdoutStart,
@@ -129,6 +175,13 @@ export function rollingPerformance(rows, nowMs = Date.now()) {
       adopted: false,
       promoted: false,
       baseline: 'FROZEN_STRIKE_V4',
+      multipleComparisons: {
+        slices: conditionCount,
+        correction: 'BONFERRONI_DESCRIPTIVE',
+        familyAlpha: 0.05,
+        sliceAlpha: 0.05 / conditionCount,
+        note: 'Holdout slices are descriptive. Favorable subsets are not independently validated and are not promoted.',
+      },
       conditions: conditions(holdout),
       calibration: scores(holdout),
       economics: economics(holdout),

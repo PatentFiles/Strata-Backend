@@ -2,14 +2,20 @@ import { readdirSync, readFileSync, writeFileSync, statSync, existsSync } from '
 import { join } from 'node:path';
 import { calibrateMarkets } from './calibration.mjs';
 import { attribute } from './attribution.mjs';
+import { bookTime, quoteBook } from './bookQuotes.mjs';
 import { loadBrtiSamples, recorderDiagnostics } from './diagnostics.mjs';
+import { evidenceFromCompact, loadEvidence, RAW_RETENTION_DAYS, DERIVED_RETENTION_DAYS } from './evidence.mjs';
+import { evaluateHorizons } from './horizons.mjs';
 import { rollingPerformance } from './performance.mjs';
+import { classifyEvaluation, countBy, primaryConstraint } from './rejection.mjs';
 
 const SCORE_HORIZON_MS = 30_000;
+const BOOK_SYNC_MS = 8_000;
 
 function walk(dir, files = []) {
   if (!existsSync(dir)) return files;
   for (const name of readdirSync(dir, { withFileTypes: true })) {
+    if (name.isDirectory() && (name.name === 'evidence' || name.name === 'brti')) continue;
     const path = join(dir, name.name);
     if (name.isDirectory()) walk(path, files);
     else if (name.name.endsWith('.json') && name.name !== 'health.json' && name.name !== 'qualification.json') files.push(path);
@@ -39,22 +45,35 @@ function completeWindow(samples, closeMs) {
   return { complete: true, samples: window.length };
 }
 
-function executableBook(book, closeMs) {
-  if (!book || !Number.isFinite(closeMs) || (book.observedMs ?? 0) > closeMs) return false;
-  const yesAsk = Number.isFinite(book.yesAsk) ? book.yesAsk : (Number.isFinite(book.noBid) ? 1 - book.noBid : null);
-  const noAsk = Number.isFinite(book.noAsk) ? book.noAsk : (Number.isFinite(book.yesBid) ? 1 - book.yesBid : null);
-  const liquidity = Number(book.yesLiquidityContracts ?? book.liquidityContracts ?? 0)
-    + Number(book.noLiquidityContracts ?? 0);
-  return Number.isFinite(book.yesBid) && Number.isFinite(book.noBid) && Number.isFinite(yesAsk) && Number.isFinite(noAsk)
-    && yesAsk > 0 && noAsk > 0 && liquidity > 0;
-}
-
 function chooseDecision(decisions, closeMs) {
   const eligible = decisions.filter(row => !row.missing && Number.isFinite(row.yesProbability)
     && Number.isFinite(row.observedMs) && row.observedMs < closeMs)
     .sort((a, b) => a.observedMs - b.observedMs);
   const horizon = eligible.filter(row => row.observedMs <= closeMs - SCORE_HORIZON_MS);
   return (horizon.length ? horizon : eligible).at(-1) ?? null;
+}
+
+function contemporaneousBook(books, decision, closeMs) {
+  const ordered = (books ?? []).filter(book => {
+    const at = bookTime(book);
+    return Number.isFinite(at) && at <= closeMs;
+  }).sort((a, b) => bookTime(a) - bookTime(b));
+  if (!ordered.length) return null;
+  if (!decision || !Number.isFinite(decision.observedMs)) return ordered.at(-1);
+  let chosen = null;
+  for (const book of ordered) {
+    const at = bookTime(book);
+    if (at <= decision.observedMs + 1_000) chosen = book;
+  }
+  if (chosen && Math.abs(bookTime(chosen) - decision.observedMs) <= BOOK_SYNC_MS) return chosen;
+  return chosen ?? ordered.filter(book => bookTime(book) <= decision.observedMs).at(-1) ?? null;
+}
+
+function latestExecutable(books, closeMs) {
+  return (books ?? []).filter(book => {
+    const at = bookTime(book);
+    return Number.isFinite(at) && at <= closeMs && quoteBook(book).executable;
+  }).sort((a, b) => bookTime(a) - bookTime(b)).at(-1) ?? null;
 }
 
 function modeledOutcome(decision, result) {
@@ -68,10 +87,85 @@ function modeledOutcome(decision, result) {
   return { realizedGross: payout - ask, realizedNet: payout - ask - fee - friction };
 }
 
+function modeledHoldExit(decision, books, result, closeMs) {
+  if (!decision?.entryEligible) return { modeledHoldNet: null, modeledExitNet: null };
+  const sideYes = decision.entryReason === 'YES_IOC';
+  const askMicros = sideYes ? decision.yesAskMicros : decision.noAskMicros;
+  if (!Number.isFinite(askMicros)) return { modeledHoldNet: null, modeledExitNet: null };
+  const ask = askMicros / 1_000_000;
+  const fee = Number.isFinite(decision.feeMicros) ? decision.feeMicros / 1_000_000 : 0;
+  const friction = 0.0045;
+  const payout = (sideYes ? result === 'yes' : result === 'no') ? 1 : 0;
+  const later = (books ?? []).filter(book => {
+    const at = bookTime(book);
+    return Number.isFinite(at) && at > decision.observedMs && at < closeMs && quoteBook(book).executable;
+  }).sort((a, b) => bookTime(a) - bookTime(b)).at(-1);
+  if (!later) return { modeledHoldNet: payout - ask - fee - friction, modeledExitNet: null };
+  const quotes = quoteBook(later);
+  const bid = sideYes ? quotes.yesBid : quotes.noBid;
+  if (!Number.isFinite(bid)) return { modeledHoldNet: payout - ask - fee - friction, modeledExitNet: null };
+  return {
+    modeledHoldNet: payout - ask - fee - friction,
+    modeledExitNet: bid - ask - fee - friction,
+  };
+}
+
+function attachQuotes(decision, book) {
+  const quotes = quoteBook(book ?? decision);
+  return {
+    ...decision,
+    yesBid: Number.isFinite(decision?.yesBid) ? decision.yesBid : quotes.yesBid,
+    noBid: Number.isFinite(decision?.noBid) ? decision.noBid : quotes.noBid,
+    yesAsk: Number.isFinite(decision?.yesAsk) ? decision.yesAsk : quotes.yesAsk,
+    noAsk: Number.isFinite(decision?.noAsk) ? decision.noAsk : quotes.noAsk,
+    spread: Number.isFinite(decision?.spread) ? decision.spread : quotes.spread,
+    marketImplied: Number.isFinite(decision?.marketImplied) ? decision.marketImplied : quotes.marketImplied,
+    liquidityContracts: Number.isFinite(decision?.liquidityContracts) ? decision.liquidityContracts : quotes.liquidityContracts,
+  };
+}
+
+function funnelFrom(matched, recordedSize) {
+  const finalized = matched.length;
+  const completeEvidence = matched.filter(row => row.completeBrtiWindow && row.executableBook).length;
+  const evaluated = matched.filter(row => Number.isFinite(row.p)).length;
+  const positiveGross = matched.filter(row => Number.isFinite(row.modeledBestGross) && row.modeledBestGross > 0).length;
+  const positiveFeeAdjusted = matched.filter(row => Number.isFinite(row.modeledBestNet) && row.modeledBestNet > 0).length;
+  const uncertainty = matched.filter(row => row.passedUncertainty).length;
+  const liquidity = matched.filter(row => row.executableBook && Number(row.liquidityContracts) > 0).length;
+  const eligible = matched.filter(row => row.entryEligible).length;
+  return {
+    window: 'RECORDED_AND_FINALIZED',
+    unit: 'MARKET',
+    marketsObserved: recordedSize,
+    marketsFinalized: finalized,
+    marketsWithCompleteRequiredEvidence: completeEvidence,
+    marketsSuccessfullyEvaluated: evaluated,
+    marketsWithPositiveGrossEdge: positiveGross,
+    marketsWithPositiveFeeAdjustedEdge: positiveFeeAdjusted,
+    marketsPassingUncertaintyAdjustment: uncertainty,
+    marketsPassingLiquidityRequirements: liquidity,
+    marketsPassingAllStrategyEligibility: eligible,
+    missingEvidenceMarkets: matched.filter(row => !Number.isFinite(row.p)).length,
+    economicallyUnfavorableMarkets: matched.filter(row => Number.isFinite(row.p) && !row.entryEligible).length,
+    definitions: {
+      marketsObserved: 'Distinct tickers recorded since recording began, including derived evidence after raw retention.',
+      marketsFinalized: 'Recorded tickers with an authoritative YES or NO settlement.',
+      marketsWithCompleteRequiredEvidence: 'Finalized recorded markets with a complete BRTI settlement window and an executable pre-close book.',
+      marketsSuccessfullyEvaluated: 'Finalized recorded markets with one stored core probability.',
+      marketsWithPositiveGrossEdge: 'Evaluated markets whose score observation had a positive modeled gross edge on YES or NO at the executable ask.',
+      marketsWithPositiveFeeAdjustedEdge: 'Evaluated markets whose best modeled gross edge remained positive after estimated fees and frozen friction.',
+      marketsPassingUncertaintyAdjustment: 'Evaluated markets whose uncertainty-adjusted lower probability still cleared the executable ask, fee and friction.',
+      marketsPassingLiquidityRequirements: 'Finalized recorded markets with positive executable depth before close.',
+      marketsPassingAllStrategyEligibility: 'Scored markets whose core decision was entry-eligible.',
+      missingEvidenceMarkets: 'Finalized recorded markets without a stored core probability.',
+      economicallyUnfavorableMarkets: 'Successfully evaluated markets that did not meet frozen entry eligibility.',
+    },
+  };
+}
+
 /** Join recorded observations to later finalized results. Missing books and BRTI stay missing. */
 export function qualify(root, extras = {}) {
   const settlements = new Map();
-  const books = new Map();
   const bookHistory = new Map();
   const strikes = new Map();
   const recorded = new Set();
@@ -96,8 +190,9 @@ export function qualify(root, extras = {}) {
       }
     } catch { errors++; }
   }
+  const derived = loadEvidence(root);
   for (const file of walk(root)) {
-    if (file.split(/[/\\]/).includes('brti') || file.endsWith('recovered-settlements.json')) continue;
+    if (file.endsWith('recovered-settlements.json')) continue;
     let row;
     try { row = JSON.parse(readFileSync(file, 'utf8')); }
     catch { errors++; continue; }
@@ -127,8 +222,6 @@ export function qualify(root, extras = {}) {
       }
       if (record.kind === 'ORDERBOOK' && record.ticker && !record.missing) {
         recorded.add(record.ticker);
-        const previous = books.get(record.ticker);
-        if (!previous || (record.observedMs ?? 0) >= (previous.observedMs ?? 0)) books.set(record.ticker, record);
         if (!bookHistory.has(record.ticker)) bookHistory.set(record.ticker, []);
         bookHistory.get(record.ticker).push(record);
       }
@@ -144,51 +237,104 @@ export function qualify(root, extras = {}) {
       }
     }
   }
+  for (const row of derived) {
+    recorded.add(row.ticker);
+    if ((row.settlement?.result === 'yes' || row.settlement?.result === 'no') && !settlements.has(row.ticker)) {
+      settlements.set(row.ticker, {
+        ticker: row.ticker, result: row.settlement.result,
+        closeTime: Number.isFinite(row.closeMs) ? new Date(row.closeMs).toISOString() : null,
+      });
+    }
+    if (Number.isFinite(row.floorStrike) && !strikes.has(row.ticker)) strikes.set(row.ticker, row.floorStrike);
+  }
   const recordedFinalized = [...recorded].filter(ticker => settlements.has(ticker));
   const historicalFinalizedOnly = [...settlements.keys()].filter(ticker => !recorded.has(ticker));
+  const derivedByTicker = new Map(derived.map(row => [row.ticker, row]));
   const matched = recordedFinalized.map(ticker => {
     const market = settlements.get(ticker);
     const closeMs = Date.parse(market.closeTime);
-    const book = books.get(ticker);
+    const rawDecisions = decisions.get(ticker) ?? [];
+    const rawBooks = bookHistory.get(ticker) ?? [];
+    if (!rawDecisions.length && derivedByTicker.has(ticker) && derivedByTicker.get(ticker).settlement) {
+      return evidenceFromCompact(derivedByTicker.get(ticker));
+    }
     const window = completeWindow([...brti.values()], closeMs);
-    const decision = Number.isFinite(closeMs) ? chooseDecision(decisions.get(ticker) ?? [], closeMs) : null;
-    const bookBeforeClose = Boolean(book && Number.isFinite(closeMs) && (book.observedMs ?? 0) <= closeMs);
-    const yesAsk = book && Number.isFinite(book.yesAsk) ? book.yesAsk : (book && Number.isFinite(book.noBid) ? 1 - book.noBid : null);
-    const yesBid = book && Number.isFinite(book.yesBid) ? book.yesBid : null;
-    const economics = decision ? modeledOutcome(decision, market.result) : { realizedGross: null, realizedNet: null };
+    const decision = Number.isFinite(closeMs) ? chooseDecision(rawDecisions, closeMs) : null;
+    const book = contemporaneousBook(rawBooks, decision, closeMs) ?? latestExecutable(rawBooks, closeMs);
+    const executable = latestExecutable(rawBooks, closeMs);
+    const quotedDecision = decision ? attachQuotes(decision, book) : null;
+    const quotes = quoteBook(book ?? quotedDecision);
+    const economics = quotedDecision ? modeledOutcome(quotedDecision, market.result) : { realizedGross: null, realizedNet: null };
+    const holdExit = quotedDecision ? modeledHoldExit(quotedDecision, rawBooks, market.result, closeMs) : { modeledHoldNet: null, modeledExitNet: null };
+    const quotedDecisions = rawDecisions.map(row => attachQuotes(row, contemporaneousBook(rawBooks, row, closeMs)));
+    const horizons = Number.isFinite(closeMs) ? evaluateHorizons(quotedDecisions, closeMs) : {};
+    const yesAsk = quotes.yesAsk;
+    const modeledBestGross = quotedDecision && Number.isFinite(quotedDecision.yesProbability) && Number.isFinite(yesAsk) && Number.isFinite(quotes.noAsk)
+      ? Math.max(quotedDecision.yesProbability - yesAsk, (1 - quotedDecision.yesProbability) - quotes.noAsk)
+      : quotedDecision?.modeledBestGross ?? null;
+    const fee = quotedDecision && Number.isFinite(quotedDecision.feeMicros) ? quotedDecision.feeMicros / 1_000_000
+      : yesAsk != null ? 0.07 * yesAsk * (1 - yesAsk) : 0;
+    const modeledBestNet = Number.isFinite(modeledBestGross) ? modeledBestGross - fee - 0.0045 : null;
+    const uncertainty = quotedDecision?.uncertainty;
+    const passedUncertainty = Boolean(quotedDecision && Number.isFinite(uncertainty) && Number.isFinite(modeledBestGross)
+      && ((quotedDecision.yesProbability - uncertainty - yesAsk - fee - 0.0045 > 0)
+        || ((1 - quotedDecision.yesProbability) - uncertainty - quotes.noAsk - fee - 0.0045 > 0)));
+    const rejectionObservations = countBy(quotedDecisions, classifyEvaluation);
     return {
       market: ticker,
       closeMs,
+      floorStrike: strikes.get(ticker) ?? quotedDecision?.floorStrike ?? null,
       outcome: { result: market.result },
-      bookObserved: bookBeforeClose,
-      executableBook: executableBook(book, closeMs),
+      bookObserved: Boolean(book && Number.isFinite(closeMs) && bookTime(book) <= closeMs),
+      executableBook: Boolean(executable),
       brtiObserved: window.samples > 0,
       completeBrtiWindow: window.complete,
       brtiWindowSamples: window.samples,
-      p: decision?.yesProbability ?? null,
-      marketImplied: Number.isFinite(yesBid) && Number.isFinite(yesAsk) ? (yesBid + yesAsk) / 2 : null,
-      remainingMs: decision?.remainingMs ?? null,
-      regime: decision?.regime ?? null,
-      priceMicros: decision?.yesAskMicros ?? (Number.isFinite(yesAsk) ? Math.round(yesAsk * 1_000_000) : null),
-      noAskMicros: decision?.noAskMicros ?? null,
-      yesAskMicros: decision?.yesAskMicros ?? null,
-      spreadMicros: Number.isFinite(yesAsk) && Number.isFinite(yesBid) ? Math.round((yesAsk - yesBid) * 1_000_000) : null,
-      liquidityContracts: book ? Number(book.yesLiquidityContracts ?? book.liquidityContracts ?? 0) : null,
-      momentum: decision?.momentum ?? null,
-      normalizedDistance: decision?.normalizedDistance ?? null,
-      entryEligible: Boolean(decision?.entryEligible),
-      evaluationReason: decision ? decision.reason : (decisions.get(ticker)?.length ? 'CORE_DECISION_INCOMPLETE' : 'NO_CORE_DECISION'),
+      p: quotedDecision?.yesProbability ?? null,
+      uncertainty: quotedDecision?.uncertainty ?? null,
+      marketImplied: Number.isFinite(quotedDecision?.marketImplied) ? quotedDecision.marketImplied : quotes.marketImplied,
+      remainingMs: quotedDecision?.remainingMs ?? null,
+      regime: quotedDecision?.regime ?? null,
+      priceMicros: quotedDecision?.yesAskMicros ?? (Number.isFinite(yesAsk) ? Math.round(yesAsk * 1_000_000) : null),
+      noAskMicros: quotedDecision?.noAskMicros ?? (Number.isFinite(quotes.noAsk) ? Math.round(quotes.noAsk * 1_000_000) : null),
+      yesAskMicros: quotedDecision?.yesAskMicros ?? (Number.isFinite(yesAsk) ? Math.round(yesAsk * 1_000_000) : null),
+      yesBid: quotes.yesBid,
+      noBid: quotes.noBid,
+      yesAsk: quotes.yesAsk,
+      noAsk: quotes.noAsk,
+      spread: quotes.spread,
+      spreadMicros: Number.isFinite(quotes.spread) ? Math.round(quotes.spread * 1_000_000) : null,
+      liquidityContracts: quotes.liquidityContracts,
+      momentum: quotedDecision?.momentum ?? null,
+      normalizedDistance: quotedDecision?.normalizedDistance ?? null,
+      entryEligible: Boolean(quotedDecision?.entryEligible),
+      evaluationReason: quotedDecision ? quotedDecision.reason : (rawDecisions.length ? 'CORE_DECISION_INCOMPLETE' : 'NO_CORE_DECISION'),
+      rejectionClass: quotedDecision ? classifyEvaluation(quotedDecision) : primaryConstraint(quotedDecisions),
+      primaryConstraint: primaryConstraint(quotedDecisions),
+      rejectionObservations,
+      feeMicros: quotedDecision?.feeMicros ?? null,
+      grossEdgeMicros: quotedDecision?.grossEdgeMicros ?? null,
+      netEdgeMicros: quotedDecision?.netEdgeMicros ?? null,
+      modeledBestGross,
+      modeledBestNet,
+      passedUncertainty,
       realizedGross: economics.realizedGross,
       realizedNet: economics.realizedNet,
+      modeledHoldNet: holdExit.modeledHoldNet,
+      modeledExitNet: holdExit.modeledExitNet,
+      horizons,
+      scoreObservedMs: quotedDecision?.observedMs ?? null,
       strategyId: 'strike-quantitative-v4',
-      parameterHash: decision?.parameterHash ?? null,
-      implementationHash: decision?.implementationHash ?? null,
+      parameterHash: quotedDecision?.parameterHash ?? null,
+      implementationHash: quotedDecision?.implementationHash ?? null,
     };
   });
   const scored = matched.filter(row => Number.isFinite(row.p));
   const latestBrti = [...brti.values()].sort((a, b) => (b.observedMs ?? 0) - (a.observedMs ?? 0))[0] ?? null;
-  const performance = rollingPerformance(scored);
+  const performance = rollingPerformance(scored, Date.now(), matched);
   const all = performance.windows.all;
+  const observationRows = [...decisions.values()].flat();
+  const derivedObservationClasses = derived.flatMap(row => Object.entries(row.rejectionObservations ?? {}).flatMap(([label, count]) => Array(count).fill(label)));
   return {
     matchedMarkets: matched.length,
     distinctMarkets: recorded.size,
@@ -210,11 +356,24 @@ export function qualify(root, extras = {}) {
     missingBrtiMarkets: matched.filter(row => !row.brtiObserved).length,
     probabilitiesAvailable: scored.length,
     modelEvaluations: scored.length,
-    coreDecisionMarkets: [...decisions.keys()].filter(ticker => (decisions.get(ticker) ?? []).some(row => !row.missing)).length,
+    coreDecisionMarkets: [...new Set([
+      ...[...decisions.keys()].filter(ticker => (decisions.get(ticker) ?? []).some(row => !row.missing)),
+      ...derived.filter(row => Number.isFinite(row.score?.p)).map(row => row.ticker),
+    ])].length,
     decisionReasons,
+    rejectionAttribution: {
+      observations: countBy(observationRows.length ? observationRows : derivedObservationClasses.map(label => ({ rejectionClass: label })), row => row.rejectionClass ?? classifyEvaluation(row)),
+      markets: countBy(matched, row => row.primaryConstraint),
+      unitObservations: 'DECISION',
+      unitMarkets: 'MARKET',
+    },
+    opportunityFunnel: funnelFrom(matched, recorded.size),
+    horizonReports: performance.horizonReports,
     calibration: calibrateMarkets(scored),
     calibrationSampleSize: scored.length,
     marketImpliedComparison: all.marketImpliedBaseline,
+    marketImpliedMethod: 'YES_BID_ASK_MIDPOINT',
+    executablePriceMethod: 'SIDE_ASK_FROM_OPPOSITE_BID',
     feeAdjustedModeledExpectancy: all.economics.opportunityMarkets ? {
       markets: all.economics.opportunityMarkets,
       meanNetPerContract: all.economics.feeAdjustedModeledExpectancy,
@@ -231,6 +390,15 @@ export function qualify(root, extras = {}) {
     } : null,
     rollingReports: performance.windows,
     conditionAnalysis: performance.outOfSample,
+    holdVersusExit: performance.holdVersusExit,
+    evidenceRetention: {
+      rawRetentionDays: RAW_RETENTION_DAYS,
+      derivedRetentionDays: DERIVED_RETENTION_DAYS,
+      derivedMarkets: derived.length,
+      rawBrtiInDerivedEvidence: false,
+      licensedBooksInDerivedEvidence: false,
+      historicalReportsReproducibleFromDerived: true,
+    },
     exchangeConfirmedResults: false,
     attribution: attribute([]),
     executableValidation: false,
@@ -245,11 +413,12 @@ export function qualify(root, extras = {}) {
       bookFreshMs: latestBookMs == null ? null : Date.now() - latestBookMs,
       bookRecords,
       missingBookRecords,
+      derivedMarkets: derived.length,
     }),
     strategyId: 'strike-quantitative-v4',
     strategyVersion: '4.0.0',
     decisionImplementation: 'CORE_EVALUATE',
-    note: 'Recorded markets, recovered historical settlements, complete BRTI windows and scored probabilities are separate populations. Adjacent quarter-hour contracts are not independent trials. Repeated observations of one contract are not independent outcomes.',
+    note: 'Recorded markets, recovered historical settlements, complete BRTI windows and scored probabilities are separate populations. Adjacent quarter-hour contracts are not independent trials. Repeated observations of one contract are not independent outcomes. Midpoint market-implied probability is not an executable acquisition price.',
     unresolvedTickers: [...recorded].filter(ticker => !settlements.has(ticker)),
     markets: matched,
   };
@@ -284,8 +453,13 @@ function modeledRisk(rows) {
 export function publicQualification(report, extras = {}) {
   const { markets, unresolvedTickers, ...aggregate } = report;
   void unresolvedTickers;
+  const diagnostics = {
+    ...(aggregate.diagnostics ?? {}),
+    alerts: extras.alerts ?? aggregate.diagnostics?.alerts ?? [],
+  };
   return {
     ...aggregate,
+    diagnostics,
     matchedMarketCount: markets.length,
     ...extras,
     rawBrtiExposed: false,

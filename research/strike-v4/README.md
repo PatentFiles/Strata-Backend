@@ -26,6 +26,9 @@ The public recorder stores no credentials, submits no orders and writes no
 financial ledger. BRTI and model probabilities stay missing unless a licensed
 benchmark observation is supplied by a separate authorized process. Public
 candles, trades and finalized results cannot validate executable depth.
+Raw observation files and BRTI samples are retained for 14 days. Compact
+derived market evidence, without raw BRTI prices or book ladders, is retained
+for 400 days so 30-day and lifetime reports remain reproducible.
 
 ## Offline engine
 

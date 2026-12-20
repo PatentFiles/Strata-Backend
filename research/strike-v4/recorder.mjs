@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { quoteBook } from './bookQuotes.mjs';
 import { evaluateRecordedMarket } from './decisionCapture.mjs';
+import { RAW_RETENTION_DAYS } from './evidence.mjs';
 
 const KALSHI = 'https://external-api.kalshi.com/trade-api/v2';
 const COINBASE = 'https://api.exchange.coinbase.com/products/BTC-USD/ticker';
@@ -52,25 +54,7 @@ function partition(root, receivedMs) {
   return dir;
 }
 
-function depth(levels) {
-  return Array.isArray(levels) ? levels.reduce((sum, level) => sum + Number(level[1] || 0), 0) : null;
-}
-
-const round4 = value => value == null ? null : Math.round(value * 10_000) / 10_000;
-
-function best(levels) {
-  // Kalshi REST orderbook_fp ladders are ascending. The executable bid is the
-  // highest price, not the first level.
-  if (!Array.isArray(levels) || !levels.length) return null;
-  let top = null;
-  for (const level of levels) {
-    const price = Number(level?.[0]);
-    if (Number.isFinite(price) && (top == null || price > top)) top = price;
-  }
-  return top;
-}
-
-export function retain(root, keepDays = 14, now = Date.now()) {
+export function retain(root, keepDays = RAW_RETENTION_DAYS, now = Date.now()) {
   if (!Number.isInteger(keepDays) || keepDays < 1) throw new Error('retention_invalid');
   let removed = 0;
   for (const name of readdirSync(root, { withFileTypes: true })) {
@@ -160,16 +144,15 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
     const trades = await get(`${KALSHI}/markets/trades?ticker=${encodeURIComponent(row.ticker)}&limit=100`, fetchImpl);
     const yesBids = book.json?.orderbook_fp?.yes_dollars ?? null;
     const noBids = book.json?.orderbook_fp?.no_dollars ?? null;
-    const yesBid = best(yesBids);
-    const noBid = best(noBids);
-    const yesAsk = noBid == null ? null : round4(1 - noBid);
-    const noAsk = yesBid == null ? null : round4(1 - yesBid);
+    const quotes = quoteBook({ yesBids, noBids });
     records.push(
       { kind: 'ORDERBOOK', ticker: row.ticker, observedMs: book.receivedMs, receivedMs: book.receivedMs,
         sha256: book.sha256, source: book.url, reconstructed: false, yesBids, noBids,
-        yesBid, noBid, yesAsk, noAsk, spread: yesAsk != null && yesBid != null ? round4(yesAsk - yesBid) : null,
-        yesLiquidityContracts: depth(yesBids), noLiquidityContracts: depth(noBids),
-        liquidityContracts: depth(yesBids) },
+        yesBid: quotes.yesBid, noBid: quotes.noBid, yesAsk: quotes.yesAsk, noAsk: quotes.noAsk, spread: quotes.spread,
+        marketImplied: quotes.marketImplied, marketImpliedMethod: quotes.method,
+        executablePriceMethod: quotes.executableMethod,
+        yesLiquidityContracts: quotes.yesLiquidityContracts, noLiquidityContracts: quotes.noLiquidityContracts,
+        liquidityContracts: quotes.liquidityContracts },
       evaluateRecordedMarket({
         root, market: { ticker: row.ticker, openTime: row.open_time, closeTime: row.close_time, floorStrike: row.floor_strike },
         book: book.json, bookReceivedMs: book.receivedMs, nowMs: now(), seq: ++seq,

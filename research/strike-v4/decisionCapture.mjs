@@ -1,6 +1,8 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { quoteBook } from './bookQuotes.mjs';
 import { loadDecisionCore } from './decisionCore.mjs';
+import { classifyEvaluation, classifyReason } from './rejection.mjs';
 
 const RESEARCH_SCOPE = 'strike-research-observation';
 const RESEARCH_POLICY = 'strike-research-policy';
@@ -44,13 +46,23 @@ export function loadBrtiTicks(root, nowMs) {
 }
 
 function missing(market, nowMs, reason, extras = {}) {
-  return {
+  const row = {
     kind: 'DECISION', missing: true, reconstructed: false, ticker: market?.ticker ?? null,
     observedMs: nowMs, receivedMs: nowMs, reason, entryEligible: false,
     strategyId: 'strike-quantitative-v4', ordersSubmitted: 0, financialWrites: 0,
     feeEvidenceClass: 'RESEARCH_FROZEN_SCHEDULE', capitalClass: 'RESEARCH_OBSERVATION_NOT_ACCOUNT',
     ...extras,
   };
+  return { ...row, rejectionClass: classifyReason(reason) ?? classifyEvaluation(row) };
+}
+
+function modeledEdges(estimate, quotes) {
+  const yesAsk = quotes.yesAsk ?? (Number.isFinite(estimate.yesAskMicros) ? estimate.yesAskMicros / 1_000_000 : null);
+  const noAsk = quotes.noAsk ?? (Number.isFinite(estimate.noAskMicros) ? estimate.noAskMicros / 1_000_000 : null);
+  const yesGross = Number.isFinite(estimate.yesProbability) && yesAsk != null ? estimate.yesProbability - yesAsk : null;
+  const noGross = Number.isFinite(estimate.noProbability) && noAsk != null ? estimate.noProbability - noAsk : null;
+  const bestGross = yesGross == null && noGross == null ? null : Math.max(yesGross ?? -Infinity, noGross ?? -Infinity);
+  return { yesGross, noGross, bestGross, yesAsk, noAsk };
 }
 
 /** Evaluate one genuine recorded observation with the production core. Never submits. */
@@ -69,7 +81,13 @@ export function evaluateRecordedMarket({ root, market, book, bookReceivedMs, now
   const built = core.buildMarketInput({
     ticker, openMs, closeMs, targetUsd, nowMs, ticks, book, bookReceivedMs, seq,
   });
-  if (!built.ok) return missing(market, nowMs, built.reason, { closeMs, remainingMs: closeMs - nowMs, brtiTicks: ticks.length });
+  const quotes = quoteBook(book);
+  if (!built.ok) return missing(market, nowMs, built.reason, {
+    closeMs, remainingMs: closeMs - nowMs, brtiTicks: ticks.length,
+    yesBid: quotes.yesBid, noBid: quotes.noBid, yesAsk: quotes.yesAsk, noAsk: quotes.noAsk,
+    spread: quotes.spread, marketImplied: quotes.marketImplied, liquidityContracts: quotes.liquidityContracts,
+    bookObservedMs: bookReceivedMs, bookReceivedMs,
+  });
   const scope = { accountBinding: core.digest(RESEARCH_SCOPE), policyHash: core.digest(RESEARCH_POLICY) };
   const fees = {
     version: 'WV3_FEE_EVIDENCE', market: ticker, accountBinding: scope.accountBinding,
@@ -95,15 +113,19 @@ export function evaluateRecordedMarket({ root, market, book, bookReceivedMs, now
     const decision = core.evaluate(snapshot, core.implementationHash);
     const estimate = decision.estimate;
     const diagnostics = decision.diagnostics ?? {};
-    const bookView = built.market.frames[0];
-    void bookView;
-    return {
+    const edges = modeledEdges(estimate, quotes);
+    const captured = {
       kind: 'DECISION', missing: false, reconstructed: false, ticker, observedMs: nowMs, receivedMs: nowMs,
       closeMs, remainingMs: estimate.remainingMs, floorStrike: Number(targetUsd),
       yesAskMicros: estimate.yesAskMicros, noAskMicros: estimate.noAskMicros,
+      yesBid: quotes.yesBid, noBid: quotes.noBid, yesAsk: quotes.yesAsk, noAsk: quotes.noAsk,
+      spread: quotes.spread, marketImplied: quotes.marketImplied,
+      yesLiquidityContracts: quotes.yesLiquidityContracts, noLiquidityContracts: quotes.noLiquidityContracts,
+      liquidityContracts: quotes.liquidityContracts, bookObservedMs: bookReceivedMs, bookReceivedMs,
       yesProbability: estimate.yesProbability, noProbability: estimate.noProbability,
       uncertainty: estimate.uncertainty, regime: estimate.regime,
       grossEdgeMicros: estimate.grossEdgeMicros, netEdgeMicros: estimate.netEdgeMicros, feeMicros: estimate.feeMicros,
+      modeledYesGross: edges.yesGross, modeledNoGross: edges.noGross, modeledBestGross: edges.bestGross,
       entryReason: estimate.entryReason, exitReason: estimate.exitReason, reason: decision.observation.reason,
       entryEligible: estimate.entryReason === 'YES_IOC' || estimate.entryReason === 'NO_IOC',
       action: decision.observation.action, normalizedDistance: diagnostics.normalizedDistance ?? null,
@@ -112,11 +134,16 @@ export function evaluateRecordedMarket({ root, market, book, bookReceivedMs, now
       implementationHash: core.implementationHash, decisionDigest: decision.decisionDigest,
       feeEvidenceClass: 'RESEARCH_FROZEN_SCHEDULE', capitalClass: 'RESEARCH_OBSERVATION_NOT_ACCOUNT',
       frictionClass: 'RESEARCH_SCENARIO_NOT_MEASURED_QUEUE',
+      marketImpliedMethod: quotes.method, executablePriceMethod: quotes.executableMethod,
       ordersSubmitted: 0, financialWrites: 0, executionAuthority: 'NONE',
     };
+    return { ...captured, rejectionClass: classifyEvaluation(captured) };
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'INVALID_EVIDENCE';
     return missing(market, nowMs, reason, { closeMs, remainingMs: closeMs - nowMs, brtiTicks: ticks.length,
-      parameterHash: core.PARAMETER_HASH, implementationHash: core.implementationHash });
+      parameterHash: core.PARAMETER_HASH, implementationHash: core.implementationHash,
+      yesBid: quotes.yesBid, noBid: quotes.noBid, yesAsk: quotes.yesAsk, noAsk: quotes.noAsk,
+      spread: quotes.spread, marketImplied: quotes.marketImplied, liquidityContracts: quotes.liquidityContracts,
+      bookObservedMs: bookReceivedMs, bookReceivedMs });
   }
 }
