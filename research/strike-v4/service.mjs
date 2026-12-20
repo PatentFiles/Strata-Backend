@@ -2,10 +2,10 @@ import { createServer } from 'node:http';
 import { readFileSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import { assertRecorderIsolation, captureOnce, health } from './recorder.mjs';
 import { publicQualification, qualify, writeQualification } from './qualification.mjs';
 import { loadDecisionCore } from './decisionCore.mjs';
-import { appendBrtiSample, fetchBrtiObservation } from './brtiConsume.mjs';
 import { recoverSettlements } from './settlementRecovery.mjs';
 import { existsSync, writeFileSync } from 'node:fs';
 
@@ -20,7 +20,6 @@ let cycles = 0;
 let brtiCycles = 0;
 let brtiPollFailures = 0;
 let brtiDuplicatesSkipped = 0;
-let previousBrti = null;
 let cachedQualification = null;
 let cachedQualificationMs = 0;
 const startedAt = Date.now();
@@ -92,41 +91,34 @@ const server = createServer((req, res) => {
 
 server.listen(port, '0.0.0.0');
 
-async function pollBrti() {
-  for (;;) {
-    try {
-      const read = await fetchBrtiObservation({
-        origin: process.env.STRIKE_BRTI_ORIGIN,
-        token: process.env.STRIKE_BRTI_EXPORT_TOKEN,
-        previous: previousBrti,
-      });
-      if (read.ok && !read.duplicate) {
-        const stored = appendBrtiSample(root, read.observation);
-        if (stored.duplicate) brtiDuplicatesSkipped++;
-        previousBrti = { sourceAtMs: read.observation.observedMs, priceUsd: read.observation.priceUsd };
-      } else if (read.ok) {
-        brtiDuplicatesSkipped++;
-        previousBrti = { sourceAtMs: read.observation.observedMs, priceUsd: read.observation.priceUsd };
-      } else {
-        brtiPollFailures++;
-      }
-      brtiCycles++;
-    } catch {
-      brtiPollFailures++;
-      /* missing sample stays missing; the next poll may recover */
-    }
-    // Poll faster than the 1 Hz publisher. A 1 s poll can miss a sample and
-    // leave a 2 s gap, which the frozen model rejects as volatility_history_gap.
-    await new Promise(resolve => setTimeout(resolve, 250));
-  }
+function startBrtiWorker() {
+  const worker = new Worker(new URL('./brtiWorker.mjs', import.meta.url), {
+    workerData: {
+      root,
+      origin: process.env.STRIKE_BRTI_ORIGIN,
+      token: process.env.STRIKE_BRTI_EXPORT_TOKEN,
+    },
+  });
+  worker.on('message', stats => {
+    if (!stats || typeof stats !== 'object') return;
+    if (Number.isFinite(stats.brtiCycles)) brtiCycles = stats.brtiCycles;
+    if (Number.isFinite(stats.brtiPollFailures)) brtiPollFailures = stats.brtiPollFailures;
+    if (Number.isFinite(stats.brtiDuplicatesSkipped)) brtiDuplicatesSkipped = stats.brtiDuplicatesSkipped;
+  });
+  worker.on('exit', code => {
+    if (code === 0) return;
+    brtiPollFailures++;
+    setTimeout(startBrtiWorker, 1_000);
+  });
 }
 
 async function run() {
-  void pollBrti();
+  startBrtiWorker();
   for (;;) {
     try {
       await captureOnce({ root });
-      const current = qualify(root);
+      const extras = { brtiPollFailures, brtiDuplicatesSkipped };
+      const current = qualify(root, extras);
       const recovered = await recoverSettlements(current.unresolvedTickers ?? []);
       if (recovered.length) {
         const path = join(root, 'recovered-settlements.json');
@@ -134,7 +126,8 @@ async function run() {
         const merged = new Map([...previous, ...recovered].map(row => [row.ticker, row]));
         writeFileSync(path, JSON.stringify([...merged.values()]), { mode: 0o600 });
       }
-      cachedQualification = writeQualification(root, { brtiPollFailures, brtiDuplicatesSkipped });
+      cachedQualification = recovered.length ? writeQualification(root, extras) : current;
+      if (!recovered.length) writeFileSync(join(root, 'qualification.json'), JSON.stringify(current), { mode: 0o600 });
       cachedQualificationMs = Date.now();
       lastError = null;
       cycles++;
