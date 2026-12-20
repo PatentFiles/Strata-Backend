@@ -276,6 +276,27 @@ export class FinalMinuteReplay{
    const shadowHandoffs=combined.trades.filter(t=>eligible.has(t.market)&&t.origin==='FINAL_30S'&&!baseline.used.has(t.market))
     .map(t=>({kind:'CHAMPION_PLUS_SHADOW_HANDOFF_V1' as const,source:'FINAL_30S' as const,destination:'CHAMPION_AUDIT' as const,
      market:t.market,side:t.side,qualifiedAtMs:t.decisionAt,executionAuthority:'NONE' as const,delivery:'REPORT_ONLY' as const}));
+   const tradeByMarket=(lane:Lane)=>new Map(lane.trades.filter(t=>eligible.has(t.market)).map(t=>[t.market,t]));
+   const b=tradeByMarket(baseline), c=tradeByMarket(combined);
+   const net=(t:Trade|undefined)=>t?.netMicros??0n;
+   let newOnly=0n,baselineOnly=0n,overlap=0n,newOnlyCount=0,baselineOnlyCount=0,overlapCount=0;
+   for(const ticker of eligible){
+    if(!ticker)continue;
+    const before=b.get(ticker),after=c.get(ticker);
+    if(!before&&after){newOnly+=net(after);newOnlyCount++;}
+    else if(before&&!after){baselineOnly-=net(before);baselineOnlyCount++;}
+    else if(before&&after){overlap+=net(after)-net(before);overlapCount++;}
+   }
+   // Report which market groups drove a difference; missing coverage is not flat P&L.
+   const afterFeeEvidence=eligible.size?{
+    plusVersusChampionMicros:String(total(combined)-total(baseline)),
+    finalOnlyVersusChampionMicros:String(total(alone)-total(baseline)),
+    plusBreakdown:{
+     plusOnly:{marketCount:newOnlyCount,deltaMicros:String(newOnly)},
+     championOnly:{marketCount:baselineOnlyCount,deltaMicros:String(baselineOnly)},
+     bothFilled:{marketCount:overlapCount,deltaMicros:String(overlap)},
+    },
+   }:null;
    const compare=this.plan.scoutChallengerUsd===11;
    const compareFloor=(original:Lane,candidate:Lane)=>{
     const before=original.trades.filter(t=>eligible.has(t.market)),after=candidate.trades.filter(t=>eligible.has(t.market));
@@ -286,7 +307,7 @@ export class FinalMinuteReplay{
     });
     return {netMicros:String(total(candidate)),deltaFrom8Micros:String(total(candidate)-total(original)),before:before.length,after:after.length,changes};
    };
-   return {mode,latencyMs:latency,eligibleMarkets:eligible.size,comparisonStatus:eligible.size?'SCORED':'UNSCORED',
+   return {mode,latencyMs:latency,eligibleMarkets:eligible.size,comparisonStatus:eligible.size?'SCORED':'UNSCORED',afterFeeEvidence,
     ...(compare?{scout11:{core:compareFloor(baseline,get('SCOUT_11')),combined:compareFloor(combined,get('COMBINED_SCOUT_11')),
       addonNetDeltaMicros:String(total(get('COMBINED_SCOUT_11'))-total(get('SCOUT_11')))}}:{}),championNetMicros:String(total(baseline)),finalOnlyNetMicros:String(total(alone)),combinedNetMicros:String(total(combined)),
     incrementalAfterFeeMicros:String(total(combined)-total(baseline)),addedMarkets:shadowHandoffs.map(t=>t.market),shadowHandoffs,displacedChampionTrades:displacement};
