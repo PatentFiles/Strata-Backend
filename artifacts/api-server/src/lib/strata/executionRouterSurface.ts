@@ -17,7 +17,7 @@ export function executionRouterSurface(deps:{db:Pick<Pool,'query'>;requireOwner:
   // STRIKE research reads are independent of the saved Warren or C52 bot.
   // Serve them in the Router process so a Warren-selected owner is not sent to
   // the independently versioned Warren runtime, which does not host this route.
-  if(req.method==='GET'&&(path==='/api/strata/me/strike-v4'||path==='/api/strata/me/strike-v4/console'||path==='/api/strata/me/strike-v4/qualification')){
+  if((req.method==='GET'&&(path==='/api/strata/me/strike-v4'||path==='/api/strata/me/strike-v4/console'||path==='/api/strata/me/strike-v4/qualification'))||(req.method==='POST'&&path==='/api/strata/me/strike-v4/select')){
    return deps.requireOwner(req,res,error=>{if(error)return next(error);next();});
   }
   if(path==='/api/strata/me'||path.startsWith('/api/strata/me/')){

@@ -14,7 +14,7 @@ Each row is a reduce-only IOC exit with state `DISPATCHED`, `terminal=false`, no
 | abd3f619-fe8c-4a47-bb02-b4d7d60873c2 | strata-account-2e3180472d83df50f13ce7f9 | KXBTC15M-26DEC010115-15 | 2026-12-01 06:01:36.772 | no | absent |
 | 7852627c-36b5-499d-8435-a634f6d93677 | strata-account-1663464183a1c84ffb0c299e | KXBTC15M-26DEC131900-00 | 2026-12-13 23:45:28.892 | no | absent |
 
-Working classification: stale dispatched exit with no persisted exchange acknowledgment. This is not proven against Kalshi order history. Authenticated client-order lookup was not performed in this investigation.
+Working classification: stale dispatched exit with no persisted exchange acknowledgment. Rechecked 2026-12-20: all seven rows remain `DISPATCHED`, nonterminal, zero fills, no exchange order id. Both accounts are flat with zero reserved micros. Authenticated Kalshi client-order lookup was not completed from this workstation because the owner signing material is vault-held and was not extracted. The INDEX2 process key is not the owner key for these accounts.
 
 ## Recovery plan requiring separate authorization
 
@@ -22,3 +22,17 @@ Working classification: stale dispatched exit with no persisted exchange acknowl
 2. If the exchange has no order, no fill and no resting quantity, and the market is finalized with a flat position, an authorized reconciliation may mark the intent terminal with reason `ACK_ABSENT_AFTER_FINAL_SETTLEMENT`.
 3. Do not resend the exit. Do not change cash, reservations or settlement amounts. Do not delete the intent or its history.
 4. If the exchange shows a fill or resting order, stop and reconcile that exchange record before any local state change.
+
+Proposed terminal-state corrections, not applied:
+
+| Intent | Proposed state if exchange confirms no order, no fill, finalized market, flat position |
+| --- | --- |
+| 60c26aba-437d-4695-9248-ac238e9efabc | TERMINAL, reason ACK_ABSENT_AFTER_FINAL_SETTLEMENT |
+| b34b4059-27ce-4894-a160-989815657ec9 | TERMINAL, reason ACK_ABSENT_AFTER_FINAL_SETTLEMENT |
+| 1b44385a-3ace-4af9-86ae-2100064cf6f9 | TERMINAL, reason ACK_ABSENT_AFTER_FINAL_SETTLEMENT |
+| f42359de-b343-4b74-9836-55535a3af442 | TERMINAL, reason ACK_ABSENT_AFTER_FINAL_SETTLEMENT |
+| 94e68738-d3b5-4b07-8dfc-bb10478ef59a | TERMINAL, reason ACK_ABSENT_AFTER_FINAL_SETTLEMENT |
+| abd3f619-fe8c-4a47-bb02-b4d7d60873c2 | TERMINAL, reason ACK_ABSENT_AFTER_FINAL_SETTLEMENT |
+| 7852627c-36b5-499d-8435-a634f6d93677 | TERMINAL, reason ACK_ABSENT_AFTER_FINAL_SETTLEMENT |
+
+These proposals are not exchange-confirmed. Do not apply them without authenticated Kalshi history and separate authorization. Cash, reservations and settlements stay unchanged.

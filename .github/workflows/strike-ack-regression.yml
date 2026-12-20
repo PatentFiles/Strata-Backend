@@ -61,6 +61,21 @@ jobs:
       - run: node research/strike-v4/run.mjs identity
       - run: node research/strike-v4/run.mjs test
       - run: pnpm --dir artifacts/api-server run test:warren-runtime-isolation
+      - name: Install disposable PostgreSQL tools
+        run: |
+          python3 scripts/ci_native_apt_sources.py --self-test
+          python3 scripts/ci_native_apt_sources.py
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsS -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16
+          sudo systemctl stop postgresql
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - name: Authorized STRIKE lifecycle on disposable PostgreSQL
+        working-directory: artifacts/api-server
+        run: node scripts/run-v13-disposable-postgres.mjs src/lib/strike/v4/runtime.postgres.test.ts
 
   champion-ack:
     name: Champion ACK (PG${{ matrix.postgres }})

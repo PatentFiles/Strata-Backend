@@ -67,7 +67,9 @@ const server = createServer((req, res) => {
     const saved = JSON.parse(readFileSync(join(root, 'health.json'), 'utf8'));
     if (saved?.brti === 'PRESENT' || saved?.brti === 'MISSING') brti = saved.brti;
   } catch { /* first cycle has not written health yet */ }
-  const state = { ...health(root), brti, cycles, lastError, role: 'STRIKE_MARKET_RECORDER', ...forbidden };
+  const space = storage();
+  const capacityAlert = space.bytes != null && space.bytes < 50_000_000;
+  const state = { ...health(root), brti, cycles, lastError, role: 'STRIKE_MARKET_RECORDER', storage: space, capacityAlert, ...forbidden };
   const code = url === '/healthz' ? 200 : (state.stale || lastError ? 503 : 200);
   res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(JSON.stringify(state));

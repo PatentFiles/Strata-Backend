@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import { feeTermsDigest, fillCash } from "../../warren-value/v3/fees";
+import type { Exchange, Fill, Identity, MarketEvidence, Request, Snapshot as ExchangeSnapshot } from "../../v13-production/types";
+import { wireClientOrderId } from "./wire";
+import { evaluate, type Snapshot } from "./engine";
+import { MemoryStrikeCustody } from "./memoryCustody";
+import { classifyDispatchedIntent, proposeTerminalCorrection } from "./recovery";
+import { runStrikeMemoryCycle } from "./runtime";
+import { selectStrikeStrategy, STRIKE_SELECT_CONFIRM } from "./selection";
+import { digest, PARAMETER_HASH } from "./spec";
+import { startStrikeWorker, stopStrikeWorker } from "./worker";
+
+const closeMs = Date.UTC(2026, 11, 19, 19, 30), openMs = closeMs - 900_000;
+const ticker = "KXBTC15M-26DEC191930-30", implementation = digest("fixture");
+const scope = { accountBinding: digest("fixture-owner"), policyHash: digest("policy") };
+const identity: Identity = { subaccount: 1, exchangeIndex: 2, keyFingerprint: "b".repeat(64) };
+
+function fixture(spot = 100100, left = 90): Snapshot {
+  const nowMs = closeMs - left * 1000;
+  const terms = { market: ticker, openMs, closeMs, targetUsd: "100000.00", source: "CF_BRTI",
+    roundDigits: 2, comparison: "greater_or_equal", windowMs: 60000,
+    rulesDigest: digest("rules"), tickMicros: 100 } as const;
+  const fees = { version: "WV3_FEE_EVIDENCE" as const, market: ticker, accountBinding: scope.accountBinding,
+    verifiedAtMs: nowMs, validUntilMs: nowMs + 5000, scheduleDigest: digest("schedule"),
+    marketMetadataDigest: digest(terms), precision: "DIRECT_0_0001" as const, makerRatePpm: 0,
+    takerRatePpm: 70000, settlementFeeMicrosPerHundredth: "0" };
+  const scenario = { fillPpm: 900000, queueHaircutPpm: 0, adverseMicros: 1000,
+    latencyMicros: 1000, cancellationRiskMicros: 0 };
+  const friction = { IOC: scenario, POST_ONLY_GTC: { ...scenario, queueHaircutPpm: 500000 } };
+  return {
+    scope, market: { terms, status: { market: ticker, state: "active", result: null,
+      readStartMs: nowMs, observedMs: nowMs, receivedMs: nowMs }, discovery: null,
+      settlement: { market: ticker, openMs, closeMs, nowMs, targetUsd: terms.targetUsd,
+        reference: "BRTI_1HZ", officialTermsDigest: digest(terms),
+        ticks: Array.from({ length: 121 }, (_, i) => {
+          const t = nowMs - (120 - i) * 1000;
+          return { sourceAtMs: t, receivedAtMs: t, priceUsd: String(spot) };
+        }),
+        window: left >= 60 ? null : { startMs: closeMs - 60000, closeMs, sourceAtMs: nowMs,
+          receivedAtMs: nowMs, averageUsd: String(spot), count: 60 - left, status: "PROVISIONAL" } },
+      frames: [{ connection: "fixture", receivedAtMs: nowMs, updateIntervalMs: 0,
+        frame: { sid: 1, seq: 1, type: "orderbook_snapshot", msg: { market_ticker: ticker,
+          clock: 1, ts_ms: nowMs, yes_dollars_fp: [["0.5900", "20"]],
+          no_dollars_fp: [["0.4000", "1.5"], ["0.3900", "8.5"], ["0.0100", "10"]] } } }],
+    },
+    risk: { ...scope, observedMs: nowMs, receivedMs: nowMs, cash: "1000000000", equity: "1000000000", reserved: "0",
+      stakeLimit: "20000000", allocationRemaining: "20000000", marketRisk: "0", correlatedRisk: "0",
+      exchangeRemaining: 100, stop: false, kill: false, unresolved: 0, reconciled: true, held: null },
+    costs: { receivedMs: nowMs, fees: { ...fees, termsDigest: feeTermsDigest(fees) }, friction: { YES: friction, NO: friction },
+      feeClass: "quadratic", multiplier: 1, override: false },
+    assumptions: { observedMs: nowMs, receivedMs: nowMs, sha256: digest({ YES: friction, NO: friction }) },
+  };
+}
+
+class FixtureExchange implements Exchange {
+  mode: "SIMULATION" | "LIVE" = "SIMULATION";
+  posts: Request[] = [];
+  throwPost = false;
+  fillOnSubmit = true;
+  partial = false;
+  now = closeMs - 90_000;
+  cash = 1_000_000_000n;
+  orders: ExchangeSnapshot["orders"] = [];
+  fills: Fill[] = [];
+  settlements: ExchangeSnapshot["settlements"] = [];
+  positions: ExchangeSnapshot["positions"] = [];
+  fees: Snapshot["costs"]["fees"];
+  constructor(fees: Snapshot["costs"]["fees"]) { this.fees = fees; }
+  async market(): Promise<MarketEvidence> { throw new Error("unused"); }
+  async snapshot(): Promise<ExchangeSnapshot> {
+    return { identity, observedAtMs: this.now, authenticated: true, complete: true, historyFromMs: 0,
+      cashMicros: String(this.cash), cashExact: true, orders: structuredClone(this.orders), fills: structuredClone(this.fills),
+      settlements: structuredClone(this.settlements), positions: structuredClone(this.positions), unexplainedCashActivity: false };
+  }
+  async submit(request: Request, finalCheck: () => Promise<void>) {
+    await finalCheck();
+    this.posts.push(structuredClone(request));
+    if (this.throwPost) throw new Error("simulated_timeout_after_acceptance");
+    const orderId = `order-${request.clientOrderId}`;
+    const quantity = request.action === "BUY" ? String((this.partial ? request.contracts! / 2 : request.contracts!) * 100) : request.quantityHundredths!;
+    if (this.fillOnSubmit) this.fill(request, quantity, orderId);
+    else this.orders.push({ orderId, request, filledHundredths: "0", terminal: true });
+    return { orderId };
+  }
+  async cancel() {}
+  fill(request: Request, quantity: string, orderId = `order-${request.clientOrderId}`) {
+    const cash = fillCash(this.fees, "IOC", request.action, request.limitMicros, Number(quantity));
+    const gross = String(BigInt(quantity) * BigInt(request.limitMicros) / 100n);
+    const fee = String(BigInt(cash.cashMicros) - (request.action === "BUY" ? BigInt(gross) : 0n) + (request.action === "SELL" ? BigInt(gross) - BigInt(cash.cashMicros) : 0n));
+    const fill: Fill = { id: randomUUID(), orderId, clientOrderId: request.clientOrderId, market: request.market,
+      side: request.side, action: request.action, quantityHundredths: quantity, priceMicros: request.limitMicros,
+      grossMicros: gross, feeMicros: request.action === "BUY" ? String(BigInt(cash.cashMicros) - BigInt(gross)) : String(BigInt(gross) - BigInt(cash.cashMicros)),
+      occurredAtMs: this.now };
+    void fee;
+    this.fills.push(fill);
+    this.orders.push({ orderId, request, filledHundredths: quantity, terminal: true });
+    this.cash += request.action === "BUY" ? -BigInt(cash.cashMicros) : BigInt(cash.cashMicros);
+    const pos = this.positions.find(item => item.market === request.market && item.side === request.side);
+    const next = BigInt(pos?.quantityHundredths ?? "0") + (request.action === "BUY" ? BigInt(quantity) : -BigInt(quantity));
+    if (pos) pos.quantityHundredths = String(next);
+    else this.positions.push({ market: request.market, side: request.side, quantityHundredths: String(next) });
+    this.positions = this.positions.filter(item => item.quantityHundredths !== "0");
+  }
+}
+
+function authorize() {
+  process.env.NODE_ENV = "test";
+  process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = "true";
+  process.env.STRATA_STRIKE_V4_MEMORY_CUSTODY = "true";
+}
+
+test("disabled production refuses reservation, dispatch and worker startup", async () => {
+  delete process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION;
+  delete process.env.STRATA_STRIKE_V4_MEMORY_CUSTODY;
+  const x = fixture();
+  const custody = new MemoryStrikeCustody(1_000_000_000n);
+  const exchange = new FixtureExchange(x.costs.fees);
+  const result = await runStrikeMemoryCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
+    holder: "worker", fence: 1, fees: x.costs.fees, env: { NODE_ENV: "production" } });
+  assert.equal(result.reason, "STRIKE_LIVE_DISABLED");
+  assert.equal(result.reserved, false);
+  assert.equal(exchange.posts.length, 0);
+  assert.equal(startStrikeWorker("worker", { NODE_ENV: "production" }).started, false);
+});
+
+test("authorized isolated lifecycle reserves, submits once, fills, exits and settles", async () => {
+  authorize();
+  const started = startStrikeWorker("worker");
+  assert.equal(started.started, true);
+  const x = fixture();
+  const decision = evaluate(x, implementation);
+  assert.equal(decision.intent?.action, "BUY");
+  assert.match(wireClientOrderId(scope, decision.intent!), /^v13p-[a-f0-9-]{36}$/);
+  const custody = new MemoryStrikeCustody(1_000_000_000n);
+  const fence = custody.start("worker");
+  const exchange = new FixtureExchange(x.costs.fees);
+  const entry = await runStrikeMemoryCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
+    holder: "worker", fence, fees: x.costs.fees });
+  assert.equal(entry.reconciled, true);
+  assert.equal(entry.ordersSubmitted, 1);
+  assert.equal(exchange.posts.length, 1);
+  assert.ok(custody.openPosition());
+  assert.ok(custody.cashMicros < 1_000_000_000n);
+  const held = custody.openPosition()!;
+  x.risk.held = { ...scope, strategyId: "strike-quantitative-v4", parameterHash: PARAMETER_HASH,
+    market: ticker, side: held.side, centicontracts: Number(held.quantity) };
+  x.risk.marketRisk = String(held.basis);
+  x.risk.cash = String(custody.cashMicros);
+  x.risk.reserved = String(custody.reservedMicros);
+  const exitDecision = evaluate(x, implementation);
+  if (exitDecision.intent?.action === "SELL") {
+    const exit = await runStrikeMemoryCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
+      holder: "worker", fence, fees: x.costs.fees, parentId: held.id });
+    assert.equal(exit.submitted, true);
+  }
+  if (custody.openPosition()) {
+    const pos = custody.openPosition()!;
+    const payout = pos.side === "YES" ? pos.quantity * 10_000n : 0n;
+    exchange.settlements.push({ id: "settle-1", market: ticker, side: pos.side, result: pos.side,
+      quantityHundredths: String(pos.quantity), payoutMicros: String(payout), feeMicros: "0", occurredAtMs: exchange.now });
+    exchange.cash += payout;
+    exchange.positions = [];
+    custody.applySnapshot(await exchange.snapshot());
+  }
+  assert.equal(custody.openPosition(), null);
+  assert.equal(custody.reservedMicros, 0n);
+  stopStrikeWorker("worker");
+});
+
+test("ambiguous acknowledgment is not resent and a second claim is refused", async () => {
+  authorize();
+  const x = fixture();
+  const custody = new MemoryStrikeCustody(1_000_000_000n);
+  const fence = custody.start("worker");
+  const exchange = new FixtureExchange(x.costs.fees);
+  exchange.throwPost = true;
+  exchange.fillOnSubmit = false;
+  const first = await runStrikeMemoryCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
+    holder: "worker", fence, fees: x.costs.fees });
+  assert.equal(first.reason, "ACK_UNKNOWN");
+  assert.equal(exchange.posts.length, 1);
+  await assert.rejects(() => runStrikeMemoryCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
+    holder: "worker", fence, fees: x.costs.fees }), /unresolved_intent/);
+  assert.equal(exchange.posts.length, 1);
+});
+
+test("partial fill keeps the owned quantity and stale fence cannot dispatch", async () => {
+  authorize();
+  const x = fixture();
+  const custody = new MemoryStrikeCustody(1_000_000_000n);
+  const fence = custody.start("worker");
+  const exchange = new FixtureExchange(x.costs.fees);
+  exchange.partial = true;
+  const result = await runStrikeMemoryCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
+    holder: "worker", fence, fees: x.costs.fees });
+  assert.equal(result.reconciled, true);
+  assert.ok((custody.openPosition()?.quantity ?? 0n) > 0n);
+  custody.start("other");
+  assert.throws(() => custody.assertFence("worker", fence), /fence/);
+});
+
+test("selection stays refused without activation and recovery never resends", async () => {
+  const refused = await selectStrikeStrategy({ query: async () => ({ rows: [] }) }, {
+    ownerId: "11111111-1111-4111-8111-111111111111", accountId: "acct", confirmation: STRIKE_SELECT_CONFIRM,
+    releaseSha: "a".repeat(40), stopped: true, flat: true, reservedMicros: "0", unresolved: 0,
+  }, { NODE_ENV: "production" });
+  assert.equal(refused.selectionChanged, false);
+  const proposal = proposeTerminalCorrection({
+    id: "60c26aba-437d-4695-9248-ac238e9efabc", clientOrderId: "v13p-60c26aba-437d-4695-9248-ac238e9efabc",
+    state: "DISPATCHED", terminal: false, exchangeOrderId: null, filledHundredths: "0", kind: "EXIT",
+  }, null, true, true);
+  assert.equal(proposal.resend, false);
+  assert.equal(proposal.writesAuthorized, false);
+  assert.equal(proposal.classification, "STALE_DISPATCH_AFTER_SETTLEMENT");
+  assert.equal(classifyDispatchedIntent({
+    id: "x", clientOrderId: "v13p-x", state: "DISPATCHED", terminal: false, exchangeOrderId: null,
+    filledHundredths: "0", kind: "EXIT",
+  }, { clientOrderId: "v13p-x", orderId: "ord", status: "canceled", filledHundredths: "0", fills: 0 }, true, true).classification, "CANCELED");
+});

@@ -3,6 +3,7 @@ import { constants, open } from "node:fs/promises";
 import type { RequestHandler } from "express";
 import { deployedGitSha } from "../lib/strata/deployedGitSha";
 import { productionDispatch } from "../lib/strike/v4/production";
+import { selectStrikeStrategy } from "../lib/strike/v4/selection";
 import { PARAMETER_HASH, STRIKE } from "../lib/strike/v4/spec";
 
 const recorderStatuses = new Set(["UNAVAILABLE", "RECORDING", "STALE", "MISSING_BRTI"]);
@@ -262,5 +263,38 @@ export function strikeV4Console(env: NodeJS.ProcessEnv = process.env): RequestHa
       recorder,
       profitabilityEstablished: false,
     });
+  };
+}
+
+/** Owner selection is implemented and stays refused until activation gates pass. */
+export function strikeV4Select(env: NodeJS.ProcessEnv = process.env): RequestHandler {
+  return async (req, res) => {
+    const owner = res.locals.strata?.subject;
+    if (!owner) return void res.status(401).json({ error: "Unauthorized" });
+    if (req.method !== "POST") return void res.set("Allow", "POST").status(405).json({ error: "POST only" });
+    const body = req.body && typeof req.body === "object" ? req.body as Record<string, unknown> : {};
+    const releaseSha = deployedGitSha(env).toLowerCase();
+    try {
+      const { pool } = await import("@workspace/db");
+      const account = (await pool.query(`SELECT a.id, a.kill_switch, a.execution_enabled, a.reserved_micros::text,
+        (SELECT count(*)::int FROM v13_production_position p WHERE p.account_id=a.id AND p.quantity_hundredths<>0) AS open_positions,
+        (SELECT count(*)::int FROM v13_production_intent i WHERE i.account_id=a.id AND i.terminal IS NOT TRUE) AS unresolved
+        FROM v13_production_account a WHERE a.owner_user_id=$1::uuid AND a.subaccount=1 AND a.exchange_index=2 LIMIT 2`, [owner])).rows;
+      if (account.length !== 1) return void res.status(409).json({ ok: false, reason: "owned_account_missing_or_ambiguous", selectionChanged: false });
+      const row = account[0]!;
+      const result = await selectStrikeStrategy(pool, {
+        ownerId: owner,
+        accountId: String(row.id),
+        confirmation: typeof body.confirmation === "string" ? body.confirmation : "",
+        releaseSha,
+        stopped: row.kill_switch === true || row.execution_enabled === false,
+        flat: Number(row.open_positions) === 0,
+        reservedMicros: String(row.reserved_micros),
+        unresolved: Number(row.unresolved),
+      }, env);
+      res.status(result.ok ? 200 : 409).json(result);
+    } catch {
+      res.status(503).json({ ok: false, reason: "STRIKE_SELECTION_UNAVAILABLE", selectionChanged: false, workerStarted: false });
+    }
   };
 }

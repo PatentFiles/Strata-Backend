@@ -1,0 +1,190 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test, { after } from "node:test";
+import { pool } from "@workspace/db";
+import { feeTermsDigest, fillCash } from "../../warren-value/v3/fees";
+import type { Exchange, Fill, Identity, MarketEvidence, Request, Snapshot as ExchangeSnapshot } from "../../v13-production/types";
+import { evaluate, type Snapshot } from "./engine";
+import { PostgresStrikeCustody } from "./postgresCustody";
+import { runStrikePostgresCycle } from "./postgresRuntime";
+import { digest, PARAMETER_HASH } from "./spec";
+
+process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = "true";
+
+const url = process.env.V13_DISPOSABLE_DATABASE_URL;
+assert.ok(url && url === process.env.DATABASE_URL && /^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(url), "explicit disposable cluster required");
+after(() => pool.end());
+
+const closeMs = Date.UTC(2026, 11, 19, 19, 30), openMs = closeMs - 900_000;
+const ticker = "KXBTC15M-26DEC191930-30", implementation = digest("fixture");
+const scope = { accountBinding: digest("fixture-owner"), policyHash: digest("policy") };
+const identity: Identity = { subaccount: 1, exchangeIndex: 2, keyFingerprint: "b".repeat(64) };
+
+function fixture(): Snapshot {
+  const nowMs = closeMs - 90_000;
+  const terms = { market: ticker, openMs, closeMs, targetUsd: "100000.00", source: "CF_BRTI",
+    roundDigits: 2, comparison: "greater_or_equal", windowMs: 60000,
+    rulesDigest: digest("rules"), tickMicros: 100 } as const;
+  const fees = { version: "WV3_FEE_EVIDENCE" as const, market: ticker, accountBinding: scope.accountBinding,
+    verifiedAtMs: nowMs, validUntilMs: nowMs + 5000, scheduleDigest: digest("schedule"),
+    marketMetadataDigest: digest(terms), precision: "DIRECT_0_0001" as const, makerRatePpm: 0,
+    takerRatePpm: 70000, settlementFeeMicrosPerHundredth: "0" };
+  const scenario = { fillPpm: 900000, queueHaircutPpm: 0, adverseMicros: 1000, latencyMicros: 1000, cancellationRiskMicros: 0 };
+  const friction = { IOC: scenario, POST_ONLY_GTC: { ...scenario, queueHaircutPpm: 500000 } };
+  return {
+    scope, market: { terms, status: { market: ticker, state: "active", result: null, readStartMs: nowMs, observedMs: nowMs, receivedMs: nowMs }, discovery: null,
+      settlement: { market: ticker, openMs, closeMs, nowMs, targetUsd: terms.targetUsd, reference: "BRTI_1HZ", officialTermsDigest: digest(terms),
+        ticks: Array.from({ length: 121 }, (_, i) => ({ sourceAtMs: nowMs - (120 - i) * 1000, receivedAtMs: nowMs - (120 - i) * 1000, priceUsd: "100100" })),
+        window: null },
+      frames: [{ connection: "fixture", receivedAtMs: nowMs, updateIntervalMs: 0,
+        frame: { sid: 1, seq: 1, type: "orderbook_snapshot", msg: { market_ticker: ticker, clock: 1, ts_ms: nowMs,
+          yes_dollars_fp: [["0.5900", "20"]], no_dollars_fp: [["0.4000", "1.5"], ["0.3900", "8.5"], ["0.0100", "10"]] } } }] },
+    risk: { ...scope, observedMs: nowMs, receivedMs: nowMs, cash: "100000000", equity: "100000000", reserved: "0",
+      stakeLimit: "20000000", allocationRemaining: "20000000", marketRisk: "0", correlatedRisk: "0",
+      exchangeRemaining: 100, stop: false, kill: false, unresolved: 0, reconciled: true, held: null },
+    costs: { receivedMs: nowMs, fees: { ...fees, termsDigest: feeTermsDigest(fees) }, friction: { YES: friction, NO: friction }, feeClass: "quadratic", multiplier: 1, override: false },
+    assumptions: { observedMs: nowMs, receivedMs: nowMs, sha256: digest({ YES: friction, NO: friction }) },
+  };
+}
+
+class FixtureExchange implements Exchange {
+  mode = "SIMULATION" as const;
+  posts: Request[] = [];
+  now = closeMs - 90_000;
+  cash = 100_000_000n;
+  orders: ExchangeSnapshot["orders"] = [];
+  fills: Fill[] = [];
+  settlements: ExchangeSnapshot["settlements"] = [];
+  positions: ExchangeSnapshot["positions"] = [];
+  throwPost = false;
+  constructor(readonly fees: Snapshot["costs"]["fees"]) {}
+  async market(): Promise<MarketEvidence> { throw new Error("unused"); }
+  async snapshot(): Promise<ExchangeSnapshot> {
+    return { identity, observedAtMs: this.now, authenticated: true, complete: true, historyFromMs: 0,
+      cashMicros: String(this.cash), cashExact: true, orders: structuredClone(this.orders), fills: structuredClone(this.fills),
+      settlements: structuredClone(this.settlements), positions: structuredClone(this.positions), unexplainedCashActivity: false };
+  }
+  async submit(request: Request, finalCheck: () => Promise<void>) {
+    await finalCheck();
+    this.posts.push(structuredClone(request));
+    if (this.throwPost) throw new Error("simulated_timeout_after_acceptance");
+    const quantity = request.action === "BUY" ? String(request.contracts! * 100) : request.quantityHundredths!;
+    const orderId = `order-${request.clientOrderId}`;
+    const cash = fillCash(this.fees, "IOC", request.action, request.limitMicros, Number(quantity));
+    const gross = String(BigInt(quantity) * BigInt(request.limitMicros) / 100n);
+    this.fills.push({ id: randomUUID(), orderId, clientOrderId: request.clientOrderId, market: request.market, side: request.side,
+      action: request.action, quantityHundredths: quantity, priceMicros: request.limitMicros, grossMicros: gross,
+      feeMicros: request.action === "BUY" ? String(BigInt(cash.cashMicros) - BigInt(gross)) : String(BigInt(gross) - BigInt(cash.cashMicros)),
+      occurredAtMs: this.now });
+    this.orders.push({ orderId, request, filledHundredths: quantity, terminal: true });
+    this.cash += request.action === "BUY" ? -BigInt(cash.cashMicros) : BigInt(cash.cashMicros);
+    const pos = this.positions.find(item => item.market === request.market && item.side === request.side);
+    const next = BigInt(pos?.quantityHundredths ?? "0") + (request.action === "BUY" ? BigInt(quantity) : -BigInt(quantity));
+    if (pos) pos.quantityHundredths = String(next);
+    else this.positions.push({ market: request.market, side: request.side, quantityHundredths: String(next) });
+    this.positions = this.positions.filter(item => item.quantityHundredths !== "0");
+    return { orderId };
+  }
+  async cancel() {}
+}
+
+async function seed() {
+  await pool.query("TRUNCATE v13_production_observation,v13_production_event,v13_production_position,v13_production_intent,v13_production_account,forward_test_evaluations,v13_live_money_policy CASCADE");
+  await pool.query(`INSERT INTO v13_live_money_policy(id,version,state,strategy_version,strategy_parameter_set_id,strategy_parameter_hash,
+    champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,champion_selected_at,
+    capital_limit_cents,max_entry_stake_cents,max_entry_all_in_cents,max_open_positions,max_daily_loss_cents,max_total_loss_cents,
+    max_quote_age_ms,max_fee_evidence_age_ms,fee_policy_version,fee_source_url,fee_formula_version,created_by,approved_by,approved_at,policy_hash)
+    VALUES('strike-policy',1,'APPROVED','V1.3','v13-champion-2-c52-confirm53','314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161',
+    'test-review',$1,'simulated-owner',now(),
+    10000,500,550,1,1000,2000,15000,15000,'test-fees','https://invalid.test/fees','test-v1','fixture','fixture',now(),$2)`,
+  ["a".repeat(64), scope.policyHash]);
+  await pool.query(`INSERT INTO v13_production_account(id,policy_id,subaccount,exchange_index,key_fingerprint,
+    commissioning_digest,minimum_exit_micros,fee_artifact_digest,cash_precision_verified,commissioned,
+    kill_switch,execution_enabled,cash_micros,initial_cash_micros)
+    VALUES('strike-account','strike-policy',1,2,$1,$2,400000,$2,true,true,false,true,100000000,100000000)`,
+  [identity.keyFingerprint, "c".repeat(64)]);
+}
+
+test("authorized disposable postgres lifecycle reserves, fills, reconciles and refuses a replay", async () => {
+  await seed();
+  const x = fixture();
+  assert.equal(evaluate(x, implementation).intent?.action, "BUY");
+  const custody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  const exchange = new FixtureExchange(x.costs.fees);
+  const entry = await runStrikePostgresCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
+    fees: x.costs.fees, nowMs: x.market.settlement.nowMs });
+  assert.equal(entry.reconciled, true);
+  assert.equal(exchange.posts.length, 1);
+  const account = await custody.ledger.readAccount();
+  assert.ok(BigInt(account.cash_micros) < 100_000_000n);
+  const position = (await pool.query("SELECT id, quantity_hundredths, side FROM v13_production_position WHERE account_id='strike-account' AND quantity_hundredths>0")).rows[0];
+  assert.ok(position);
+  const intent = await custody.intent(entry.intentId!);
+  assert.equal(intent?.terminal, true);
+  assert.match(intent!.client_order_id, /^v13p-/);
+  x.risk.held = { ...scope, strategyId: "strike-quantitative-v4", parameterHash: PARAMETER_HASH, market: ticker,
+    side: position.side, centicontracts: Number(position.quantity_hundredths) };
+  x.risk.cash = account.cash_micros;
+  x.risk.reserved = account.reserved_micros;
+  x.risk.marketRisk = "1000000";
+  exchange.now += 1;
+  x.market.settlement.nowMs = exchange.now;
+  x.market.settlement.ticks = Array.from({ length: 121 }, (_, i) => ({ sourceAtMs: exchange.now - (120 - i) * 1000, receivedAtMs: exchange.now - (120 - i) * 1000, priceUsd: "100100" }));
+  x.market.status.observedMs = exchange.now;
+  x.market.status.receivedMs = exchange.now;
+  x.market.status.readStartMs = exchange.now;
+  x.market.frames[0]!.receivedAtMs = exchange.now;
+  x.market.frames[0]!.frame.msg.ts_ms = exchange.now;
+  x.risk.observedMs = exchange.now;
+  x.risk.receivedMs = exchange.now;
+  x.costs.receivedMs = exchange.now;
+  const { termsDigest: _ignored, ...feeBody } = x.costs.fees;
+  x.costs.fees = { ...feeBody, verifiedAtMs: exchange.now, validUntilMs: exchange.now + 5000, termsDigest: feeTermsDigest({ ...feeBody, verifiedAtMs: exchange.now, validUntilMs: exchange.now + 5000 }) };
+  x.assumptions.observedMs = exchange.now;
+  x.assumptions.receivedMs = exchange.now;
+  const exitEval = evaluate(x, implementation);
+  if (exitEval.intent?.action === "SELL") {
+    const exit = await runStrikePostgresCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
+      fees: x.costs.fees, parentId: position.id, nowMs: exchange.now });
+    assert.equal(exit.submitted, true);
+  }
+  const open = (await pool.query("SELECT quantity_hundredths FROM v13_production_position WHERE account_id='strike-account' AND quantity_hundredths>0")).rows[0];
+  if (open) {
+    const payout = position.side === "YES" ? BigInt(open.quantity_hundredths) * 10_000n : 0n;
+    exchange.settlements.push({ id: "settle-pg", market: ticker, side: position.side, result: position.side,
+      quantityHundredths: String(open.quantity_hundredths), payoutMicros: String(payout), feeMicros: "0", occurredAtMs: exchange.now });
+    exchange.cash += payout;
+    exchange.positions = [];
+    exchange.now += 1;
+    await custody.reconcile(await exchange.snapshot(), exchange.now);
+  }
+  const flat = (await pool.query("SELECT coalesce(sum(quantity_hundredths),0)::text AS quantity FROM v13_production_position WHERE account_id='strike-account'")).rows[0];
+  assert.equal(flat.quantity, "0");
+  const replay = new FixtureExchange(x.costs.fees);
+  replay.throwPost = true;
+  await seed();
+  const again = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  const unknown = await runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: again, exchange: replay, identity,
+    fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs });
+  assert.equal(unknown.reason, "ACK_UNKNOWN");
+  assert.equal(replay.posts.length, 1);
+  await assert.rejects(() => runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: again, exchange: replay, identity,
+    fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs }), /unresolved_intent/);
+  assert.equal(replay.posts.length, 1);
+});
+
+test("disabled flag refuses the postgres path before any reservation", async () => {
+  await seed();
+  const previous = process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION;
+  delete process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION;
+  const x = fixture();
+  const custody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  const exchange = new FixtureExchange(x.costs.fees);
+  const result = await runStrikePostgresCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
+    fees: x.costs.fees, nowMs: x.market.settlement.nowMs, env: { NODE_ENV: "production" } });
+  process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = previous;
+  assert.equal(result.reserved, false);
+  assert.equal(exchange.posts.length, 0);
+  const reserved = (await pool.query("SELECT reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
+  assert.equal(reserved.reserved_micros, "0");
+});

@@ -149,6 +149,7 @@ export function qualify(root) {
         : null,
     } : null,
     feeAdjustedModeledExpectancy: modeledExpectancy(scored),
+    modeledRisk: modeledRisk(scored),
     expectedVersusActual: scored.length ? {
       markets: scored.length,
       meanModelProbability: scored.reduce((sum, row) => sum + row.p, 0) / scored.length,
@@ -174,6 +175,45 @@ export function qualify(root) {
 function takerFee(price) {
   const raw = 0.07 * price * (1 - price);
   return Math.ceil(raw * 10_000) / 10_000;
+}
+
+function modeledRisk(rows) {
+  const trades = [];
+  for (const row of rows) {
+    if (!Number.isFinite(row.p) || !Number.isFinite(row.priceMicros)) continue;
+    const yesAsk = row.priceMicros / 1_000_000;
+    const yesFee = takerFee(yesAsk);
+    const yes = row.outcome.result === 'yes' ? 1 : 0;
+    if (row.p - yesAsk - yesFee > 0.01) trades.push(yes - yesAsk - yesFee);
+    else if (Number.isFinite(row.noAskMicros)) {
+      const noAsk = row.noAskMicros / 1_000_000;
+      const noFee = takerFee(noAsk);
+      if ((1 - row.p) - noAsk - noFee > 0.01) trades.push((1 - yes) - noAsk - noFee);
+    }
+  }
+  if (!trades.length) return null;
+  let equity = 0, peak = 0, drawdown = 0;
+  for (const trade of trades) {
+    equity += trade;
+    if (equity > peak) peak = equity;
+    drawdown = Math.max(drawdown, peak - equity);
+  }
+  const yesRate = rows.filter(row => Number.isFinite(row.p)).length
+    ? rows.filter(row => row.outcome.result === 'yes').length / rows.filter(row => Number.isFinite(row.p)).length
+    : null;
+  const n = rows.filter(row => Number.isFinite(row.p)).length;
+  const z = 1.96;
+  const center = yesRate == null ? null : (yesRate + z * z / (2 * n)) / (1 + z * z / n);
+  const margin = yesRate == null ? null : z * Math.sqrt((yesRate * (1 - yesRate) + z * z / (4 * n)) / n) / (1 + z * z / n);
+  return {
+    markets: trades.length,
+    maxDrawdownPerContract: drawdown,
+    observedYesRate: yesRate,
+    yesRateInterval95: center == null ? null : [Math.max(0, center - margin), Math.min(1, center + margin)],
+    serialDependence: 'ADJACENT_MARKETS_NOT_INDEPENDENT',
+    class: 'MODELED_NOT_EXCHANGE_CONFIRMED',
+    riskOfRuin: trades.length < 200 ? 'INSUFFICIENT_MARKETS' : 'NOT_ESTIMATED_FROM_MODELED_TRADES_ALONE',
+  };
 }
 
 function modeledExpectancy(rows) {

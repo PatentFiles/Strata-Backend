@@ -79,6 +79,16 @@ export function retain(root, keepDays = 14, now = Date.now()) {
       removed++;
     }
   }
+  const brti = join(root, 'brti');
+  if (existsSync(brti)) {
+    for (const name of readdirSync(brti, { withFileTypes: true })) {
+      if (!name.isDirectory() || !/^\d{4}-\d{2}-\d{2}$/.test(name.name)) continue;
+      if (now - Date.parse(`${name.name}T00:00:00Z`) > keepDays * 86_400_000) {
+        rmSync(join(brti, name.name), { recursive: true, force: true });
+        removed++;
+      }
+    }
+  }
   return removed;
 }
 

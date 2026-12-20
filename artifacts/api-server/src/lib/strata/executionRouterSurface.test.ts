@@ -36,6 +36,9 @@ for(const path of ['/api/strata/me/strike-v4','/api/strata/me/strike-v4/console'
 test('unauthenticated STRIKE research read never reaches Warren or Champion',async()=>{
  const f=fixture(W,false);f.req.path=f.req.originalUrl='/api/strata/me/strike-v4/console';f.req.method='GET';await f.run();assert.equal(f.res.code,401);assert.equal(f.next(),0);assert.equal(f.sent.length,0);assert.equal(f.queried(),0);
 });
+test('STRIKE selection stays on the Router and does not follow the saved Warren bot',async()=>{
+ const f=fixture(W);f.req.path=f.req.originalUrl='/api/strata/me/strike-v4/select';await f.run();assert.equal(f.next(),1);assert.equal(f.sent.length,0);
+});
 test('STRIKE writes are not served locally and still follow the saved bot',async()=>{
  const f=fixture(W);f.req.path=f.req.originalUrl='/api/strata/me/strike-v4';await f.run();assert.equal(f.next(),0);assert.equal(f.sent.length,1);assert.ok(f.sent[0].url.startsWith('https://isolated-warren.example/'));
 });
