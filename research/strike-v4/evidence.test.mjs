@@ -40,8 +40,31 @@ test('derived evidence survives raw 14-day deletion and stays free of raw BRTI',
   assert.equal(after.recordedMarkets, 1);
   assert.equal(after.calibrationSampleSize, 1);
   assert.equal(after.markets[0].p, 0.61);
+  assert.notEqual(after.markets[0].primaryConstraint, 'ENTRY_ELIGIBLE');
   assert.equal(after.evidenceRetention.derivedRetentionDays, 400);
   const published = publicQualification(after);
   assert.equal(JSON.stringify(published).includes('100010'), false);
   assert.ok(JSON.stringify(published).length < 65_536);
+});
+
+test('derived markets without a stored core decision do not keep a stale missing-market label', t => {
+  const root = mkdtempSync(join(tmpdir(), 'strike-evidence-label-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'evidence', 'markets'), { recursive: true });
+  writeFileSync(join(root, 'evidence', 'markets', 'KXBTC15M-26DEC011215-15.json'), JSON.stringify({
+    schema: 'STRIKE_DERIVED_EVIDENCE_V1',
+    version: 1,
+    ticker: 'KXBTC15M-26DEC011215-15',
+    closeMs: Date.parse('2026-12-01T12:15:00Z'),
+    executableBook: true,
+    completeBrtiWindow: false,
+    settlement: { result: 'no' },
+    score: null,
+    primaryConstraint: 'MISSING_MARKET_DATA',
+    rejectionObservations: {},
+  }));
+  const report = qualify(root);
+  assert.equal(report.matchedMarkets, 1);
+  assert.equal(report.markets[0].primaryConstraint, 'MISSING_CORE_EVALUATION');
+  assert.equal(report.rejectionAttribution.markets.MISSING_MARKET_DATA ?? 0, 0);
 });
