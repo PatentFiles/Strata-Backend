@@ -71,8 +71,9 @@ async function pages(creds: { keyId: string; privateKey: string }, path: string,
       body = await getScopedKalshiJson(creds, path, suffix, fetch, PERSONAL_KALSHI_HOST);
     } catch (error) {
       const status = error instanceof KalshiApiError ? error.status ?? null : null;
-      const type = error instanceof KalshiApiError ? error.type : "NETWORK_ERROR";
-      return { ok: false as const, status, type, rows };
+      const type = error instanceof KalshiApiError ? error.type : error instanceof Error ? error.name : "NETWORK_ERROR";
+      const detail = error instanceof Error && !(error instanceof KalshiApiError) ? error.message.slice(0, 80) : null;
+      return { ok: false as const, status, type, detail, rows };
     }
     const record = body && typeof body === "object" ? body as Record<string, unknown> : {};
     const list = record[key];
@@ -141,16 +142,14 @@ async function main() {
         continue;
       }
       const query = `?ticker=${encodeURIComponent(local.market)}&limit=200&subaccount=1&exchange_index=2`;
-      const [currentOrders, historicalOrders, currentFills, historicalFills, market] = await Promise.all([
-        pages(creds, "/trade-api/v2/portfolio/orders", query, "orders"),
-        pages(creds, "/trade-api/v2/historical/orders", query, "orders"),
-        pages(creds, "/trade-api/v2/portfolio/fills", query, "fills"),
-        pages(creds, "/trade-api/v2/historical/fills", query, "fills"),
-        getScopedKalshiJson(creds, `/trade-api/v2/markets/${local.market}`, "", fetch, PERSONAL_KALSHI_HOST).then(
-          body => ({ ok: true as const, body }),
-          (error: unknown) => ({ ok: false as const, status: error instanceof KalshiApiError ? error.status ?? null : null }),
-        ),
-      ]);
+      const currentOrders = await pages(creds, "/trade-api/v2/portfolio/orders", query, "orders");
+      const historicalOrders = await pages(creds, "/trade-api/v2/historical/orders", query, "orders");
+      const currentFills = await pages(creds, "/trade-api/v2/portfolio/fills", query, "fills");
+      const historicalFills = await pages(creds, "/trade-api/v2/historical/fills", query, "fills");
+      const market = await getScopedKalshiJson(creds, `/trade-api/v2/markets/${local.market}`, "", fetch, PERSONAL_KALSHI_HOST).then(
+        body => ({ ok: true as const, body }),
+        (error: unknown) => ({ ok: false as const, status: error instanceof KalshiApiError ? error.status ?? null : null, type: error instanceof KalshiApiError ? error.type : error instanceof Error ? error.name : "NETWORK_ERROR" }),
+      );
       creds = null;
       const historicalFillsOk = historicalFills.ok || historicalFills.status === 404;
       const pagesComplete = currentOrders.ok && historicalOrders.ok && currentFills.ok && historicalFillsOk;
@@ -183,10 +182,17 @@ async function main() {
         localFilledHundredths: String(local.filled_hundredths),
         fingerprintMatch: true,
         pagesComplete,
-        currentOrders: currentOrders.ok,
-        historicalOrders: historicalOrders.ok,
-        currentFills: currentFills.ok,
-        historicalFills: historicalFills.ok ? true : historicalFills.status === 404 ? "unavailable" : false,
+        currentOrders: currentOrders.ok ? true : { status: currentOrders.status, type: currentOrders.type, detail: currentOrders.detail ?? null },
+        historicalOrders: historicalOrders.ok ? true : { status: historicalOrders.status, type: historicalOrders.type, detail: historicalOrders.detail ?? null },
+        currentFills: currentFills.ok ? true : { status: currentFills.status, type: currentFills.type, detail: currentFills.detail ?? null },
+        historicalFills: historicalFills.ok ? true : historicalFills.status === 404 ? "unavailable" : { status: historicalFills.status, type: historicalFills.type, detail: historicalFills.detail ?? null },
+        marketRead: market.ok ? true : { status: market.status, type: "type" in market ? market.type : null },
+        currentOrderRows: currentOrders.rows.length,
+        historicalOrderRows: historicalOrders.rows.length,
+        currentFillRows: currentFills.rows.length,
+        historicalFillRows: historicalFills.ok ? historicalFills.rows.length : null,
+        observedOrderClientIds: ordersOf([...currentOrders.rows, ...historicalOrders.rows]).map(row => row.clientOrderId),
+        observedFillOrderIds: fillsOf([...currentFills.rows, ...(historicalFills.ok ? historicalFills.rows : [])]).map(row => row.orderId),
         exchangeOrderFound: Boolean(match.hit),
         exchangeOrderId: match.hit?.orderId ?? null,
         exchangeStatus: match.hit?.status ?? null,
