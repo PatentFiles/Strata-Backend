@@ -2040,7 +2040,7 @@ export async function runEconomicDischargeFullCycle(priceRetry=false,replay?: "s
            console.log("ARM_FEE_HANDOFF",result.ok,attempt?.state,attempt?.stage,attempt?.reason);
            const stale=windowCase==='stale-market';
            assert.equal(result.ok,false);
-           assert.equal(attempt?.stage,stale?'fee_authorization':'qualifying');
+           assert.equal(attempt?.stage,stale?'fee_authorization':'release_review');
            assert.equal(attempt.reason,stale?'durable_reauthorization_fresh_market_unverified':'public_release_platform_execution_not_qualified');
            assert.equal(attempt.state,'BLOCKED');
            assert.equal((await setup.query(`SELECT 1 FROM private.strata_durable_fee_release_authorization
