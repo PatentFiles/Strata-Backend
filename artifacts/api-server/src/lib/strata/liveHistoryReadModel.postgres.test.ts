@@ -262,7 +262,7 @@ test('live bot identity is immutable on observations and matches both history an
  const screen=await readLiveHistory(owner,{recordType:'LIVE_DECISION',limit:'100'});
  const found=screen.rows.find(x=>x.row_id==='decision:'+event.id);
  assert.equal(found?.bot_id,WARREN_BOT);
- assert.equal(found?.bot_name,'Warren Buffett');
+ assert.equal(found?.bot_name,'Warren Buffett (legacy delayed-cross)');
  assert.equal(found?.bot_source,'RECORDED_OBSERVATION');
  const first=await readLiveHistoryExportBatch(owner,{recordType:'LIVE_DECISION',limit:'1000'});
  assert.deepEqual(first.rows.find(x=>x.row_id==='decision:'+event.id),found);
@@ -275,7 +275,11 @@ test('old observations never borrow current bot; historical inference is explici
  assert.equal(attributeBot(row,[choice]).bot_source,'UNATTRIBUTED');
  const after=attributeBot({...row,observed_at:'2026-11-22T00:00:00Z'},[choice]);
  assert.equal(after.bot_source,'SELECTION_HISTORY_INFERRED');
- assert.equal(after.bot_name,'Warren Buffett');
+ assert.equal(after.bot_name,'Warren Buffett (legacy delayed-cross)');
+ const strike=attributeBot({...row,details:{facts:{botId:'strike-quantitative-v4'}}},[]);
+ assert.equal(strike.bot_id,'strike-quantitative-v4');
+ assert.equal(strike.bot_name,'Warren Buffett — STRIKE V4');
+ assert.equal(strike.bot_source,'RECORDED_OBSERVATION');
  assert.equal(attributeBot({...row,observed_at:'2026-11-22T00:00:00Z',details:{releaseSha:'b'.repeat(40),facts:{}}},[choice]).bot_id,null);
  assert.equal(attributeBot({...row,reason_code:'warren_market_signal_already_emitted'},[]).bot_source,'WARREN_REASON_INFERRED');
  const recorded=attributeBot({...row,details:{facts:{botId:WARREN_BOT}}},[]);
