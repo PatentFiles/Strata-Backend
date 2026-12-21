@@ -168,8 +168,20 @@ export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<s
     marketTicker: input.market ?? evaluation?.estimate.market ?? snapshot?.market.settlement.market ?? null,
   };
   for (const [name, value] of Object.entries(input.facts ?? {})) {
-    if (value === null || typeof value === "boolean" || typeof value === "string" ||
-      (typeof value === "number" && Number.isFinite(value))) facts[name] = value;
+    if (!(value === null || typeof value === "boolean" || typeof value === "string" ||
+      (typeof value === "number" && Number.isFinite(value)))) continue;
+    // Keep independently observed facts when the full snapshot is unavailable.
+    // Never replace a constructed probability or economic estimate with null.
+    if (facts[name] == null || [
+      "btcPriceStale", "brtiSourceAtMs", "brtiReceivedAtMs", "brtiAgeMs", "brtiReceiveAgeMs",
+      "requiredHistoricalSamples", "availableHistoricalSamples", "missingSampleCount", "largestSampleGapMs",
+      "refusalStage", "refusalReason", "marketDataState",
+    ].includes(name)) facts[name] = value;
+    else if (facts[name] == null) facts[name] = value;
+  }
+  if (facts.yesProbability == null) {
+    facts.yesProbability = null;
+    facts.noProbability = facts.noProbability ?? null;
   }
   return facts;
 }

@@ -18,7 +18,7 @@ export type StrikeWorkerAccount = { accountId: string; ownerId: string; policyHa
 
 export type StrikeWorkerObservation =
   | { ok: true; snapshot: Snapshot | null; implementationHash: string; fees: FeeEvidence; exchange: Exchange; identity: Identity; marketFinal: boolean }
-  | { ok: false; reason: string; market: string | null };
+  | { ok: false; reason: string; market: string | null; facts?: Record<string, number | string | boolean | null> };
 
 export type StrikeWorkerHost = {
   now(): number;
@@ -78,6 +78,7 @@ async function record(account: StrikeWorkerAccount, input: {
   nowMs: number; reason: string; market?: string | null; snapshot?: Snapshot | null;
   evaluation?: ReturnType<typeof evaluate> | null; stage?: "OBSERVATION" | "ENTRY_GATE" | "PREPARE" | "DISPATCH";
   orderId?: string | null; intentId?: string | null; fillStatus?: string | null; settlementStatus?: string | null;
+  facts?: Record<string, number | string | boolean | null>;
   phase: "SCHEDULED" | "EVALUATING" | "AWAITING_MARKET_DATA" | "RECOVERING" | "STALE" | "STOPPED" | "ERROR";
   evaluated: boolean; env: NodeJS.ProcessEnv;
 }) {
@@ -97,6 +98,7 @@ async function record(account: StrikeWorkerAccount, input: {
     snapshot: input.snapshot ?? null, evaluation: input.evaluation ?? null,
     orderId: input.orderId ?? null, intentId: input.intentId ?? null,
     fillStatus: input.fillStatus ?? null, settlementStatus: input.settlementStatus ?? null,
+    facts: input.facts,
   }, input.env);
   try {
     const { pool } = await import("@workspace/db");
@@ -140,7 +142,8 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     if (!observation.ok) {
       reason = observation.reason;
       await record(account, {
-        nowMs: host.now(), reason, market: observation.market, phase: "AWAITING_MARKET_DATA", evaluated: false, env,
+        nowMs: host.now(), reason, market: observation.market, facts: observation.facts,
+        phase: "AWAITING_MARKET_DATA", evaluated: false, env,
       });
       continue;
     }
@@ -183,6 +186,11 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     let decision;
     try {
       decision = evaluate(prepared.snapshot, observation.implementationHash);
+      const { noteStrikeMarketContext } = await import("./liveBrtiBuffer");
+      noteStrikeMarketContext({
+        market: decision.estimate.market, evaluating: true, rejection: decision.intent ? null : decision.observation.reason,
+        quantitativeSuccessAtMs: host.now(), probability: true, workerCycleAtMs: host.now(),
+      });
     } catch (error) {
       reason = error instanceof Error && error.message.startsWith("strike_") ? error.message.slice(7).toUpperCase() : "INVALID_EVIDENCE";
       await record(account, {

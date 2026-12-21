@@ -72,6 +72,7 @@ export interface UserExecutionView {
   workerHeartbeatAt?: string | null;
   lastStrikeEvaluationAt?: string | null;
   lastStrikeDecisionReason?: string | null;
+  strikeMarketData?: Record<string, unknown> | null;
   armed: boolean;
   workerArmRequested?: boolean | null;
   workerLeaseState?: string | null;
@@ -159,6 +160,7 @@ export function emptyUserExecutionView(ownerUserId: string): UserExecutionView {
     workerHeartbeatAt: null,
     lastStrikeEvaluationAt: null,
     lastStrikeDecisionReason: null,
+    strikeMarketData: null,
     armed: false,
     workerArmRequested:null,
     workerLeaseState:null,

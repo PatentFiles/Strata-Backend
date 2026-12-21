@@ -8,6 +8,8 @@ import { deployedGitSha } from "../lib/strata/deployedGitSha";
 
 import {BUILD_PROVENANCE} from '../lib/buildProvenance';
 import {platformReleaseDiagnostics} from '../lib/strata/platformReleaseDiagnostics';
+import { strikeBrtiDiagnostics } from "../lib/strike/v4/liveBrtiBuffer";
+import { strikeReadOnlyProbeState } from "../lib/strike/v4/strikeReadOnlyProbe";
 const router: IRouter = Router();
 const processRelease = BUILD_RELEASE.provenance !== "unavailable"
   ? BUILD_RELEASE
@@ -30,8 +32,41 @@ router.get("/healthz", (_req, res) => {
   // Liveness is not trading readiness. Return only allowlisted, non-secret
   // pin comparisons so stale startup overrides are visible after each deploy.
   res.setHeader('Cache-Control', 'no-store');
-  res.json({ ...data, executionRuntimeRole:executionRuntimeRole(), deployedGitSha: deployedGitSha(), build:BUILD_PROVENANCE,
-    platformRelease: platformReleaseDiagnostics() });
+  const role = executionRuntimeRole();
+  const diagnostics = role === "WARREN" || role === "COMBINED" ? strikeBrtiDiagnostics() : null;
+  const marketData = diagnostics ? {
+    state: diagnostics.state,
+    connection: diagnostics.connection,
+    source: diagnostics.source,
+    latestSourceAtMs: diagnostics.latestSourceAtMs,
+    latestReceivedAtMs: diagnostics.latestReceivedAtMs,
+    sourceAgeMs: diagnostics.sourceAgeMs,
+    receiveAgeMs: diagnostics.receiveAgeMs,
+    stale: diagnostics.stale,
+    bufferSize: diagnostics.bufferSize,
+    requiredBufferSize: diagnostics.requiredBufferSize,
+    bufferCoverage: diagnostics.bufferCoverage,
+    missingSampleCount: diagnostics.missingSampleCount,
+    largestGapMs: diagnostics.largestGapMs,
+    medianIntervalMs: diagnostics.medianIntervalMs,
+    p95IntervalMs: diagnostics.p95IntervalMs,
+    maxIntervalMs: diagnostics.maxIntervalMs,
+    duplicateCount: diagnostics.duplicateCount,
+    pollFailures: diagnostics.pollFailures,
+    samplesAccepted: diagnostics.samplesAccepted,
+    lastSuccessfulSampleAtMs: diagnostics.lastSuccessfulSampleAtMs,
+    lastFailureReason: diagnostics.lastFailureReason,
+    warmingRemainingMs: diagnostics.warmingRemainingMs,
+    currentMarket: diagnostics.currentMarket,
+    lastSuccessfulQuantitativeEvaluationAtMs: diagnostics.lastSuccessfulQuantitativeEvaluationAtMs,
+    successfulProbabilityEvaluations: diagnostics.successfulProbabilityEvaluations,
+    readOnlyEvaluations: diagnostics.readOnlyEvaluations,
+    readOnlyProbe: { lastReason: strikeReadOnlyProbeState().lastReason, ordersSubmitted: 0 },
+    ordersSubmitted: 0,
+    tradingReady: false,
+  } : undefined;
+  res.json({ ...data, executionRuntimeRole:role, deployedGitSha: deployedGitSha(), build:BUILD_PROVENANCE,
+    platformRelease: platformReleaseDiagnostics(), ...(marketData ? { strikeMarketData: marketData } : {}) });
 });
 
 export default router;

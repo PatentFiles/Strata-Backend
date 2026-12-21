@@ -74,6 +74,7 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
         WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND account_kill=false`, [input.accountId, input.userId]);
       if (leased.rowCount !== 1) return { ok: false, reason: "strike_lease_unavailable", workerStarted: false };
       started.set(key(input.userId, input.accountId), { ownerId: input.userId, accountId: input.accountId, stoppingEntries: false });
+      // START schedules evaluation only. The independent BRTI buffer is retained.
       await ensureLoop(pool, env);
       const worker = await loadWorker();
       if (!worker.strikeWorkerState()?.running) {
@@ -96,6 +97,7 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
         current.stoppingEntries = true;
       }
       if (![...started.values()].length) await stopLoadedWorker();
+      // STOP ends order scheduling. Genuine BRTI history stays in the rolling buffer.
       // Entry scheduling stops immediately. Exposure management may continue.
       return { workerStopped: true, managingExposure: started.has(key(input.userId, input.accountId)) };
     },
