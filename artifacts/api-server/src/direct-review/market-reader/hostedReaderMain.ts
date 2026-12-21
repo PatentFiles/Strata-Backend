@@ -46,7 +46,7 @@ export function hostedConfigAllowed(env:NodeJS.ProcessEnv) {
     env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED==='false';
 }
 
-async function verifyNarrowConnection(pool:Pool,expected:string) {
+export async function verifyNarrowConnection(pool:Pool,expected:string) {
   // Missing or powerful roles must never reach credentials or provider I/O.
   const rows=(await pool.query(`SELECT current_user AS me, session_user AS authenticated,
       r.rolsuper,r.rolbypassrls,r.rolcreaterole,r.rolcreatedb,
@@ -57,18 +57,33 @@ async function verifyNarrowConnection(pool:Pool,expected:string) {
       (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
        WHERE n.nspname='private' AND c.relrowsecurity AND c.relforcerowsecurity AND
        c.relname IN ('strata_reader_enrollment_grants_v1','strata_reader_probe_grants_v1','strata_reader_provider_one_post_v1'))
-        AS protected_tables
+        AS protected_tables,
+      NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='private' AND c.relname IN
+          ('strata_reader_enrollment_grants_v1','strata_reader_probe_grants_v1','strata_reader_provider_one_post_v1')
+        AND (pg_catalog.has_table_privilege(c.oid,'SELECT,INSERT,UPDATE,DELETE')
+          OR pg_catalog.has_any_column_privilege(c.oid,'SELECT,INSERT,UPDATE'))) AS no_direct_grant_access,
+      NOT pg_catalog.has_any_column_privilege('public.v13_production_account','UPDATE') AS no_account_write,
+      (SELECT count(*)::int FROM pg_proc f JOIN pg_namespace n ON n.oid=f.pronamespace
+        WHERE n.nspname='private' AND f.prosecdef AND
+        f.oid IN (
+          'private.consume_reader_probe_guard_v1(text,uuid,text,text,text,timestamptz)'::regprocedure,
+          'private.consume_reader_enrollment_guard_v1(text,uuid,text,text,text,timestamptz)'::regprocedure,
+          'private.read_reader_provider_post_guard_v1(text,text,text,text,integer)'::regprocedure,
+          'private.consume_reader_provider_post_guard_v1(text,uuid,text,text,text,text,integer,integer,text,text,text,timestamptz,timestamptz)'::regprocedure)
+        AND pg_catalog.has_function_privilege(f.oid,'EXECUTE')) AS approved_gates
     FROM pg_roles r WHERE r.rolname=current_user`)).rows;
   const r=rows[0];
   return rows.length===1&&r.me===expected&&r.authenticated===expected&&r.rolsuper===false&&
     r.rolbypassrls===false&&r.rolcreaterole===false&&r.rolcreatedb===false&&
-    r.no_memberships===true&&r.does_not_own_tables===true&&r.protected_tables===3;
+    r.no_memberships===true&&r.does_not_own_tables===true&&r.protected_tables===3&&
+    r.no_direct_grant_access===true&&r.no_account_write===true&&r.approved_gates===4;
 }
 
 export async function startHostedReader(env:NodeJS.ProcessEnv,ports?:ReaderPorts) {
   if(!hostedConfigAllowed(env)||!ports)return {ok:false,reason:absent} as const;
   if(!SHA.test(ports.releaseSha)||!HEX.test(ports.providerIssuerBinding)||
-      !/^strata_private_market_reader_[a-z0-9_]{1,40}$/.test(ports.expectedDbRole)||
+      ports.expectedDbRole!=='strata_private_market_reader_runtime_v1'||
       !ports.supabaseUrl.startsWith('https://')||typeof ports.jwks!=='function'||
       typeof ports.verifyBoundProvisionerPreflight!=='function'||
       typeof ports.authorizeProviderOwnerIntent!=='function'||
