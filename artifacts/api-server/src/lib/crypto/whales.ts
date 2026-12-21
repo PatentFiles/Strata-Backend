@@ -12,6 +12,7 @@ function lookbackBlocks(chainId: number): bigint {
 }
 const MIN_WETH = 50n * 10n ** 18n;
 const MIN_USDC = 100_000n * 10n ** 6n;
+const ZERO = '0x0000000000000000000000000000000000000000';
 
 export interface WhaleObservation extends WhaleEvent {
   txHash: string;
@@ -23,6 +24,33 @@ export interface WhaleObservation extends WhaleEvent {
 function topicAddress(topic: string | undefined): string | null {
   if (!topic || !/^0x[0-9a-fA-F]{64}$/.test(topic)) return null;
   return `0x${topic.slice(26).toLowerCase()}`;
+}
+
+export function isContractCode(code: string | null | undefined): boolean {
+  if (typeof code !== 'string' || !/^0x[0-9a-fA-F]*$/.test(code)) return true;
+  const normalized = code.toLowerCase();
+  return normalized !== '0x' && normalized !== '0x0';
+}
+
+export function markRoundTrips<T extends { txHash: string; token: string; from: string; to: string }>(events: T[]): Array<T & { roundTrip: boolean }> {
+  const pairs = new Set(events.map((event) => `${event.txHash}:${event.token}:${event.from}:${event.to}`));
+  return events.map((event) => ({
+    ...event,
+    roundTrip: pairs.has(`${event.txHash}:${event.token}:${event.to}:${event.from}`),
+  }));
+}
+
+async function contractFlags(chainId: number, addresses: string[], now: number): Promise<Map<string, boolean>> {
+  const flags = new Map<string, boolean>();
+  for (const address of addresses) {
+    if (address === ZERO) {
+      flags.set(address, true);
+      continue;
+    }
+    const code = await jsonRpc<string>(chainId, 'eth_getCode', [address, 'latest'], { now, maxAgeMs: 60_000, timeoutMs: 8000 });
+    flags.set(address, !code.ok || isContractCode(code.value));
+  }
+  return flags;
 }
 
 export async function collectWhaleEvents(now = Date.now()): Promise<{ events: WhaleObservation[]; missing: string[] }> {
@@ -38,6 +66,7 @@ export async function collectWhaleEvents(now = Date.now()): Promise<{ events: Wh
     const lookback = lookbackBlocks(chain.chainId);
     const from = head > lookback ? head - lookback : 0n;
     const tokens = VERIFIED_ASSETS.filter((asset) => asset.chainId === chain.chainId && asset.address && (asset.symbol === 'WETH' || asset.symbol === 'USDC'));
+    const pending: Array<Omit<WhaleObservation, keyof WhaleEvent> & Omit<WhaleEvent, 'kind'> & { labeledExchange: false; sameOwner: boolean }> = [];
     for (const token of tokens) {
       const logs = await jsonRpc<Array<{ address?: string; topics?: string[]; data?: string; transactionHash?: string; blockNumber?: string }>>(
         chain.chainId,
@@ -62,7 +91,7 @@ export async function collectWhaleEvents(now = Date.now()): Promise<{ events: Wh
           const fromAddr = topicAddress(log.topics?.[1]);
           const toAddr = topicAddress(log.topics?.[2]);
           if (!fromAddr || !toAddr) continue;
-          const classified = classifyWhaleEvent({
+          pending.push({
             chainId: chain.chainId,
             token: token.address!,
             from: fromAddr,
@@ -70,9 +99,6 @@ export async function collectWhaleEvents(now = Date.now()): Promise<{ events: Wh
             amount,
             labeledExchange: false,
             sameOwner: fromAddr === toAddr,
-          });
-          events.push({
-            ...classified,
             txHash: typeof log.transactionHash === 'string' ? log.transactionHash : '',
             blockNumber: log.blockNumber ? parseUint(log.blockNumber).toString() : head.toString(),
             observedAt: now,
@@ -83,6 +109,19 @@ export async function collectWhaleEvents(now = Date.now()): Promise<{ events: Wh
         }
       }
     }
+    const unique = [...new Set(pending.flatMap((event) => [event.from, event.to]))];
+    const flags = await contractFlags(chain.chainId, unique, now);
+    const classified = markRoundTrips(pending).map((event) => {
+      const contractInvolved = Boolean(flags.get(event.from) || flags.get(event.to));
+      return {
+        ...classifyWhaleEvent({ ...event, contractInvolved }),
+        txHash: event.txHash,
+        blockNumber: event.blockNumber,
+        observedAt: event.observedAt,
+        source: event.source,
+      };
+    });
+    events.push(...classified);
   }
   return { events: events.slice(0, 50), missing };
 }
