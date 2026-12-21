@@ -24,6 +24,12 @@ export function executionRouterSurface(deps:{db:Pick<Pool,'query'>;requireOwner:
   if((req.method==='GET'&&(path==='/api/strata/me/strike-v4'||path==='/api/strata/me/strike-v4/console'||path==='/api/strata/me/strike-v4/qualification'))||(req.method==='POST'&&path==='/api/strata/me/strike-v4/select')){
    return deps.requireOwner(req,res,error=>{if(error)return next(error);next();});
   }
+  // Cryptocurrency intelligence and owner wallet routes stay on the Router.
+  // They must never follow the saved Kalshi bot to Champion or Warren.
+  if(path==='/api/strata/crypto'||path.startsWith('/api/strata/crypto/'))return next();
+  if(path==='/api/strata/me/crypto'||path.startsWith('/api/strata/me/crypto/')){
+   return deps.requireOwner(req,res,error=>{if(error)return next(error);next();});
+  }
   if(path==='/api/strata/me'||path.startsWith('/api/strata/me/')){
    return deps.requireOwner(req,res,error=>{if(error)return next(error);void ownerRoute(req,res,next);});
   }

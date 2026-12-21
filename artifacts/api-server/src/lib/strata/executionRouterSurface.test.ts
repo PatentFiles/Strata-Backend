@@ -45,6 +45,15 @@ test('upgraded Warren selection routes owner controls to the Warren service',asy
 test('STRIKE selection stays on the Router and does not follow the saved Warren bot',async()=>{
  const f=fixture(W);f.req.path=f.req.originalUrl='/api/strata/me/strike-v4/select';await f.run();assert.equal(f.next(),1);assert.equal(f.sent.length,0);
 });
+test('cryptocurrency public intelligence stays on the Router and never follows a Kalshi bot',async()=>{
+ const f=fixture(W);f.req.path=f.req.originalUrl='/api/strata/crypto/health';f.req.method='GET';await f.run();assert.equal(f.next(),1);assert.equal(f.sent.length,0);assert.equal(f.queried(),0);
+});
+test('cryptocurrency owner routes stay on the Router after authentication',async()=>{
+ const f=fixture(W);f.req.path=f.req.originalUrl='/api/strata/me/crypto/status';f.req.method='GET';await f.run();assert.equal(f.next(),1);assert.equal(f.sent.length,0);assert.equal(f.queried(),0);
+});
+test('unauthenticated cryptocurrency owner routes never reach Warren or Champion',async()=>{
+ const f=fixture(W,false);f.req.path=f.req.originalUrl='/api/strata/me/crypto/status';f.req.method='GET';await f.run();assert.equal(f.res.code,401);assert.equal(f.next(),0);assert.equal(f.sent.length,0);
+});
 test('STRIKE writes are not served locally and still follow the saved bot',async()=>{
  const f=fixture(W);f.req.path=f.req.originalUrl='/api/strata/me/strike-v4';await f.run();assert.equal(f.next(),0);assert.equal(f.sent.length,1);assert.ok(f.sent[0].url.startsWith('https://isolated-warren.example/'));
 });

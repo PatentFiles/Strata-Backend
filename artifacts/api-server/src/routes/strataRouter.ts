@@ -14,6 +14,7 @@ import { localReviewedRelease, routerReviewedRelease } from "../lib/strata/route
 import { sanitizePublic } from "../lib/v13-production/sanitize";
 import { createLiveHistoryRouter } from "./liveHistoryRouter";
 import { createStrataAccess, type StrataAccessDeps } from "../lib/strata/supabaseAuth";
+import { createCryptoOwnerRouter, createCryptoPublicRouter } from "./crypto";
 import { emptySnapshot } from "../lib/strata/commissioning";
 import { createProductionRouter, type ProductionHttpDeps } from "./productionRouter";
 import { createStrataCommissioningRouter, type CommissioningPort } from "./strataCommissioning";
@@ -184,6 +185,10 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
   router.use("/me/strike-v4/qualification", access.requireUser, strikeV4Qualification());
   router.use("/me/strike-v4/select", access.requireUser, strikeV4Select());
   router.use("/me/strike-v4", access.requireUser, strikeV4Status());
+  // Cryptocurrency routes are independent of the saved Kalshi bot and must be
+  // mounted before the Warren/Champion owner forwarder.
+  router.use("/crypto", createCryptoPublicRouter());
+  router.use("/me/crypto", createCryptoOwnerRouter(access.requireUser));
   if(deps.warrenRuntimeBoundary)router.use('/me',access.requireUser,deps.warrenRuntimeBoundary);
   router.use('/me/warren-settled-position',warrenKnownSettlementRouter(access.requireUser,deps.warrenKnownSettlement));
   router.use('/me/warren-independent',warrenIndependentRouter(access.requireUser,deps.warrenIndependent));

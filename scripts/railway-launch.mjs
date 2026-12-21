@@ -53,13 +53,13 @@ export async function runChild(file,args,env){
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try{
-  const mode=process.argv[2];assert.ok(['api','check','feed-proof','market-reader-preflight'].includes(mode)&&process.argv.length===3);
+  const mode=process.argv[2];assert.ok(['api','check','feed-proof','market-reader-preflight','crypto'].includes(mode)&&process.argv.length===3);
   const build=JSON.parse(readFileSync(resolve(root,'artifacts/api-server/dist/build-manifest.json'),'utf8'));
   if(mode==='market-reader-preflight')console.log(JSON.stringify(marketReaderPreflight(process.env,build)));
   else {
   const verified=releaseEnvironment(process.env,build);
   const env=mode==='feed-proof'?verified:routeEnvironment(verified,build);
-  const file=mode==='api'?'artifacts/api-server/dist/index.mjs':mode==='check'?'scripts/railway-preflight.mjs':'artifacts/api-server/dist/operatorBrtiWorkerProofMain.mjs';
+  const file=mode==='api'?'artifacts/api-server/dist/index.mjs':mode==='crypto'?'artifacts/api-server/dist/cryptoMain.mjs':mode==='check'?'scripts/railway-preflight.mjs':'artifacts/api-server/dist/operatorBrtiWorkerProofMain.mjs';
   const args=mode==='feed-proof'?['--orders-disabled-worker-proof','--expected-sha',build.revision]:[];
   console.log(JSON.stringify({event:'railway_runtime_source',revision:build.revision,fixedCommitPin:false,mode,workerStarted:false}));
   process.exitCode=await runChild(file,args,env);
