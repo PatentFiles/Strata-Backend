@@ -9,6 +9,7 @@ import { deployedGitSha } from "../lib/strata/deployedGitSha";
 import {BUILD_PROVENANCE} from '../lib/buildProvenance';
 import {platformReleaseDiagnostics} from '../lib/strata/platformReleaseDiagnostics';
 import { strikeBrtiDiagnostics } from "../lib/strike/v4/liveBrtiBuffer";
+import { strikePublicMarketFetchDiagnostics } from "../lib/strike/v4/marketFeed";
 import { strikeReadOnlyProbeState } from "../lib/strike/v4/strikeReadOnlyProbe";
 const router: IRouter = Router();
 const processRelease = BUILD_RELEASE.provenance !== "unavailable"
@@ -62,6 +63,7 @@ router.get("/healthz", (_req, res) => {
     successfulProbabilityEvaluations: diagnostics.successfulProbabilityEvaluations,
     readOnlyEvaluations: diagnostics.readOnlyEvaluations,
     readOnlyProbe: { lastReason: strikeReadOnlyProbeState().lastReason, ordersSubmitted: 0 },
+    publicMarketFetch: strikePublicMarketFetchDiagnostics(),
     ordersSubmitted: 0,
     tradingReady: false,
   } : undefined;
