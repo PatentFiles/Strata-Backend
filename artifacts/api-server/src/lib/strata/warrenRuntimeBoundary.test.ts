@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {warrenOwnerBoundary,executionRuntimeRole,closedRuntime,warrenRoutedOwnerPath} from './warrenRuntimeBoundary';
+import {warrenOwnerBoundary,executionRuntimeRole,closedRuntime,warrenRoutedOwnerPath,warrenOwnerProxyTimeoutMs} from './warrenRuntimeBoundary';
 const owner='11111111-1111-4111-8111-111111111111',W='warren-buffett-delayed-cross-v1';
 function harness(role:'COMBINED'|'CHAMPION'|'WARREN',bot:string|null=W,send?:typeof fetch){
  let reads=0,next=0;const calls:Array<{url:string;init:RequestInit}>=[];
@@ -10,6 +10,13 @@ function harness(role:'COMBINED'|'CHAMPION'|'WARREN',bot:string|null=W,send?:typ
  fetch:async(url,init)=>{calls.push({url:String(url),init:init!});return send?send(url,init):new Response(JSON.stringify({ok:true,workerStarted:true}),{status:200,headers:{'content-type':'application/json','x-strata-execution-runtime':'WARREN'}});}});
  return {req,res,calls,reads:()=>reads,next:()=>next,run:()=>middleware(req as never,res as never,()=>{next++;})};
 }
+test('only durable owner ARM receives a deadline beyond its 180-second preparation lifetime',()=>{
+ assert.equal(warrenOwnerProxyTimeoutMs('POST','/api/strata/me/arm'),195_000);
+ assert.equal(warrenOwnerProxyTimeoutMs('POST','/api/strata/me/arm?query=ignored'),195_000);
+ for(const [method,path] of [['GET','/api/strata/me/arm/outcome'],['GET','/api/strata/me/arm'],
+   ['POST','/api/strata/me/start-prepared'],['POST','/api/strata/me/control'],['POST','/api/strata/me/arm/other']])
+  assert.equal(warrenOwnerProxyTimeoutMs(method!,path!),90_000);
+});
 test('default combined path is unchanged and invalid runtime names fail closed',async()=>{
  const h=harness('COMBINED');await h.run();assert.equal(h.reads(),0);assert.equal(h.calls.length,0);assert.equal(h.next(),1);
  assert.equal(executionRuntimeRole({}),'COMBINED');assert.throws(()=>executionRuntimeRole({STRATA_EXECUTION_RUNTIME_ROLE:'warren'}));assert.equal((await closedRuntime().start()).workerStarted,false);
