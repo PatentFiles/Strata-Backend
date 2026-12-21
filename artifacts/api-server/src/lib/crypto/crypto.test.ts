@@ -19,7 +19,8 @@ import { decodeQuoteResult, encodeQuoteExactInputSingle } from './quotes';
 import { APPROVED_ROUTERS, validateCalldata } from './routing';
 import { jsonSafe } from './serialize';
 import { valuePortfolio } from './valuation';
-import { classifyWhaleEvent, evaluateAllStrategies, evaluateArbitrage } from './strategies';
+import { classifyWhaleEvent, evaluateAllStrategies, evaluateArbitrage, evaluateWhaleTracker } from './strategies';
+import { isContractCode, markRoundTrips } from './whales';
 import { qualifyToken } from './tokenSafety';
 import { walkForwardMomentum } from './validation';
 
@@ -147,6 +148,29 @@ test('strategies stay modeled, refuse stale prices, and do not treat midpoint ga
   const history = Array.from({ length: 12 }, (_, i) => 3_000_000_000n + BigInt(i) * 20_000_000n);
   const whale = classifyWhaleEvent({ chainId: 1, token: 'native', from: '0x'+'11'.repeat(20), to: '0x'+'22'.repeat(20), amount: 10n, labeledExchange: false, sameOwner: true });
   assert.equal(whale.kind, 'internal_transfer');
+  const unlabeled = classifyWhaleEvent({ chainId: 1, token: 'native', from: '0x'+'11'.repeat(20), to: '0x'+'22'.repeat(20), amount: 10n, labeledExchange: false });
+  assert.equal(unlabeled.kind, 'unknown');
+  const poolHop = classifyWhaleEvent({ chainId: 1, token: 'native', from: '0xba12222222228d8ba445958a75a0704d566bf2c8', to: '0x'+'22'.repeat(20), amount: 10n, labeledExchange: false, contractInvolved: true });
+  assert.equal(poolHop.kind, 'unknown');
+  const genuine = classifyWhaleEvent({ chainId: 1, token: 'native', from: '0x'+'11'.repeat(20), to: '0x'+'22'.repeat(20), amount: 10n, labeledExchange: false, contractInvolved: false, roundTrip: false });
+  assert.equal(genuine.kind, 'accumulation');
+  assert.equal(evaluateWhaleTracker([poolHop, genuine], {
+    observedAt: Date.now(),
+    health: 'ok',
+    missing: [],
+    prices: [{ asset: 'ETH-USD', chainId: null, priceUsdMicros: 3_000_000_000n, source: 'fixture', observedAt: Date.now(), stale: false, executable: false }],
+    gas: [],
+    quotes: [],
+    whales: [],
+    social: null,
+    history: [],
+  }).side, 'hold');
+  assert.equal(isContractCode('0x'), false);
+  assert.equal(isContractCode('0x60806040'), true);
+  assert.equal(markRoundTrips([
+    { txHash: '0x1', token: 'usdc', from: '0xaa', to: '0xbb' },
+    { txHash: '0x1', token: 'usdc', from: '0xbb', to: '0xaa' },
+  ]).every((event) => event.roundTrip), true);
   const signals = evaluateAllStrategies({
     history,
     whales: [whale],

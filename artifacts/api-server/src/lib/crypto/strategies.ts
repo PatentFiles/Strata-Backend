@@ -80,13 +80,20 @@ export interface WhaleEvent {
   labeledExchange: boolean;
 }
 
-export function classifyWhaleEvent(event: Omit<WhaleEvent, 'kind'> & { bridge?: boolean; sameOwner?: boolean }): WhaleEvent {
+export function classifyWhaleEvent(event: Omit<WhaleEvent, 'kind'> & {
+  bridge?: boolean;
+  sameOwner?: boolean;
+  contractInvolved?: boolean;
+  roundTrip?: boolean;
+  exchangeSide?: 'deposit' | 'withdrawal';
+}): WhaleEvent {
   let kind: WhaleEvent['kind'] = 'unknown';
   if (event.bridge) kind = 'bridge';
   else if (event.sameOwner) kind = 'internal_transfer';
-  else if (event.labeledExchange && event.to) kind = 'exchange_deposit';
-  else if (event.labeledExchange) kind = 'exchange_withdrawal';
-  else kind = event.amount > 0n ? 'accumulation' : 'unknown';
+  else if (event.contractInvolved || event.roundTrip) kind = 'unknown';
+  else if (event.labeledExchange && event.exchangeSide === 'deposit') kind = 'exchange_deposit';
+  else if (event.labeledExchange && event.exchangeSide === 'withdrawal') kind = 'exchange_withdrawal';
+  else if (event.amount > 0n && event.contractInvolved === false && event.roundTrip === false) kind = 'accumulation';
   return { ...event, kind };
 }
 
@@ -108,7 +115,7 @@ export function evaluateWhaleTracker(events: WhaleEvent[], snapshot = currentInt
     expectedNetEdgeBps: null,
     rationale: side === 'buy'
       ? 'Repeated non-exchange accumulation was observed. Copying a single large transfer is not authorized.'
-      : 'Whale evidence is insufficient, noisy, or indistinguishable from custody movement.',
+      : 'Whale evidence is insufficient, noisy, or indistinguishable from protocol, custody, or round-trip movement.',
     blockers,
   };
 }

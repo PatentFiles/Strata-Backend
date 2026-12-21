@@ -12,7 +12,7 @@ This module is independent of Kalshi C52/C53 Champion and Warren/STRIKE V4.
 - Base chain ID 8453 from Base documentation. `mainnet.base.org` is the official public RPC but currently refuses `eth_getLogs`; intelligence falls back to PublicNode `https://base-rpc.publicnode.com`. Production may override with `STRATA_CRYPTO_RPC_BASE`.
 - Coinbase public spot prices for reference marks. Those marks are not executable DEX quotes.
 - Uniswap QuoterV2 `eth_call` quotes on Ethereum and Base for executable WETH/USDC amounts. Midpoint gaps are not treated as arbitrage.
-- Public ERC-20 `Transfer` logs for large WETH/USDC movements. Exchange identity is not claimed without a verified label.
+- Public ERC-20 `Transfer` logs for large WETH/USDC movements. Exchange identity is not claimed without a verified label. Contract, vault, pool, router, mint/burn and same-transaction round-trip hops stay unclassified rather than being treated as whale accumulation.
 - Public Reddit `r/ethereum` listings for attention metrics, with CoinDesk and Ethereum Foundation RSS as legally public fallbacks when Reddit refuses unauthenticated reads. Social evidence is probabilistic and never sufficient by itself.
 
 ## Initial networks
