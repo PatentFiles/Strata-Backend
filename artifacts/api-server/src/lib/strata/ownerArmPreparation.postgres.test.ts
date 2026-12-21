@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {pool} from '@workspace/db';
-import {beginOwnerArm,finishOwnerArm,beginPreparedStart,readOwnerArmOutcome,armTransaction,blockOwnerArm,safeArmReason} from './ownerArmStore';
+import {ARM_PREPARATION_MS,beginOwnerArm,finishOwnerArm,beginPreparedStart,readOwnerArmOutcome,armTransaction,blockOwnerArm,safeArmReason} from './ownerArmStore';
 import {withOwnerArmFence,assertOwnerArmFence,cancelOwnerArmInTransaction,ownerArmFence,withoutOwnerArmFence} from './ownerArmContext';
 import {runOwnerArmStages,parseOwnerArmBody} from './ownerArmPreparation';
 import {OWNER_ARM_CONFIRM} from './ownerArmScope';
@@ -42,6 +42,10 @@ test('native owner preparation: two tenants, cancellation, duplicate requests, o
   await db.query(migration);
   const input={owner:ownerA,account:'account-a',requestId:randomUUID(),scopeDigest:digest,sha,expectedEpoch:'0'};
   const fence=await beginOwnerArm(input,db);assert.ok(fence);
+  const timeWindow=await db.query(`SELECT extract(epoch FROM (expires_at-created_at))*1000 AS duration_ms
+    FROM private.strata_owner_arm_attempt WHERE request_id=$1::uuid`,[input.requestId]);
+  assert.ok(Math.abs(Number(timeWindow.rows[0]?.duration_ms)-ARM_PREPARATION_MS)<1500,
+    'durable ARM lease must outlast the actual signed release qualification');
   // Reproduce the production $10 x 40% failure against the ORIGINAL migration.
   await db.query("UPDATE public.strata_configured_stake SET configured_stake_cents=400 WHERE execution_account_id='account-a'");
   await assert.rejects(withOwnerArmFence(fence,()=>finishOwnerArm(fence,{policyHash:policy,feeDigest:fee,fingerprint:key,stakeCents:400},db)),

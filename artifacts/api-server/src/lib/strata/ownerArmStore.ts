@@ -4,7 +4,10 @@ import {assertOwnerArmFence, type ArmQuery, type OwnerArmFence} from './ownerArm
 
 export type ArmClient = ArmQuery & {release(error?: Error): void};
 export type ArmDatabase = ArmQuery & {connect(): Promise<ArmClient>};
-export const ARM_PREPARATION_MS = 180_000;
+// Full signed-history and exact-release qualification can exceed three minutes.
+// This is the maximum durable PREPARING lease, not an authorization to skip
+// source-freshness, owner fencing, STOP/KILL, or any final financial check.
+export const ARM_PREPARATION_MS = 10 * 60_000;
 export const ARM_READY_MS = 15 * 60_000;
 export const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 export const HASH = /^[a-f0-9]{64}$/;

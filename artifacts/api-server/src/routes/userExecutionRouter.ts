@@ -10,6 +10,7 @@ import {createEconomicSettlementService} from '../lib/strata/ownerEconomicSettle
 import {personalTradingSession} from '../lib/strata/sharedPersonalTradingControls';
 import {reviewOwnerArm} from '../lib/strata/ownerArmScope';
 import {prepareOwnerArm,startPreparedOwner} from '../lib/strata/ownerArmPreparation';
+import {sendDurableArmResponse} from '../lib/strata/ownerArmHttpResponse';
 import {readOwnerArmOutcome,readCurrentOwnerArm} from '../lib/strata/ownerArmStore';
 import {protectiveHistoryPreviewHandler} from "./ownerProtectiveHistoryPreviewRoute";
 import {advanceOwnerFinancialCommissioning} from "../lib/strata/ownerCommissioningFinancialChecks";
@@ -460,7 +461,12 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
   router.post('/arm',async(req,res)=>{
     const owner=subject(res);if(!owner)return void res.status(401).json({reason:'unauthorized'});
     res.set('Cache-Control','private, no-store');
-    const result=await prepareOwnerArm(owner,req.body,port);res.status(result.ok?200:409).json(sanitizePublic(result));
+    // A successful durable attempt returns PREPARING immediately. The same
+    // request continues all signed finance/release checks server-side, and the
+    // owner polls /arm/outcome by its exact id. No duplicate ARM or START.
+    await sendDurableArmResponse<Awaited<ReturnType<typeof prepareOwnerArm>>>(accept=>prepareOwnerArm(owner,req.body,port,accept),result=>{
+      if(!res.headersSent&&!res.writableEnded)res.status(result.ok?200:409).json(sanitizePublic(result));
+    });
   });
   router.get('/arm/current',async(_req,res)=>{
     const owner=subject(res);if(!owner)return void res.status(401).json({reason:'unauthorized'});
