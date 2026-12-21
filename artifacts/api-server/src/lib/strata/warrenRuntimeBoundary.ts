@@ -30,6 +30,13 @@ export function warrenRoutedOwnerPath(path:string):boolean{
   ||bare==='/api/strata/production/protective-release'
   ||bare.startsWith('/api/strata/production/protective-release/');
 }
+/** ARM can remain PREPARING for 180 seconds in the durable owner journal.
+ * Keep the single, non-retried proxy POST alive beyond that deadline so an
+ * otherwise valid preparation is not reported as an unknown acknowledgment.
+ * Ordinary routes retain their existing bound. */
+export function warrenOwnerProxyTimeoutMs(method: string, path: string): number {
+  return method === 'POST' && path.split('?')[0] === '/api/strata/me/arm' ? 195_000 : 90_000;
+}
 /** Verified owner requests are forwarded ONCE to the independently deployed
  * Warren API. The original bearer is reverified there. No internal owner-id
  * header, service-role impersonation, redirect, transparent retry or fallback
@@ -61,8 +68,13 @@ export function warrenOwnerBoundary(deps:{db:Pick<Pool,'query'>;role:ExecutionRu
    const path=req.originalUrl;
    if(!warrenRoutedOwnerPath(path))return void res.status(400).json({error:'Invalid path'});
    if(!['GET','POST','PUT','PATCH','DELETE'].includes(req.method))return void res.status(405).end();
-   const controller=new AbortController(),abort=()=>controller.abort();req.once('aborted',abort);
-   const timer=setTimeout(abort,90000);
+   const controller=new AbortController(),abort=()=>controller.abort();
+   // ARM is an owner-authorized, durable preparation. A lost browser response
+   // must not cancel the in-flight server attempt: its exact requestId can be
+   // recovered through GET /arm/outcome without dispatching ARM a second time.
+   const durableArm=req.method==='POST'&&path.split('?')[0]==='/api/strata/me/arm';
+   if(!durableArm)req.once('aborted',abort);
+   const timer=setTimeout(abort,warrenOwnerProxyTimeoutMs(req.method,path));
    try{
     const response=await send(target+path,{method:req.method,redirect:'error',signal:controller.signal,
      headers:{authorization:bearer,'content-type':typeof req.headers['content-type']==='string'?req.headers['content-type']:'application/json',accept:'application/json',
@@ -76,8 +88,17 @@ export function warrenOwnerBoundary(deps:{db:Pick<Pool,'query'>;role:ExecutionRu
     res.setHeader('Cache-Control','private, no-store');res.setHeader('X-Strata-Execution-Runtime',isWarren?'WARREN':'CHAMPION');
     const retry=response.headers.get('retry-after');if(retry&&/^\d{1,5}$/.test(retry))res.setHeader('Retry-After',retry);
     res.status(response.status).type('application/json').send(data);
-   }catch{if(!res.destroyed)res.status(503).json({ok:false,reason:req.method==='GET'?'warren_service_unavailable':'warren_request_outcome_unknown',
-    outcomeUnknown:req.method!=='GET',retryAuthorized:false});}
+   }catch(error){
+    // Log a bounded category, never bearer credentials, owner IDs or request bodies.
+    // A transport failure is not proof the upstream did not commit an ARM.
+    const cause=controller.signal.aborted?'proxy_deadline_or_disconnect':
+      error instanceof SyntaxError?'upstream_invalid_json':
+      error instanceof Error&&['runtime_identity_unverified','response_too_large'].includes(error.message)
+        ?error.message:'upstream_transport_error';
+    console.warn(JSON.stringify({event:'warren_owner_proxy_failed',action:durableArm?'ARM':'OTHER',cause}));
+    if(!res.destroyed)res.status(503).json({ok:false,reason:req.method==='GET'?'warren_service_unavailable':'warren_request_outcome_unknown',
+      outcomeUnknown:req.method!=='GET',retryAuthorized:false,transportCause:cause});
+   }
    finally{clearTimeout(timer);req.off('aborted',abort);}
   }catch{if(!res.destroyed)res.status(503).json({ok:false,reason:'execution_runtime_scope_unavailable',retryAuthorized:false});}
  };
