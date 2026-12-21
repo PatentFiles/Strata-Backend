@@ -29,7 +29,18 @@ jobs:
           [[ "$HARNESS_HEAD" =~ ^[a-f0-9]{40}$ && "$HARNESS_HEAD" == "$GITHUB_SHA" ]]
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF" = refs/heads/main
-          base=746af311a098521ee97d1543a26413f063fd74ac
+          test "$GITHUB_REPOSITORY" = PatentFiles/Strata-Backend
+          test "$GITHUB_REF_PROTECTED/$GITHUB_RUN_ATTEMPT" = true/1
+          test "$GITHUB_WORKFLOW_SHA" = "$HARNESS_HEAD"
+          workflow=.github/workflows/strata-586-synthetic.yml
+          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/$workflow@refs/heads/main"
+          # Historical host anchor only. No application files on main are executed.
+          workflow_sha256=50f9d2efa1bae867a44bcb68dbbffd8176b60fe50b5b4e97f1b35b4212c7f684
+          base=47506ac23ade276ac9891c642de023a7f738a602
+          base_tree=75ee951688c317048d531b816802211bb9cde8a5
+          strike_head=8fcfcc6011d110cd1fae4126e66b3ce802f796d2
+          prior_host=d0d606a7754239aa9e90c37f378bd787157fd3e6
+          previous=746af311a098521ee97d1543a26413f063fd74ac
           tested_app=d19655a467b23713392d30fef3670eaa1cc70a8f
           root="$(mktemp -d "$RUNNER_TEMP/strata586.XXXXXXXX")"
           cd "$root"
@@ -38,23 +49,70 @@ jobs:
           mkdir "$DOCKER_CONFIG" inputs
           git init -q review
           git -C review -c credential.helper= -c core.hooksPath=/dev/null -c http.followRedirects=false fetch \
-            --quiet --no-tags --depth=8 https://github.com/PatentFiles/Strata-Backend.git \
-            refs/heads/main:refs/remotes/check/main
-          test "$(git -C review rev-parse refs/remotes/check/main)" = "$HARNESS_HEAD"
-          # The sole first-parent change allowed is this reviewed workflow and its payload.
-          test "$(git -C review rev-parse "$HARNESS_HEAD^1")" = "$base"
+            --quiet --no-tags --no-recurse-submodules https://github.com/PatentFiles/Strata-Backend.git \
+            refs/heads/main:refs/remotes/check/main refs/pull/592/head:refs/remotes/check/592
+          test "$(git -C review rev-parse --is-shallow-repository)" = false
           scope=.github/strata-586-synthetic
-          test "$(git -C review rev-parse "$base^1")" = "$tested_app"
-          git -C review diff --quiet "$base" "$HARNESS_HEAD" -- . \
-            ":(exclude)$scope/**" ':(exclude).github/workflows/strata-586-synthetic.yml'
-          git -C review diff --quiet "$tested_app" "$HARNESS_HEAD" -- . \
-            ":(exclude)$scope/**" ':(exclude).github/workflows/strata-586-synthetic.yml'
+          payload=4a84dac46db2b6dc69049f5cda5157b102297861
+          test "$(git -C review show -s --format='%H %T %P' "$base")" = "$base $base_tree $prior_host $strike_head"
+          test "$(git -C review rev-parse "$prior_host^1")" = "$previous"
+          test "$(git -C review rev-parse "$previous^1")" = "$tested_app"
+          git -C review diff --quiet "$prior_host" "$base" -- "$scope" "$workflow"
+          git -C review diff --quiet "$tested_app" "$prior_host" -- . \
+            ":(exclude)$scope/**" ":(exclude)$workflow"
+          # GitHub's protected merge is the trust root. Bind #592's reviewed head
+          # to its immutable second parent and verify every first-parent snapshot,
+          # including commits after dispatch. No checkout, no execution from main.
+          python3 -I - "$base" "$HARNESS_HEAD" "$scope" "$payload" "$workflow" "$workflow_sha256" <<'PY'
+          import hashlib, re, subprocess, sys
+          anchor, dispatched, scope, payload, workflow, digest = sys.argv[1:]
+          def require(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+          def git(*args):
+              return subprocess.check_output(['git', '-C', 'review', *args])
+          def oid(ref):
+              return git('rev-parse', '--verify', ref + '^{commit}').decode().strip()
+          def snapshot(commit):
+              return git('ls-tree', commit, '--', scope, workflow)
+          reviewed = oid('refs/remotes/check/592')
+          tip = oid('refs/remotes/check/main')
+          original = snapshot(anchor)
+          approved = snapshot(reviewed)
+          expected = ('040000 tree ' + payload + '\t' + scope + '\n100644 blob ' +
+                      git('rev-parse', reviewed + ':' + workflow).decode().strip() + '\t' + workflow + '\n')
+          require(approved == expected.encode() and approved != original, 'unreviewed_payload_or_mode')
+          # Check the exact YAML bytes with only this single digest field zeroed.
+          raw = git('cat-file', 'blob', reviewed + ':' + workflow)
+          marker = rb'(?m)^          workflow_sha256=([a-f0-9]{64})$'
+          require(re.findall(marker, raw) == [digest.encode()], 'invalid_workflow_pin')
+          canonical = re.sub(marker, b'          workflow_sha256=' + b'0' * 64, raw)
+          require(hashlib.sha256(canonical).hexdigest() == digest, 'workflow_bytes_changed')
+          chain = git('rev-list', '--first-parent', '--reverse', '--parents', anchor + '..' + tip)
+          prev, introduction, seen = anchor, None, False
+          for row in chain.decode().splitlines():
+              commit, *parents = row.split()
+              require(parents and parents[0] == prev, 'anchor_or_first_parent_gap')
+              current = snapshot(commit)
+              if introduction is None and current == approved:
+                  require(parents == [prev, reviewed], 'expected_reviewed_merge')
+                  git('diff', '--quiet', '--no-renames', '--no-ext-diff', prev, commit, '--', '.',
+                      ':(exclude)' + scope + '/**', ':(exclude)' + workflow)
+                  introduction = commit
+              require(current == (approved if introduction else original), 'harness_changed_on_main')
+              if commit == dispatched:
+                  require(introduction is not None, 'dispatch_before_reviewed_merge')
+                  seen = True
+              prev = commit
+          require(prev == tip and seen, 'dispatch_outside_protected_history')
+          print('Reviewed harness merge', introduction, 'dispatch', dispatched, 'verified through', tip)
+          PY
           git -C review ls-tree -r "$HARNESS_HEAD:$scope" | awk '$1 != "100644" {bad=1} END{exit bad}'
-          git -C review archive "$HARNESS_HEAD:$scope" | tar -x -C inputs
-          echo 'f96b9a02cd2b5640b0823049e0b595ccddecbf643f042be1328d7982dfdceae5  inputs/REVIEW.sha256' | sha256sum --check
+          git -C review archive "$payload" | tar -x -C inputs
+          echo '7a12acc09f3210d932fd215579af14d67339c6f2c9924f5c8e381dd360b88943  inputs/REVIEW.sha256' | sha256sum --check
           (cd inputs && sha256sum --quiet --check REVIEW.sha256 &&
-            test "$(find . -type f | wc -l)" = 26 && test -z "$(find . -mindepth 1 ! -type f -print -quit)")
-          echo "Harness $HARNESS_HEAD. Candidate 2c7929fc256515415dd68e06ffc694a7b1e2a764. Synthetic components only."
+            test "$(find . -type f | wc -l)" = 27 && test -z "$(find . -mindepth 1 ! -type f -print -quit)")
+          echo "Synthetic #586 candidate 2c7929fc256515415dd68e06ffc694a7b1e2a764 only. No qualification of the application on main."
           # Only public source and dependencies. No checkout token, secret, cache or SSH/socket forwarding.
           image="strata586-local:$GITHUB_RUN_ID"
           cid=''
@@ -92,7 +150,13 @@ jobs:
           docker logs "$cid" >proof.log 2>&1
           if [[ "$result" != 78 ]]; then
             echo "Unexpected component exit $result"
-            # Print only a fixed phase label. Keep all fixture output private.
+            # Bounded labels only. No raw test output or untrusted parameters.
+            grep -Ex 'STRATA_PAIR_FAILURE (reader|flex) (bootstrap|initdb|start|createdb|schema|bundle|load|test|stop) (timeout|checkout|network|local_socket|package|dependency|compile|sql_permission|sql_object|sql_constraint|sql_wait|access|missing|assertion|postgres|unknown)' proof.log | tail -1 || true
+            if [[ "$(grep -cx 'NATIVE_LOOPBACK_OK_DENY_V4_V6_PARENT_AND_CHILD' proof.log)" == 1 &&
+                  "$(grep -cE '^native_ipv4_denied errno=[0-9]+$' proof.log)" == 2 &&
+                  "$(grep -cE '^native_ipv6_denied errno=[0-9]+$' proof.log)" == 2 ]]; then
+              echo 'Network isolation observed before component failure. No qualification receipt.'
+            fi
             grep -Ex 'STRATA_STEP (isolation|native|components|build|identity|pair|gap|reader|recross|refusal|retained|receipt)' proof.log | tail -1 || true
             exit 1
           fi
