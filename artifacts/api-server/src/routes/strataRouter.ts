@@ -172,7 +172,8 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
   // The dedicated Warren deployment has no all-account developer controls.
   // Health is outside this router; authenticated owner routes are rechecked.
   if(deps.warrenOnlyRuntime)router.use((req,res,next)=>{
-   if(req.path==='/me'||req.path.startsWith('/me/'))return next();
+   if(req.path==='/me'||req.path.startsWith('/me/')
+    ||req.path==='/production/protective-release'||req.path.startsWith('/production/protective-release/'))return next();
    res.status(404).json({error:'Route unavailable on isolated Warren runtime'});
   });
   // Apply only the cache policy before auth so isolated-runtime denials are also private.
@@ -190,6 +191,9 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
   router.use("/crypto", createCryptoPublicRouter());
   router.use("/me/crypto", createCryptoOwnerRouter(access.requireUser));
   if(deps.warrenRuntimeBoundary)router.use('/me',access.requireUser,deps.warrenRuntimeBoundary);
+  // Exact-SHA owner approval must run on the isolated execution runtime.
+  // Mount after research/crypto owner routes and before the protective-release handler.
+  if(deps.warrenRuntimeBoundary)router.use('/production/protective-release',access.requireUser,deps.warrenRuntimeBoundary);
   router.use('/me/warren-settled-position',warrenKnownSettlementRouter(access.requireUser,deps.warrenKnownSettlement));
   router.use('/me/warren-independent',warrenIndependentRouter(access.requireUser,deps.warrenIndependent));
   router.use('/me/warren-experiments',warrenExperimentsRouter(access.requireUser,deps.warrenExperiments));

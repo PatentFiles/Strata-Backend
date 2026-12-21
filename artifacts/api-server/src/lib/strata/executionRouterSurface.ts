@@ -1,5 +1,5 @@
 import type {RequestHandler} from 'express';import type {Pool} from '@workspace/db';
-import {warrenOwnerBoundary,forwardedIntentHeaders} from './warrenRuntimeBoundary';
+import {warrenOwnerBoundary,forwardedIntentHeaders,warrenRoutedOwnerPath} from './warrenRuntimeBoundary';
 /** Routing-only process: keeps an already-running C52 service on its exact
  * release while Warren deploys independently. Both destinations authenticate
  * their original bearer again; no header impersonation or retry is permitted. */
@@ -31,6 +31,13 @@ export function executionRouterSurface(deps:{db:Pick<Pool,'query'>;requireOwner:
    return deps.requireOwner(req,res,error=>{if(error)return next(error);next();});
   }
   if(path==='/api/strata/me'||path.startsWith('/api/strata/me/')){
+   return deps.requireOwner(req,res,error=>{if(error)return next(error);void ownerRoute(req,res,next);});
+  }
+  // Owner exact-SHA approval and standing grant must execute on the same
+  // runtime that ARM/START later check. C52 stays on Champion; Warren/STRIKE
+  // never fall back to Champion if Warren is unavailable.
+  if(warrenRoutedOwnerPath(path)&&path!=='/api/strata/me'&&!path.startsWith('/api/strata/me/')){
+   if(req.method==='OPTIONS')return next();
    return deps.requireOwner(req,res,error=>{if(error)return next(error);void ownerRoute(req,res,next);});
   }
   if(!path.startsWith('/api/')||!['GET','POST','PUT','PATCH','DELETE','OPTIONS'].includes(req.method))return void res.status(404).json({error:'Route unavailable'});

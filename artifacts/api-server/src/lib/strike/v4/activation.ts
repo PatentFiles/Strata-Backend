@@ -1,5 +1,6 @@
 /** STRIKE live execution stays disabled unless every activation gate is present.
- * Isolated tests may authorize a disposable lifecycle. Production remains off. */
+ * Isolated tests may authorize a disposable lifecycle. Production requires the
+ * explicit STRATA_STRIKE_V4_LIVE_ENABLED flag; START remains an owner action. */
 const DISPOSABLE = /^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/;
 
 export function strikeIsolatedExecution(env: NodeJS.ProcessEnv = process.env): boolean {

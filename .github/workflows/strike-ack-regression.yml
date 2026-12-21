@@ -12,6 +12,8 @@ on:
       - 'artifacts/api-server/src/routes/strataRouter.ts'
       - 'artifacts/api-server/src/lib/strata/executionRouterSurface.ts'
       - 'artifacts/api-server/src/lib/strata/executionRouterSurface.test.ts'
+      - 'artifacts/api-server/src/lib/strata/warrenRuntimeBoundary.ts'
+      - 'artifacts/api-server/src/lib/strata/warrenRuntimeBoundary.test.ts'
       - 'artifacts/api-server/src/lib/strata/supabaseAuth.ts'
       - 'artifacts/api-server/src/lib/strata/acknowledgedEntryHistoryGap*'
       - 'artifacts/api-server/src/lib/strata/boundedUnknownEntryReadRunner*'
