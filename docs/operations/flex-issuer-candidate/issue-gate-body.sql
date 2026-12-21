@@ -9,6 +9,12 @@ BEGIN
     OR p_binding->>'mode' IS DISTINCT FROM 'OWNER_ONLY'
     OR p_expiry IS NULL OR p_expiry <= extract(epoch from clock_timestamp())*1000 THEN RETURN NULL; END IF;
 
+ -- Transaction-local authorization scope; always overwritten by this gate.
+ -- EXECUTE-only service has no table access or membership in the definer.
+ PERFORM set_config('strata.flex_issuer_owner',p_owner::text,true);
+ PERFORM set_config('strata.flex_issuer_request',p_request::text,true);
+ PERFORM set_config('strata.flex_issuer_account','',true);
+
  -- Account-first lock before checking mutable preparation, cash, fee or lease.
  SELECT acct.id,acct.owner_control_epoch,acct.policy_id,acct.fee_artifact_digest,
         acct.evidence_digest,acct.key_fingerprint
@@ -23,6 +29,7 @@ BEGIN
        WHERE ra.request_id=p_request AND ra.owner_user_id=p_owner AND ra.execution_account_id=acct.id)
  FOR UPDATE;
  IF NOT FOUND THEN RETURN NULL; END IF;
+ PERFORM set_config('strata.flex_issuer_account',a.id,true);
 
  INSERT INTO private.strata_champion_flex_active_run_v3(
    receipt_id,request_id,account_id,owner_id,control_epoch,release_sha,policy_id,policy_hash,saved_receipt_id,

@@ -7,7 +7,7 @@ const RUN_WRITER='strata_champion_flex_run_issuer';
 const GATE='private.strata_flex_owner_run_issue_v3(uuid,uuid,text,bigint,text,jsonb)';
 // Digest of the exact separately reviewed issuing function. A different SQL body
 // requires its own review and release; never take this comparison from env.
-const GATE_BODY_SHA256='624418dc5eeba5f7a2686d090423bb9dc2a16d97acba782b435a9d6b24401929';
+const GATE_BODY_SHA256='7c64f246bb37146eaa7a83e572837bc5ffaece29c9261a49d3f3c7d5067b1110';
 const COMMON_TRIGGER_A='public.strata_direct_source_immutable()';
 const COMMON_TRIGGER_B='public.strata_intent_source_immutable()';
 const HASH_A='5f9ea29c40b86a5cb7404282c676fb13ad9fa7135b988fec263609fa23c205f1';
@@ -45,6 +45,11 @@ async function roleProof(c:PoolClient){
     SELECT f.oid,f.proowner,f.proconfig,f.proacl,f.prosrc FROM pg_catalog.pg_proc f
     JOIN pg_catalog.pg_language l ON l.oid=f.prolang AND l.lanname='plpgsql'
     WHERE f.oid=pg_catalog.to_regprocedure($3) AND f.prosecdef
+      -- regprocedure identifies input types only. The reviewed body references
+      -- all six names and the first two inputs have the same UUID type.
+      AND f.proargnames=ARRAY['p_owner','p_request','p_session','p_expiry','p_release','p_binding']::text[]
+      AND f.prokind='f' AND f.proargmodes IS NULL AND f.pronargdefaults=0
+      AND NOT f.proretset AND f.provolatile='v'
       AND f.prorettype='pg_catalog.jsonb'::pg_catalog.regtype
   )
   SELECT session_user=$1 AND current_user=$1
@@ -56,6 +61,9 @@ async function roleProof(c:PoolClient){
    AND EXISTS(SELECT 1 FROM gate g,writer w,login l WHERE g.proowner=w.oid
      AND g.proconfig=ARRAY['search_path=pg_catalog','row_security=on']
      AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')=$4
+     AND has_schema_privilege(l.oid,'private','USAGE')
+     AND has_schema_privilege(w.oid,'private','USAGE')
+     AND has_schema_privilege(w.oid,'public','USAGE')
      AND has_function_privilege(l.oid,g.oid,'EXECUTE')
      AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(g.proacl,acldefault('f',g.proowner))) a
        WHERE a.grantee NOT IN (l.oid,w.oid) OR (a.grantee=l.oid AND a.is_grantable)))
