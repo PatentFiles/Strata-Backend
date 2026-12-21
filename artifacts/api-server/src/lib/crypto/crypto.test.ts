@@ -8,7 +8,10 @@ import { activatedChains, chainById } from './chains';
 import { applyControl, advanceIsolatedLifecycle, createIntent, grantPermission, issueChallenge, ownerSnapshot, planAllocation, refuseLiveSubmission, reserveCapital, resetCryptoEngine, revokePermission, verifyChallenge } from './engine';
 import { IsolatedChain } from './isolatedChain';
 import { liveCryptoExecutionEnabled } from './identities';
+import { rpcUrlsFor } from './chains';
 import { collectIntelligence, executablePrice, replaceIntelligence } from './intelligence';
+import { jsonRpc, resetRpcCache } from './rpc';
+import { collectSocialObservation, parseRssPosts, resetSocialCache } from './social';
 import { allocateStrategies, availableCapital } from './optimizer';
 import { decodeQuoteResult, encodeQuoteExactInputSingle } from './quotes';
 import { APPROVED_ROUTERS, validateCalldata } from './routing';
@@ -179,4 +182,40 @@ test('executable quotes and portfolio valuation stay integer and JSON-safe', () 
   ], [{ asset: 'ETH-USD', chainId: null, priceUsdMicros: 3_000_000_000n, source: 'fixture', observedAt: Date.now(), stale: false, executable: false }]);
   assert.equal(valued.totalUsdMicros, '3000000000');
   assert.equal(JSON.parse(JSON.stringify(jsonSafe({ wei: 10n }))).wei, '10');
+});
+
+test('RPC fallbacks stay HTTPS and skip a failed primary endpoint', async () => {
+  resetRpcCache();
+  assert.equal(rpcUrlsFor(8453).every((url) => url.startsWith('https://')), true);
+  assert.equal(rpcUrlsFor(8453).includes('https://base-rpc.publicnode.com'), true);
+  const seen: string[] = [];
+  const result = await jsonRpc<string>(8453, 'eth_blockNumber', [], {
+    fetchImpl: (async (url) => {
+      seen.push(String(url));
+      if (String(url).includes('mainnet.base.org')) return new Response('no', { status: 429 });
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x10' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.value, '0x10');
+  assert.equal(result.source, 'https://base-rpc.publicnode.com');
+  assert.equal(seen[0], 'https://mainnet.base.org');
+});
+
+test('social intelligence uses public news when Reddit is unavailable and does not invent liquidity', async () => {
+  resetSocialCache();
+  const rss = `<?xml version="1.0"?><rss><channel><item><title>Ethereum upgrade notes</title><dc:creator>EF</dc:creator><pubDate>${new Date().toUTCString()}</pubDate></item></channel></rss>`;
+  assert.equal(parseRssPosts(rss)[0]?.title, 'Ethereum upgrade notes');
+  const collected = await collectSocialObservation({
+    now: Date.now(),
+    fetchImpl: (async (url) => {
+      if (String(url).includes('reddit.com')) return new Response('blocked', { status: 403 });
+      return new Response(rss, { status: 200, headers: { 'content-type': 'application/rss+xml' } });
+    }) as typeof fetch,
+  });
+  assert.equal(collected.observation.available, true);
+  assert.equal(collected.observation.source, 'public-news:coindesk+ethereum-blog');
+  assert.equal(collected.observation.mentions >= 1, true);
+  assert.equal(collected.observation.liquidityUsdMicros, null);
+  assert.deepEqual(collected.missing, ['social:reddit-ethereum']);
 });
