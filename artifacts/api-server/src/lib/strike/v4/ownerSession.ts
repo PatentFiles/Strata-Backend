@@ -1,5 +1,5 @@
 import type { Pool } from "@workspace/db";
-import type { PersonalSessionControl } from "../../strata/personalExecutionSupervisor";
+import { disarmWorkerLease, type PersonalSessionControl } from "../../strata/personalExecutionSupervisor";
 import { strikeExecutionAuthorized } from "./activation";
 import { STRIKE_WARREN_BOT } from "../../strategies/warrenStrikeIdentity";
 
@@ -85,21 +85,15 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
     async stop(input) {
       const current = started.get(key(input.userId, input.accountId));
       if (!current) return { workerStopped: true, managingExposure: false };
-      await pool.query(`UPDATE private.kalshi_account_worker_lease
-        SET arm_requested=false, heartbeat_at=clock_timestamp(),
-            state=CASE WHEN $3='KILL' THEN 'killed' ELSE state END,
-            account_kill=CASE WHEN $3='KILL' THEN true ELSE account_kill END
-        WHERE execution_account_id=$1 AND owner_user_id=$2::uuid`, [input.accountId, input.userId, input.action ?? "STOP"]).catch(() => undefined);
-      if (input.action === "KILL") {
+      // Same durable lease contract as C52/C53: a flat STOP releases the lease,
+      // exposure keeps the owned lease with entries blocked, and KILL kills it.
+      const lease = await disarmWorkerLease(pool, input.userId, input.accountId, input.action === "KILL" ? "KILL" : "STOP", new Date().toISOString());
+      if (!lease.entriesBlocked) return { workerStopped: false, managingExposure: false };
+      if (input.action === "KILL" || !lease.managingExposure) {
         started.delete(key(input.userId, input.accountId));
       } else {
         // STOP blocks new entries. The cycle still manages an open position.
         current.stoppingEntries = true;
-        const exposure = (await pool.query(`SELECT
-          (SELECT count(*)::int FROM v13_production_position WHERE account_id=$1 AND quantity_hundredths<>0) AS positions,
-          (SELECT count(*)::int FROM v13_production_intent WHERE account_id=$1 AND terminal IS NOT TRUE) AS intents`,
-        [input.accountId])).rows[0];
-        if (Number(exposure?.positions) === 0 && Number(exposure?.intents) === 0) started.delete(key(input.userId, input.accountId));
       }
       if (![...started.values()].length) await stopLoadedWorker();
       // Entry scheduling stops immediately. Exposure management may continue.

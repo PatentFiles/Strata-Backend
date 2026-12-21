@@ -148,26 +148,32 @@ export function buildMarketInput(input: {
 }
 
 export async function fetchPublicMarket(fetchImpl: typeof fetch = fetch) {
-  const response = await fetchImpl(`${KALSHI}/markets?series_ticker=KXBTC15M&status=open&limit=5`, {
-    method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
-    headers: { accept: "application/json" },
-  });
-  if (!response.ok) return { ok: false as const, reason: "MARKET_UNAVAILABLE" };
-  const body = await response.json() as { markets?: Array<Record<string, unknown>> };
-  const row = (body.markets ?? []).find(item => typeof item.ticker === "string" && TICKER.test(item.ticker)
-    && (item.status === "active" || item.status === "open"));
-  if (!row || typeof row.ticker !== "string") return { ok: false as const, reason: "MARKET_UNAVAILABLE" };
-  const openMs = Date.parse(String(row.open_time ?? ""));
-  const closeMs = Date.parse(String(row.close_time ?? ""));
-  const targetUsd = String(row.floor_strike ?? "");
-  if (!Number.isFinite(openMs) || !Number.isFinite(closeMs)) return { ok: false as const, reason: "MARKET_CLOCK" };
-  const bookResponse = await fetchImpl(`${KALSHI}/markets/${encodeURIComponent(row.ticker)}/orderbook`, {
-    method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
-    headers: { accept: "application/json" },
-  });
-  if (!bookResponse.ok) return { ok: false as const, reason: "BOOK_UNAVAILABLE" };
-  return {
-    ok: true as const, ticker: row.ticker, openMs, closeMs, targetUsd,
-    book: await bookResponse.json(), bookReceivedMs: Date.now(),
-  };
+  try {
+    const response = await fetchImpl(`${KALSHI}/markets?series_ticker=KXBTC15M&status=open&limit=5`, {
+      method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
+      headers: { accept: "application/json" },
+    });
+    if (!response.ok) return { ok: false as const, reason: "MARKET_UNAVAILABLE" };
+    const body = await response.json() as { markets?: Array<Record<string, unknown>> };
+    const row = (body.markets ?? []).find(item => typeof item.ticker === "string" && TICKER.test(item.ticker)
+      && (item.status === "active" || item.status === "open"));
+    if (!row || typeof row.ticker !== "string") return { ok: false as const, reason: "MARKET_UNAVAILABLE" };
+    const openMs = Date.parse(String(row.open_time ?? ""));
+    const closeMs = Date.parse(String(row.close_time ?? ""));
+    const targetUsd = String(row.floor_strike ?? "");
+    if (!Number.isFinite(openMs) || !Number.isFinite(closeMs)) return { ok: false as const, reason: "MARKET_CLOCK" };
+    const bookResponse = await fetchImpl(`${KALSHI}/markets/${encodeURIComponent(row.ticker)}/orderbook`, {
+      method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
+      headers: { accept: "application/json" },
+    });
+    if (!bookResponse.ok) return { ok: false as const, reason: "BOOK_UNAVAILABLE" };
+    return {
+      ok: true as const, ticker: row.ticker, openMs, closeMs, targetUsd,
+      book: await bookResponse.json(), bookReceivedMs: Date.now(),
+    };
+  } catch {
+    // A timeout, reconnect or temporary exchange error abstains this cycle.
+    // The continuous worker stays up and evaluates the next observation.
+    return { ok: false as const, reason: "MARKET_UNAVAILABLE" };
+  }
 }

@@ -10,7 +10,7 @@ import { matchDispatchHistory, proposeFromHistory } from "./dispatchHistory";
 import { classifyDispatchedIntent, proposeTerminalCorrection } from "./recovery";
 import { runStrikeMemoryCycle } from "./runtime";
 import { selectStrikeStrategy, STRIKE_SELECT_CONFIRM } from "./selection";
-import { acceptWorkerBrti, appendBrtiTick, bookFrame, settlementWindowComplete } from "./marketFeed";
+import { acceptWorkerBrti, appendBrtiTick, bookFrame, fetchPublicMarket, settlementWindowComplete } from "./marketFeed";
 import { digest, PARAMETER_HASH } from "./spec";
 import { startStrikeRuntimeIfAuthorized, startStrikeWorker, stopStrikeWorker } from "./worker";
 
@@ -250,7 +250,7 @@ test("selection stays refused without activation and recovery never resends", as
   }, { clientOrderId: "v13p-x", orderId: "ord", status: "canceled", filledHundredths: "0", fills: 0 }, true, true).classification, "CANCELED");
 });
 
-test("worker BRTI ingestion preserves milliseconds and rejects Coinbase, duplicates and gaps", () => {
+test("worker BRTI ingestion preserves milliseconds and rejects Coinbase, duplicates and gaps", async () => {
   const now = 1_800_000_000_000;
   const observation = {
     source: "EXISTING_BRTI_PUBLISHER", indexId: "BRTI", channel: "cfbenchmarks_value",
@@ -271,4 +271,7 @@ test("worker BRTI ingestion preserves milliseconds and rejects Coinbase, duplica
   assert.equal(settlementWindowComplete(window.slice(1), closeMs), false);
   assert.equal(bookFrame(ticker, { orderbook_fp: { yes_dollars: [["0.59", "2"]], no_dollars: [["0.40", "2"]] } }, now, 1)?.frame.msg.ts_ms, now);
   assert.equal(startStrikeRuntimeIfAuthorized({ NODE_ENV: "production" }).mode, "DISABLED");
+  const unavailable = await fetchPublicMarket(async () => { throw new Error("temporary_exchange_timeout"); });
+  assert.equal(unavailable.ok, false);
+  if (!unavailable.ok) assert.equal(unavailable.reason, "MARKET_UNAVAILABLE");
 });

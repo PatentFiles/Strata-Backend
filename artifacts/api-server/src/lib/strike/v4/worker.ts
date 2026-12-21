@@ -82,8 +82,19 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       continue;
     }
     const custody = host.custody(account);
-    if (!custody.holder || !custody.fence) await custody.claimFence("strike-worker");
-    const observation = await host.observe(account, host.now());
+    try {
+      if (!custody.holder || !custody.fence) await custody.claimFence("strike-worker");
+    } catch {
+      reason = "STRIKE_FENCE_UNAVAILABLE";
+      continue;
+    }
+    let observation: StrikeWorkerObservation;
+    try {
+      observation = await host.observe(account, host.now());
+    } catch {
+      reason = "MARKET_UNAVAILABLE";
+      continue;
+    }
     if (!observation.ok) {
       reason = observation.reason;
       continue;
@@ -144,7 +155,11 @@ export async function runStrikeWorkerLoop(host: StrikeWorkerHost, options: {
   const maxCycles = options.maxCycles ?? Number.POSITIVE_INFINITY;
   let cycles = 0;
   while (state?.running && cycles < maxCycles && strikeExecutionAuthorized(env)) {
-    await runStrikeWorkerCycle(host, env);
+    try {
+      await runStrikeWorkerCycle(host, env);
+    } catch {
+      // One failed cycle must not stop continuous evaluation of later markets.
+    }
     cycles++;
     if (cycles < maxCycles && state?.running) await new Promise(resolve => setTimeout(resolve, intervalMs));
   }
