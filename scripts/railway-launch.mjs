@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {routeEnvironment} from './railway-api-routing.mjs';
 import {marketReaderPreflight} from './railway-market-reader-preflight.mjs';
+import {launchFailureReason} from './railway-preflight-connect.mjs';
 import {readFileSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {resolve} from 'node:path';
@@ -64,5 +65,5 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   console.log(JSON.stringify({event:'railway_runtime_source',revision:build.revision,fixedCommitPin:false,mode,workerStarted:false}));
   process.exitCode=await runChild(file,args,env);
   }
- }catch{console.error('railway_image_identity_or_runtime_failed');process.exitCode=1;}
+ }catch(error){console.error(JSON.stringify({event:'railway_image_identity_or_runtime_failed',reason:launchFailureReason(error)}));process.exitCode=1;}
 }

@@ -43,7 +43,7 @@ test('real local Git build proof accepts a new commit and rejects modified sourc
  }finally{rmSync(dir,{recursive:true,force:true});}
 });
 test('release scripts contain no fixed Git literals or account-maintenance gates',()=>{
- for(const file of ['railway-build.mjs','railway-launch.mjs','railway-preflight.mjs']){
+ for(const file of ['railway-build.mjs','railway-launch.mjs','railway-preflight.mjs','railway-preflight-connect.mjs']){
   const text=readFileSync(new URL(file,import.meta.url),'utf8');
   assert.doesNotMatch(text,/['"][0-9a-f]{40}['"]/);
   assert.doesNotMatch(text,/strata_maintenance_|strata_pin_fence|owner_maintenance|UPDATE\s+(?:public\.)?v13_production_account|DELETE\s+FROM|INSERT\s+INTO/i);
@@ -124,4 +124,42 @@ test('Champion replacement scope excludes only exact owned Warren accounts witho
  assert.match(championIdleSql,/WHERE b.bot_id='warren-buffett-delayed-cross-v1'/);
  assert.equal((championIdleSql.match(/NOT EXISTS\(SELECT FROM excluded_warren w/g)??[]).length,8);
  for(const token of ['workers_idle','starts_idle','capital_idle','intents_idle','protective_idle','withdrawals_idle'])assert.ok(championIdleSql.includes(token));
+});
+
+import {classifyReadinessError,connectReadinessClient,launchFailureReason,sanitizedReadinessFailure} from './railway-preflight-connect.mjs';
+
+test('session pool exhaustion is classified without echoing connection secrets',()=>{
+ const secret='postgresql://runtime:super-secret@db.example.supabase.co:5432/postgres';
+ const pool=classifyReadinessError(Object.assign(Error('(EMAXCONNSESSION) max clients reached in session mode - max clients are limited to pool_size: 15 '+secret),{code:'XX000'}));
+ assert.deepEqual(pool,{retryable:true,stage:'database_pool',code:'EMAXCONNSESSION'});
+ const tls=classifyReadinessError(Error('unable to verify the first certificate'));
+ assert.equal(tls.retryable,false);assert.equal(tls.stage,'database_tls');
+ const auth=classifyReadinessError(Error('password authentication failed for user runtime'));
+ assert.equal(auth.stage,'database_auth');assert.equal(auth.retryable,false);
+ const logged=JSON.stringify(sanitizedReadinessFailure('database_connect',Error('EMAXCONNSESSION '+secret)));
+ assert.match(logged,/database_pool/);assert.match(logged,/EMAXCONNSESSION/);
+ assert.doesNotMatch(logged,/super-secret|postgresql:|DATABASE_URL/);
+ assert.equal(launchFailureReason(Object.assign(Error('ENOENT: '+secret),{code:'ENOENT'})),'build_manifest_missing');
+ assert.equal(launchFailureReason(Object.assign(Error('identity'),{code:'ERR_ASSERTION'})),'identity_assertion');
+});
+
+test('preflight retries session-pool exhaustion and still fails closed on TLS errors',async()=>{
+ let created=0,ended=0;
+ const sleeps=[];
+ const client=await connectReadinessClient(()=>{
+  created++;
+  return {async connect(){if(created<3)throw Error('(EMAXCONNSESSION) max clients reached in session mode - max clients are limited to pool_size: 15');},async end(){ended++;}};
+ },{attempts:5,delayMs:1,sleep:async ms=>{sleeps.push(ms);}});
+ assert.equal(created,3);assert.equal(ended,2);assert.deepEqual(sleeps,[1,1]);
+ assert.equal(typeof client.connect,'function');
+ await assert.rejects(connectReadinessClient(()=>({async connect(){throw Error('unable to verify the first certificate');},async end(){}}),{attempts:4,delayMs:1,sleep:async()=>{}}),/unable to verify/);
+ let attempts=0;
+ await assert.rejects(connectReadinessClient(()=>{attempts++;return {async connect(){throw Error('(ECHECKOUTFAILED) checkout failed due to max clients');},async end(){}};},{attempts:3,delayMs:1,sleep:async()=>{}}),/ECHECKOUTFAILED/);
+ assert.equal(attempts,3);
+ const preflight=readFileSync(new URL('railway-preflight.mjs',import.meta.url),'utf8');
+ const launch=readFileSync(new URL('railway-launch.mjs',import.meta.url),'utf8');
+ assert.match(preflight,/connectReadinessClient/);
+ assert.match(preflight,/sanitizedReadinessFailure/);
+ assert.match(launch,/launchFailureReason/);
+ assert.doesNotMatch(preflight,/DATABASE_URL\}/);
 });
