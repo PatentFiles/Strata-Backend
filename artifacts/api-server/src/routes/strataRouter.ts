@@ -190,6 +190,9 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
   router.use("/crypto", createCryptoPublicRouter());
   router.use("/me/crypto", createCryptoOwnerRouter(access.requireUser));
   if(deps.warrenRuntimeBoundary)router.use('/me',access.requireUser,deps.warrenRuntimeBoundary);
+  // Exact-SHA owner approval must run on the isolated execution runtime.
+  // Mount after research/crypto owner routes and before the protective-release handler.
+  if(deps.warrenRuntimeBoundary)router.use('/production/protective-release',access.requireUser,deps.warrenRuntimeBoundary);
   router.use('/me/warren-settled-position',warrenKnownSettlementRouter(access.requireUser,deps.warrenKnownSettlement));
   router.use('/me/warren-independent',warrenIndependentRouter(access.requireUser,deps.warrenIndependent));
   router.use('/me/warren-experiments',warrenExperimentsRouter(access.requireUser,deps.warrenExperiments));

@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {warrenOwnerBoundary,executionRuntimeRole,closedRuntime} from './warrenRuntimeBoundary';
+import {warrenOwnerBoundary,executionRuntimeRole,closedRuntime,warrenRoutedOwnerPath} from './warrenRuntimeBoundary';
 const owner='11111111-1111-4111-8111-111111111111',W='warren-buffett-delayed-cross-v1';
 function harness(role:'COMBINED'|'CHAMPION'|'WARREN',bot:string|null=W,send?:typeof fetch){
  let reads=0,next=0;const calls:Array<{url:string;init:RequestInit}>=[];
@@ -35,6 +35,17 @@ test('GET errors remain non-monetary and unsupported paths never proxy',async()=
  const h=harness('CHAMPION',W,async()=>{throw Error('lost')});h.req.method='GET';await h.run();assert.equal(h.res.body.outcomeUnknown,false);
  const p=harness('CHAMPION');p.req.originalUrl='/api/strata/production/enable';await p.run();assert.equal(p.res.statusCode,400);assert.equal(p.calls.length,0);
 });
+test('owner protective-release paths are routed and query strings stay bounded',()=>{
+ assert.equal(warrenRoutedOwnerPath('/api/strata/production/protective-release/continuous-status'),true);
+ assert.equal(warrenRoutedOwnerPath('/api/strata/production/protective-release/owner-standing-review?sha=1'),true);
+ assert.equal(warrenRoutedOwnerPath('/api/strata/production/enable'),false);
+ assert.equal(warrenRoutedOwnerPath('/api/strata/production/protective-release-evil'),false);
+});
+test('Warren owner protective-release forwards once and never falls back to Champion',async()=>{
+ const h=harness('CHAMPION');h.req.originalUrl='/api/strata/production/protective-release/continuous-status';h.req.method='GET';
+ await h.run();assert.equal(h.calls.length,1);assert.equal(h.next(),0);assert.equal(h.res.statusCode,200);
+ assert.equal(h.calls[0].url,'https://isolated-warren.example/api/strata/production/protective-release/continuous-status');
+});
 test('plain HTTP remote origins and credentials in origins are rejected before any IO',()=>{
  for(const origin of ['http://remote.example','https://u:p@example.com','https://example.com/path','https://example.com/?x=1'])
   assert.throws(()=>warrenOwnerBoundary({db:{} as never,role:'CHAMPION',origin}),/origin_invalid/);
@@ -46,8 +57,12 @@ test('dedicated service cannot expose legacy/provisioning/admin app surfaces',as
   let next=0,status=0;const res={status:(n:number)=>{status=n;return res;},json:()=>{}};
   isolatedWarrenSurface('WARREN')({path} as never,res as never,()=>{next++;});assert.equal(status,404);assert.equal(next,0);
  }
- for(const path of ['/api/healthz','/api/strata/me/control','/api/strata/me/warren-experiments']){
+ for(const path of ['/api/healthz','/api/strata/me/control','/api/strata/me/warren-experiments','/api/strata/production/protective-release/continuous-status','/api/strata/production/protective-release/owner-self-activate']){
   let next=0;isolatedWarrenSurface('WARREN')({path} as never,{} as never,()=>{next++;});assert.equal(next,1);
+ }
+ for(const path of ['/api/strata/production/enable','/api/strata/production/protective-release-evil']){
+  let next=0,status=0;const res={status:(n:number)=>{status=n;return res;},json:()=>{}};
+  isolatedWarrenSurface('WARREN')({path} as never,res as never,()=>{next++;});assert.equal(status,404);assert.equal(next,0);
  }
  let same=0;isolatedWarrenSurface('CHAMPION')({path:'/api/production/status'} as never,{} as never,()=>{same++;});assert.equal(same,1);
 });

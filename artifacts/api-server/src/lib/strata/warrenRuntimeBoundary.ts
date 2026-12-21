@@ -21,10 +21,20 @@ function origin(value:string|undefined,localTest:boolean):string|null{
  if((!local&&u.protocol!=='https:')||u.username||u.password||u.pathname!=='/'||u.search||u.hash)throw Error('warren_service_origin_invalid');
  return u.origin;
 }
+/** Owner execution and exact-SHA release approval must share the saved bot's
+ * runtime. Protective-release is outside /me, so Router used to bind Champion
+ * while Warren ARM/START checked the Warren SHA. */
+export function warrenRoutedOwnerPath(path:string):boolean{
+ const bare=path.split('?')[0];
+ return bare==='/api/strata/me'||bare.startsWith('/api/strata/me/')
+  ||bare==='/api/strata/production/protective-release'
+  ||bare.startsWith('/api/strata/production/protective-release/');
+}
 /** Verified owner requests are forwarded ONCE to the independently deployed
  * Warren API. The original bearer is reverified there. No internal owner-id
  * header, service-role impersonation, redirect, transparent retry or fallback
- * into Champion is allowed. Requests outside /me keep the established paths. */
+ * into Champion is allowed. Requests outside the routed owner paths keep the
+ * established destinations. */
 export function warrenOwnerBoundary(deps:{db:Pick<Pool,'query'>;role:ExecutionRuntimeRole;origin?:string;championOrigin?:string;
  fetch?:typeof fetch;localTest?:boolean}):RequestHandler{
  const warrenTarget=origin(deps.origin,deps.localTest===true),championTarget=origin(deps.championOrigin,deps.localTest===true),send=deps.fetch??fetch;
@@ -49,7 +59,7 @@ export function warrenOwnerBoundary(deps:{db:Pick<Pool,'query'>;role:ExecutionRu
    const bearer=req.headers.authorization;
    if(!bearer?.startsWith('Bearer '))return void res.status(401).json({error:'Unauthorized'});
    const path=req.originalUrl;
-   if(!path.startsWith('/api/strata/me/')&&path!=='/api/strata/me')return void res.status(400).json({error:'Invalid path'});
+   if(!warrenRoutedOwnerPath(path))return void res.status(400).json({error:'Invalid path'});
    if(!['GET','POST','PUT','PATCH','DELETE'].includes(req.method))return void res.status(405).end();
    const controller=new AbortController(),abort=()=>controller.abort();req.once('aborted',abort);
    const timer=setTimeout(abort,90000);
@@ -74,13 +84,14 @@ export function warrenOwnerBoundary(deps:{db:Pick<Pool,'query'>;role:ExecutionRu
 }
 
 /** Defense in depth before provisioning, legacy or other platform routers.
- * A dedicated Warren service exposes only liveness and authenticated owner
- * surfaces. Other app routes cannot schedule the original engine there. */
+ * A dedicated Warren service exposes only liveness, authenticated owner
+ * surfaces, and owner exact-SHA protective-release approval. Other app routes
+ * cannot schedule the original engine there. */
 export function isolatedWarrenSurface(role:ExecutionRuntimeRole):RequestHandler{
  return (req,res,next)=>{
   if(role!=='WARREN')return next();
   const path=req.path;
-  if(path==='/api/healthz'||path==='/api/strata/me'||path.startsWith('/api/strata/me/'))return next();
+  if(path==='/api/healthz'||warrenRoutedOwnerPath(path))return next();
   res.status(404).json({error:'Route unavailable on isolated Warren runtime'});
  };
 }
