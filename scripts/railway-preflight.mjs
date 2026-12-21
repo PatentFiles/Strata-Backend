@@ -1,20 +1,26 @@
 import {checkReplacement} from './railway-replacement-guard.mjs';
 import assert from 'node:assert/strict';
 import {admitRoute,routingEnabled} from './railway-api-routing.mjs';
+import {connectReadinessClient,sanitizedReadinessFailure} from './railway-preflight-connect.mjs';
 import tls from 'node:tls';
 import {createRequire} from 'node:module';
 import {readFileSync} from 'node:fs';
 import {poolConfig} from '../lib/db/src/poolConfig.ts';
 const require=createRequire(new URL('../artifacts/api-server/package.json',import.meta.url));
-const {Client}=require('pg');let client,stage='database_tls';
+const {Client}=require('pg');let client,stage='database_connect';
 /** Read-only infrastructure and replacement readiness. No account updates,
  * operator-managed SHA pins, owner approvals or changes to execution flags.
  * Normal runtime account/lease/risk/one-use order checks remain authoritative.
  */
 try{
  const config=poolConfig(process.env.DATABASE_URL);assert.equal(config.ssl?.rejectUnauthorized,true);
- client=new Client({...config,application_name:routingEnabled(process.env)?process.env.PGAPPNAME:'strata_release_readiness',statement_timeout:6000,connectionTimeoutMillis:10000});
- client.on('error',()=>{process.exitCode=1;});await client.connect();
+ const applicationName=routingEnabled(process.env)?process.env.PGAPPNAME:'strata_release_readiness';
+ client=await connectReadinessClient(()=>{
+  const next=new Client({...config,application_name:applicationName,statement_timeout:6000,connectionTimeoutMillis:10000});
+  next.on('error',()=>{process.exitCode=1;});
+  return next;
+ });
+ stage='database_tls';
  const socket=client.connection.stream;assert.equal(socket.encrypted,true);assert.equal(socket.authorized,true);
  assert.equal(tls.checkServerIdentity(config.ssl.servername,socket.getPeerCertificate()),undefined);
  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');stage='runtime_role';
@@ -67,5 +73,5 @@ try{
   checks.route=await admitRoute(client,process.env,'stage');
  }
  console.log(JSON.stringify({event:'railway_readiness',ok:true,checks,ordersSubmitted:0,transfersSubmitted:0,financialWrites:0}));
-}catch{console.error(JSON.stringify({event:'railway_readiness_failed',stage}));process.exitCode=1;}
+}catch(error){console.error(JSON.stringify(sanitizedReadinessFailure(error?.readinessStage??stage,error)));process.exitCode=1;}
 finally{if(client)await client.end().catch(()=>{});}
