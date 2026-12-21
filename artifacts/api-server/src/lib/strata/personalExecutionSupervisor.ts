@@ -9,6 +9,7 @@ import {parseDurableFeeSource,verifyDurableFeeStage} from './durableFeeConsumers
 import {DURABLE_FEE_VERSION,isDurableFeeVersion} from './durableOwnerFeePolicy';
 import {createGuardedDurableFeeFetch} from './guardedDurableFeeWire';
 import {requiresDirectRun,recordDirectRunClaim} from './directControlledRun';
+import {flexShadowRequested,recordFlexShadowClaim} from './flexShadow';
 import {combinedOwnerRelease,directPrecisionReleaseCurrent,directWorkerFeatures,directRunPinned} from './directPrecisionRollout';
 import {createDirectRoundingRuntime} from './directRoundingRuntime';
 import {createDirectRoundingOwnedAdapters} from './directRoundingOwnedAdapters';
@@ -1754,6 +1755,7 @@ export async function claimWorkerLease(
   input: Parameters<typeof claimWorkerLeaseUnfenced>[1],
 ): ReturnType<typeof claimWorkerLeaseUnfenced> {
   const fence=ownerArmFence();
+  if(!fence&&flexShadowRequested())return {ok:false,reason:'flex_shadow_start_required'};
   if(!fence)return claimWorkerLeaseUnfenced(db,input);
   if(fence.phase!=='STARTING'||fence.ownerId!==input.ownerUserId||fence.accountId!==input.executionAccountId)
     return {ok:false,reason:'owner_start_scope_changed'};
@@ -1765,6 +1767,8 @@ export async function claimWorkerLease(
       const result=await claimWorkerLeaseUnfenced(tx,input);
       if(!result.ok)throw Error(result.reason);
       await recordDirectRunClaim(tx,fence,input.holderId,result.fencingToken);
+      if(flexShadowRequested()||fence.flexShadow!==undefined)
+        await recordFlexShadowClaim(tx,fence,input.holderId,result.fencingToken);
       return result;
     });
   }catch{return {ok:false,reason:'owner_start_interrupted_or_lease_unavailable'};}

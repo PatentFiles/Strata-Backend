@@ -7,13 +7,14 @@ const KEY=/^[A-Za-z0-9-]{16,128}$/;
 const TICKER=/^KXBTC15M-[A-Z0-9]{5,90}-[0-9]{2}$/;
 const GET_KEYS='/trade-api/v2/api_keys', WS='/trade-api/ws/v2';
 const PROVIDER='api.elections.kalshi.com';
-const FIELDS=['ownerId','accountId','sessionDigest','releaseSha','subaccount','exchangeIndex','orderFingerprint'];
+const FIELDS=['ownerId','accountId','sessionDigest','releaseSha','subaccount','exchangeIndex','orderFingerprint','ticker','issuerBinding'];
 const pairs=Object.freeze(['market_lifecycle_v2','orderbook_delta']);
 const same=(a,b)=>a&&b&&FIELDS.every(k=>a[k]===b[k]);
 const refuse=()=>{throw Error('reader_volume_signer_refused')};
 const scopeValid=s=>s&&['ownerId','accountId','sessionDigest','releaseSha','orderFingerprint'].every(k=>
  typeof s[k]==='string'&&s[k].length&&s[k].length<=128)&&H.test(s.sessionDigest)&&H.test(s.orderFingerprint)&&
- Number.isSafeInteger(s.subaccount)&&s.subaccount>0&&s.subaccount<=63&&Number.isSafeInteger(s.exchangeIndex)&&s.exchangeIndex>=0;
+ Number.isSafeInteger(s.subaccount)&&s.subaccount>0&&s.subaccount<=63&&Number.isSafeInteger(s.exchangeIndex)&&s.exchangeIndex>=0&&
+ typeof s.ticker==='string'&&TICKER.test(s.ticker)&&typeof s.issuerBinding==='string'&&H.test(s.issuerBinding);
 const timeout=async (fn,ms,outer)=>{
  const local=new AbortController(), signal=outer?AbortSignal.any([local.signal,outer]):local.signal;
  let timer;const deadline=new Promise((_,rej)=>{timer=setTimeout(()=>{local.abort();rej(Error('reader_volume_timeout'))},ms)});
@@ -132,11 +133,22 @@ export async function openVolumeSigner({directory,masterKey,authorize,providerIO
      return Object.freeze({scope:'read',keyType:'rsa',subaccount:scope.subaccount,publicFingerprint:meta.publicFingerprint});
    },
    async openExactPair(scope,handle,venueRef,ticker,signal,expectedFingerprint){
-     if(typeof ticker!=='string'||!TICKER.test(ticker))return refuse();
+     if(ticker!==scope.ticker||typeof ticker!=='string'||!TICKER.test(ticker))return refuse();
      const {key,meta}=await proof(scope,handle,venueRef,signal);
      if(expectedFingerprint!==undefined&&meta.publicFingerprint!==expectedFingerprint)return refuse();
-     const result=await timeout(s=>providerIO.pairedFeed(Object.freeze({origin:'wss://'+PROVIDER,path:WS,method:'GET',
-       headers:signHeaders(key,venueRef,WS),ticker,exchangeIndex:scope.exchangeIndex,channels:pairs,signal:s})),timeoutMs,signal);
+     let used=false;
+     // Only a single status GET for this credential's exact ticker. No arbitrary
+     // path, method, second market, or ability to repeat after the pair closes.
+     let result;
+     try {result=await timeout(s=>providerIO.pairedFeed(Object.freeze({origin:'wss://'+PROVIDER,path:WS,method:'GET',
+       headers:signHeaders(key,venueRef,WS),ticker,exchangeIndex:scope.exchangeIndex,channels:pairs,signal:s,
+       signExactStatus:async()=>{
+         if(used||s.aborted)return refuse();
+         used=true;
+         await guard(scope,s);
+         s.throwIfAborted();
+         return signHeaders(key,venueRef,'/trade-api/v2/markets/'+ticker);
+       }})),timeoutMs,signal);}finally{used=true;}
      await guard(scope,signal);
      // Only readiness metadata is exposed; no provider raw frame, key ID or header.
      return Object.freeze({paired:result?.exactTicker===ticker&&result?.bothAcks===true,

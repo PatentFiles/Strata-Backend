@@ -36,7 +36,9 @@ export async function composeReaderBroker(config) {
        const {keyHandle,...associationRequest}=req;
        const a=await config.enrollment.readIndependentlyReviewedAssociation(associationRequest,signal);
        if(!a||a.requestReference!==req.requestReference||a.publicFingerprint!==req.publicFingerprint||
-         typeof a.reviewDigest!=='string'||!H.test(a.reviewDigest))return refused();
+         typeof a.reviewDigest!=='string'||!H.test(a.reviewDigest)||signal.aborted||
+         !a.scope||Object.keys(req.scope).some(k=>a.scope[k]!==req.scope[k])||
+         (req.venueKeyRefHint&&req.venueKeyRefHint!==a.venueKeyRef))return refused();
        const observed=await signer.verifyReaderMetadata(req.scope,keyHandle,a.venueKeyRef,signal);
        if(observed.publicFingerprint!==req.publicFingerprint||observed.subaccount!==req.scope.subaccount)return refused();
        const metadataDigest=createHash('sha256').update(JSON.stringify({

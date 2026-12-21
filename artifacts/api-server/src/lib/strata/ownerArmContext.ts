@@ -12,6 +12,8 @@ export type OwnerArmFence = Readonly<{
   epoch: string;
   sha: string;
   phase: 'PREPARING' | 'STARTING';
+  /** Test-only digest of an inert receipt. Never grants execution. */
+  flexShadow?: string;
 }>;
 export type ArmQuery = {
   query(sql: string, values?: unknown[]): Promise<{rows: Record<string, unknown>[]}>;
