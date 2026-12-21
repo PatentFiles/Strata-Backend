@@ -29,7 +29,8 @@ jobs:
           [[ "$HARNESS_HEAD" =~ ^[a-f0-9]{40}$ && "$HARNESS_HEAD" == "$GITHUB_SHA" ]]
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF" = refs/heads/main
-          base=746af311a098521ee97d1543a26413f063fd74ac
+          base=d0d606a7754239aa9e90c37f378bd787157fd3e6
+          previous=746af311a098521ee97d1543a26413f063fd74ac
           tested_app=d19655a467b23713392d30fef3670eaa1cc70a8f
           root="$(mktemp -d "$RUNNER_TEMP/strata586.XXXXXXXX")"
           cd "$root"
@@ -44,16 +45,17 @@ jobs:
           # The sole first-parent change allowed is this reviewed workflow and its payload.
           test "$(git -C review rev-parse "$HARNESS_HEAD^1")" = "$base"
           scope=.github/strata-586-synthetic
-          test "$(git -C review rev-parse "$base^1")" = "$tested_app"
+          test "$(git -C review rev-parse "$base^1")" = "$previous"
+          test "$(git -C review rev-parse "$previous^1")" = "$tested_app"
           git -C review diff --quiet "$base" "$HARNESS_HEAD" -- . \
             ":(exclude)$scope/**" ':(exclude).github/workflows/strata-586-synthetic.yml'
           git -C review diff --quiet "$tested_app" "$HARNESS_HEAD" -- . \
             ":(exclude)$scope/**" ':(exclude).github/workflows/strata-586-synthetic.yml'
           git -C review ls-tree -r "$HARNESS_HEAD:$scope" | awk '$1 != "100644" {bad=1} END{exit bad}'
           git -C review archive "$HARNESS_HEAD:$scope" | tar -x -C inputs
-          echo 'f96b9a02cd2b5640b0823049e0b595ccddecbf643f042be1328d7982dfdceae5  inputs/REVIEW.sha256' | sha256sum --check
+          echo '8f68778c3a77cb6b4282bc29809cdab9fdcad103e36cbe7f03e2c92bf238be24  inputs/REVIEW.sha256' | sha256sum --check
           (cd inputs && sha256sum --quiet --check REVIEW.sha256 &&
-            test "$(find . -type f | wc -l)" = 26 && test -z "$(find . -mindepth 1 ! -type f -print -quit)")
+            test "$(find . -type f | wc -l)" = 27 && test -z "$(find . -mindepth 1 ! -type f -print -quit)")
           echo "Harness $HARNESS_HEAD. Candidate 2c7929fc256515415dd68e06ffc694a7b1e2a764. Synthetic components only."
           # Only public source and dependencies. No checkout token, secret, cache or SSH/socket forwarding.
           image="strata586-local:$GITHUB_RUN_ID"
@@ -92,7 +94,13 @@ jobs:
           docker logs "$cid" >proof.log 2>&1
           if [[ "$result" != 78 ]]; then
             echo "Unexpected component exit $result"
-            # Print only a fixed phase label. Keep all fixture output private.
+            # Bounded labels only. No raw test output or untrusted parameters.
+            grep -Ex 'STRATA_PAIR_FAILURE (reader|flex) (bootstrap|initdb|start|createdb|schema|bundle|load|test|stop) (timeout|checkout|network|local_socket|package|dependency|compile|sql_permission|sql_object|sql_constraint|sql_wait|access|missing|assertion|postgres|unknown)' proof.log | tail -1 || true
+            if [[ "$(grep -cx 'NATIVE_LOOPBACK_OK_DENY_V4_V6_PARENT_AND_CHILD' proof.log)" == 1 &&
+                  "$(grep -cE '^native_ipv4_denied errno=[0-9]+$' proof.log)" == 2 &&
+                  "$(grep -cE '^native_ipv6_denied errno=[0-9]+$' proof.log)" == 2 ]]; then
+              echo 'Network isolation observed before component failure. No qualification receipt.'
+            fi
             grep -Ex 'STRATA_STEP (isolation|native|components|build|identity|pair|gap|reader|recross|refusal|retained|receipt)' proof.log | tail -1 || true
             exit 1
           fi

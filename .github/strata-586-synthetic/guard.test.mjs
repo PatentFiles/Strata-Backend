@@ -29,3 +29,18 @@ test('public address marked internal',()=>assert.throws(()=>network({lo:[...lo,{
 test('nonlocal IPv4',()=>assert.throws(()=>network({lo},route+'eth0 000','')));
 test('nonlocal IPv6',()=>assert.throws(()=>network({lo},route,'000 eth0')));
 test('missing route file',()=>assert.throws(()=>network({lo},'','')));
+
+import {report} from './pair-failure.mjs';
+for (const [component,log,expected] of [
+  ['reader','server started\nFATAL: unavailable','createdb postgres'],
+  ['reader','Reading config file drizzle.config.ts\n42501','schema sql_permission'],
+  ['reader','Changes applied\nCould not resolve','bundle compile'],
+  ['flex','acceptance.cjs  1.5mb\nMODULE_NOT_FOUND','load dependency'],
+  ['flex','{"fixtureRelease":"synthetic"}\nERR_ASSERTION','test assertion'],
+  ['reader','ℹ fail 0\nDisposable test command failed (timedOut=true)','stop timeout'],
+  ['reader','no matching marker','bootstrap unknown'],
+]) test('fixed failure label '+expected,()=>{
+  const input=log+'\nDO_NOT_PRINT\n::warning::untrusted\nSTRATA_PAIR_FAILURE reader test injected';
+  assert.equal(report(component,input),'STRATA_PAIR_FAILURE '+component+' '+expected);
+});
+test('reject arbitrary component',()=>assert.throws(()=>report('other','')));
