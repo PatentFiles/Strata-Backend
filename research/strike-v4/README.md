@@ -29,6 +29,9 @@ candles, trades and finalized results cannot validate executable depth.
 Raw observation files and BRTI samples are retained for 14 days. Compact
 derived market evidence, without raw BRTI prices or book ladders, is retained
 for 400 days so 30-day and lifetime reports remain reproducible.
+Coinbase BTC-USD is recorded only as read-only KXBTC15M intelligence. Complementary
+YES/NO scans, maker-versus-taker models and lead-lag statistics stay research
+reports and do not submit orders or change a saved Warren or C52/C53 selection.
 
 ## Offline engine
 

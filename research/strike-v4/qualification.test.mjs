@@ -149,6 +149,10 @@ test('a later empty book does not erase an earlier executable midpoint', t => {
   assert.equal(report.opportunityFunnel.marketsSuccessfullyEvaluated, 1);
   assert.equal(report.horizonReports['30s'].missingMarkets + report.horizonReports['30s'].scoredMarkets, 1);
   assert.equal(report.remainingTimeCoverage.successful['30s_window'] ?? 0, 0);
+  assert.equal(report.complementaryScan.ordersSubmitted, 0);
+  assert.equal(report.discovery.adopted, false);
+  assert.equal(report.makerTaker.passiveOrdersEnabled, false);
+  assert.equal(report.savedStrategyUnchanged, true);
 });
 
 test('recent cadence ignores old gaps and book freshness stays aggregate', t => {
