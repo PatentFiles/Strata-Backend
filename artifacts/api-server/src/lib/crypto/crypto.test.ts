@@ -154,7 +154,7 @@ test('strategies stay modeled, refuse stale prices, and do not treat midpoint ga
   assert.equal(poolHop.kind, 'unknown');
   const genuine = classifyWhaleEvent({ chainId: 1, token: 'native', from: '0x'+'11'.repeat(20), to: '0x'+'22'.repeat(20), amount: 10n, labeledExchange: false, contractInvolved: false, roundTrip: false });
   assert.equal(genuine.kind, 'accumulation');
-  assert.equal(evaluateWhaleTracker([poolHop, genuine], {
+  const whaleHold = evaluateWhaleTracker([poolHop, genuine, genuine], {
     observedAt: Date.now(),
     health: 'ok',
     missing: [],
@@ -164,7 +164,10 @@ test('strategies stay modeled, refuse stale prices, and do not treat midpoint ga
     whales: [],
     social: null,
     history: [],
-  }).side, 'hold');
+  });
+  assert.equal(whaleHold.side, 'hold');
+  assert.equal(whaleHold.blockers.includes('whale_signal_reliability_unproven'), true);
+  assert.equal(whaleHold.blockers.includes('copying_large_transfers_not_authorized'), true);
   assert.equal(isContractCode('0x'), false);
   assert.equal(isContractCode('0x60806040'), true);
   assert.equal(markRoundTrips([

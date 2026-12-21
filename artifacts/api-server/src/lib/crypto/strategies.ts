@@ -97,12 +97,13 @@ export function classifyWhaleEvent(event: Omit<WhaleEvent, 'kind'> & {
   return { ...event, kind };
 }
 
-export function evaluateWhaleTracker(events: WhaleEvent[], snapshot = currentIntelligence()): StrategySignal {
+export function evaluateWhaleTracker(events: WhaleEvent[], snapshot = currentIntelligence(), historicalReliabilityBps: number | null = null): StrategySignal {
   const blockers: string[] = [];
   if (ethPrice(snapshot) === null) blockers.push('stale_or_missing_eth_price');
   const genuine = events.filter((event) => event.kind === 'accumulation' || event.kind === 'exchange_withdrawal');
-  const noise = events.filter((event) => event.kind === 'internal_transfer' || event.kind === 'bridge' || event.kind === 'exchange_deposit');
-  const side: StrategySignal['side'] = blockers.length === 0 && genuine.length >= 2 && genuine.length > noise.length ? 'buy' : 'hold';
+  if (genuine.length > 0) blockers.push('copying_large_transfers_not_authorized');
+  if (historicalReliabilityBps === null || historicalReliabilityBps < 5500) blockers.push('whale_signal_reliability_unproven');
+  const side: StrategySignal['side'] = 'hold';
   return {
     strategyId: CRYPTO_STRATEGY_IDS.whaleTracker,
     version: '1.0.0',
@@ -111,11 +112,9 @@ export function evaluateWhaleTracker(events: WhaleEvent[], snapshot = currentInt
     side,
     asset: 'ETH',
     chainId: 1,
-    confidenceBps: side === 'buy' ? 3500 : 1000,
+    confidenceBps: genuine.length > 0 ? 1000 : 500,
     expectedNetEdgeBps: null,
-    rationale: side === 'buy'
-      ? 'Repeated non-exchange accumulation was observed. Copying a single large transfer is not authorized.'
-      : 'Whale evidence is insufficient, noisy, or indistinguishable from protocol, custody, or round-trip movement.',
+    rationale: 'Large unlabeled transfers are recorded as evidence only. Whale Tracker does not buy because a wallet moved funds, and historical signal reliability is not yet established.',
     blockers,
   };
 }
