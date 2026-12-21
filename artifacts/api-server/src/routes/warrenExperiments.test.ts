@@ -94,7 +94,8 @@ test('two AAL2 owners are derived from verified JWT, never a request body owner'
 });
 test('isolated Warren HTTP router excludes all-account developer controls and preserves owner MFA',async()=>{
  const h=await harness(true),bearer='Bearer '+await token();
- for(const path of ['/production/status','/admin/kill','/live-history?scope=all'])assert.equal((await dispatch(h.router,path,'GET',bearer)).status,404);
+ for(const path of ['/production/status','/admin/kill','/live-history?scope=all','/production/owned-execution/enable'])assert.equal((await dispatch(h.router,path,'GET',bearer)).status,404);
+ assert.equal((await dispatch(h.router,'/production/protective-release/continuous-status','GET')).status,401);
  assert.equal((await dispatch(h.router,'/me/warren-experiments','GET',bearer)).status,200);
  assert.equal((await dispatch(h.router,'/me/warren-experiments/select','POST','Bearer '+await token({aal:'aal1'}),{})).status,401);
  assert.deepEqual(h.calls,[{action:'status',owner}]);
