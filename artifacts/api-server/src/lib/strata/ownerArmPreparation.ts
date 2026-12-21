@@ -4,7 +4,7 @@ import {pool} from '@workspace/db';
 import type {UserScopePort} from '../../routes/userExecutionRouter';
 import {deployedGitSha} from './deployedGitSha';
 import {withOwnerArmFence,type OwnerArmFence} from './ownerArmContext';
-import {type ArmDatabase,armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,readOwnerArmOutcome,
+import {type ArmDatabase,ARM_PREPARATION_MS,armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,readOwnerArmOutcome,
   ownerArmProgress,finishOwnerArm,blockOwnerArm,beginPreparedStart,finishPreparedStart,readCurrentOwnerArm} from './ownerArmStore';
 import {readOwnerArmScope,holdForOwnerArm,unchangedArmMoney,OWNER_ARM_CONFIRM,OWNER_START_CONFIRM,type OwnerArmScope} from './ownerArmScope';
 import {refreshOwnerCommissioningCash} from './ownerCommissioningCashTransition';
@@ -91,10 +91,16 @@ export async function runOwnerArmStages(steps:OwnerArmStages):Promise<void> {
   await steps.progress('final_checks'); await steps.final();
 }
 
-export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePort) {
+/** An optional early receipt is delivered only after beginOwnerArm commits the
+ * owner-scoped request. The same function still performs every financial and
+ * release check; a response is not an ARM approval or a START instruction. */
+export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePort,
+  onAccepted?: (receipt:Awaited<ReturnType<typeof readOwnerArmOutcome>>)=>void) {
   const parsed=parseOwnerArmBody(body);
   if(!UUID.test(owner)||!parsed)return armNo('owner_arm_explicit_scoped_consent_required');
   let fence:OwnerArmFence|undefined;
+  const armStartedAt=Date.now();
+  let lastStage='account';
   try {
     // A duplicate after policy migration must read its original durable result,
     // rather than try to reinterpret the original consent against a new hash.
@@ -116,9 +122,26 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
       scopeDigest:parsed.scopeDigest,sha:scope.releaseSha,expectedEpoch:scope.controlEpoch});
     if(!started)return readOwnerArmOutcome(owner,parsed.requestId);
     fence=started;
+    // beginOwnerArm has committed before this point. A fast PREPARING receipt
+    // lets the browser follow the SAME requestId by GET while signed exchange
+    // history, owner review and release activation run on the server.
+    if(onAccepted){
+      const accepted=await readOwnerArmOutcome(owner,parsed.requestId);
+      if(accepted.ok&&accepted.state==='PREPARING'){
+        try{onAccepted(accepted);}catch{
+          // A disconnected HTTP client cannot cancel an already committed ARM
+          // preparation. All later controls remain fenced and separately gated.
+          console.warn(JSON.stringify({event:'owner_arm_receipt_delivery_failed'}));
+        }
+      }
+    }
     await withOwnerArmFence(fence,async()=>{
       await runOwnerArmStages({
-        progress:stage=>ownerArmProgress(started,stage),
+        progress:async stage=>{
+          lastStage=stage;
+          await ownerArmProgress(started,stage);
+          console.info(JSON.stringify({event:'owner_arm_stage',stage,elapsedMs:Date.now()-armStartedAt}));
+        },
         hold:async()=>{
           if(needsLeaseRecovery){
             requireArm(typeof port.recoverArmLease==='function','owner_arm_worker_recovery_unavailable');
@@ -130,6 +153,9 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
         fee:()=>ensureArmFee(scope,started),
         qualify:()=>withApprovedPolicyReleaseRenewal(scope,async()=>{
           requireArm(deployedGitSha()===scope.releaseSha,'owner_arm_release_changed');
+          lastStage='release_review';
+          await ownerArmProgress(started,lastStage);
+          console.info(JSON.stringify({event:'owner_arm_stage',stage:lastStage,elapsedMs:Date.now()-armStartedAt}));
           const review=await publicReleaseAction(owner,{expectedOwnerId:owner,confirmation:REVIEW_PUBLIC_RELEASE});
           requireArm(review.ok&&review.review,review.reason);
           const r=review.review;
@@ -144,6 +170,9 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
             r.limits.maxQuoteAgeMs===scope.limits.max_quote_age_ms&&
             r.limits.maxFeeEvidenceAgeMs===scope.limits.max_fee_evidence_age_ms,
             'owner_arm_changed_financial_terms_require_review');
+          lastStage='release_confirmation';
+          await ownerArmProgress(started,lastStage);
+          console.info(JSON.stringify({event:'owner_arm_stage',stage:lastStage,elapsedMs:Date.now()-armStartedAt}));
           const result=await publicReleaseAction(owner,{expectedOwnerId:owner,confirmation:CONFIRM_PUBLIC_RELEASE,scopeDigest:r.scopeDigest});
           return {ok:result.ok&&result.readyToTrade,reason:result.reason};
         }),
@@ -156,9 +185,14 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
         },
       });
     });
-    return readOwnerArmOutcome(owner,parsed.requestId);
+    const complete=await readOwnerArmOutcome(owner,parsed.requestId);
+    console.info(JSON.stringify({event:'owner_arm_finished',stage:lastStage,elapsedMs:Date.now()-armStartedAt,
+      status:complete.ok?complete.state:'outcome_unverified'}));
+    return complete;
   }catch(error){
     const reason=safeArmReason(error);
+    console.warn(JSON.stringify({event:'owner_arm_failed',stage:lastStage,elapsedMs:Date.now()-armStartedAt,
+      failureCategory:reason.startsWith('owner_')||reason.startsWith('public_')?reason:'stage_refused'}));
     if(reason==='owner_arm_already_preparing')return readCurrentOwnerArm(owner);
     if(fence)await blockOwnerArm(fence,reason).catch(()=>undefined);
     return {...armNo(reason),requestId:parsed.requestId};
