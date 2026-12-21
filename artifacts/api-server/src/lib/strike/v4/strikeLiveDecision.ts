@@ -176,6 +176,10 @@ export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<s
       "btcPriceStale", "brtiSourceAtMs", "brtiReceivedAtMs", "brtiAgeMs", "brtiReceiveAgeMs",
       "requiredHistoricalSamples", "availableHistoricalSamples", "missingSampleCount", "largestSampleGapMs",
       "refusalStage", "refusalReason", "marketDataState",
+      "currentEvaluatedMarket", "recoveryMarket", "recoveryIntentId", "originalClientOrderId",
+      "originalIntentCreatedAtMs", "originalStrategyId", "recoveryStatus", "recoveryClassification",
+      "lastExchangeLookupAtMs", "exchangeLookupResult", "reservationAmountMicros", "recoveryAttemptCount",
+      "nextRetryAtMs", "executionRestriction", "submittedOrdersAreRecovery",
     ].includes(name)) facts[name] = value;
     else if (facts[name] == null) facts[name] = value;
   }

@@ -84,6 +84,30 @@ test("missing market evidence stays observable and does not invent crossing metr
   assert.equal(facts.decisionReason, "brti_unavailable");
 });
 
+test("recovery facts stay distinct from current-market valuation fields", () => {
+  const facts = strikeObservationFacts({
+    accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111",
+    observedAtMs: Date.now(), stage: "OBSERVATION", outcome: "PASS", reason: "NO_NET_EDGE_OR_SIZE", market: ticker,
+    snapshot: snapshot(), evaluation: {
+      intent: null, observation: { reason: "NO_NET_EDGE_OR_SIZE", action: "ABSTAIN", ticker, pYes: 0.51 },
+      estimate: { market: ticker, remainingMs: 90_000, yesProbability: 0.51, noProbability: 0.49, uncertainty: 0.04,
+        yesAskMicros: 510_000, noAskMicros: 510_000, grossEdgeMicros: -100, netEdgeMicros: -200, feeMicros: 100 },
+      diagnostics: {},
+    },
+    facts: {
+      currentEvaluatedMarket: ticker, recoveryMarket: "KXBTC15M-26NOV271745-45",
+      recoveryIntentId: "b34b4059-27ce-4894-a160-989815657ec9",
+      originalClientOrderId: "v13p-b34b4059-27ce-4894-a160-989815657ec9",
+      recoveryStatus: "ACK_ABSENT_AFTER_FINAL_SETTLEMENT", executionRestriction: "ACK_ABSENT_AFTER_FINAL_SETTLEMENT",
+      submittedOrdersAreRecovery: false,
+    },
+  });
+  assert.equal(facts.currentEvaluatedMarket, ticker);
+  assert.equal(facts.recoveryMarket, "KXBTC15M-26NOV271745-45");
+  assert.equal(facts.submittedOrdersAreRecovery, false);
+  assert.equal(typeof facts.yesProbability, "number");
+});
+
 test("independently available BRTI facts persist when the snapshot cannot be built", () => {
   const facts = strikeObservationFacts({
     accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111",

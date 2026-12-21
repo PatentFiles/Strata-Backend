@@ -84,7 +84,11 @@ async function record(account: StrikeWorkerAccount, input: {
 }) {
   const outcome = strikeDecisionOutcome(input.reason, Boolean(input.evaluation?.intent) && input.stage !== "DISPATCH");
   const qualified = Boolean(input.evaluation?.intent) || ["RECONCILED", "RECOVERED", "SETTLED", "ACK_UNKNOWN"].includes(input.reason);
-  const recordedOutcome = input.stage === "DISPATCH" ? (input.reason === "ACK_UNKNOWN" ? "ERROR" : "QUALIFIED") : qualified && input.evaluated ? "QUALIFIED" : outcome;
+  const recoveryDispatch = input.stage === "DISPATCH" && input.phase === "RECOVERING";
+  const recordedOutcome = recoveryDispatch
+    ? (["RECOVERED", "RECONCILED"].includes(input.reason) ? "QUALIFIED" : "ERROR")
+    : input.stage === "DISPATCH" ? (input.reason === "ACK_UNKNOWN" ? "ERROR" : "QUALIFIED")
+    : qualified && input.evaluated ? "QUALIFIED" : outcome;
   noteStrikeAccountMonitor({
     ownerId: account.ownerId, accountId: account.accountId, phase: input.phase, reason: input.reason,
     outcome: recordedOutcome, evaluated: input.evaluated, nowMs: input.nowMs,
@@ -147,19 +151,6 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       });
       continue;
     }
-    const open = await custody.unresolved();
-    if (open) {
-      const recovered = await recoverStrikePostgresDispatch({
-        custody, exchange: observation.exchange, identity: observation.identity, nowMs: host.now(), env,
-      });
-      reason = recovered.reason;
-      await record(account, {
-        nowMs: host.now(), reason, market: observation.snapshot?.market.settlement.market ?? null,
-        snapshot: observation.snapshot, stage: "DISPATCH", intentId: recovered.intentId, phase: "RECOVERING",
-        evaluated: false, env, fillStatus: recovered.reconciled ? "RECONCILED" : "UNKNOWN",
-      });
-      continue;
-    }
     if (observation.marketFinal) {
       reason = await host.settle(account, custody, observation);
       await record(account, {
@@ -183,9 +174,17 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       });
       continue;
     }
+    const open = await custody.unresolved();
+    const evaluationSnapshot = structuredClone(prepared.snapshot);
+    if (open) {
+      // Frozen STRIKE capital() refuses unresolved risk. Read-only valuation uses
+      // the same engine with execution held closed, then the worker blocks dispatch.
+      evaluationSnapshot.risk.unresolved = 0;
+      evaluationSnapshot.risk.reconciled = true;
+    }
     let decision;
     try {
-      decision = evaluate(prepared.snapshot, observation.implementationHash);
+      decision = evaluate(evaluationSnapshot, observation.implementationHash);
       const { noteStrikeMarketContext } = await import("./liveBrtiBuffer");
       noteStrikeMarketContext({
         market: decision.estimate.market, evaluating: true, rejection: decision.intent ? null : decision.observation.reason,
@@ -197,6 +196,42 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
         nowMs: host.now(), reason, snapshot: prepared.snapshot, market: prepared.snapshot.market.settlement.market,
         phase: "ERROR", evaluated: false, env,
       });
+      continue;
+    }
+    if (open) {
+      const recovered = await recoverStrikePostgresDispatch({
+        custody, exchange: observation.exchange, identity: observation.identity, nowMs: host.now(), env,
+        currentMarket: decision.estimate.market,
+      });
+      reason = recovered.reason;
+      const recoveryFacts = {
+        currentEvaluatedMarket: decision.estimate.market,
+        recoveryMarket: recovered.recoveryMarket,
+        recoveryIntentId: recovered.intentId,
+        originalClientOrderId: recovered.clientOrderId,
+        originalIntentCreatedAtMs: recovered.createdAtMs,
+        originalStrategyId: open.decision?.strategyId ?? "legacy-unresolved-intent",
+        recoveryStatus: recovered.reason,
+        recoveryClassification: recovered.classification,
+        lastExchangeLookupAtMs: recovered.lastLookupAtMs,
+        exchangeLookupResult: recovered.lookupResult,
+        reservationAmountMicros: recovered.reservedMicros,
+        recoveryAttemptCount: recovered.attempts,
+        nextRetryAtMs: recovered.nextRetryAtMs,
+        executionRestriction: recovered.reason,
+        submittedOrdersAreRecovery: false,
+      };
+      await record(account, {
+        nowMs: host.now(), reason: decision.observation.reason, snapshot: prepared.snapshot, evaluation: decision,
+        market: decision.estimate.market, phase: "EVALUATING", evaluated: true, env, facts: recoveryFacts,
+      });
+      if (!recovered.lookupSkipped) {
+        await record(account, {
+          nowMs: host.now(), reason, market: decision.estimate.market, snapshot: prepared.snapshot, evaluation: decision,
+          stage: "DISPATCH", intentId: recovered.intentId, phase: "RECOVERING", evaluated: true, env,
+          fillStatus: recovered.reconciled ? "RECONCILED" : "UNKNOWN", facts: recoveryFacts,
+        });
+      }
       continue;
     }
     if (!decision.intent) {

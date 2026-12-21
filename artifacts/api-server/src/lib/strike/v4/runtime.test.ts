@@ -7,7 +7,7 @@ import { wireClientOrderId } from "./wire";
 import { evaluate, type Snapshot } from "./engine";
 import { MemoryStrikeCustody } from "./memoryCustody";
 import { matchDispatchHistory, proposeFromHistory } from "./dispatchHistory";
-import { classifyDispatchedIntent, proposeTerminalCorrection } from "./recovery";
+import { classifyCustodyObligation, classifyDispatchedIntent, proposeTerminalCorrection, recoveryBackoffMs } from "./recovery";
 import { runStrikeMemoryCycle } from "./runtime";
 import { selectStrikeStrategy, STRIKE_SELECT_CONFIRM } from "./selection";
 import { acceptWorkerBrti, appendBrtiTick, bookFrame, fetchPublicMarket, settlementWindowComplete } from "./marketFeed";
@@ -214,6 +214,23 @@ test("STOP blocks entries and KILL blocks every new reservation", async () => {
   custody.kill = true;
   assert.throws(() => custody.prepare(scope, evaluate(x, implementation).intent!, x.costs.fees, null, "worker", fence), /strike_kill_switch/);
   assert.equal(custody.reservedMicros, 0n);
+});
+
+test("historical finalized exits classify as terminal recovery candidates", () => {
+  assert.equal(classifyCustodyObligation({
+    terminal: false, kind: "EXIT", market: "KXBTC15M-26NOV271745-45", currentMarket: "KXBTC15M-26DEC211545-45",
+    heldMarket: null, exchangeOrderPresent: false, marketFinalized: true, positionFlat: true, reservedMicros: "0",
+  }), "TERMINAL_RECOVERY_CANDIDATE");
+  assert.equal(classifyCustodyObligation({
+    terminal: false, kind: "ENTRY", market: "KXBTC15M-26DEC211545-45", currentMarket: "KXBTC15M-26DEC211545-45",
+    heldMarket: null, exchangeOrderPresent: true, marketFinalized: false, positionFlat: true, reservedMicros: "100",
+  }), "CURRENT_UNRESOLVED_ENTRY");
+  assert.equal(classifyCustodyObligation({
+    terminal: true, kind: "EXIT", market: "KXBTC15M-26NOV271745-45", currentMarket: null,
+    heldMarket: null, exchangeOrderPresent: false, marketFinalized: true, positionFlat: true, reservedMicros: "0",
+  }), "FULLY_RECONCILED_TERMINAL");
+  assert.equal(recoveryBackoffMs(1), 15_000);
+  assert.equal(recoveryBackoffMs(9), 300_000);
 });
 
 test("incomplete exchange history cannot propose a terminal correction", () => {

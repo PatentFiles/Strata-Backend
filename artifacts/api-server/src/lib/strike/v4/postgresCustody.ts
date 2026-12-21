@@ -36,8 +36,14 @@ export class PostgresStrikeCustody {
   }
 
   async unresolved() {
-    const row = (await this.pool.query("SELECT id, state, client_order_id, request FROM v13_production_intent WHERE account_id=$1 AND terminal IS NOT TRUE ORDER BY created_at LIMIT 1", [this.accountId])).rows[0];
-    return row as { id: string; state: string; client_order_id: string; request: Request } | undefined;
+    const row = (await this.pool.query(`SELECT id, state, client_order_id, request, decision, market, kind, created_at,
+        reserved_micros::text AS reserved_micros, parent_id, filled_hundredths::text AS filled_hundredths, exchange_order_id
+      FROM v13_production_intent WHERE account_id=$1 AND terminal IS NOT TRUE ORDER BY created_at LIMIT 1`, [this.accountId])).rows[0];
+    return row as {
+      id: string; state: string; client_order_id: string; request: Request; decision: { strategyId?: string } | null;
+      market: string; kind: "ENTRY" | "EXIT"; created_at: Date | string; reserved_micros: string; parent_id: string | null;
+      filled_hundredths: string; exchange_order_id: string | null;
+    } | undefined;
   }
 
   async held() {
