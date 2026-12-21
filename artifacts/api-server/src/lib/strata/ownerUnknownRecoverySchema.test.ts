@@ -5,11 +5,12 @@ import {resolve} from 'node:path';
 import {activityTables,migrationManifest,schemaRoot,sourceManifest} from './ownerUnknownRecoverySchema.fixture';
 
 test('full-schema manifest covers every checked-in migration and sidecar, including both 0043s',()=>{
- const manifest=sourceManifest();assert.equal(manifest.length,75);
+ const manifest=sourceManifest();assert.equal(manifest.length,76);
  assert.equal(manifest.filter(m=>m.path==='sql/strata_warren_v3_native_execution.sql').length,1);
  assert.equal(manifest.filter(m=>m.path==='lib/db/drizzle/0052_owner_hold_to_settlement.sql').length,1);
  assert.equal(manifest.filter(m=>m.path==='lib/db/drizzle/0053_strike_owner_selection.sql').length,1);
  assert.equal(manifest.filter(m=>m.path==='lib/db/drizzle/0054_warren_strike_bot_selection.sql').length,1);
+ assert.equal(manifest.filter(m=>m.path==='lib/db/drizzle/0055_strike_selection_runtime_delete.sql').length,1);
  assert.equal(manifest.filter(m=>m.path==='lib/db/drizzle/0051_owner_topup_verified_failed_receipt.sql').length,1);
  assert.equal(manifest.filter(m=>m.path==='lib/db/drizzle/0050_strata_live_decision_history.sql').length,1);
  assert.equal(manifest.filter(m=>m.path==='lib/db/drizzle/0049_strata_platform_official_fee_capture.sql').length,1);

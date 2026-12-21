@@ -73,5 +73,6 @@
   "lib/db/drizzle/0052_owner_hold_to_settlement.sql",
   "lib/db/drizzle/0053_strike_owner_selection.sql",
   "lib/db/drizzle/0054_warren_strike_bot_selection.sql",
+  "lib/db/drizzle/0055_strike_selection_runtime_delete.sql",
   "sql/strata_warren_v3_native_execution.sql"
 ]
