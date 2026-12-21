@@ -23,7 +23,7 @@ export async function runStrikePostgresCycle(input: {
 }): Promise<StrikeCycleResult> {
   if (!strikeExecutionAuthorized(input.env ?? process.env)) return refused("STRIKE_LIVE_DISABLED");
   const decision = evaluate(input.snapshot, input.implementationHash);
-  if (!decision.intent) return { ...refused("NO_INTENT"), authorized: true, evaluated: true };
+  if (!decision.intent) return { ...refused(decision.observation.reason), authorized: true, evaluated: true };
   const parent = input.parentId ?? null;
   if (decision.intent.action === "SELL" && !parent) throw new Error("strike_exit_parent_required");
   if (!input.custody.holder || !input.custody.fence) await input.custody.claimFence("strike-worker");

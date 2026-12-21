@@ -41,7 +41,7 @@ export async function runStrikeMemoryCycle(input: {
   if (!strikeExecutionAuthorized(input.env ?? process.env)) return refused("STRIKE_LIVE_DISABLED");
   input.custody.assertFence(input.holder, input.fence);
   const decision = evaluate(input.snapshot, input.implementationHash);
-  if (!decision.intent) return { ...refused("NO_INTENT"), authorized: true, evaluated: true };
+  if (!decision.intent) return { ...refused(decision.observation.reason), authorized: true, evaluated: true };
   const prepared = input.custody.prepare(input.snapshot.scope, decision.intent, input.fees, input.parentId ?? input.custody.openPosition()?.id ?? null, input.holder, input.fence);
   const claimed = input.custody.claimDispatch(prepared.id, input.holder, input.fence);
   if (!claimed) return { authorized: true, evaluated: true, reserved: true, dispatched: false, submitted: false, reconciled: false, intentId: prepared.id, reason: "CLAIM_ALREADY_USED", ordersSubmitted: 0 };

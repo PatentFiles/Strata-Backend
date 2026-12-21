@@ -13,6 +13,7 @@ import { applyAckAbsentRecovery, previewAckAbsentRecovery } from "./historicalRe
 import { digest, PARAMETER_HASH } from "./spec";
 import { runStrikeWorkerCycle, startStrikeWorker, stopStrikeWorker, type StrikeWorkerHost } from "./worker";
 import { createStrikeOwnerSession } from "./ownerSession";
+import { persistStrikeLiveDecision, setStrikeLiveDecisionWriter, strikeAccountMonitor } from "./strikeLiveDecision";
 
 process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = "true";
 
@@ -120,6 +121,10 @@ async function seed() {
     VALUES('strike-account','strike-policy',1,2,$1,$2,400000,$2,true,true,false,true,100000000,100000000)`,
   [identity.keyFingerprint, "c".repeat(64)]);
   await pool.query("UPDATE v13_production_account SET owner_user_id='11111111-1111-4111-8111-111111111111' WHERE id='strike-account'");
+  await pool.query("CREATE SCHEMA IF NOT EXISTS private");
+  await pool.query(readFileSync(resolve(process.cwd(), "../../lib/db/drizzle/0050_strata_live_decision_history.sql"), "utf8")).catch(() => undefined);
+  await pool.query("TRUNCATE private.strata_live_decision_log_v1").catch(() => undefined);
+  setStrikeLiveDecisionWriter(pool);
 }
 
 test("authorized disposable postgres lifecycle reserves, fills, reconciles and refuses a replay", async () => {
@@ -508,3 +513,102 @@ test("owner START claims the lease and a flat STOP releases it without changing 
     await session.quiesce?.();
   }
 });
+
+test("running STRIKE worker persists PASS and BLOCKED history even with zero orders", async () => {
+  await seed();
+  process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = "true";
+  process.env.NODE_ENV = "test";
+  const cashBefore = (await pool.query("SELECT cash_micros::text, reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
+  const exchange = new FixtureExchange(fixture().costs.fees);
+  const hostFor = (observe: StrikeWorkerHost["observe"]): StrikeWorkerHost => ({
+    now: () => exchange.now,
+    accounts: async () => [{ accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111", policyHash: scope.policyHash }],
+    custody: account => new PostgresStrikeCustody(pool, account.accountId, account.policyHash),
+    observe,
+    settle: async () => "SETTLED",
+  });
+  startStrikeWorker("strike-worker");
+  const pass = await runStrikeWorkerCycle(hostFor(async () => {
+    const x = fixture();
+    x.risk.allocationRemaining = "0";
+    x.risk.stakeLimit = "0";
+    return { ok: true, snapshot: x, implementationHash: implementation, fees: x.costs.fees, exchange, identity, marketFinal: false };
+  }));
+  assert.equal(pass.ordersSubmitted, 0);
+  assert.notEqual(pass.reason, "NO_INTENT");
+  const missing = await runStrikeWorkerCycle(hostFor(async () => ({ ok: false, reason: "BRTI_UNAVAILABLE", market: ticker })));
+  assert.equal(missing.reason, "BRTI_UNAVAILABLE");
+  const books = await runStrikeWorkerCycle(hostFor(async () => ({ ok: false, reason: "BOOK_UNAVAILABLE", market: ticker })));
+  assert.equal(books.reason, "BOOK_UNAVAILABLE");
+  const fees = await runStrikeWorkerCycle(hostFor(async () => ({ ok: false, reason: "FEE_EVIDENCE_UNAVAILABLE", market: ticker })));
+  assert.equal(fees.reason, "FEE_EVIDENCE_UNAVAILABLE");
+  const failed = await runStrikeWorkerCycle(hostFor(async () => { throw new Error("temporary_market_timeout"); }));
+  assert.equal(failed.reason, "MARKET_UNAVAILABLE");
+  const rows = (await pool.query(`SELECT outcome, reason_code, strategy_version, facts->>'botId' AS bot_id, facts->>'previousBuffer' AS previous_buffer
+    FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
+  assert.ok(rows.length >= 5);
+  assert.ok(rows.every(row => row.strategy_version === "4.0.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
+  assert.ok(rows.some(row => row.reason_code !== "no_intent"));
+  assert.ok(rows.some(row => row.reason_code === "brti_unavailable" && row.outcome === "BLOCKED"));
+  assert.ok(rows.some(row => row.reason_code === "book_unavailable"));
+  assert.ok(rows.some(row => row.reason_code === "fee_evidence_unavailable"));
+  assert.ok(rows.some(row => row.reason_code === "market_unavailable" && row.outcome === "ERROR"));
+  const monitor = strikeAccountMonitor("11111111-1111-4111-8111-111111111111", "strike-account");
+  assert.ok((monitor?.cycles ?? 0) >= 5);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_intent WHERE account_id='strike-account'")).rows[0].n, 0);
+  const cashAfter = (await pool.query("SELECT cash_micros::text, reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
+  assert.deepEqual(cashAfter, cashBefore);
+  stopStrikeWorker();
+});
+
+test("qualified STRIKE opportunity records observation and dispatch without manufacturing a fill", async () => {
+  await seed();
+  process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = "true";
+  const exchange = new FixtureExchange(fixture().costs.fees);
+  const host: StrikeWorkerHost = {
+    now: () => exchange.now,
+    accounts: async () => [{ accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111", policyHash: scope.policyHash }],
+    custody: account => new PostgresStrikeCustody(pool, account.accountId, account.policyHash),
+    observe: async () => {
+      const x = fixture();
+      x.market.settlement.nowMs = exchange.now;
+      return { ok: true, snapshot: x, implementationHash: implementation, fees: x.costs.fees, exchange, identity, marketFinal: false };
+    },
+    settle: async () => "SETTLED",
+  };
+  startStrikeWorker("strike-worker");
+  const qualified = evaluate(fixture(), implementation);
+  const result = await runStrikeWorkerCycle(host);
+  if (qualified.intent) {
+    assert.equal(result.ordersSubmitted, 1);
+    const rows = (await pool.query(`SELECT stage, outcome, reason_code FROM private.strata_live_decision_log_v1
+      WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
+    assert.ok(rows.some(row => row.stage === "OBSERVATION" && row.outcome === "QUALIFIED"));
+    assert.ok(rows.some(row => row.stage === "DISPATCH"));
+  } else {
+    assert.equal(result.ordersSubmitted, 0);
+    assert.notEqual(result.reason, "NO_INTENT");
+  }
+  stopStrikeWorker();
+});
+
+test("STRIKE history stays account-scoped and does not relabel another owner", async () => {
+  await seed();
+  process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = "true";
+  await pool.query(`INSERT INTO v13_production_account(id,policy_id,subaccount,exchange_index,key_fingerprint,
+    commissioning_digest,minimum_exit_micros,fee_artifact_digest,cash_precision_verified,commissioned,
+    kill_switch,execution_enabled,cash_micros,initial_cash_micros,owner_user_id)
+    VALUES('strike-account-b','strike-policy',1,2,$1,$2,400000,$2,true,true,false,true,100000000,100000000,
+    '22222222-2222-4222-8222-222222222222')`, [identity.keyFingerprint, "c".repeat(64)]);
+  assert.equal(await persistStrikeLiveDecision({
+    accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111", policyHash: scope.policyHash,
+    observedAtMs: Date.now(), stage: "OBSERVATION", outcome: "PASS", reason: "NO_NET_EDGE_OR_SIZE", market: ticker,
+  }), true);
+  assert.equal(await persistStrikeLiveDecision({
+    accountId: "strike-account-b", ownerId: "11111111-1111-4111-8111-111111111111", policyHash: scope.policyHash,
+    observedAtMs: Date.now(), stage: "OBSERVATION", outcome: "PASS", reason: "NO_NET_EDGE_OR_SIZE", market: ticker,
+  }), false);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account-b'")).rows[0].n, 0);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account'")).rows[0].n, 1);
+});
+

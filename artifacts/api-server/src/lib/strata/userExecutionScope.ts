@@ -16,6 +16,7 @@ export interface ScopedAccount {
   workerAccountKill?: boolean | null;
   workerArmRequested?: boolean | null;
   workerLeaseState?: string | null;
+  workerHeartbeatAt?: string | null;
   killSwitch: boolean;
   cashCents: number | null;
   reservedCents: number | null;
@@ -66,6 +67,11 @@ export interface UserExecutionView {
   policyApproved: boolean;
   policyVersion: number | null;
   workerRunning: boolean;
+  workerPhase?: "SCHEDULED" | "EVALUATING" | "AWAITING_MARKET_DATA" | "RECOVERING" | "STALE" | "STOPPED" | "ERROR" | null;
+  workerCycleCount?: number | null;
+  workerHeartbeatAt?: string | null;
+  lastStrikeEvaluationAt?: string | null;
+  lastStrikeDecisionReason?: string | null;
   armed: boolean;
   workerArmRequested?: boolean | null;
   workerLeaseState?: string | null;
@@ -148,6 +154,11 @@ export function emptyUserExecutionView(ownerUserId: string): UserExecutionView {
     policyApproved: false,
     policyVersion: null,
     workerRunning: false,
+    workerPhase: "STOPPED",
+    workerCycleCount: null,
+    workerHeartbeatAt: null,
+    lastStrikeEvaluationAt: null,
+    lastStrikeDecisionReason: null,
     armed: false,
     workerArmRequested:null,
     workerLeaseState:null,
