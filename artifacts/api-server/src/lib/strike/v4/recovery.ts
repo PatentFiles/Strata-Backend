@@ -61,6 +61,50 @@ export function classifyDispatchedIntent(local: LocalIntent, hit: ExchangeOrderH
   return { classification: "REQUIRES_RECOVERY", resend: false, proposedTerminal: false, reason: "exchange_state_unproven" };
 }
 
+export type CustodyObligationClass =
+  | "CURRENT_UNRESOLVED_ENTRY"
+  | "CURRENT_UNRESOLVED_EXIT"
+  | "ACTIVE_POSITION"
+  | "AMBIGUOUS_EXCHANGE_SUBMISSION"
+  | "FINALIZED_HISTORICAL_MARKET"
+  | "SETTLED_PARENT_POSITION"
+  | "TERMINAL_RECOVERY_CANDIDATE"
+  | "FULLY_RECONCILED_TERMINAL";
+
+/** Classify an unresolved custody row without treating every historical
+ * nonterminal intent as a new STRIKE submission. */
+export function classifyCustodyObligation(input: {
+  terminal: boolean;
+  kind: "ENTRY" | "EXIT";
+  market: string;
+  currentMarket: string | null;
+  heldMarket: string | null;
+  exchangeOrderPresent: boolean;
+  marketFinalized: boolean;
+  positionFlat: boolean;
+  reservedMicros: string;
+}): CustodyObligationClass {
+  if (input.terminal) return "FULLY_RECONCILED_TERMINAL";
+  if (input.heldMarket && input.heldMarket === input.market) return "ACTIVE_POSITION";
+  if (input.exchangeOrderPresent) {
+    return input.kind === "ENTRY" ? "CURRENT_UNRESOLVED_ENTRY" : "CURRENT_UNRESOLVED_EXIT";
+  }
+  if (input.marketFinalized && input.positionFlat && input.reservedMicros === "0" && input.kind === "EXIT") {
+    return "TERMINAL_RECOVERY_CANDIDATE";
+  }
+  if (input.marketFinalized) return "FINALIZED_HISTORICAL_MARKET";
+  if (input.positionFlat && input.kind === "EXIT") return "SETTLED_PARENT_POSITION";
+  if (input.currentMarket && input.market === input.currentMarket) {
+    return input.kind === "ENTRY" ? "CURRENT_UNRESOLVED_ENTRY" : "CURRENT_UNRESOLVED_EXIT";
+  }
+  return "AMBIGUOUS_EXCHANGE_SUBMISSION";
+}
+
+export function recoveryBackoffMs(attempt: number) {
+  const steps = [15_000, 30_000, 60_000, 120_000, 300_000];
+  return steps[Math.min(Math.max(attempt, 1), steps.length) - 1]!;
+}
+
 /** Idempotent local proposal. Production writes remain separately authorized. */
 export function proposeTerminalCorrection(local: LocalIntent, hit: ExchangeOrderHit | null, marketFinalized: boolean, positionFlat: boolean) {
   const classified = classifyDispatchedIntent(local, hit, marketFinalized, positionFlat);

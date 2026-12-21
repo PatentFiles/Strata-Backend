@@ -29,7 +29,11 @@ jobs:
           [[ "$HARNESS_HEAD" =~ ^[a-f0-9]{40}$ && "$HARNESS_HEAD" == "$GITHUB_SHA" ]]
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF" = refs/heads/main
-          base=d0d606a7754239aa9e90c37f378bd787157fd3e6
+          # #591 supplies the workflow host only. The isolated application stays on #586.
+          base=47506ac23ade276ac9891c642de023a7f738a602
+          base_tree=75ee951688c317048d531b816802211bb9cde8a5
+          strike_head=8fcfcc6011d110cd1fae4126e66b3ce802f796d2
+          prior_host=d0d606a7754239aa9e90c37f378bd787157fd3e6
           previous=746af311a098521ee97d1543a26413f063fd74ac
           tested_app=d19655a467b23713392d30fef3670eaa1cc70a8f
           root="$(mktemp -d "$RUNNER_TEMP/strata586.XXXXXXXX")"
@@ -45,18 +49,22 @@ jobs:
           # The sole first-parent change allowed is this reviewed workflow and its payload.
           test "$(git -C review rev-parse "$HARNESS_HEAD^1")" = "$base"
           scope=.github/strata-586-synthetic
-          test "$(git -C review rev-parse "$base^1")" = "$previous"
+          test "$(git -C review show -s --format='%H %T %P' "$base")" = "$base $base_tree $prior_host $strike_head"
+          test "$(git -C review rev-parse "$prior_host^1")" = "$previous"
           test "$(git -C review rev-parse "$previous^1")" = "$tested_app"
+          # Permit only the exact intervening STRIKE merge. It must leave the harness untouched.
+          git -C review diff --quiet "$prior_host" "$base" -- "$scope" .github/workflows/strata-586-synthetic.yml
           git -C review diff --quiet "$base" "$HARNESS_HEAD" -- . \
             ":(exclude)$scope/**" ':(exclude).github/workflows/strata-586-synthetic.yml'
-          git -C review diff --quiet "$tested_app" "$HARNESS_HEAD" -- . \
+          git -C review diff --quiet "$tested_app" "$prior_host" -- . \
             ":(exclude)$scope/**" ':(exclude).github/workflows/strata-586-synthetic.yml'
+          test "$(git -C review rev-parse "$HARNESS_HEAD:$scope")" = 4a84dac46db2b6dc69049f5cda5157b102297861
           git -C review ls-tree -r "$HARNESS_HEAD:$scope" | awk '$1 != "100644" {bad=1} END{exit bad}'
           git -C review archive "$HARNESS_HEAD:$scope" | tar -x -C inputs
           echo '7a12acc09f3210d932fd215579af14d67339c6f2c9924f5c8e381dd360b88943  inputs/REVIEW.sha256' | sha256sum --check
           (cd inputs && sha256sum --quiet --check REVIEW.sha256 &&
             test "$(find . -type f | wc -l)" = 27 && test -z "$(find . -mindepth 1 ! -type f -print -quit)")
-          echo "Harness $HARNESS_HEAD. Candidate 2c7929fc256515415dd68e06ffc694a7b1e2a764. Synthetic components only."
+          echo "Harness $HARNESS_HEAD on $base. Synthetic #586 candidate 2c7929fc256515415dd68e06ffc694a7b1e2a764 only. No #591 application qualification."
           # Only public source and dependencies. No checkout token, secret, cache or SSH/socket forwarding.
           image="strata586-local:$GITHUB_RUN_ID"
           cid=''

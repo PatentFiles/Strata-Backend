@@ -3,6 +3,10 @@ import type { Exchange, Identity } from "../../v13-production/types";
 import { strikeExecutionAuthorized } from "./activation";
 import { evaluate, type Snapshot as StrikeSnapshot } from "./engine";
 import { PostgresStrikeCustody } from "./postgresCustody";
+import { classifyCustodyObligation, classifyDispatchedIntent } from "./recovery";
+import {
+  loadRecoveryProgress, nextRecoveryProgress, recoveryRetryDue, saveRecoveryProgress,
+} from "./recoveryProgress";
 import type { StrikeCycleResult } from "./runtime";
 
 function refused(reason: string): StrikeCycleResult {
@@ -51,6 +55,43 @@ export async function runStrikePostgresCycle(input: {
   };
 }
 
+async function publicMarketFinalized(market: string): Promise<boolean | null> {
+  try {
+    const response = await fetch(`https://external-api.kalshi.com/trade-api/v2/markets/${encodeURIComponent(market)}`, {
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (!response.ok) return null;
+    const body = await response.json() as { market?: { status?: string } };
+    const status = body.market?.status;
+    if (status === "finalized" || status === "settled") return true;
+    if (typeof status === "string") return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export type StrikeRecoveryResult = StrikeCycleResult & {
+  classification: string | null;
+  lookupResult: string | null;
+  recoveryMarket: string | null;
+  clientOrderId: string | null;
+  createdAtMs: number | null;
+  reservedMicros: string | null;
+  attempts: number;
+  lastLookupAtMs: number | null;
+  nextRetryAtMs: number | null;
+  lookupSkipped: boolean;
+};
+
+function recoveryResult(base: StrikeCycleResult, extra: Partial<StrikeRecoveryResult> = {}): StrikeRecoveryResult {
+  return {
+    classification: null, lookupResult: null, recoveryMarket: null, clientOrderId: null, createdAtMs: null,
+    reservedMicros: null, attempts: 0, lastLookupAtMs: null, nextRetryAtMs: null, lookupSkipped: false,
+    ...base, ...extra,
+  };
+}
+
 /** Restart recovery reads exchange history for an unresolved intent. It never
  * submits or resubmits an order. */
 export async function recoverStrikePostgresDispatch(input: {
@@ -59,18 +100,118 @@ export async function recoverStrikePostgresDispatch(input: {
   identity: Identity;
   nowMs: number;
   env?: NodeJS.ProcessEnv;
-}): Promise<StrikeCycleResult> {
-  if (!strikeExecutionAuthorized(input.env ?? process.env)) return refused("STRIKE_LIVE_DISABLED");
+  currentMarket?: string | null;
+  marketFinalized?: boolean | null;
+}): Promise<StrikeRecoveryResult> {
+  if (!strikeExecutionAuthorized(input.env ?? process.env)) return recoveryResult(refused("STRIKE_LIVE_DISABLED"));
   await input.custody.claimFence("strike-recovery");
   const open = await input.custody.unresolved();
-  if (!open) return { authorized: true, evaluated: false, reserved: false, dispatched: false, submitted: false, reconciled: true, intentId: null, reason: "NO_UNRESOLVED_INTENT", ordersSubmitted: 0 };
-  const exchangeSnap = await input.exchange.snapshot(input.identity, 0);
+  if (!open) return recoveryResult({ authorized: true, evaluated: false, reserved: false, dispatched: false, submitted: false, reconciled: true, intentId: null, reason: "NO_UNRESOLVED_INTENT", ordersSubmitted: 0 });
+  const createdAtMs = open.created_at ? new Date(open.created_at).getTime() : null;
+  const previous = await loadRecoveryProgress(input.custody.pool, input.custody.accountId, open.id);
+  if (!recoveryRetryDue(previous, input.nowMs) && previous) {
+    return recoveryResult({
+      authorized: true, evaluated: false, reserved: true, dispatched: open.state === "DISPATCHED" || open.state === "UNKNOWN",
+      submitted: false, reconciled: false, intentId: open.id, reason: previous.lastResult, ordersSubmitted: 0,
+    }, {
+      classification: previous.classification, lookupResult: previous.lookupResult, recoveryMarket: open.market ?? null,
+      clientOrderId: open.client_order_id, createdAtMs, reservedMicros: open.reserved_micros ?? null,
+      attempts: previous.attempts, lastLookupAtMs: previous.lastLookupAtMs, nextRetryAtMs: previous.nextRetryAtMs, lookupSkipped: true,
+    });
+  }
+  let exchangeSnap;
+  try {
+    exchangeSnap = await input.exchange.snapshot(input.identity, 0);
+  } catch {
+    const progress = await saveRecoveryProgress(input.custody.pool, input.custody.accountId, nextRecoveryProgress(previous, {
+      intentId: open.id, clientOrderId: open.client_order_id, nowMs: input.nowMs, result: "LOOKUP_FAILED",
+      lookupResult: "TEMPORARY_LOOKUP_FAILURE", classification: "AMBIGUOUS_EXCHANGE_SUBMISSION",
+    }));
+    return recoveryResult({
+      authorized: true, evaluated: false, reserved: true, dispatched: true, submitted: false, reconciled: false,
+      intentId: open.id, reason: "LOOKUP_FAILED", ordersSubmitted: 0,
+    }, {
+      classification: progress.classification, lookupResult: progress.lookupResult, recoveryMarket: open.market ?? null,
+      clientOrderId: open.client_order_id, createdAtMs, reservedMicros: open.reserved_micros ?? null,
+      attempts: progress.attempts, lastLookupAtMs: progress.lastLookupAtMs, nextRetryAtMs: progress.nextRetryAtMs,
+    });
+  }
+  const identityMismatch = exchangeSnap.identity.subaccount !== input.identity.subaccount
+    || exchangeSnap.identity.exchangeIndex !== input.identity.exchangeIndex
+    || exchangeSnap.identity.keyFingerprint !== input.identity.keyFingerprint;
+  if (!exchangeSnap.complete || !exchangeSnap.authenticated || identityMismatch) {
+    const lookupResult = identityMismatch ? "IDENTITY_MISMATCH" : "INCOMPLETE_PAGINATION";
+    const progress = await saveRecoveryProgress(input.custody.pool, input.custody.accountId, nextRecoveryProgress(previous, {
+      intentId: open.id, clientOrderId: open.client_order_id, nowMs: input.nowMs, result: "LOOKUP_FAILED",
+      lookupResult, classification: "AMBIGUOUS_EXCHANGE_SUBMISSION",
+    }));
+    return recoveryResult({
+      authorized: true, evaluated: false, reserved: true, dispatched: true, submitted: false, reconciled: false,
+      intentId: open.id, reason: "LOOKUP_FAILED", ordersSubmitted: 0,
+    }, {
+      classification: progress.classification, lookupResult: progress.lookupResult, recoveryMarket: open.market ?? null,
+      clientOrderId: open.client_order_id, createdAtMs, reservedMicros: open.reserved_micros ?? null,
+      attempts: progress.attempts, lastLookupAtMs: progress.lastLookupAtMs, nextRetryAtMs: progress.nextRetryAtMs,
+    });
+  }
   const seen = exchangeSnap.orders.find(order => order.request.clientOrderId === open.client_order_id);
+  const held = await input.custody.held();
+  const account = await input.custody.ledger.readAccount();
+  const marketFinalized = input.marketFinalized ?? (open.market ? await publicMarketFinalized(open.market) : null);
   if (!seen) {
     await input.custody.markUnknown(open.id);
-    return { authorized: true, evaluated: false, reserved: true, dispatched: open.state === "DISPATCHED" || open.state === "UNKNOWN", submitted: false, reconciled: false, intentId: open.id, reason: "ACK_UNKNOWN", ordersSubmitted: 0 };
+    const classified = classifyDispatchedIntent({
+      id: open.id, clientOrderId: open.client_order_id, state: open.state === "DISPATCHED" ? "DISPATCHED" : "UNKNOWN",
+      terminal: false, exchangeOrderId: open.exchange_order_id, filledHundredths: String(open.filled_hundredths ?? "0"),
+      kind: open.kind === "ENTRY" ? "ENTRY" : "EXIT",
+    }, null, marketFinalized === true, !held);
+    const classification = classifyCustodyObligation({
+      terminal: false, kind: open.kind === "ENTRY" ? "ENTRY" : "EXIT", market: open.market ?? "",
+      currentMarket: input.currentMarket ?? null, heldMarket: held?.market ?? null, exchangeOrderPresent: false,
+      marketFinalized: marketFinalized === true, positionFlat: !held, reservedMicros: String(account.reserved_micros),
+    });
+    const reason = classified.proposedTerminal && String(account.reserved_micros) === "0" && String(open.reserved_micros ?? "0") === "0"
+      ? "ACK_ABSENT_AFTER_FINAL_SETTLEMENT" : "ACK_UNKNOWN";
+    const progress = await saveRecoveryProgress(input.custody.pool, input.custody.accountId, nextRecoveryProgress(previous, {
+      intentId: open.id, clientOrderId: open.client_order_id, nowMs: input.nowMs, result: reason,
+      lookupResult: "AUTHORITATIVE_ABSENCE", classification,
+    }));
+    return recoveryResult({
+      authorized: true, evaluated: false, reserved: true, dispatched: true, submitted: false, reconciled: false,
+      intentId: open.id, reason, ordersSubmitted: 0,
+    }, {
+      classification, lookupResult: progress.lookupResult, recoveryMarket: open.market ?? null,
+      clientOrderId: open.client_order_id, createdAtMs, reservedMicros: String(account.reserved_micros),
+      attempts: progress.attempts, lastLookupAtMs: progress.lastLookupAtMs, nextRetryAtMs: progress.nextRetryAtMs,
+    });
   }
   if (!open.request || seen.request.clientOrderId !== open.client_order_id) throw new Error("strike_recovery_identity_mismatch");
-  await input.custody.reconcile(exchangeSnap, input.nowMs);
-  return { authorized: true, evaluated: false, reserved: true, dispatched: true, submitted: false, reconciled: true, intentId: open.id, reason: "RECOVERED", ordersSubmitted: 0 };
+  try {
+    await input.custody.reconcile(exchangeSnap, input.nowMs);
+  } catch {
+    const progress = await saveRecoveryProgress(input.custody.pool, input.custody.accountId, nextRecoveryProgress(previous, {
+      intentId: open.id, clientOrderId: open.client_order_id, nowMs: input.nowMs, result: "RECONCILIATION_REQUIRED",
+      lookupResult: "ORDER_FOUND", classification: open.kind === "ENTRY" ? "CURRENT_UNRESOLVED_ENTRY" : "CURRENT_UNRESOLVED_EXIT",
+    }));
+    return recoveryResult({
+      authorized: true, evaluated: false, reserved: true, dispatched: true, submitted: false, reconciled: false,
+      intentId: open.id, reason: "RECONCILIATION_REQUIRED", ordersSubmitted: 0,
+    }, {
+      classification: progress.classification, lookupResult: progress.lookupResult, recoveryMarket: open.market ?? null,
+      clientOrderId: open.client_order_id, createdAtMs, reservedMicros: open.reserved_micros ?? null,
+      attempts: progress.attempts, lastLookupAtMs: progress.lastLookupAtMs, nextRetryAtMs: progress.nextRetryAtMs,
+    });
+  }
+  const progress = await saveRecoveryProgress(input.custody.pool, input.custody.accountId, nextRecoveryProgress(previous, {
+    intentId: open.id, clientOrderId: open.client_order_id, nowMs: input.nowMs, result: "RECOVERED",
+    lookupResult: "ORDER_FOUND", classification: open.kind === "ENTRY" ? "CURRENT_UNRESOLVED_ENTRY" : "CURRENT_UNRESOLVED_EXIT",
+  }));
+  return recoveryResult({
+    authorized: true, evaluated: false, reserved: true, dispatched: true, submitted: false, reconciled: true,
+    intentId: open.id, reason: "RECOVERED", ordersSubmitted: 0,
+  }, {
+    classification: progress.classification, lookupResult: progress.lookupResult, recoveryMarket: open.market ?? null,
+    clientOrderId: open.client_order_id, createdAtMs, reservedMicros: open.reserved_micros ?? null,
+    attempts: progress.attempts, lastLookupAtMs: progress.lastLookupAtMs, nextRetryAtMs: progress.nextRetryAtMs,
+  });
 }

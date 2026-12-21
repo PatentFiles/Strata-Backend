@@ -124,6 +124,8 @@ async function seed() {
   await pool.query("CREATE SCHEMA IF NOT EXISTS private");
   await pool.query(readFileSync(resolve(process.cwd(), "../../lib/db/drizzle/0050_strata_live_decision_history.sql"), "utf8")).catch(() => undefined);
   await pool.query("TRUNCATE private.strata_live_decision_log_v1").catch(() => undefined);
+  const { clearMemoryRecoveryProgress } = await import("./recoveryProgress");
+  clearMemoryRecoveryProgress();
   setStrikeLiveDecisionWriter(pool);
 }
 
@@ -611,4 +613,191 @@ test("STRIKE history stays account-scoped and does not relabel another owner", a
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account-b'")).rows[0].n, 0);
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account'")).rows[0].n, 1);
 });
+
+test("historical ACK absence keeps evaluation alive, never resubmits, and stays preview-only", async () => {
+  await seed();
+  process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = "true";
+  await pool.query(`INSERT INTO forward_test_evaluations(id,evaluated_at,market_ticker,btc_price,target,
+    signed_buffer,absolute_buffer,velocity,feed_freshness,fresh_cross,crossing_consumed,crossing_key,signal,
+    direction,qualifying_trigger,reason,entry_offer,position_was_open,previous_side,up_offer,down_offer,
+    btc_provider_age_ms,btc_receive_age_ms,market_age_ms)
+    VALUES('eval-hist',now(),'KXBTC15M-26NOV271745-45',0,0,0,0,0,'current',false,false,'cross-hist','PASS','NONE',false,'legacy',0,false,'NONE',0,0,0,0,0)`);
+  await pool.query(`INSERT INTO v13_production_intent(id, account_id, evaluation_id, crossing_key, parent_id, kind, market, side, state, request, decision, policy_hash,
+    fee_fingerprint, capability_digest, client_order_id, reserved_micros, exit_fee_micros, filled_hundredths, terminal)
+    VALUES('cad4f149-78d6-45e3-b4c9-649cb1695ee6','strike-account','eval-hist','cross-hist',NULL,'ENTRY','KXBTC15M-26NOV271745-45','NO','TERMINAL','{}'::jsonb,'{"strategyId":"v13-champion-2-c52-confirm53"}'::jsonb,$1,$2,$2,'v13p-cad4f149-78d6-45e3-b4c9-649cb1695ee6',0,0,300,true)`,
+  [scope.policyHash, "c".repeat(64)]);
+  await pool.query(`INSERT INTO v13_production_position(id,account_id,market,side,quantity_hundredths,basis_micros)
+    VALUES('cad4f149-78d6-45e3-b4c9-649cb1695ee6','strike-account','KXBTC15M-26NOV271745-45','NO',0,0)`);
+  await pool.query(`INSERT INTO v13_production_intent(id, account_id, parent_id, kind, market, side, state, request, decision, policy_hash,
+    fee_fingerprint, capability_digest, client_order_id, reserved_micros, exit_fee_micros, filled_hundredths, terminal)
+    VALUES('b34b4059-27ce-4894-a160-989815657ec9','strike-account','cad4f149-78d6-45e3-b4c9-649cb1695ee6','EXIT','KXBTC15M-26NOV271745-45','NO','UNKNOWN',
+    '{"clientOrderId":"v13p-b34b4059-27ce-4894-a160-989815657ec9","market":"KXBTC15M-26NOV271745-45","side":"NO","action":"SELL","reduceOnly":true}'::jsonb,
+    '{"strategyId":"v13-champion-2-c52-confirm53"}'::jsonb,$1,$2,$2,'v13p-b34b4059-27ce-4894-a160-989815657ec9',0,0,0,false)`,
+  [scope.policyHash, "c".repeat(64)]);
+  const cashBefore = (await pool.query("SELECT cash_micros::text, reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
+  const exchange = new FixtureExchange(fixture().costs.fees);
+  const host: StrikeWorkerHost = {
+    now: () => exchange.now,
+    accounts: async () => [{ accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111", policyHash: scope.policyHash }],
+    custody: account => new PostgresStrikeCustody(pool, account.accountId, account.policyHash),
+    observe: async () => {
+      const x = fixture();
+      x.market.settlement.nowMs = exchange.now;
+      return { ok: true, snapshot: x, implementationHash: implementation, fees: x.costs.fees, exchange, identity, marketFinal: false };
+    },
+    settle: async () => "SETTLED",
+  };
+  startStrikeWorker("strike-worker");
+  const first = await runStrikeWorkerCycle(host);
+  assert.equal(first.ordersSubmitted, 0);
+  assert.equal(exchange.posts.length, 0);
+  const { clearMemoryRecoveryProgress } = await import("./recoveryProgress");
+  clearMemoryRecoveryProgress();
+  const recovered = await recoverStrikePostgresDispatch({
+    custody: new PostgresStrikeCustody(pool, "strike-account", scope.policyHash), exchange, identity,
+    nowMs: exchange.now + 20_000, currentMarket: ticker, marketFinalized: true,
+  });
+  assert.equal(recovered.reason, "ACK_ABSENT_AFTER_FINAL_SETTLEMENT");
+  assert.equal(recovered.ordersSubmitted, 0);
+  const second = await runStrikeWorkerCycle(host);
+  assert.equal(second.ordersSubmitted, 0);
+  assert.equal(exchange.posts.length, 0);
+  const rows = (await pool.query(`SELECT stage, reason_code, facts->>'yesProbability' AS yes_probability,
+      facts->>'currentEvaluatedMarket' AS current_market, facts->>'recoveryMarket' AS recovery_market,
+      facts->>'recoveryIntentId' AS recovery_intent, facts->>'submittedOrdersAreRecovery' AS recovery_flag
+    FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
+  assert.ok(rows.some(row => row.stage === "OBSERVATION" && row.yes_probability !== null));
+  assert.ok(rows.some(row => row.recovery_market === "KXBTC15M-26NOV271745-45" && row.current_market === ticker));
+  assert.ok(rows.every(row => row.recovery_flag !== "true"));
+  const preview = await previewAckAbsentRecovery(pool, {
+    ownerUserId: "11111111-1111-4111-8111-111111111111", accountId: "strike-account",
+    intentId: "b34b4059-27ce-4894-a160-989815657ec9", clientOrderId: "v13p-b34b4059-27ce-4894-a160-989815657ec9",
+    marketFinalized: true, positionFlat: true, exitFills: 0, restingOrder: false, reservedMicros: "0",
+    exchangeOrderPresent: false, observedAtMs: Date.now(), pagesComplete: true,
+  });
+  assert.equal(preview.eligible, true);
+  assert.equal(preview.writesAuthorized, false);
+  const refused = await applyAckAbsentRecovery(pool, {
+    ownerUserId: "11111111-1111-4111-8111-111111111111", accountId: "strike-account",
+    intentId: "b34b4059-27ce-4894-a160-989815657ec9", clientOrderId: "v13p-b34b4059-27ce-4894-a160-989815657ec9",
+    marketFinalized: true, positionFlat: true, exitFills: 0, restingOrder: false, reservedMicros: "0",
+    exchangeOrderPresent: false, observedAtMs: Date.now(), pagesComplete: true,
+  }, "no");
+  assert.equal(refused.applied, false);
+  const applied = await applyAckAbsentRecovery(pool, {
+    ownerUserId: "11111111-1111-4111-8111-111111111111", accountId: "strike-account",
+    intentId: "b34b4059-27ce-4894-a160-989815657ec9", clientOrderId: "v13p-b34b4059-27ce-4894-a160-989815657ec9",
+    marketFinalized: true, positionFlat: true, exitFills: 0, restingOrder: false, reservedMicros: "0",
+    exchangeOrderPresent: false, observedAtMs: Date.now(), pagesComplete: true,
+  }, "AUTHORIZE_STRIKE_ACK_ABSENT_TERMINAL_CORRECTION");
+  assert.equal(applied.applied, true);
+  const cashAfterCorrection = (await pool.query("SELECT cash_micros::text, reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
+  assert.deepEqual(cashAfterCorrection, cashBefore);
+  const resumed = await runStrikeWorkerCycle(host);
+  assert.equal(await new PostgresStrikeCustody(pool, "strike-account", scope.policyHash).unresolved(), undefined);
+  const resumedRows = (await pool.query(`SELECT stage, market_ticker, facts->>'yesProbability' AS yes_probability
+    FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
+  assert.ok(resumedRows.some(row => row.stage === "OBSERVATION" && row.yes_probability !== null && row.market_ticker === ticker));
+  assert.equal(exchange.posts.length, resumed.ordersSubmitted);
+  stopStrikeWorker();
+});
+
+test("lookup timeout, discovered fill, live reservation and wrong identity stay fail-closed", async () => {
+  await seed();
+  await pool.query(`INSERT INTO forward_test_evaluations(id,evaluated_at,market_ticker,btc_price,target,
+    signed_buffer,absolute_buffer,velocity,feed_freshness,fresh_cross,crossing_consumed,crossing_key,signal,
+    direction,qualifying_trigger,reason,entry_offer,position_was_open,previous_side,up_offer,down_offer,
+    btc_provider_age_ms,btc_receive_age_ms,market_age_ms)
+    VALUES('eval-live',now(),$1,0,0,0,0,0,'current',false,false,'cross-live','PASS','NONE',false,'strike_v4',0,false,'NONE',0,0,0,0,0)`, [ticker]);
+  await pool.query(`INSERT INTO v13_production_intent(id, account_id, evaluation_id, crossing_key, kind, market, side, state, request, decision, policy_hash,
+    fee_fingerprint, capability_digest, client_order_id, reserved_micros, exit_fee_micros, filled_hundredths, terminal)
+    VALUES('live-unknown','strike-account','eval-live','cross-live','ENTRY',$1,'YES','UNKNOWN',$2::jsonb,'{}'::jsonb,$3,$4,$4,'v13p-live-unknown',1000,0,0,false)`,
+  [ticker, JSON.stringify({ clientOrderId: "v13p-live-unknown", market: ticker, side: "YES", action: "BUY", contracts: 1, limitMicros: 500000, timeInForce: "IOC", reduceOnly: false }), scope.policyHash, "c".repeat(64)]);
+  const custody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  const timeoutExchange = new FixtureExchange(fixture().costs.fees);
+  timeoutExchange.snapshot = async () => { throw new Error("lookup_timeout"); };
+  const timedOut = await recoverStrikePostgresDispatch({ custody, exchange: timeoutExchange, identity, nowMs: fixture().market.settlement.nowMs, marketFinalized: false });
+  assert.equal(timedOut.reason, "LOOKUP_FAILED");
+  assert.equal(timedOut.ordersSubmitted, 0);
+  const incompleteExchange = new FixtureExchange(fixture().costs.fees);
+  incompleteExchange.snapshot = async () => ({
+    identity, observedAtMs: fixture().market.settlement.nowMs + 20_000, authenticated: true, complete: false, historyFromMs: 0,
+    cashMicros: "100000000", cashExact: true, orders: [], fills: [], settlements: [], positions: [], unexplainedCashActivity: false,
+  });
+  const incompleteLookup = await recoverStrikePostgresDispatch({
+    custody, exchange: incompleteExchange, identity, nowMs: fixture().market.settlement.nowMs + 20_000, marketFinalized: false,
+  });
+  assert.equal(incompleteLookup.reason, "LOOKUP_FAILED");
+  assert.equal(incompleteLookup.lookupResult, "INCOMPLETE_PAGINATION");
+  const wrongSubaccount = new FixtureExchange(fixture().costs.fees);
+  wrongSubaccount.snapshot = async () => ({
+    identity: { ...identity, subaccount: 2 }, observedAtMs: fixture().market.settlement.nowMs + 50_000, authenticated: true, complete: true, historyFromMs: 0,
+    cashMicros: "100000000", cashExact: true, orders: [], fills: [], settlements: [], positions: [], unexplainedCashActivity: false,
+  });
+  const mismatched = await recoverStrikePostgresDispatch({
+    custody, exchange: wrongSubaccount, identity, nowMs: fixture().market.settlement.nowMs + 50_000, marketFinalized: false,
+  });
+  assert.equal(mismatched.reason, "LOOKUP_FAILED");
+  assert.equal(mismatched.lookupResult, "IDENTITY_MISMATCH");
+  const { clearMemoryRecoveryProgress } = await import("./recoveryProgress");
+  clearMemoryRecoveryProgress();
+  const restarted = await recoverStrikePostgresDispatch({
+    custody, exchange: timeoutExchange, identity, nowMs: fixture().market.settlement.nowMs + 50_000, marketFinalized: false,
+  });
+  assert.equal(restarted.lookupSkipped, true);
+  assert.equal(restarted.ordersSubmitted, 0);
+  const found = new FixtureExchange(fixture().costs.fees);
+  found.orders = [{ orderId: "ord-live", request: { clientOrderId: "v13p-live-unknown", market: ticker, side: "YES", action: "BUY", contracts: 1, limitMicros: 500000, timeInForce: "IOC", reduceOnly: false }, filledHundredths: "50", terminal: false }];
+  const matched = await recoverStrikePostgresDispatch({ custody, exchange: found, identity, nowMs: fixture().market.settlement.nowMs + 110_000, marketFinalized: false });
+  assert.equal(["RECOVERED", "RECONCILIATION_REQUIRED"].includes(matched.reason), true);
+  assert.equal(matched.ordersSubmitted, 0);
+  assert.equal(found.posts.length, 0);
+  await seed();
+  await pool.query(`INSERT INTO forward_test_evaluations(id,evaluated_at,market_ticker,btc_price,target,
+    signed_buffer,absolute_buffer,velocity,feed_freshness,fresh_cross,crossing_consumed,crossing_key,signal,
+    direction,qualifying_trigger,reason,entry_offer,position_was_open,previous_side,up_offer,down_offer,
+    btc_provider_age_ms,btc_receive_age_ms,market_age_ms)
+    VALUES('eval-res',now(),'KXBTC15M-26NOV271745-45',0,0,0,0,0,'current',false,false,'cross-res','PASS','NONE',false,'legacy',0,false,'NONE',0,0,0,0,0)`);
+  await pool.query(`INSERT INTO v13_production_intent(id, account_id, evaluation_id, crossing_key, parent_id, kind, market, side, state, request, decision, policy_hash,
+    fee_fingerprint, capability_digest, client_order_id, reserved_micros, exit_fee_micros, filled_hundredths, terminal)
+    VALUES('reserved-parent','strike-account','eval-res','cross-res',NULL,'ENTRY','KXBTC15M-26NOV271745-45','NO','TERMINAL','{}'::jsonb,'{}'::jsonb,$1,$2,$2,'v13p-reserved-parent',0,0,300,true)`,
+  [scope.policyHash, "c".repeat(64)]);
+  await pool.query(`INSERT INTO v13_production_position(id,account_id,market,side,quantity_hundredths,basis_micros)
+    VALUES('reserved-parent','strike-account','KXBTC15M-26NOV271745-45','NO',0,0)`);
+  await pool.query(`INSERT INTO v13_production_intent(id, account_id, parent_id, kind, market, side, state, request, decision, policy_hash,
+    fee_fingerprint, capability_digest, client_order_id, reserved_micros, exit_fee_micros, filled_hundredths, terminal)
+    VALUES('reserved-exit','strike-account','reserved-parent','EXIT','KXBTC15M-26NOV271745-45','NO','DISPATCHED','{}'::jsonb,'{}'::jsonb,$1,$2,$2,'v13p-reserved-exit',0,0,0,false)`,
+  [scope.policyHash, "c".repeat(64)]);
+  await pool.query("UPDATE v13_production_account SET reserved_micros=500 WHERE id='strike-account'");
+  const reserved = await recoverStrikePostgresDispatch({
+    custody: new PostgresStrikeCustody(pool, "strike-account", scope.policyHash), exchange: new FixtureExchange(fixture().costs.fees),
+    identity, nowMs: fixture().market.settlement.nowMs, marketFinalized: true,
+  });
+  assert.equal(reserved.reason, "ACK_UNKNOWN");
+  await pool.query("UPDATE v13_production_account SET reserved_micros=0 WHERE id='strike-account'");
+  const openMarket = await recoverStrikePostgresDispatch({
+    custody: new PostgresStrikeCustody(pool, "strike-account", scope.policyHash), exchange: new FixtureExchange(fixture().costs.fees),
+    identity, nowMs: fixture().market.settlement.nowMs + 20_000, marketFinalized: false,
+  });
+  assert.equal(openMarket.reason, "ACK_UNKNOWN");
+  const preview = await previewAckAbsentRecovery(pool, {
+    ownerUserId: "11111111-1111-4111-8111-111111111111", accountId: "strike-account", intentId: "reserved-exit",
+    clientOrderId: "v13p-reserved-exit", marketFinalized: true, positionFlat: true, exitFills: 0, restingOrder: false,
+    reservedMicros: "500", exchangeOrderPresent: false, observedAtMs: Date.now(), pagesComplete: true,
+  });
+  assert.equal(preview.eligible, false);
+  const incomplete = await previewAckAbsentRecovery(pool, {
+    ownerUserId: "11111111-1111-4111-8111-111111111111", accountId: "strike-account", intentId: "reserved-exit",
+    clientOrderId: "v13p-reserved-exit", marketFinalized: true, positionFlat: true, exitFills: 0, restingOrder: false,
+    reservedMicros: "0", exchangeOrderPresent: false, observedAtMs: Date.now(), pagesComplete: false,
+  });
+  assert.equal(incomplete.eligible, false);
+  const mismatch = await previewAckAbsentRecovery(pool, {
+    ownerUserId: "22222222-2222-4222-8222-222222222222", accountId: "strike-account", intentId: "reserved-exit",
+    clientOrderId: "v13p-reserved-exit", marketFinalized: true, positionFlat: true, exitFills: 0, restingOrder: false,
+    reservedMicros: "0", exchangeOrderPresent: false, observedAtMs: Date.now(), pagesComplete: true,
+  });
+  assert.equal(mismatch.reason, "owner_mismatch");
+});
+
 
