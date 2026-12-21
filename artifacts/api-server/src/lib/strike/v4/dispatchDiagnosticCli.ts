@@ -116,12 +116,18 @@ async function main() {
   const results = [];
   try {
     for (const intentId of INTENTS) {
-      const local = (await pool.query(`SELECT i.id, i.account_id, i.kind, i.market, i.state, i.terminal,
+      const local = (await pool.query(`SELECT i.id, i.account_id, i.kind, i.market, i.side, i.state, i.terminal,
         i.client_order_id, i.exchange_order_id, i.filled_hundredths::text AS filled_hundredths,
-        a.owner_user_id, a.subaccount, a.exchange_index,
-        COALESCE((SELECT sum(quantity_hundredths) FROM v13_production_position p WHERE p.account_id=a.id),0)::text AS open_qty
+        i.reserved_micros::text AS intent_reserved, i.parent_id, i.created_at, i.request,
+        a.owner_user_id, a.subaccount, a.exchange_index, a.cash_micros::text, a.reserved_micros::text AS account_reserved,
+        COALESCE((SELECT sum(quantity_hundredths) FROM v13_production_position p WHERE p.account_id=a.id),0)::text AS open_qty,
+        COALESCE((SELECT quantity_hundredths FROM v13_production_position p WHERE p.account_id=a.id AND p.market=i.market),0)::text AS market_qty,
+        (SELECT realized_pnl_micros::text FROM v13_production_position p WHERE p.account_id=a.id AND p.market=i.market) AS realized_pnl_micros,
+        parent.client_order_id AS parent_client_order_id, parent.exchange_order_id AS parent_exchange_order_id,
+        parent.filled_hundredths::text AS parent_filled, parent.state AS parent_state, parent.terminal AS parent_terminal
         FROM v13_production_intent i
         JOIN v13_production_account a ON a.id = i.account_id
+        LEFT JOIN v13_production_intent parent ON parent.id = i.parent_id
         WHERE i.id = $1`, [intentId])).rows[0];
       if (!local) {
         results.push({ intentId, ok: false, reason: "intent_missing" });
@@ -150,9 +156,14 @@ async function main() {
         body => ({ ok: true as const, body }),
         (error: unknown) => ({ ok: false as const, status: error instanceof KalshiApiError ? error.status ?? null : null, type: error instanceof KalshiApiError ? error.type : error instanceof Error ? error.name : "NETWORK_ERROR" }),
       );
+      const positions = await pages(creds, "/trade-api/v2/portfolio/positions", "?limit=200&subaccount=1&exchange_index=2", "market_positions");
+      const balance = await getScopedKalshiJson(creds, "/trade-api/v2/portfolio/balance", "?subaccount=1&exchange_index=2", fetch, PERSONAL_KALSHI_HOST).then(
+        body => ({ ok: true as const, body }),
+        (error: unknown) => ({ ok: false as const, status: error instanceof KalshiApiError ? error.status ?? null : null, type: error instanceof KalshiApiError ? error.type : error instanceof Error ? error.name : "NETWORK_ERROR" }),
+      );
       creds = null;
       const historicalFillsOk = historicalFills.ok || historicalFills.status === 404;
-      const pagesComplete = currentOrders.ok && historicalOrders.ok && currentFills.ok && historicalFillsOk;
+      const pagesComplete = currentOrders.ok && historicalOrders.ok && currentFills.ok && historicalFillsOk && positions.ok;
       const match = matchDispatchHistory({
         clientOrderId: local.client_order_id,
         market: local.market,
@@ -162,7 +173,12 @@ async function main() {
       });
       const marketBody = market.ok && market.body && typeof market.body === "object" ? (market.body as { market?: Record<string, unknown> }).market : null;
       const marketFinalized = marketBody?.status === "finalized" || marketBody?.status === "settled";
-      const positionFlat = local.open_qty === "0";
+      const positionFlat = local.open_qty === "0" && local.market_qty === "0";
+      const request = local.request && typeof local.request === "object" ? local.request as Record<string, unknown> : {};
+      const restingMatch = [...currentOrders.rows, ...historicalOrders.rows].some(row =>
+        text(row.client_order_id) === local.client_order_id && ["resting", "pending"].includes(String(row.status ?? "").toLowerCase()));
+      const exchangePositionRows = positions.ok ? positions.rows.filter(row => text(row.ticker) === local.market || text(row.market_ticker) === local.market) : [];
+      const balanceBody = balance.ok && balance.body && typeof balance.body === "object" ? balance.body as Record<string, unknown> : null;
       const intent: LocalIntent = {
         id: local.id, clientOrderId: local.client_order_id, state: local.state, terminal: local.terminal,
         exchangeOrderId: local.exchange_order_id, filledHundredths: String(local.filled_hundredths), kind: local.kind,
@@ -175,6 +191,17 @@ async function main() {
         subaccount: 1,
         exchangeIndex: 2,
         market: local.market,
+        side: local.side,
+        kind: local.kind,
+        action: typeof request.action === "string" ? request.action : null,
+        reduceOnly: request.reduceOnly === true,
+        createdAt: local.created_at,
+        parentId: local.parent_id,
+        parentClientOrderId: local.parent_client_order_id,
+        parentExchangeOrderId: local.parent_exchange_order_id,
+        parentFilledHundredths: local.parent_filled,
+        parentState: local.parent_state,
+        parentTerminal: local.parent_terminal,
         clientOrderId: local.client_order_id,
         localState: local.state,
         localTerminal: local.terminal,
@@ -186,6 +213,8 @@ async function main() {
         historicalOrders: historicalOrders.ok ? true : { status: historicalOrders.status, type: historicalOrders.type, detail: historicalOrders.detail ?? null },
         currentFills: currentFills.ok ? true : { status: currentFills.status, type: currentFills.type, detail: currentFills.detail ?? null },
         historicalFills: historicalFills.ok ? true : historicalFills.status === 404 ? "unavailable" : { status: historicalFills.status, type: historicalFills.type, detail: historicalFills.detail ?? null },
+        positionsRead: positions.ok ? true : { status: positions.status, type: positions.type, detail: positions.detail ?? null },
+        balanceRead: balance.ok ? true : { status: balance.status, type: "type" in balance ? balance.type : null },
         marketRead: market.ok ? true : { status: market.status, type: "type" in market ? market.type : null },
         currentOrderRows: currentOrders.rows.length,
         historicalOrderRows: historicalOrders.rows.length,
@@ -198,10 +227,25 @@ async function main() {
         exchangeStatus: match.hit?.status ?? null,
         exchangeFilledHundredths: match.hit?.filledHundredths ?? null,
         exchangeFillCount: match.fillCount,
+        restingOrder: restingMatch,
         marketStatus: marketBody?.status ?? null,
         marketResult: marketBody?.result ?? null,
         marketFinalized,
         positionFlat,
+        localOpenQty: local.open_qty,
+        localMarketQty: local.market_qty,
+        realizedPnlMicros: local.realized_pnl_micros,
+        cashMicros: local.cash_micros,
+        reservedMicros: local.account_reserved,
+        intentReservedMicros: local.intent_reserved,
+        exchangeMarketPositions: exchangePositionRows.map(row => ({
+          ticker: text(row.ticker) ?? text(row.market_ticker),
+          position: row.position ?? row.position_fp ?? null,
+        })),
+        exchangeBalance: balanceBody ? {
+          balance: balanceBody.balance ?? null,
+          portfolioValue: balanceBody.portfolio_value ?? null,
+        } : null,
         proposal,
         ordersSubmitted: 0,
         writes: 0,
