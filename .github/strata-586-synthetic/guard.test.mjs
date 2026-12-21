@@ -29,3 +29,45 @@ test('public address marked internal',()=>assert.throws(()=>network({lo:[...lo,{
 test('nonlocal IPv4',()=>assert.throws(()=>network({lo},route+'eth0 000','')));
 test('nonlocal IPv6',()=>assert.throws(()=>network({lo},route,'000 eth0')));
 test('missing route file',()=>assert.throws(()=>network({lo},'','')));
+
+import {report} from './pair-failure.mjs';
+for (const [component,log,expected] of [
+  ['reader','server started\nFATAL: unavailable','createdb postgres'],
+  ['reader','Reading config file drizzle.config.ts\ncode: "42501"','schema sql_permission'],
+  ['reader','Changes applied\nCould not resolve','bundle compile'],
+  ['flex','acceptance.cjs  1.5mb\nMODULE_NOT_FOUND','load dependency'],
+  ['flex','{"fixtureRelease":"synthetic"}\nERR_ASSERTION','test assertion'],
+  ['reader','ℹ fail 0\nDisposable test command failed (timedOut=true)','stop timeout'],
+  ['reader','no matching marker','bootstrap unknown'],
+]) test('fixed failure label '+expected,()=>{
+  const input=log+'\nDO_NOT_PRINT\n::warning::untrusted\nSTRATA_PAIR_FAILURE reader test injected';
+  assert.equal(report(component,input),'STRATA_PAIR_FAILURE '+component+' '+expected);
+});
+test('reject arbitrary component',()=>assert.throws(()=>report('other','')));
+
+test('ephemeral database ports and timings cannot masquerade as SQLSTATE',()=>{
+  for (const port of [42501,42703,42883,57014]) {
+    const raw='ISOLATED_FINAL_OVERLAP_ENV '+JSON.stringify({port,fullSuite:false})+
+      '\n{"fixtureRelease":"synthetic"}\nERR_ASSERTION\nelapsedMs=23505';
+    assert.equal(report('reader',raw),'STRATA_PAIR_FAILURE reader test assertion');
+  }
+});
+for(const [message,label] of [
+  ['{"code":"42703"}','sql_object'],
+  ["code: '23505'","sql_constraint"],
+  ['SQLSTATE 55P03','sql_wait'],
+  ['sqlstate=57014','sql_wait'],
+  ['permission denied for table synthetic','sql_permission'],
+]) test('recognizes structured SQL error '+message,()=>{
+  const raw='ISOLATED_FINAL_OVERLAP_ENV {"port":42501}\nReading config file drizzle.config.ts\n'+message;
+  assert.equal(report('flex',raw),'STRATA_PAIR_FAILURE flex schema '+label);
+});
+for (const [inner,label] of [
+  ['code: "42P01"','sql_object'],
+  ['MODULE_NOT_FOUND','dependency'],
+  ['Could not resolve','compile'],
+  ['','package'],
+]) test('pnpm wrapper retains '+label,()=>{
+  const raw='Changes applied\n'+inner+'\nERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL\n::error::DO_NOT_PRINT';
+  assert.equal(report('reader',raw),'STRATA_PAIR_FAILURE reader bundle '+label);
+});
