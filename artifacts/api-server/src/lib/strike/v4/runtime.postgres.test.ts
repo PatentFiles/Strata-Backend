@@ -12,6 +12,7 @@ import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgre
 import { applyAckAbsentRecovery, previewAckAbsentRecovery } from "./historicalRecovery";
 import { digest, PARAMETER_HASH } from "./spec";
 import { runStrikeWorkerCycle, startStrikeWorker, stopStrikeWorker, type StrikeWorkerHost } from "./worker";
+import { createStrikeOwnerSession } from "./ownerSession";
 
 process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = "true";
 
@@ -447,4 +448,63 @@ test("96 quarter-hour rollovers keep reservations closed and never resubmit", as
   assert.equal(account.cash_micros, "100000000");
   assert.equal(submitted, 0);
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_intent WHERE account_id='strike-account'")).rows[0].n, 0);
+});
+
+test("owner START claims the lease and a flat STOP releases it without changing cash", async () => {
+  await seed();
+  await pool.query(`CREATE TABLE IF NOT EXISTS private.strata_owner_bot_selection (
+    execution_account_id text PRIMARY KEY, owner_user_id uuid NOT NULL, bot_id text NOT NULL,
+    bot_fingerprint text NOT NULL, policy_hash text NOT NULL, release_sha text NOT NULL,
+    revision bigint NOT NULL DEFAULT 1, request_id uuid NOT NULL, approved_at timestamptz NOT NULL DEFAULT now())`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS private.kalshi_account_worker_lease (
+    execution_account_id text PRIMARY KEY, owner_user_id uuid NOT NULL, holder_id text, fencing_token bigint NOT NULL DEFAULT 1,
+    state text NOT NULL, account_kill boolean NOT NULL DEFAULT false, arm_requested boolean NOT NULL DEFAULT false,
+    credential_fingerprint text, heartbeat_at timestamptz, released_at timestamptz)`);
+  await pool.query(`INSERT INTO private.strata_owner_bot_selection(execution_account_id, owner_user_id, bot_id, bot_fingerprint, policy_hash, release_sha, request_id)
+    VALUES('strike-account','11111111-1111-4111-8111-111111111111','strike-quantitative-v4',$1,$2,$3,$4)`,
+  ["d".repeat(64), scope.policyHash, "e".repeat(40), randomUUID()]);
+  const leaseColumns = (await pool.query(`SELECT column_name, is_nullable FROM information_schema.columns
+    WHERE table_schema='private' AND table_name='kalshi_account_worker_lease'`)).rows;
+  const required = new Set(leaseColumns.filter(row => row.is_nullable === "NO").map(row => String(row.column_name)));
+  if (required.has("financial_account_id") || required.has("vault_secret_id")) {
+    // Disposable v13 schema may omit the production lease parents. The owner
+    // session only reads and updates the lease identity columns.
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease DROP CONSTRAINT IF EXISTS kalshi_account_worker_lease_account_owner_fk");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease DROP CONSTRAINT IF EXISTS kalshi_account_worker_lease_connection_fk");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN financial_account_id DROP NOT NULL");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN provider_connection_id DROP NOT NULL");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN vault_secret_id DROP NOT NULL");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN credential_fingerprint DROP NOT NULL");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN heartbeat_at DROP NOT NULL");
+  }
+  await pool.query(`INSERT INTO private.kalshi_account_worker_lease(execution_account_id, owner_user_id, holder_id, fencing_token, state, account_kill, arm_requested, credential_fingerprint, heartbeat_at, released_at)
+    VALUES('strike-account','11111111-1111-4111-8111-111111111111','fixture',1,'released',false,false,$1,now(),now())
+    ON CONFLICT (execution_account_id) DO UPDATE SET state='released', arm_requested=false, account_kill=false, released_at=now()`, [identity.keyFingerprint]);
+  // STOP refuses to release a lease unless exposure can be verified. The
+  // disposable v13 schema does not install the emergency-exit reservation table.
+  await pool.query(`CREATE TABLE IF NOT EXISTS private.strata_emergency_exit_reservations (
+    execution_account_id text NOT NULL, client_order_id text, state text NOT NULL)`);
+  const before = (await pool.query("SELECT cash_micros::text, reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
+  const session = createStrikeOwnerSession(pool);
+  try {
+  const refused = await session.start({ userId: "11111111-1111-4111-8111-111111111111", accountId: "strike-account", action: "ARM" });
+  assert.equal(refused.workerStarted, false);
+  const started = await session.start({ userId: "11111111-1111-4111-8111-111111111111", accountId: "strike-account", action: "START" });
+  assert.equal(started.ok === true && started.workerStarted === true, true, JSON.stringify(started));
+  assert.equal(session.isScheduled("11111111-1111-4111-8111-111111111111", "strike-account"), true);
+  assert.equal((await pool.query("SELECT state, arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0].state, "owned");
+  const stopped = await session.stop({ userId: "11111111-1111-4111-8111-111111111111", accountId: "strike-account", action: "STOP" });
+  assert.equal(stopped.workerStopped, true, JSON.stringify(stopped));
+  assert.equal(stopped.managingExposure, false);
+  assert.equal(session.isScheduled("11111111-1111-4111-8111-111111111111", "strike-account"), false);
+  const lease = (await pool.query("SELECT state, arm_requested, account_kill FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0];
+  assert.equal(lease.state, "released");
+  assert.equal(lease.arm_requested, false);
+  assert.equal(lease.account_kill, false);
+  const after = (await pool.query("SELECT cash_micros::text, reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
+  assert.deepEqual(after, before);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_intent WHERE account_id='strike-account'")).rows[0].n, 0);
+  } finally {
+    await session.quiesce?.();
+  }
 });
