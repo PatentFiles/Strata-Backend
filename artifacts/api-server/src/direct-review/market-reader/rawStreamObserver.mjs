@@ -1,3 +1,4 @@
+import {authenticatedMarketStatus} from './marketStatus.mjs';
 import {OrderBooks, offers} from '../../lib/strategies/matchedReplay/book.ts';
 import {ObservationContinuity} from './marketDataContinuity.mjs';
 
@@ -30,10 +31,17 @@ export class RawStreamObserver {
     this.#latestDepth=undefined;this.#data.disconnected(epoch);this.#channels=undefined;this.#books=undefined;this.#lifecycle=undefined;
     return false;
   }
+  needsStatus(epoch){
+    const t=this.#target,now=this.#clock();
+    return epoch===this.#data.epoch&&!!this.#latestDepth&&!this.#lifecycle&&!this.#terminalBook&&
+      t.openMs<=now&&now<t.closeMs&&this.#latestDepth.sourceAtMs>=t.openMs&&
+      boundedTime(this.#latestDepth.sourceAtMs,now);
+  }
   async observe(readRest,signal){
     const epoch=this.#data.epoch;
     const r=await this.#data.observe(readRest,signal),d=this.#latestDepth;
-    if(!r.ready||r.source!=='STREAM'||!d||epoch!==this.#data.epoch||
+    const verified=r.source==='STREAM'||(r.source==='REST_STATUS_STREAM_BOOK'&&authenticatedMarketStatus(r.meta));
+    if(!r.ready||!verified||!d||epoch!==this.#data.epoch||
        d.epoch!==epoch||d.sequence!==r.book.bookSequence||d.sourceAtMs!==r.book.observedAtMs)return r;
     const current=Object.freeze({...r});
     // The report's in-process identity is the token; no marker or plain
@@ -43,9 +51,10 @@ export class RawStreamObserver {
   }
   readCompletedDepth(report,{ticker,side,limitTicks,contracts,nowMs}){
     const depth=report&&this.#depthProofs.get(report);
+    const life=report?.source==='REST_STATUS_STREAM_BOOK'?report.meta:this.#lifecycle;
     if(!depth||depth!==this.#latestDepth||depth.epoch!==this.#data.epoch||this.#terminalBook||
-       !this.#lifecycle||this.#lifecycle.ticker!==ticker||this.#target.ticker!==ticker||
-       !boundedTime(this.#lifecycle.observedAtMs,nowMs)||!boundedTime(depth.sourceAtMs,nowMs)||
+       !life||life.ticker!==ticker||this.#target.ticker!==ticker||
+       !boundedTime(life.observedAtMs,nowMs)||!boundedTime(depth.sourceAtMs,nowMs)||
        depth.confirmedAtMs>nowMs||nowMs>=this.#target.closeMs||
        (side!=='YES'&&side!=='NO')||!safe(limitTicks)||limitTicks<1||limitTicks>=10000||
        !safe(contracts)||contracts<1||contracts>1000000)return null;
@@ -55,7 +64,7 @@ export class RawStreamObserver {
     return Object.freeze({enough:available>=contracts*100,sourceAtMs:depth.sourceAtMs,
       bookSequence:depth.sequence,executionAuthority:'NONE'});
   }
-  onFrame(epoch,raw,receivedAtMs){
+  onFrame(epoch,raw,receivedAtMs,allowStatus=false){
     if(epoch!==this.#data.epoch||!this.#channels)return false;
     const fail=()=>this.#terminalBook?false:this.disconnect(epoch);
     if(!payloadObject(raw)||!payloadObject(raw.msg)||!safe(raw.seq)||raw.seq<1||
@@ -92,23 +101,33 @@ export class RawStreamObserver {
         return deliver({...t,exchangeIndex:t.exchangeIndex,status:'inactive',result:m.result??null,
           ...(decisive?{finality:'EXACT_MARKET_TERMINAL'}:{}),observedAtMs:raw.sending_ts_ms});
       }
-      if(!['created','activated','metadata_updated'].includes(m.event_type))return fail();
+      if(!['created','activated','metadata_updated'].includes(m.event_type)||
+         (m.is_deactivated!==undefined&&m.is_deactivated!==false)||
+         (m.result!=null&&m.result!==''))return fail();
       if(m.event_type==='metadata_updated'){
         // The documented metadata frame need not repeat active state or identity
         // fields. Compare its strike to existing exact state, without extending it.
         if(m.strike_type!=='greater_or_equal'||!Number.isFinite(m.floor_strike)||
            m.floor_strike<=0||m.cap_strike!=null)return fail();
-        if(this.#lifecycle&&this.#lifecycle.strike!==m.floor_strike)return fail();
+        if((this.#lifecycle&&this.#lifecycle.strike!==m.floor_strike)||
+           (allowStatus&&m.floor_strike!==t.strike))return fail();
         return deliver();
       }
       const fields=m.event_type==='created'?m.additional_metadata:m;
       const complete=payloadObject(fields)&&m.exchange_index===t.exchangeIndex&&m.open_ts===t.openMs/1000&&m.close_ts===t.closeMs/1000
         &&fields.strike_type==='greater_or_equal'&&Number.isFinite(fields.floor_strike)&&fields.floor_strike>0
         &&fields.cap_strike==null;
+      // A sparse reactivation cannot itself supply status. Permit only the
+      // exact signed status path to corroborate it, never fill absent fields.
+      if(!complete&&allowStatus&&m.event_type==='activated'&&!this.#lifecycle&&
+         m.additional_metadata===undefined&&m.cap_strike==null&&m.result==null&&
+         (m.strike_type===undefined||m.strike_type==='greater_or_equal')&&
+         (m.floor_strike===undefined||m.floor_strike===t.strike))return deliver();
       if(!complete){
         // A partial event cannot refresh, authorize or preserve old evidence.
         return fail();
       }
+      if(allowStatus&&fields.floor_strike!==t.strike)return fail();
       if(m.event_type!=='activated'&&!this.#lifecycle)return deliver();
       if(this.#lifecycle&&this.#lifecycle.strike!==fields.floor_strike)return fail();
       if(m.event_type==='created')return fail();
