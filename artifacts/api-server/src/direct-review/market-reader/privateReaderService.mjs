@@ -1,0 +1,117 @@
+import {createServer} from 'node:http';
+import {createHash} from 'node:crypto';
+import express from 'express';
+import {lstat,chmod,unlink} from 'node:fs/promises';
+import {dirname} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {composeReaderBroker} from './composeReaderBroker.mjs';
+import {kalshiFixedReader} from './fixedKalshiReader.mjs';
+const SOCKET_PATH='wss://api.elections.kalshi.com/trade-api/ws/v2';
+const ID=/^[a-f0-9]{64}$/;
+const TICKER=/^KXBTC15M-[A-Z0-9]{5,90}-[0-9]{2}$/;
+const safe=(o)=>o&&Object.getPrototypeOf(o)===Object.prototype;
+const no=()=>Error('private_reader_refused');
+export function kalshiNodeSocket(url,headers){
+ if(url!==SOCKET_PATH||process.versions.node.split('.')[0]!=='24')throw no();
+ return new WebSocket(url,{headers}); // Node24 extension, pinned deployment runtime.
+}
+async function body(req){
+ const buf=[];let n=0;
+ for await(const b of req){n+=b.length;if(n>1024)throw no();buf.push(b)}
+ const v=JSON.parse(Buffer.concat(buf).toString());
+ if(!safe(v)||Object.keys(v).length!==2||typeof v.id!=='string'||!ID.test(v.id)||
+   typeof v.ticker!=='string'||!TICKER.test(v.ticker))throw no();
+ return v;
+}
+function json(res,status,data){
+ res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'private, no-store'});res.end(JSON.stringify(data));
+}
+export async function startPrivateReaderService(options){
+ if(options?.mode!=='private-reader-orders-disabled'||typeof options.socketPath!=='string'||
+   typeof options.authMiddleware!=='function'||typeof options.resolveCurrentOwnerGrant!=='function'||typeof options.timeLimitMs!=='number'||
+   !Number.isSafeInteger(options.timeLimitMs)||options.timeLimitMs<50||options.timeLimitMs>15000)return null;
+ const dir=await lstat(dirname(options.socketPath));
+ if(!dir.isDirectory()||dir.mode&0o077||dir.uid!==process.getuid())throw no();
+ const transport=kalshiFixedReader({
+   socketFactory:options.socketFactory??kalshiNodeSocket,
+   httpsFetch:options.inventoryFetch??fetch,
+   timeoutMs:Math.floor(options.timeLimitMs*0.8),
+   resolveExactTarget:options.resolveExactTarget,
+ });
+ const broker=await composeReaderBroker({...options.brokerConfig,fixedProviderTransport:transport});
+ if(!broker)return null;
+ const app=express();app.disable('x-powered-by');
+ app.post('/reader/verify-pair',options.authMiddleware,async(req,res)=>{
+  try{
+   if(req.url!=='/reader/verify-pair'||req.method!=='POST'||req.headers['content-type']!=='application/json'){
+     json(res,404,{ok:false});return;
+   }
+   const match=/^Bearer ([A-Za-z0-9_.-]{20,1024})$/.exec(req.headers.authorization??'');
+   if(!match){json(res,401,{ok:false});return}
+   const params=await body(req);const signal=AbortSignal.timeout(options.timeLimitMs);
+   const grant=await options.resolveCurrentOwnerGrant(res.locals.strata?.subject,params.id,params.ticker,signal);
+   if(!grant||grant.reference!==params.id||grant.aal!=='aal2'||grant.ordersDisabled!==true){
+     json(res,403,{ok:false});return;
+   }
+   signal.throwIfAborted();
+   const reply=await broker.openForVerifiedReader(params.id,grant.scope,params.ticker,signal);
+   // Do not return frame payload/auth/credentials/transport details to consumer.
+   json(res,200,{ok:true,paired:reply?.paired===true,observationsVerified:reply?.observationsVerified===true});
+  }catch{
+   if(!res.headersSent&&!res.destroyed)json(res,409,{ok:false});
+  }
+ });
+
+ if(typeof options.consumeEnrollmentOwnerGrant==='function'&&typeof options.approveProviderEnrollment==='function'){
+   app.post('/reader/enroll',options.authMiddleware,async(req,res)=>{
+     try {
+       if(req.headers['content-type']!=='application/json'){json(res,404,{ok:false});return}
+       const params=await body(req), subject=res.locals.strata?.subject;
+       if(typeof subject!=='string'){json(res,403,{ok:false});return}
+       const signal=AbortSignal.timeout(options.timeLimitMs);
+       // Separate trusted, provider-capable owner intent. No bearer/private key is
+       // accepted from this request; the fixture supplies a private issuer function.
+       const authority=await options.approveProviderEnrollment(Object.freeze({ownerId:subject,reference:params.id,ticker:params.ticker}),signal);
+       if(authority?.approved!==true||authority.requestReference!==params.id||
+          authority.ownerId!==subject||authority.ticker!==params.ticker||
+          !Number.isSafeInteger(authority.expiresMs)||authority.expiresMs<=Date.now()){
+         json(res,403,{ok:false});return;
+       }
+       signal.throwIfAborted();
+       const grant=await options.consumeEnrollmentOwnerGrant(subject,params.id,params.ticker,signal);
+       if(!grant||grant.reference!==params.id||grant.aal!=='aal2'||grant.ordersDisabled!==true||
+          grant.scope?.sessionDigest!==authority.sessionDigest||
+          grant.scope?.releaseSha!==authority.releaseSha||
+          grant.scope?.subaccount!==authority.subaccount||
+          grant.scope?.exchangeIndex!==authority.exchangeIndex||
+          !Array.isArray(authority.scopes)||authority.scopes.length!==1||authority.scopes[0]!=='read'||
+          Date.now()>=authority.expiresMs){json(res,403,{ok:false});return;}
+       const deterministic=createHash('sha256').update(JSON.stringify([grant.scope.ownerId,grant.scope.accountId])).digest('hex');
+       if(deterministic!==params.id){json(res,403,{ok:false});return}
+       const stage=await broker.stage(grant.scope);
+       if(stage.id!==params.id||stage.status!=='STAGED'||Date.now()>=authority.expiresMs){
+         json(res,409,{ok:false});return;
+       }
+       signal.throwIfAborted();
+       const result=await broker.beginExplicitEnrollment(stage.id,grant.scope,authority);
+       if(result.status!=='OUTCOME_UNKNOWN'){json(res,409,{ok:false});return;}
+       // Even a provider 2xx is an unknown enrollment until independent readback.
+       json(res,202,{ok:true,registrationVerified:false,reconcileOnly:true});
+     }catch{
+       if(!res.headersSent&&!res.destroyed)json(res,409,{ok:false});
+     }
+   });
+ }
+ app.use((_req,res)=>json(res,404,{ok:false}));
+ const server=createServer({maxHeaderSize:4096,requestTimeout:options.timeLimitMs,headersTimeout:options.timeLimitMs},app);
+ await new Promise((ok,bad)=>server.once('error',bad).listen(options.socketPath,ok));
+ try{await chmod(options.socketPath,0o600)}catch(e){await new Promise(ok=>server.close(ok));throw e}
+ return Object.freeze({broker,close:()=>new Promise((ok,bad)=>{
+   server.close(error=>error?bad(error):unlink(options.socketPath).then(ok,e=>e.code==='ENOENT'?ok():bad(e)));
+ })});
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
+ // Executable deliberately cannot bootstrap live secret/provider enrollment from env.
+ // A separate audited private host main must inject verified auth+custody ports.
+ process.stdout.write('private-reader: disabled (private composition not configured)\n');
+}
