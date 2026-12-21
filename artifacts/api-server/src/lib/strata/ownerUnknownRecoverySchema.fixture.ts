@@ -65,6 +65,7 @@ export async function installFullRecoverySchema(db:Query){
   // 0054 runs in the drizzle chain before the selection table exists. Reapply
   // after that table is installed so strike remains a permitted saved identity.
   await db.query(readFileSync(resolve(schemaRoot,'lib/db/drizzle/0054_warren_strike_bot_selection.sql'),'utf8'));
+  await db.query(readFileSync(resolve(schemaRoot,'lib/db/drizzle/0055_strike_selection_runtime_delete.sql'),'utf8'));
 
  }finally{await db.query('ROLLBACK');await db.query('RESET ROLE');}
  return sourceManifest();
