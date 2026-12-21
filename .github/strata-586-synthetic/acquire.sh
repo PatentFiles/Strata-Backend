@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-cd /q
+# WORKDIR is already /q. A redundant cd exports OLDPWD before the guard.
+test "$(pwd -P)" = /q
 node guard.mjs inputs
 test "$(node -p 'process.versions.node.split(".")[0]')" = 24
 test "$(pnpm --version)" = 9.15.9

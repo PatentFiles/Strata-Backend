@@ -29,7 +29,8 @@ jobs:
           [[ "$HARNESS_HEAD" =~ ^[a-f0-9]{40}$ && "$HARNESS_HEAD" == "$GITHUB_SHA" ]]
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF" = refs/heads/main
-          base=d19655a467b23713392d30fef3670eaa1cc70a8f
+          base=746af311a098521ee97d1543a26413f063fd74ac
+          tested_app=d19655a467b23713392d30fef3670eaa1cc70a8f
           root="$(mktemp -d "$RUNNER_TEMP/strata586.XXXXXXXX")"
           cd "$root"
           export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
@@ -43,11 +44,14 @@ jobs:
           # The sole first-parent change allowed is this reviewed workflow and its payload.
           test "$(git -C review rev-parse "$HARNESS_HEAD^1")" = "$base"
           scope=.github/strata-586-synthetic
+          test "$(git -C review rev-parse "$base^1")" = "$tested_app"
           git -C review diff --quiet "$base" "$HARNESS_HEAD" -- . \
+            ":(exclude)$scope/**" ':(exclude).github/workflows/strata-586-synthetic.yml'
+          git -C review diff --quiet "$tested_app" "$HARNESS_HEAD" -- . \
             ":(exclude)$scope/**" ':(exclude).github/workflows/strata-586-synthetic.yml'
           git -C review ls-tree -r "$HARNESS_HEAD:$scope" | awk '$1 != "100644" {bad=1} END{exit bad}'
           git -C review archive "$HARNESS_HEAD:$scope" | tar -x -C inputs
-          echo 'bcc144ce23dafa2fe80da2ea89becbde047a276d2e5a93bcb39ca2243d55ec98  inputs/REVIEW.sha256' | sha256sum --check
+          echo 'f96b9a02cd2b5640b0823049e0b595ccddecbf643f042be1328d7982dfdceae5  inputs/REVIEW.sha256' | sha256sum --check
           (cd inputs && sha256sum --quiet --check REVIEW.sha256 &&
             test "$(find . -type f | wc -l)" = 26 && test -z "$(find . -mindepth 1 ! -type f -print -quit)")
           echo "Harness $HARNESS_HEAD. Candidate 2c7929fc256515415dd68e06ffc694a7b1e2a764. Synthetic components only."
@@ -84,9 +88,14 @@ jobs:
             ($c.Config.Env|all(test("^(PATH|NODE_VERSION|YARN_VERSION|HOME|LANG|LC_ALL|TZ)=")))
           ' >/dev/null
           docker start "$cid" >/dev/null
-          result="$(timeout 1200 docker wait "$cid")"
+          result="$(timeout 1200 docker wait "$cid")" || result=wait_failed
           docker logs "$cid" >proof.log 2>&1
-          test "$result" = 78 || { echo "Unexpected component exit $result"; exit 1; }
+          if [[ "$result" != 78 ]]; then
+            echo "Unexpected component exit $result"
+            # Print only a fixed phase label. Keep all fixture output private.
+            grep -Ex 'STRATA_STEP (isolation|native|components|build|identity|pair|gap|reader|recross|refusal|retained|receipt)' proof.log | tail -1 || true
+            exit 1
+          fi
           test "$(grep -c '^NATIVE_LOOPBACK_OK_DENY_V4_V6_PARENT_AND_CHILD$' proof.log)" = 1
           test "$(grep -c '^native_ipv4_denied errno=' proof.log)" = 2
           test "$(grep -c '^native_ipv6_denied errno=' proof.log)" = 2
