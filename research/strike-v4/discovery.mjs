@@ -106,6 +106,7 @@ export function discoveryReport({ brti = [], coinbase = [], books = [] } = {}) {
   const coinbase5 = cadenceBucket(coinbase.filter(row => !row.missing), 'observedMs', 'priceUsd', 5_000);
   const brti5 = cadenceBucket(brti, 'observedMs', 'priceUsd', 5_000);
   const kalshi5 = cadenceBucket(kalshiQuotes, 'observedMs', 'implied', 5_000);
+  const coinbaseBrti5 = lagSet(returns(coinbase5, 5_000), returns(brti5, 5_000), CADENCE_LAGS_MS);
   const coinbaseKalshi = lagSet(returns(coinbase5, 5_000), returns(kalshi5, 5_000, false), CADENCE_LAGS_MS);
   const brtiKalshi = lagSet(returns(brti5, 5_000), returns(kalshi5, 5_000, false), CADENCE_LAGS_MS);
   return {
@@ -123,8 +124,9 @@ export function discoveryReport({ brti = [], coinbase = [], books = [] } = {}) {
     kalshiQuoteFreshness: freshness(kalshiQuotes),
     kalshiCadenceMs: 5_000,
     kalshiQuotes: kalshiQuotes.length,
+    coinbaseVsBrtiCadence: { lags: coinbaseBrti5, ...strongest(coinbaseBrti5), cadenceMs: 5_000 },
     coinbaseVsKalshi: { lags: coinbaseKalshi, ...strongest(coinbaseKalshi) },
     brtiVsKalshi: { lags: brtiKalshi, ...strongest(brtiKalshi) },
-    note: 'Positive lag means the left series is compared with a later right series. Kalshi quotes are sampled on the recorder cadence. Correlations are descriptive and are not a trading signal.',
+    note: 'Positive lag means the left series is compared with a later right series. Coinbase and Kalshi are sampled on the recorder cadence, so 1-second Coinbase returns are usually unavailable. Correlations are descriptive and are not a trading signal.',
   };
 }
