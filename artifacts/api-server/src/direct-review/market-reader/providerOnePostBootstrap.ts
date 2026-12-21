@@ -1,6 +1,6 @@
 import {createPrivateKey} from 'node:crypto';
 import type {Pool} from 'pg';
-import {createPurposeLockedEnrollment} from './scopedReadOnlyEnrollment.mjs';
+import {createPurposeLockedEnrollment,type EnrollmentPin,type EnrollmentGrant} from './scopedReadOnlyEnrollment.mjs';
 const sha=/^[a-f0-9]{40}$/, hex=/^[a-f0-9]{64}$/;
 const shape='KALSHI_READ_ONLY_PUBLIC_KEY_REGISTRATION';
 
@@ -23,11 +23,11 @@ export function configuredPurposeLockedProvider({env,db,releaseSha,issuerBinding
       AND p.release_sha=$4 AND p.subaccount=$5 AND a.subaccount=p.subaccount
       AND a.exchange_index=p.exchange_index AND p.revoked_at IS NULL
       AND p.outcome_unknown_at IS NULL AND p.valid_until>clock_timestamp()`;
- const vals=(pin:any)=>[pin.requestReference,pin.fingerprint,issuerBinding,releaseSha,pin.subaccount];
+ const vals=(pin:EnrollmentPin)=>[pin.requestReference,pin.fingerprint,issuerBinding,releaseSha,pin.subaccount];
  return createPurposeLockedEnrollment({
    purposeCredential:{role:'dedicated_provider_provisioning',id,key,binding:issuerBinding},
    transport,
-   async resolveExactOwnerGrant(pin:any,signal:AbortSignal) {
+   async resolveExactOwnerGrant(pin:EnrollmentPin,signal:AbortSignal) {
      if(signal.aborted)return null;
      const q=await db.query(`SELECT p.owner_id,p.account_id,p.session_digest,p.valid_until,p.exchange_index ${base}`,vals(pin));
      if(signal.aborted||q.rows.length!==1)return null;
@@ -35,7 +35,7 @@ export function configuredPurposeLockedProvider({env,db,releaseSha,issuerBinding
      return {...pin,ownerId:r.owner_id,accountId:r.account_id,sessionDigest:r.session_digest,exchangeIndex:Number(r.exchange_index),
        releaseSha,approvalUntil:r.valid_until.getTime(),purpose:shape,ordersDisabled:true};
    },
-   async claimOnePost(verified:any,signal:AbortSignal) {
+   async claimOnePost(verified:EnrollmentGrant,signal:AbortSignal) {
      if(signal.aborted||verified.purpose!==shape||verified.ordersDisabled!==true||
        verified.issuerBinding!==issuerBinding||verified.releaseSha!==releaseSha)return false;
      // Conservative unknown if aborted after this atomic commit. Never blindly

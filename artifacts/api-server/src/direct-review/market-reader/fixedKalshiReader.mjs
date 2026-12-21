@@ -50,7 +50,17 @@ export function kalshiFixedReader({httpsFetch=fetch,socketFactory,clock=Date.now
     const socket=socketFactory(WSS+SOCKET,h);
     return await new Promise((resolve,reject)=>{
       let done=false,opened=false,ls=0,bs=0,seq=0,count=0,life=false,snapshot=false,delta=false,terminal=false;
-      let observer,epoch,qualified=false;
+      let observer,epoch,qualified=false;const startup=[];
+      const record=(frame,receivedAtMs)=>{
+        if(!observer.onFrame(epoch,frame,receivedAtMs)){finish('raw_observer_refused');return false}
+        return true;
+      };
+      const openPairedObserver=()=>{
+        if(!target||!ls||!bs)return;
+        observer=new RawStreamObserver(clock);epoch=observer.start(target,{lifecycleSid:ls,bookSid:bs});
+        for(const queued of startup){if(!record(queued.frame,queued.receivedAtMs))return;}
+        startup.length=0;
+      };
       const finish=(reason)=>{
         if(done)return;done=true;clearTimeout(timer);op.signal?.removeEventListener('abort',cancel);
         try{socket.close(1000,'reader_finished')}catch{}
@@ -88,13 +98,17 @@ export function kalshiFixedReader({httpsFetch=fetch,socketFactory,clock=Date.now
         if(f.type==='subscribed'){
           const {sid,channel}=f.msg??{};
           if(!Number.isSafeInteger(sid)||sid<=0||sid===ls||sid===bs){finish('ack_sid');return}
-          if(f.id===1&&channel===LIFE&&!ls){ls=sid;if(bs&&target){observer=new RawStreamObserver(clock);epoch=observer.start(target,{lifecycleSid:ls,bookSid:bs})}return}
-          if(f.id===2&&channel===BOOK&&!bs){bs=sid;if(ls&&target){observer=new RawStreamObserver(clock);epoch=observer.start(target,{lifecycleSid:ls,bookSid:bs})}return}
+          if(f.id===1&&channel===LIFE&&!ls){ls=sid;openPairedObserver();return}
+          if(f.id===2&&channel===BOOK&&!bs){bs=sid;openPairedObserver();return}
           finish('ack_mismatch');return;
         }
         if(target){
-          if(!(f.sid===ls||f.sid===bs)||!observer){finish('unbound_market_frame');return}
-          if(!observer.onFrame(epoch,f,clock())){finish('raw_observer_refused');return}
+          if(!Number.isSafeInteger(f.sid)||f.sid<=0||(f.sid!==ls&&f.sid!==bs)){finish('unbound_market_frame');return}
+          const receivedAtMs=clock();
+          if(!observer){
+            if(startup.length>=16){finish('startup_frame_limit');return}
+            startup.push({frame:f,receivedAtMs});
+          }else if(!record(f,receivedAtMs))return;
         }
         if(ls&&f.sid===ls&&f.type===LIFE&&f.msg?.market_ticker===op.ticker){
           const stamp=f.sending_ts_ms,now=clock();
