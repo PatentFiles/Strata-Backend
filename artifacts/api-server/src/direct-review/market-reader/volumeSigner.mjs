@@ -7,13 +7,14 @@ const KEY=/^[A-Za-z0-9-]{16,128}$/;
 const TICKER=/^KXBTC15M-[A-Z0-9]{5,90}-[0-9]{2}$/;
 const GET_KEYS='/trade-api/v2/api_keys', WS='/trade-api/ws/v2';
 const PROVIDER='api.elections.kalshi.com';
-const FIELDS=['ownerId','accountId','sessionDigest','releaseSha','subaccount','exchangeIndex','orderFingerprint'];
+const FIELDS=['ownerId','accountId','sessionDigest','releaseSha','subaccount','exchangeIndex','orderFingerprint','ticker','issuerBinding'];
 const pairs=Object.freeze(['market_lifecycle_v2','orderbook_delta']);
 const same=(a,b)=>a&&b&&FIELDS.every(k=>a[k]===b[k]);
 const refuse=()=>{throw Error('reader_volume_signer_refused')};
 const scopeValid=s=>s&&['ownerId','accountId','sessionDigest','releaseSha','orderFingerprint'].every(k=>
  typeof s[k]==='string'&&s[k].length&&s[k].length<=128)&&H.test(s.sessionDigest)&&H.test(s.orderFingerprint)&&
- Number.isSafeInteger(s.subaccount)&&s.subaccount>0&&s.subaccount<=63&&Number.isSafeInteger(s.exchangeIndex)&&s.exchangeIndex>=0;
+ Number.isSafeInteger(s.subaccount)&&s.subaccount>0&&s.subaccount<=63&&Number.isSafeInteger(s.exchangeIndex)&&s.exchangeIndex>=0&&
+ typeof s.ticker==='string'&&TICKER.test(s.ticker)&&typeof s.issuerBinding==='string'&&H.test(s.issuerBinding);
 const timeout=async (fn,ms,outer)=>{
  const local=new AbortController(), signal=outer?AbortSignal.any([local.signal,outer]):local.signal;
  let timer;const deadline=new Promise((_,rej)=>{timer=setTimeout(()=>{local.abort();rej(Error('reader_volume_timeout'))},ms)});

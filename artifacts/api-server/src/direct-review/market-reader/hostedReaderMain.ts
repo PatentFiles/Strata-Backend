@@ -64,11 +64,13 @@ export async function verifyNarrowConnection(pool:Pool,expected:string) {
         AND (pg_catalog.has_table_privilege(c.oid,'SELECT,INSERT,UPDATE,DELETE')
           OR pg_catalog.has_any_column_privilege(c.oid,'SELECT,INSERT,UPDATE'))) AS no_direct_grant_access,
       NOT pg_catalog.has_any_column_privilege('public.v13_production_account','UPDATE') AS no_account_write,
+      NOT pg_catalog.has_any_column_privilege('private.kalshi_connection_credentials','SELECT,UPDATE,INSERT') AS no_credential_access,
       (SELECT count(*)::int FROM pg_proc f JOIN pg_namespace n ON n.oid=f.pronamespace
         WHERE n.nspname='private' AND f.prosecdef AND
         f.oid IN (
           'private.consume_reader_probe_guard_v1(text,uuid,text,text,text,timestamptz)'::regprocedure,
           'private.consume_reader_enrollment_guard_v1(text,uuid,text,text,text,timestamptz)'::regprocedure,
+          'private.read_reader_reconciliation_guard_v1(text,uuid,text,text,text,text,timestamptz)'::regprocedure,
           'private.read_reader_provider_post_guard_v1(text,text,text,text,integer)'::regprocedure,
           'private.consume_reader_provider_post_guard_v1(text,uuid,text,text,text,text,integer,integer,text,text,text,timestamptz,timestamptz)'::regprocedure)
         AND pg_catalog.has_function_privilege(f.oid,'EXECUTE')) AS approved_gates
@@ -77,7 +79,7 @@ export async function verifyNarrowConnection(pool:Pool,expected:string) {
   return rows.length===1&&r.me===expected&&r.authenticated===expected&&r.rolsuper===false&&
     r.rolbypassrls===false&&r.rolcreaterole===false&&r.rolcreatedb===false&&
     r.no_memberships===true&&r.does_not_own_tables===true&&r.protected_tables===3&&
-    r.no_direct_grant_access===true&&r.no_account_write===true&&r.approved_gates===4;
+    r.no_direct_grant_access===true&&r.no_account_write===true&&r.no_credential_access===true&&r.approved_gates===5;
 }
 
 export async function startHostedReader(env:NodeJS.ProcessEnv,ports?:ReaderPorts) {
@@ -102,7 +104,7 @@ export async function startHostedReader(env:NodeJS.ProcessEnv,ports?:ReaderPorts
       issuerBinding:ports.providerIssuerBinding});
     if(!createExactReadKey)return {ok:false,reason:'market_reader_provisioner_not_configured'} as const;
     const owner=bindReaderOwnerAuthorization({pool:ports.pool,keys:ports.jwks,
-      supabaseUrl:ports.supabaseUrl,buildSha:ports.releaseSha});
+      supabaseUrl:ports.supabaseUrl,buildSha:ports.releaseSha,issuerBinding:ports.providerIssuerBinding});
     const service=await startPrivateReaderService({mode:'private-reader-orders-disabled',socketPath:ports.socketPath,
       timeLimitMs:1500,...owner,
       approveProviderEnrollment:ports.authorizeProviderOwnerIntent,

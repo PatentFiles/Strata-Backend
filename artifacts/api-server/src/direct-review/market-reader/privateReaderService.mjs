@@ -50,17 +50,44 @@ export async function startPrivateReaderService(options){
    if(!match){json(res,401,{ok:false});return}
    const params=await body(req);const signal=AbortSignal.timeout(options.timeLimitMs);
    const grant=await options.resolveCurrentOwnerGrant(res.locals.strata?.subject,params.id,params.ticker,signal);
-   if(!grant||grant.reference!==params.id||grant.aal!=='aal2'||grant.ordersDisabled!==true){
+   if(!grant||grant.reference!==params.id||grant.scope?.ownerId!==res.locals.strata?.subject){
      json(res,403,{ok:false});return;
    }
    signal.throwIfAborted();
-   const reply=await broker.openForVerifiedReader(params.id,grant.scope,params.ticker,signal);
+   const reply=await broker.openForVerifiedReader(params.id,grant,params.ticker,signal);
+   if(!reply){json(res,403,{ok:false});return}
    // Do not return frame payload/auth/credentials/transport details to consumer.
    json(res,200,{ok:true,paired:reply?.paired===true,observationsVerified:reply?.observationsVerified===true});
   }catch{
    if(!res.headersSent&&!res.destroyed)json(res,409,{ok:false});
   }
  });
+
+ // The only operation on an uncertain enrollment is a bounded metadata
+ // read. Never stage, consume a new grant, or retry key creation here.
+ if(typeof options.resolveReconciliation==='function'){
+   app.post('/reader/reconcile',options.authMiddleware,async(req,res)=>{
+     try{
+       if(req.url!=='/reader/reconcile'||req.method!=='POST'||req.headers['content-type']!=='application/json'){
+         json(res,404,{ok:false});return;
+       }
+       const signal=AbortSignal.timeout(options.timeLimitMs);
+       const params=await body(req),owner=res.locals.strata?.subject;
+       if(typeof owner!=='string'){json(res,403,{ok:false});return}
+       const grant=await options.resolveReconciliation(owner,params.id,params.ticker,signal);
+       if(!grant||grant.reference!==params.id||grant.scope.ownerId!==owner||grant.scope.ticker!==params.ticker||
+          createHash('sha256').update(JSON.stringify([owner,grant.scope.accountId])).digest('hex')!==params.id){
+         json(res,403,{ok:false});return;
+       }
+       const result=await broker.reconcileReadOnly(params.id,grant,signal);
+       signal.throwIfAborted();
+       if(result.status!=='VERIFIED')throw no();
+       json(res,200,{ok:true,registrationVerified:true,executionAuthority:'NONE'});
+     }catch{
+       if(!res.headersSent&&!res.destroyed)json(res,409,{ok:false});
+     }
+   });
+ }
 
  if(typeof options.consumeEnrollmentOwnerGrant==='function'&&typeof options.approveProviderEnrollment==='function'){
    app.post('/reader/enroll',options.authMiddleware,async(req,res)=>{
