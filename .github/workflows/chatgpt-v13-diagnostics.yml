@@ -85,6 +85,13 @@ jobs:
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
       - name: Pin-free Railway release and enabled-feature continuity
         run: node --test scripts/railway-release.test.mjs scripts/railway-review-launch.test.mjs
+      - name: Isolated cryptocurrency platform tests (no live funds)
+        working-directory: artifacts/api-server
+        run: |
+          pnpm exec esbuild src/lib/crypto/crypto.test.ts src/lib/strata/executionRouterSurface.test.ts \
+            --bundle --platform=node --format=cjs --outdir=dist/crypto-platform \
+            --out-extension:.js=.cjs --external:pg-native --external:pino --external:pino-pretty
+          node --test dist/crypto-platform/crypto/crypto.test.cjs dist/crypto-platform/strata/executionRouterSurface.test.cjs
       - name: Audit remediation regression checks (offline)
         run: pnpm --filter @workspace/api-server run test:audit-remediation
       - name: Typecheck workspace

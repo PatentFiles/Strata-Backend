@@ -16,6 +16,7 @@ import { verifyProductionShadowReads } from "./lib/productionShadowPreflight";
 import { establishOfficialFeeDigest } from "./lib/microLiveFeeArtifact";
 import { startAutoSweepWorker } from "./lib/strata/autoProfitWithdrawals";
 import {startOwnerIndependentFeeV5Collector} from "./lib/strata/ownerIndependentFeeV5Collector";
+import {startCryptoIntelligenceWorker} from "./lib/crypto/worker";
 
 import {activatePaperFreeApiRuntime} from "./lib/strata/deployedGitSha";
 
@@ -56,7 +57,12 @@ const server=app.listen(port, "0.0.0.0", (err) => {
     logger.info("Development staged: all background workers and exchange startup reads disabled pending revision review");
     return;
   }
-  if(executionRuntimeRole()==='ROUTER')return; // Router never constructs or schedules a trading task.
+  if(executionRuntimeRole()==='ROUTER'){
+    // Router never constructs or schedules a Kalshi trading task. Cryptocurrency
+    // market intelligence is independent and does not require a funded wallet.
+    startCryptoIntelligenceWorker();
+    return;
+  }
   if(executionRuntimeRole()==='WARREN'){
     // Isolated Warren has no fleet-wide auto-withdrawal, legacy scheduler or
     // commissioning observers. Authenticated owner START is still required.
