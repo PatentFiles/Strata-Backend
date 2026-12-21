@@ -1,0 +1,12 @@
+import {names,network} from './guard.mjs';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+const lo=[{internal:true,address:'127.0.0.1'},{internal:true,address:'::1'}];
+const route='Iface Destination\n';
+test('loopback namespace',()=>{names(['PATH','HOME']);network({lo},route,'000 lo')});
+for(const key of ['DATABASE_URL','PGPASSWORD','KALSHI_PRIVATE_KEY','KALSHI_API_KEY_ID','PRODUCTION_DATABASE_URL','HTTP_PROXY','NODE_OPTIONS','LIVE_EXECUTION_ENABLED','STRATA_CUSTODY','CUSTOM_CREDENTIAL'])test('reject ambient '+key,()=>assert.throws(()=>names(['PATH',key])));
+test('unknown NIC',()=>assert.throws(()=>network({lo,eth0:[]},route,'')));
+test('public address marked internal',()=>assert.throws(()=>network({lo:[...lo,{internal:true,address:'192.0.2.5'}]},route,'')));
+test('nonlocal IPv4',()=>assert.throws(()=>network({lo},route+'eth0 000','')));
+test('nonlocal IPv6',()=>assert.throws(()=>network({lo},route,'000 eth0')));
+test('missing route file',()=>assert.throws(()=>network({lo},'','')));

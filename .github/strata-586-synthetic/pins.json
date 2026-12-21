@@ -1,0 +1,95 @@
+{
+  "identity": {
+    "base": {
+      "head": "1ebb8a8fb8a0038f3c54012e979d3e16c8a01fe8",
+      "tree": "ba2741210c0ee071839802c3723477358b3f26ad",
+      "parents": [
+        "20f813c4e6ebd498959a0db34fb523c16fbfd444",
+        "28218e5a703ad0be468fe1d8f91302a929aed3d8"
+      ]
+    },
+    "retries": {
+      "head": "f61cface3037b3a3d2b208edaf7cc1c849b083dd",
+      "tree": "a306b75fdf77a46e4179a443460265a9a98b74f4",
+      "parents": [
+        "20f813c4e6ebd498959a0db34fb523c16fbfd444"
+      ]
+    },
+    "reader": {
+      "head": "aa7bf19b0eb87f1f49943ebaeb479b52a8dbfb0d",
+      "tree": "0eb56c25ea5c71982d460162925c81adb564f6e9",
+      "parents": [
+        "24c757fee4ba1046d8144467be11b7d8f676663e"
+      ]
+    },
+    "predeploy": {
+      "head": "6316bb5265eef23743f16a4c30e685822cfe3028",
+      "tree": "01eef4861c516d46e814eaeaa0be898662ebfb4f",
+      "parents": [
+        "1ebb8a8fb8a0038f3c54012e979d3e16c8a01fe8",
+        "f61cface3037b3a3d2b208edaf7cc1c849b083dd"
+      ]
+    },
+    "budget": {
+      "head": "fb506242987d4a4f380cb423c4c8e9ec1cce2527",
+      "tree": "9178cd3e0a2b2c557e93213e26e9ecc4f27a0bb7",
+      "parents": [
+        "6316bb5265eef23743f16a4c30e685822cfe3028"
+      ]
+    },
+    "join": {
+      "head": "40495a87d8b94a418ed9e9a6f7186275e0f20821",
+      "tree": "f0e86637321248508ad0075dbccec10b90adfef2",
+      "parents": [
+        "fb506242987d4a4f380cb423c4c8e9ec1cce2527",
+        "aa7bf19b0eb87f1f49943ebaeb479b52a8dbfb0d"
+      ]
+    },
+    "published": {
+      "head": "0f87810558e23f8403efee570421844dfa2fcff7",
+      "tree": "72a1d93a171bb52e5ecf9ac05da07cb361e05131",
+      "parents": [
+        "40495a87d8b94a418ed9e9a6f7186275e0f20821"
+      ]
+    },
+    "prior": {
+      "head": "fbfb4c3951394b2ef3c490cdbe8a558a38ee4cfd",
+      "tree": "b18915300f88d91cfa3241be4cefe10ec6634761",
+      "parents": [
+        "0f87810558e23f8403efee570421844dfa2fcff7"
+      ]
+    },
+    "upstream": {
+      "head": "d19655a467b23713392d30fef3670eaa1cc70a8f",
+      "tree": "4c871168ed1566c893a769b814e269040c5783e0",
+      "parents": [
+        "1ebb8a8fb8a0038f3c54012e979d3e16c8a01fe8",
+        "4547f4ea53213bea3a5faecb6adf379a1816596c"
+      ]
+    },
+    "refresh": {
+      "head": "bba466712eb2299ea3ef6a5907a774e0ff2d5863",
+      "tree": "fc71df1e0cd270522250083dc1a9d56f6c3102b4",
+      "parents": [
+        "fbfb4c3951394b2ef3c490cdbe8a558a38ee4cfd",
+        "d19655a467b23713392d30fef3670eaa1cc70a8f"
+      ]
+    },
+    "candidate": {
+      "head": "2c7929fc256515415dd68e06ffc694a7b1e2a764",
+      "tree": "f46e336e09aca5835bd961e2cb3dfe82ac34e2d8",
+      "parents": [
+        "bba466712eb2299ea3ef6a5907a774e0ff2d5863"
+      ]
+    }
+  },
+  "digests": {
+    "build": "6688b98f3ac4ed81cf185270e67e6fbcf19594147186dab61d5da07ae5bcb054",
+    "direct-owner-private": "a094d6ed50e5ffb267c3a64c6aee7fb90409587cc18127d65d01b4ea4c9fca9a",
+    "private-reader": "b4d66efe0c12f8843a07adee3edd5510fbf67a376c97991e66f007b9ee98bff1"
+  },
+  "executionAuthority": "NONE",
+  "componentTestsOnly": true,
+  "reviewRef": "refs/pull/586/head",
+  "repository": "https://github.com/PatentFiles/Strata-Backend.git"
+}

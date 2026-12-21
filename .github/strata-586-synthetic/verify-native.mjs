@@ -1,0 +1,14 @@
+import {readFileSync} from 'node:fs';
+import assert from 'node:assert/strict';
+const fee=process.argv[2];assert.ok(['durable','reviewed'].includes(fee));
+const lines=readFileSync(fee+'.log','utf8').split('\n');
+for(const marker of ['CLASS_REVOCATION_DENIES_WORKER_VERIFIED','CLASS_NATIVE_TERMINAL_ZERO_AND_UNKNOWN_VERIFIED','CLASS_TWO_DISTINCT_SIGNED_LOOPBACK_REQUESTS','server stopped'])assert.ok(lines.includes(marker),marker);
+const msgs=lines.filter(s=>s.startsWith('STRATA_DIRECT_NATIVE_PASS '));
+assert.equal(msgs.length,1);
+const r=JSON.parse(msgs[0].slice('STRATA_DIRECT_NATIVE_PASS '.length));
+assert.equal(r.sha,'2c7929fc256515415dd68e06ffc694a7b1e2a764');
+assert.equal(r.durable,fee==='durable');
+for(const [k,v] of Object.entries({restricted:true,nativeFences:2,transportMutations:0,signedLocalRequests:2,duplicateRefused:true,orders:0,warrenSelected:false,otherOwnerUnchanged:true}))assert.equal(r[k],v,k);
+assert.ok(r.signedZeroHistoryReads>0);
+assert.ok(Number(r.recrossReserveMicros)>0);
+console.log(JSON.stringify({synthetic:true,sha:r.sha,fee,version:'V2',zeroObserved:true,recross:true,unknownRetainsReserve:true,duplicateRefused:true,signedLoopbackRequests:r.signedLocalRequests,externalOrders:r.orders,flexProof:false}));
