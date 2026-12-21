@@ -1030,8 +1030,8 @@
     {
       "source": "artifacts/api-server/src/lib/strategies/ownerBotCatalog.ts",
       "path": "strategies/ownerBotCatalog.ts",
-      "sourceSha256": "6dd699194a4e6ceaef574a288af377c72d6e03d229a2f61243ef7ef8dce9dd24",
-      "forkSha256": "02be05a425b6232eba7a064c9e5ae71b7475c55a766b74814bb6348730905779"
+      "sourceSha256": "eeded97e990af1c41e5855db36fb2974282f440ab2689a514eb62bc727575a7b",
+      "forkSha256": "b7d276d8728174dbe51f4b4c350ca8ab51d57f747e8025394752dda8fa2f0b21"
     },
     {
       "source": "artifacts/api-server/src/lib/strategies/warrenBotIdentity.ts",

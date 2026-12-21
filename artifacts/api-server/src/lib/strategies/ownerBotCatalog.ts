@@ -23,20 +23,21 @@ export function qualifiedWarrenRelease(sha=deployedGitSha(),env=process.env):boo
  return env.NODE_ENV==='production'&&env.STRATA_WARREN_BUFFETT_LIVE_ENABLED==='true'&&
   SHA.test(sha)&&env.STRATA_WARREN_BUFFETT_LIVE_SHA===sha&&env.RAILWAY_GIT_COMMIT_SHA===sha;
 }
-export async function readRuntimeBotChoice(db:Q,owner:string,account:string,policyHash:string,sha:string):Promise<typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT>{
+export async function readRuntimeBotChoice(db:Q,owner:string,account:string,policyHash:string,sha:string):Promise<typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT>{
  if(!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
  const r=await db.query(`SELECT bot_id,bot_fingerprint,policy_hash,release_sha FROM private.strata_owner_bot_selection WHERE owner_user_id=$1::uuid AND execution_account_id=$2 LIMIT 2`,[owner,account]);
  return verifiedBotChoice(r.rows,owner,policyHash,sha);
 }
-export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,policyHash:string,sha:string):typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT{
+export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,policyHash:string,sha:string):typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT{
  if(!Array.isArray(rows)||!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
  if(!rows.length)return CHAMPION_BOT; // Historical owners remain on the immutable original champion.
  if(rows.length!==1)throw Error('bot_runtime_selection_ambiguous');
  const s=rows[0]!,hash=digest(String(s.bot_id));
  if(!hash||s.bot_fingerprint!==hash||s.policy_hash!==policyHash||s.release_sha!==sha)throw Error('bot_runtime_selection_stale');
- if(s.bot_id===LEGACY_WARREN_BOT)throw Error('warren_strike_upgrade_required');
- if(s.bot_id!==CHAMPION_BOT&&s.bot_id!==STRIKE_WARREN_BOT)throw Error('bot_runtime_selection_unrecognized');
- return s.bot_id as typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT;
+ // Saved legacy identity stays readable for attribution, frozen-engine tests and
+ // rollback. Owner ARM/START still refuse it and never fall back to STRIKE.
+ if(s.bot_id!==CHAMPION_BOT&&s.bot_id!==STRIKE_WARREN_BOT&&s.bot_id!==LEGACY_WARREN_BOT)throw Error('bot_runtime_selection_unrecognized');
+ return s.bot_id as typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT;
 }
 export async function assertOwnedBotAtOrder(db:Q,owner:string,account:string,policyHash:string,sha:string,bot:string):Promise<void>{
  const live=await readRuntimeBotChoice(db,owner,account,policyHash,sha);

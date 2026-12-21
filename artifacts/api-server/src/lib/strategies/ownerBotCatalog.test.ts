@@ -75,9 +75,9 @@ test('legacy Warren cannot be newly selected or silently substituted',async()=>{
  assert.match(WARREN_BOT_HASH,/^[a-f0-9]{64}$/);assert.match(STRIKE_WARREN_BOT_HASH,/^[a-f0-9]{64}$/);
  const current=await readRuntimeBotChoice({query:async()=>({rows:[]})},owner,'account',policyHash,sha);
  assert.equal(current,CHAMPION_BOT);
- await assert.rejects(readRuntimeBotChoice({query:async()=>({rows:[{
+ assert.equal(await readRuntimeBotChoice({query:async()=>({rows:[{
   bot_id:WARREN_BOT,bot_fingerprint:WARREN_BOT_HASH,policy_hash:policyHash,release_sha:sha}]})},
-  owner,'account',policyHash,sha),/warren_strike_upgrade_required/);
+  owner,'account',policyHash,sha),WARREN_BOT);
 });
 
 test('cash expiry alone explains why a safely stopped account cannot switch; explicit maintenance renews it',async()=>{
