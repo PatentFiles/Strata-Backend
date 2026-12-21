@@ -57,6 +57,23 @@ test('unauthenticated cryptocurrency owner routes never reach Warren or Champion
 test('STRIKE writes are not served locally and still follow the saved bot',async()=>{
  const f=fixture(W);f.req.path=f.req.originalUrl='/api/strata/me/strike-v4';await f.run();assert.equal(f.next(),0);assert.equal(f.sent.length,1);assert.ok(f.sent[0].url.startsWith('https://isolated-warren.example/'));
 });
+for(const [name,bot,destination] of [['Warren','strike-quantitative-v4','isolated-warren'],['legacy Warren',W,'isolated-warren'],['Champion','v13-champion-2-c52-confirm53','existing-champion']] as const)
+ test('owner protective-release for '+name+' executes on the saved execution runtime',async()=>{
+  const f=fixture(bot);f.req.path='/api/strata/production/protective-release/continuous-status';f.req.originalUrl='/api/strata/production/protective-release/continuous-status';f.req.method='GET';
+  await f.run();assert.equal(f.sent.length,1);assert.ok(f.sent[0].url.startsWith('https://'+destination+'.example/'));assert.equal(f.res.code,200);assert.equal(f.next(),0);assert.equal(f.queried(),1);
+ });
+test('unauthenticated protective-release never reaches Warren or Champion',async()=>{
+ const f=fixture('strike-quantitative-v4',false);f.req.path=f.req.originalUrl='/api/strata/production/protective-release/continuous-status';f.req.method='GET';
+ await f.run();assert.equal(f.res.code,401);assert.equal(f.queried(),0);assert.equal(f.sent.length,0);assert.equal(f.next(),0);
+});
+test('lost Warren protective-release write never falls back to Champion or retries',async()=>{
+ const f=fixture('strike-quantitative-v4',true,true);f.req.path=f.req.originalUrl='/api/strata/production/protective-release/owner-standing-review';
+ await f.run();assert.equal(f.res.code,503);assert.equal(f.sent.length,1);assert.ok(f.sent[0].url.startsWith('https://isolated-warren.example/'));assert.equal((f.res.data as any).outcomeUnknown,true);assert.equal((f.res.data as any).retryAuthorized,false);
+});
+test('non-owner production enable stays on Champion and does not consult bot routing',async()=>{
+ const f=fixture('strike-quantitative-v4');f.req.path=f.req.originalUrl='/api/strata/production/owned-execution/enable';
+ await f.run();assert.equal(f.queried(),0);assert.equal(f.sent.length,1);assert.ok(f.sent[0].url.startsWith('https://existing-champion.example/'));
+});
 test('only allowlisted short single-value intent headers are forwarded',()=>{
  assert.deepEqual(forwardedIntentHeaders({'x-strata-read-intent':'read','x-strata-action-intent':['a','b'],'x-strata-confirmation':'x\r\ny','x-strata-fee-digest':'x'.repeat(257),authorization:'secret',host:'evil'}),{'x-strata-read-intent':'read'});
 });
