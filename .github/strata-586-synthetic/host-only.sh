@@ -1,7 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 umask 077
-cd /q
+# WORKDIR is already /q. A redundant cd exports OLDPWD before the guard.
+test "$(pwd -P)" = /q
+echo 'STRATA_STEP isolation'
 test "$(id -u)" = 1000
 test ! -e /var/run/docker.sock
 test ! -e /run/containerd/containerd.sock
@@ -20,11 +22,14 @@ for(const name of ['CapInh','CapPrm','CapEff','CapBnd','CapAmb'])
 assert.match(s,/^NoNewPrivs:\s+1$/m);
 assert.match(s,/^Seccomp:\s+2$/m);
 NODE
+echo 'STRATA_STEP native'
 ./native-denial
+echo 'STRATA_STEP components'
 # This is the only call to the fixtures. The original release refusal is required.
 bash qualify.sh
 grep -Fq 'withdrawn pin and rotated lease fail closed between PREPARE and FINAL' flexShadow.postgres.test.ts.log
 grep -Fq 'PREPARE refuses changed owner epoch or missing offline fence' flexShadow.postgres.test.ts.log
+echo 'STRATA_STEP retained'
 # Keep retained zero-fill evidence checks separate from current signed account evidence.
 (
   cd source/artifacts/api-server
@@ -35,6 +40,7 @@ grep -Fq 'PREPARE refuses changed owner epoch or missing offline fence' flexShad
 grep -Fq 'native zero-fill EXIT archive: exact historical commitment' retained.log
 grep -q '^server stopped' retained.log
 grep -q 'fail 0' retained.log
+echo 'STRATA_STEP receipt'
 node guard.mjs fixture
 node - <<'NODE'
 const fs=require('node:fs'),assert=require('node:assert/strict');
