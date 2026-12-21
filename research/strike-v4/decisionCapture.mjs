@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { quoteBook } from './bookQuotes.mjs';
 import { loadDecisionCore } from './decisionCore.mjs';
 import { classifyEvaluation, classifyReason } from './rejection.mjs';
+import { candidateModels } from './candidates.mjs';
 
 const RESEARCH_SCOPE = 'strike-research-observation';
 const RESEARCH_POLICY = 'strike-research-policy';
@@ -130,6 +131,10 @@ export function evaluateRecordedMarket({ root, market, book, bookReceivedMs, now
       entryEligible: estimate.entryReason === 'YES_IOC' || estimate.entryReason === 'NO_IOC',
       action: decision.observation.action, normalizedDistance: diagnostics.normalizedDistance ?? null,
       momentum: diagnostics.momentum ?? null, sigma: diagnostics.sigma ?? null,
+      meanReversionGap: diagnostics.meanReversionGap ?? null,
+      observedSamples: diagnostics.observedSamples ?? null,
+      remainingSamples: diagnostics.remainingSamples ?? null,
+      candidateModels: candidateModels(diagnostics),
       strategyId: core.strategyId, strategyVersion: core.version, parameterHash: core.PARAMETER_HASH,
       implementationHash: core.implementationHash, decisionDigest: decision.decisionDigest,
       feeEvidenceClass: 'RESEARCH_FROZEN_SCHEDULE', capitalClass: 'RESEARCH_OBSERVATION_NOT_ACCOUNT',

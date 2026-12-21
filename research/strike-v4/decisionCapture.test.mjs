@@ -49,6 +49,8 @@ test('recorded books and BRTI produce a core decision without orders or financia
   assert.equal(decision.financialWrites, 0);
   assert.equal(decision.implementationHash, 'c1cb4c69f0dad0c3e862a7414a9b9e1b33c6eb6738ee00a6a00d491427a61f01');
   assert.equal(Number.isFinite(decision.yesProbability), true);
+  assert.equal(decision.candidateModels.A_SETTLEMENT, decision.yesProbability);
+  assert.equal(Number.isFinite(decision.candidateModels.G_SETTLEMENT_WINDOW), true);
   assert.equal(decision.yesBid, 0.59);
   assert.equal(decision.yesAsk, 0.6);
   assert.equal(decision.marketImplied, 0.595);

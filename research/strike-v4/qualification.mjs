@@ -8,6 +8,10 @@ import { evidenceFromCompact, loadEvidence, RAW_RETENTION_DAYS, DERIVED_RETENTIO
 import { evaluateHorizons } from './horizons.mjs';
 import { rollingPerformance } from './performance.mjs';
 import { classifyEvaluation, countBy, primaryConstraint } from './rejection.mjs';
+import { complementaryReport } from './complementary.mjs';
+import { discoveryReport } from './discovery.mjs';
+import { allocationReport, bottleneckReport, makerTakerReport, settlementWindowEconomics } from './edgeScan.mjs';
+import { candidateReport } from './candidates.mjs';
 
 const SCORE_HORIZON_MS = 30_000;
 const BOOK_SYNC_MS = 8_000;
@@ -213,6 +217,7 @@ export function qualify(root, extras = {}) {
   const decisions = new Map();
   const decisionReasons = {};
   const brti = new Map();
+  const coinbase = [];
   let observations = 0;
   let errors = 0;
   let duplicateSettlements = 0;
@@ -269,6 +274,7 @@ export function qualify(root, extras = {}) {
       if (record.kind === 'BRTI' && !record.missing && Number.isFinite(record.priceUsd) && record.source === 'EXISTING_BRTI_PUBLISHER') {
         brti.set(record.observedMs ?? record.receivedMs, record);
       }
+      if (record.kind === 'COINBASE_BTC_USD') coinbase.push(record);
       if (record.kind === 'DECISION' && record.ticker) {
         recorded.add(record.ticker);
         if (!decisions.has(record.ticker)) decisions.set(record.ticker, []);
@@ -348,6 +354,10 @@ export function qualify(root, extras = {}) {
       liquidityContracts: quotes.liquidityContracts,
       momentum: quotedDecision?.momentum ?? null,
       normalizedDistance: quotedDecision?.normalizedDistance ?? null,
+      meanReversionGap: quotedDecision?.meanReversionGap ?? null,
+      observedSamples: quotedDecision?.observedSamples ?? null,
+      remainingSamples: quotedDecision?.remainingSamples ?? null,
+      candidateModels: quotedDecision?.candidateModels ?? null,
       entryEligible: Boolean(quotedDecision?.entryEligible),
       evaluationReason: quotedDecision ? quotedDecision.reason : (rawDecisions.length ? 'CORE_DECISION_INCOMPLETE' : 'NO_CORE_DECISION'),
       rejectionClass: quotedDecision ? classifyEvaluation(quotedDecision) : primaryConstraint(quotedDecisions),
@@ -403,6 +413,31 @@ export function qualify(root, extras = {}) {
     ])].length,
     decisionReasons,
     remainingTimeCoverage: remainingCoverage(decisions),
+    displayName: 'Warren Buffett — STRIKE V4',
+    savedStrategyUnchanged: true,
+    legacyWarrenId: 'warren-buffett-delayed-cross-v1',
+    complementaryScan: complementaryReport(matched.map(row => latestExecutable(bookHistory.get(row.market) ?? [], row.closeMs))),
+    discovery: discoveryReport({
+      brti: [...brti.values()],
+      coinbase,
+      books: [...bookHistory.values()].flat(),
+    }),
+    candidateRegimes: candidateReport(scored),
+    officialSettlementSpec: {
+      series: 'KXBTC15M',
+      source: 'KALSHI_MARKET_RULES',
+      comparison: 'greater_or_equal',
+      roundingDigits: 2,
+      window: 'simple average of 60 CF BRTI prices before close versus the simple average of 60 CF BRTI prices before open',
+      feeType: 'quadratic',
+      feeMultiplier: 1,
+      makerMultiplier: 0,
+      verified: true,
+    },
+    bottleneckAttribution: bottleneckReport(matched),
+    makerTaker: makerTakerReport(scored),
+    settlementWindowEconomics: settlementWindowEconomics(scored, performance.horizonReports),
+    allocationComparison: allocationReport(scored),
     rejectionAttribution: {
       observations: countBy(observationRows.length ? observationRows : derivedObservationClasses.map(label => ({ rejectionClass: label })), row => row.rejectionClass ?? classifyEvaluation(row)),
       markets: countBy(matched, row => row.primaryConstraint),
