@@ -172,7 +172,8 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
   // The dedicated Warren deployment has no all-account developer controls.
   // Health is outside this router; authenticated owner routes are rechecked.
   if(deps.warrenOnlyRuntime)router.use((req,res,next)=>{
-   if(req.path==='/me'||req.path.startsWith('/me/'))return next();
+   if(req.path==='/me'||req.path.startsWith('/me/')
+    ||req.path==='/production/protective-release'||req.path.startsWith('/production/protective-release/'))return next();
    res.status(404).json({error:'Route unavailable on isolated Warren runtime'});
   });
   // Apply only the cache policy before auth so isolated-runtime denials are also private.
