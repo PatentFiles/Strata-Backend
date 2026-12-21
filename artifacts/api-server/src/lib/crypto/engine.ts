@@ -90,6 +90,29 @@ export function resetCryptoEngine(): void {
   challenges.clear();
 }
 
+export function hydrateOwner(ownerUserId: string, data: {
+  control?: ControlState;
+  wallets?: WalletBinding[];
+  permissions?: PermissionGrant[];
+  allocatedCapWei?: bigint;
+}): void {
+  const owner = record(ownerUserId);
+  if (data.wallets) {
+    for (const wallet of data.wallets) {
+      if (!owner.wallets.some((entry) => entry.address === wallet.address && entry.chainId === wallet.chainId)) {
+        owner.wallets.push({ ...wallet, address: normalizeAddress(wallet.address) });
+      }
+    }
+  }
+  if (data.permissions) {
+    for (const grant of data.permissions) {
+      if (!owner.permissions.some((entry) => entry.id === grant.id)) owner.permissions.push(grant);
+    }
+  }
+  if (data.allocatedCapWei !== undefined && owner.allocatedCapWei === 0n) owner.allocatedCapWei = data.allocatedCapWei;
+  if (data.control && owner.control === 'DISARMED' && data.control !== 'DISARMED') owner.control = data.control;
+}
+
 export function issueChallenge(input: { ownerUserId: string; address: string; chainId: number; domain: string; uri: string; now?: number }): { message: string; nonce: string; expiresAt: number } {
   const now = input.now ?? Date.now();
   const nonce = randomBytes(16).toString('hex');

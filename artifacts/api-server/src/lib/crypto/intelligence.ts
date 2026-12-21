@@ -1,6 +1,10 @@
 import { parseUint } from './amounts';
 import { activatedChains } from './chains';
+import { collectExecutableQuotes, type ExecutableQuote } from './quotes';
 import { jsonRpc } from './rpc';
+import { collectSocialObservation } from './social';
+import type { SocialObservation } from './strategies';
+import { collectWhaleEvents, type WhaleObservation } from './whales';
 
 export interface PriceObservation {
   asset: string;
@@ -25,12 +29,22 @@ export interface IntelligenceSnapshot {
   observedAt: number;
   prices: PriceObservation[];
   gas: GasObservation[];
+  quotes: ExecutableQuote[];
+  whales: WhaleObservation[];
+  social: SocialObservation | null;
+  history: string[];
   health: 'ok' | 'degraded' | 'unavailable';
   missing: string[];
 }
 
 const STALE_MS = 30_000;
+const HISTORY_LIMIT = 64;
 let latest: IntelligenceSnapshot | null = null;
+const ethHistory: bigint[] = [];
+
+export function ethPriceHistory(): bigint[] {
+  return [...ethHistory];
+}
 
 function usdMicros(amount: string): bigint | null {
   if (!/^(0|[1-9][0-9]*)(\.[0-9]+)?$/.test(amount)) return null;
@@ -74,15 +88,30 @@ export async function collectIntelligence(opts?: { fetchImpl?: typeof fetch; now
     coinbaseSpot('USDC-USD', fetchImpl, now),
   ]);
   const gas = await Promise.all(activatedChains().map((chain) => gasFor(chain.chainId, now)));
+  const quotes = await collectExecutableQuotes(now);
+  const whales = await collectWhaleEvents(now);
+  const social = await collectSocialObservation({ fetchImpl, now });
+  const eth = prices.find((row) => row.asset === 'ETH-USD' && row.priceUsdMicros !== null);
+  if (eth?.priceUsdMicros) {
+    ethHistory.push(eth.priceUsdMicros);
+    if (ethHistory.length > HISTORY_LIMIT) ethHistory.shift();
+  }
   const missing = [
     ...prices.filter((row) => row.priceUsdMicros === null).map((row) => row.asset),
     ...gas.filter((row) => row.baseFeeWei === null).map((row) => `gas:${row.chainId}`),
+    ...quotes.filter((row) => !row.executable).length === quotes.length && quotes.length > 0 ? ['dex_quotes'] : [],
+    ...whales.missing,
+    ...social.missing,
   ];
   latest = {
     observedAt: now,
     prices,
     gas,
-    health: missing.length === 0 ? 'ok' : missing.length < 4 ? 'degraded' : 'unavailable',
+    quotes,
+    whales: whales.events,
+    social: social.observation,
+    history: ethHistory.map((value) => value.toString()),
+    health: missing.length === 0 ? 'ok' : missing.length < 6 ? 'degraded' : 'unavailable',
     missing,
   };
   return latest;
@@ -90,14 +119,21 @@ export async function collectIntelligence(opts?: { fetchImpl?: typeof fetch; now
 
 export function currentIntelligence(now = Date.now()): IntelligenceSnapshot {
   if (!latest) {
-    return { observedAt: 0, prices: [], gas: [], health: 'unavailable', missing: ['not_collected'] };
+    return { observedAt: 0, prices: [], gas: [], quotes: [], whales: [], social: null, history: ethHistory.map((value) => value.toString()), health: 'unavailable', missing: ['not_collected'] };
   }
   const stale = now - latest.observedAt > STALE_MS;
-  return stale ? { ...latest, health: 'degraded', prices: latest.prices.map((row) => ({ ...row, stale: true, executable: false })) } : latest;
+  return stale ? {
+    ...latest,
+    health: 'degraded',
+    prices: latest.prices.map((row) => ({ ...row, stale: true, executable: false })),
+    quotes: latest.quotes.map((row) => ({ ...row, stale: true, executable: false })),
+  } : latest;
 }
 
 export function replaceIntelligence(snapshot: IntelligenceSnapshot): void {
   latest = snapshot;
+  ethHistory.length = 0;
+  for (const value of snapshot.history ?? []) ethHistory.push(BigInt(value));
 }
 
 export function executablePrice(observation: PriceObservation, now = Date.now()): boolean {

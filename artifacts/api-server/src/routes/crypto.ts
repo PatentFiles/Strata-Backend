@@ -1,16 +1,59 @@
 import { Router, type IRouter, type RequestHandler } from 'express';
 import { pool } from '@workspace/db';
 import { activatedChains, CRYPTO_CHAINS } from '../lib/crypto/chains';
-import { VERIFIED_ASSETS } from '../lib/crypto/assets';
+import { findVerifiedAsset, VERIFIED_ASSETS } from '../lib/crypto/assets';
 import { applyControl, grantPermission, issueChallenge, ownerSnapshot, planAllocation, refuseLiveSubmission, revokePermission, setAllocatedCap, verifyChallenge } from '../lib/crypto/engine';
 import { CRYPTO_STRATEGY_LABELS, liveCryptoExecutionEnabled } from '../lib/crypto/identities';
-import { collectIntelligence, currentIntelligence } from '../lib/crypto/intelligence';
-import { loadPersistedOwner, persistAudit, persistControl, persistWallet } from '../lib/crypto/persistence';
+import { collectIntelligence, currentIntelligence, ethPriceHistory } from '../lib/crypto/intelligence';
+import { loadPersistedOwner, persistAllocation, persistAudit, persistControl, persistEvidence, persistPermission, persistWallet } from '../lib/crypto/persistence';
 import { readPortfolio } from '../lib/crypto/portfolio';
-import { evaluateAllStrategies } from '../lib/crypto/strategies';
+import { bestQuote, quoteExact } from '../lib/crypto/quotes';
+import { jsonSafe } from '../lib/crypto/serialize';
+import { evaluateAllStrategies, type ArbQuote } from '../lib/crypto/strategies';
 import { qualifyToken } from '../lib/crypto/tokenSafety';
+import { valuePortfolio } from '../lib/crypto/valuation';
 import { cryptoWorkerStatus, startCryptoIntelligenceWorker } from '../lib/crypto/worker';
 import { walkForwardMomentum } from '../lib/crypto/validation';
+
+async function modeledArb(): Promise<ArbQuote | null> {
+  const snapshot = currentIntelligence();
+  for (const chainId of [8453, 1]) {
+    const weth = findVerifiedAsset(chainId, VERIFIED_ASSETS.find((asset) => asset.chainId === chainId && asset.symbol === 'WETH')?.address ?? null)?.address;
+    const usdc = findVerifiedAsset(chainId, VERIFIED_ASSETS.find((asset) => asset.chainId === chainId && asset.symbol === 'USDC')?.address ?? null)?.address;
+    if (!weth || !usdc) continue;
+    const buy = bestQuote(snapshot.quotes, chainId, usdc, weth);
+    if (!buy?.amountOut) continue;
+    const sell = await quoteExact(chainId, weth, usdc, BigInt(buy.amountOut));
+    if (!sell?.amountOut) continue;
+    const gas = snapshot.gas.find((row) => row.chainId === chainId && row.baseFeeWei !== null);
+    const gasUnits = BigInt(buy.gasEstimate ?? '180000') + BigInt(sell.gasEstimate ?? '180000');
+    const gasCost = gas?.baseFeeWei !== null && gas?.baseFeeWei !== undefined ? gasUnits * (gas.baseFeeWei + (gas.priorityFeeWei ?? 0n)) : 0n;
+    const eth = snapshot.prices.find((row) => row.asset === 'ETH-USD' && row.priceUsdMicros)?.priceUsdMicros ?? null;
+    const gasUsdc = eth ? (gasCost * eth) / 10n ** 18n : 0n;
+    return {
+      chainId,
+      buyCost: BigInt(buy.amountIn),
+      sellProceeds: BigInt(sell.amountOut),
+      gasCost: gasUsdc,
+      fees: 0n,
+      atomic: false,
+      inventoryRequired: true,
+    };
+  }
+  return null;
+}
+
+async function currentSignals() {
+  const snapshot = currentIntelligence().observedAt === 0 ? await collectIntelligence() : currentIntelligence();
+  const social = snapshot.social ?? { mentions: 0, priorMentions: 0, uniqueAuthors: 0, promotionalRepeats: 0, liquidityUsdMicros: null, verifiedContract: true };
+  return evaluateAllStrategies({
+    history: ethPriceHistory(),
+    whales: snapshot.whales,
+    social,
+    arb: await modeledArb(),
+    snapshot,
+  });
+}
 
 function ownerOf(res: { locals: { strata?: { subject?: string } } }): string {
   const subject = res.locals.strata?.subject;
@@ -33,29 +76,23 @@ export function createCryptoPublicRouter(): IRouter {
   router.get('/health', (_req, res) => {
     startCryptoIntelligenceWorker();
     res.setHeader('Cache-Control', 'no-store');
-    res.json({
+    res.json(jsonSafe({
       ok: true,
       platform: 'strata-crypto-v1',
       liveExecutionEnabled: liveCryptoExecutionEnabled(),
       worker: cryptoWorkerStatus(),
       intelligence: currentIntelligence(),
       kalshiIsolated: true,
-    });
+    }));
   });
   router.get('/markets', async (_req, res) => {
     const snapshot = currentIntelligence().observedAt === 0 ? await collectIntelligence() : currentIntelligence();
+    void persistEvidence(pool, 'intelligence', snapshot);
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ snapshot, networks: activatedChains(), assets: VERIFIED_ASSETS, execution: 'disabled' });
+    res.json(jsonSafe({ snapshot, networks: activatedChains(), assets: VERIFIED_ASSETS, execution: 'disabled' }));
   });
-  router.get('/strategies', (_req, res) => {
-    const snapshot = currentIntelligence();
-    const signals = evaluateAllStrategies({
-      history: snapshot.prices.filter((row) => row.asset === 'ETH-USD' && row.priceUsdMicros).map((row) => row.priceUsdMicros!),
-      whales: [],
-      social: { mentions: 0, priorMentions: 0, uniqueAuthors: 0, promotionalRepeats: 0, liquidityUsdMicros: null, verifiedContract: true },
-      arb: null,
-      snapshot,
-    });
+  router.get('/strategies', async (_req, res) => {
+    const signals = await currentSignals();
     res.json({ modeled: true, executed: false, labels: CRYPTO_STRATEGY_LABELS, signals, profitabilityClaimed: false });
   });
   return router;
@@ -95,20 +132,41 @@ export function createCryptoOwnerRouter(requireUser: RequestHandler): IRouter {
   router.get('/portfolio', async (req, res) => {
     try {
       const owner = ownerOf(res);
-      const snapshot = ownerSnapshot(owner);
+      const snapshot = await loadPersistedOwner(pool, owner);
       const wallet = snapshot.wallets[0];
       if (!wallet) return void res.json({ ok: true, lines: [], status: 'unavailable', reason: 'verified_wallet_required' });
       const chainId = Number(req.query.chainId ?? wallet.chainId);
       const lines = await readPortfolio(chainId, wallet.address);
-      const allocation = planAllocation(owner, 0n, 0n, 0n);
-      res.json({ ok: true, chainId, address: wallet.address, lines, allocation: { availableWei: allocation.availableWei.toString(), reservedWei: allocation.reservedWei.toString() }, confirmedOnly: true });
+      const native = lines.find((line) => line.address === null && line.status === 'confirmed');
+      const allocation = planAllocation(owner, native ? BigInt(native.raw) : 0n, 0n, 10n ** 15n);
+      const valued = valuePortfolio(lines, currentIntelligence().prices);
+      res.json(jsonSafe({
+        ok: true,
+        chainId,
+        address: wallet.address,
+        lines: valued.lines,
+        totalUsdMicros: valued.totalUsdMicros,
+        valuationStatus: valued.status,
+        allocation: {
+          availableWei: allocation.availableWei.toString(),
+          reservedWei: allocation.reservedWei.toString(),
+          allocatedCapWei: ownerSnapshot(owner).allocatedCapWei,
+          strategyWei: allocation.strategyWei,
+        },
+        realizedPnlUsdMicros: null,
+        unrealizedPnlUsdMicros: null,
+        pnlStatus: 'unavailable',
+        confirmedOnly: true,
+        note: 'Cost basis and P&L remain unavailable until blockchain-confirmed fills exist. Modeled marks are not executed results.',
+      }));
     } catch (error) {
       res.status(503).json({ ok: false, reason: error instanceof Error ? error.message : 'portfolio_unavailable' });
     }
   });
-  router.post('/permissions', (req, res) => {
+  router.post('/permissions', async (req, res) => {
     try {
       const owner = ownerOf(res);
+      await loadPersistedOwner(pool, owner);
       const snapshot = ownerSnapshot(owner);
       const wallet = snapshot.wallets[0];
       if (!wallet) throw new Error('verified_wallet_required');
@@ -124,36 +182,44 @@ export function createCryptoOwnerRouter(requireUser: RequestHandler): IRouter {
         maxGasWei: 10n ** 15n,
         expiresAt: Date.now() + 24 * 60 * 60_000,
       });
+      void persistPermission(pool, grant);
       void persistAudit(pool, { ownerUserId: owner, kind: 'PERMISSION_GRANT_RECORDED', payload: { id: grant.id, live: false } });
       res.json({ ok: true, grant: { ...grant, maxValueWei: grant.maxValueWei.toString(), maxExposureWei: grant.maxExposureWei.toString(), maxGasWei: grant.maxGasWei.toString() }, liveExecutionEnabled: false, note: 'This records a scoped policy. It does not grant token allowances or live signing authority.' });
     } catch (error) {
       res.status(400).json({ ok: false, reason: error instanceof Error ? error.message : 'permission_failed' });
     }
   });
-  router.post('/permissions/revoke', (req, res) => {
+  router.post('/permissions/revoke', async (req, res) => {
     try {
       const owner = ownerOf(res);
+      await loadPersistedOwner(pool, owner);
       const grant = revokePermission(owner, String(req.body?.permissionId ?? ''));
+      void persistPermission(pool, grant);
+      void persistAudit(pool, { ownerUserId: owner, kind: 'PERMISSION_REVOKED', payload: { id: grant.id } });
       res.json({ ok: true, grant: { id: grant.id, revokedAt: grant.revokedAt } });
     } catch (error) {
       res.status(400).json({ ok: false, reason: error instanceof Error ? error.message : 'revoke_failed' });
     }
   });
-  router.post('/allocation', (req, res) => {
+  router.post('/allocation', async (req, res) => {
     try {
       const owner = ownerOf(res);
+      await loadPersistedOwner(pool, owner);
       const cap = BigInt(String(req.body?.allocatedCapWei ?? '0'));
       setAllocatedCap(owner, cap);
+      void persistAllocation(pool, owner, cap);
+      void persistAudit(pool, { ownerUserId: owner, kind: 'ALLOCATION_SET', payload: { allocatedCapWei: cap.toString() } });
       res.json({ ok: true, allocatedCapWei: cap.toString() });
     } catch (error) {
       res.status(400).json({ ok: false, reason: error instanceof Error ? error.message : 'allocation_failed' });
     }
   });
-  router.post('/control', (req, res) => {
+  router.post('/control', async (req, res) => {
     try {
       const owner = ownerOf(res);
       const action = String(req.body?.action ?? '');
       if (!['ARM', 'START', 'STOP', 'DISARM', 'KILL'].includes(action)) throw new Error('unknown_control');
+      await loadPersistedOwner(pool, owner);
       const snapshot = ownerSnapshot(owner);
       const result = applyControl(owner, action as 'ARM' | 'START' | 'STOP' | 'DISARM' | 'KILL', {
         walletVerified: snapshot.wallets.length > 0,
@@ -173,9 +239,10 @@ export function createCryptoOwnerRouter(requireUser: RequestHandler): IRouter {
       res.status(403).json({ ok: false, reason: error instanceof Error ? error.message : 'live_crypto_execution_disabled', submitted: false });
     }
   });
-  router.get('/history', (_req, res) => {
+  router.get('/history', async (_req, res) => {
     const owner = ownerOf(res);
-    res.json({ modeled: false, intents: ownerSnapshot(owner).intents, note: 'Modeled opportunities are not executed transactions.' });
+    const snapshot = await loadPersistedOwner(pool, owner);
+    res.json({ modeled: false, intents: snapshot.intents, note: 'Modeled opportunities are not executed transactions.' });
   });
   router.get('/qualification', (req, res) => {
     const chainId = Number(req.query.chainId ?? 8453);
@@ -183,7 +250,7 @@ export function createCryptoOwnerRouter(requireUser: RequestHandler): IRouter {
     res.json(qualifyToken({ chainId, address }));
   });
   router.get('/research', (_req, res) => {
-    res.json({ walkForward: walkForwardMomentum([]), profitabilityClaimed: false, isolatedFromProductionLedger: true });
+    res.json({ walkForward: walkForwardMomentum(ethPriceHistory()), profitabilityClaimed: false, isolatedFromProductionLedger: true });
   });
   router.get('/networks', (_req, res) => {
     res.json({ registered: CRYPTO_CHAINS, activated: activatedChains() });

@@ -10,7 +10,10 @@ import { IsolatedChain } from './isolatedChain';
 import { liveCryptoExecutionEnabled } from './identities';
 import { collectIntelligence, executablePrice, replaceIntelligence } from './intelligence';
 import { allocateStrategies, availableCapital } from './optimizer';
+import { decodeQuoteResult, encodeQuoteExactInputSingle } from './quotes';
 import { APPROVED_ROUTERS, validateCalldata } from './routing';
+import { jsonSafe } from './serialize';
+import { valuePortfolio } from './valuation';
 import { classifyWhaleEvent, evaluateAllStrategies, evaluateArbitrage } from './strategies';
 import { qualifyToken } from './tokenSafety';
 import { walkForwardMomentum } from './validation';
@@ -131,6 +134,10 @@ test('strategies stay modeled, refuse stale prices, and do not treat midpoint ga
     missing: [],
     prices: [{ asset: 'ETH-USD', chainId: null, priceUsdMicros: 3_000_000_000n, source: 'fixture', observedAt: Date.now(), stale: false, executable: false }],
     gas: [{ chainId: 8453, baseFeeWei: 1_000_000n, priorityFeeWei: 1n, observedAt: Date.now(), stale: false, source: 'fixture' }, { chainId: 1, baseFeeWei: 1_000_000n, priorityFeeWei: 1n, observedAt: Date.now(), stale: false, source: 'fixture' }],
+    quotes: [],
+    whales: [],
+    social: null,
+    history: [],
   });
   const history = Array.from({ length: 12 }, (_, i) => 3_000_000_000n + BigInt(i) * 20_000_000n);
   const whale = classifyWhaleEvent({ chainId: 1, token: 'native', from: '0x'+'11'.repeat(20), to: '0x'+'22'.repeat(20), amount: 10n, labeledExchange: false, sameOwner: true });
@@ -160,4 +167,16 @@ test('allocation never consumes reserved gas or the entire primary wallet by def
   resetCryptoEngine();
   const plan = planAllocation(owner, 1_000n, 50n, 25n);
   assert.equal(plan.availableWei, 0n);
+});
+
+test('executable quotes and portfolio valuation stay integer and JSON-safe', () => {
+  const data = encodeQuoteExactInputSingle('0x4200000000000000000000000000000000000006', '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', 10n ** 16n, 500);
+  assert.match(data, /^0xc6a5026a[0-9a-f]{320}$/);
+  const decoded = decodeQuoteResult(`0x${'0'.repeat(63)}1${'0'.repeat(64 * 3)}`);
+  assert.equal(decoded.amountOut, 1n);
+  const valued = valuePortfolio([
+    { chainId: 8453, address: null, symbol: 'ETH', decimals: 18, amount: '1', raw: (10n ** 18n).toString(), status: 'confirmed', qualified: true },
+  ], [{ asset: 'ETH-USD', chainId: null, priceUsdMicros: 3_000_000_000n, source: 'fixture', observedAt: Date.now(), stale: false, executable: false }]);
+  assert.equal(valued.totalUsdMicros, '3000000000');
+  assert.equal(JSON.parse(JSON.stringify(jsonSafe({ wei: 10n }))).wei, '10');
 });

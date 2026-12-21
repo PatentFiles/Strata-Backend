@@ -11,6 +11,9 @@ This module is independent of Kalshi C52/C53 Champion and Warren/STRIKE V4.
 - Circle USDC addresses from Circle documentation.
 - Base chain ID 8453 from Base documentation. Public Base RPC is best-effort; production should set `STRATA_CRYPTO_RPC_BASE`.
 - Coinbase public spot prices for reference marks. Those marks are not executable DEX quotes.
+- Uniswap QuoterV2 `eth_call` quotes on Ethereum and Base for executable WETH/USDC amounts. Midpoint gaps are not treated as arbitrage.
+- Public ERC-20 `Transfer` logs for large WETH/USDC movements. Exchange identity is not claimed without a verified label.
+- Public Reddit `r/ethereum` listings for attention metrics. Social evidence is probabilistic and never sufficient by itself.
 
 ## Initial networks
 
