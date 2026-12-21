@@ -143,6 +143,18 @@ export function syncEvidence(root, report) {
   return { written: written.filter(Boolean).length, markets: manifest.markets };
 }
 
+function restoredConstraint(row, score) {
+  if (score?.entryEligible) return 'ENTRY_ELIGIBLE';
+  if (score?.rejectionClass && score.rejectionClass !== 'ENTRY_ELIGIBLE') return score.rejectionClass;
+  if (!score) {
+    if (!row.primaryConstraint || row.primaryConstraint === 'MISSING_MARKET_DATA' || row.primaryConstraint === 'ENTRY_ELIGIBLE')
+      return 'MISSING_CORE_EVALUATION';
+    return row.primaryConstraint;
+  }
+  if (!row.primaryConstraint || row.primaryConstraint === 'ENTRY_ELIGIBLE') return 'EXECUTION_ELIGIBILITY';
+  return row.primaryConstraint;
+}
+
 export function evidenceFromCompact(row) {
   const score = row.score;
   return {
@@ -174,8 +186,8 @@ export function evidenceFromCompact(row) {
     normalizedDistance: score?.normalizedDistance ?? null,
     entryEligible: Boolean(score?.entryEligible),
     evaluationReason: score?.evaluationReason ?? 'NO_CORE_DECISION',
-    rejectionClass: score?.rejectionClass ?? row.primaryConstraint ?? null,
-    primaryConstraint: row.primaryConstraint ?? null,
+    rejectionClass: score?.rejectionClass ?? restoredConstraint(row, score),
+    primaryConstraint: restoredConstraint(row, score),
     rejectionObservations: row.rejectionObservations ?? {},
     feeMicros: score?.feeMicros ?? null,
     grossEdgeMicros: score?.grossEdgeMicros ?? null,
