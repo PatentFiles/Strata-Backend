@@ -9,9 +9,8 @@ import {createOwnerUnknownRecoveryRouter} from "./ownerUnknownRecoveryRouter";
 import type {OwnerUnknownRecoveryPort} from "../lib/strata/ownerUnknownRecoveryService";
 import { EmergencyStopMicroLiveBody } from "@workspace/api-zod";
 import { Router, type IRouter } from "express";
-import { entryPolicyRuntimeState } from "../lib/strata/configuredStake";
-import { deployedGitSha } from "../lib/strata/deployedGitSha";
-import { REVIEWED_RELEASE } from "../lib/strata/reviewedRelease";
+import { executionRuntimeRole } from "../lib/strata/warrenRuntimeBoundary";
+import { localReviewedRelease, routerReviewedRelease } from "../lib/strata/routerReleaseIdentity";
 import { sanitizePublic } from "../lib/v13-production/sanitize";
 import { createLiveHistoryRouter } from "./liveHistoryRouter";
 import { createStrataAccess, type StrataAccessDeps } from "../lib/strata/supabaseAuth";
@@ -211,12 +210,15 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
     access.requireDeveloper,
     deps.commissioning ?? blockedCommissioningPort(),
   ));
-  router.get("/release", (_req, res) => {
-    res.json(sanitizePublic({
-      ...REVIEWED_RELEASE,
-      ...entryPolicyRuntimeState(),
-      deployedGitSha: deployedGitSha(),
-    }));
+  router.get("/release", async (_req, res) => {
+    try {
+      const release = executionRuntimeRole() === "ROUTER"
+        ? await routerReviewedRelease(process.env.STRATA_CHAMPION_SERVICE_ORIGIN)
+        : localReviewedRelease();
+      res.json(sanitizePublic(release));
+    } catch {
+      res.status(503).json({ error: "champion_release_unavailable" });
+    }
   });
   router.get("/forward-test/status", access.requireUser, (_req, res) => {
     res.setHeader("Cache-Control","no-store");
