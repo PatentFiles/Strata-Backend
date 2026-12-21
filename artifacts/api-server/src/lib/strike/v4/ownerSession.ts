@@ -1,8 +1,6 @@
 import type { Pool } from "@workspace/db";
 import type { PersonalSessionControl } from "../../strata/personalExecutionSupervisor";
 import { strikeExecutionAuthorized } from "./activation";
-import { createProductionStrikeHost } from "./productionHost";
-import { runStrikeWorkerLoop, startStrikeWorker, stopStrikeWorker, strikeWorkerState } from "./worker";
 import { STRIKE_WARREN_BOT } from "../../strategies/warrenStrikeIdentity";
 
 type Started = { ownerId: string; accountId: string; stoppingEntries: boolean };
@@ -31,11 +29,26 @@ async function selectedStrike(pool: Pool, owner: string, account: string) {
   return rows.length === 1 ? rows[0] : null;
 }
 
+async function loadWorker() {
+  return import("./worker");
+}
+
+async function stopLoadedWorker() {
+  const worker = await loadWorker();
+  worker.stopStrikeWorker("strike-owner-session");
+}
+
 async function ensureLoop(pool: Pool, env: NodeJS.ProcessEnv) {
   if (loop || !strikeExecutionAuthorized(env)) return;
-  const boot = startStrikeWorker("strike-owner-session", env);
+  // Keep construction of the shared owner controls inert. The production host
+  // pulls vault exchange reads and fee modules that must not load until START.
+  const [{ createProductionStrikeHost }, worker] = await Promise.all([
+    import("./productionHost"),
+    loadWorker(),
+  ]);
+  const boot = worker.startStrikeWorker("strike-owner-session", env);
   if (!boot.started && boot.reason !== "STRIKE_WORKER_ALREADY_RUNNING") return;
-  loop = runStrikeWorkerLoop(createProductionStrikeHost(env), { env, intervalMs: 1_000 })
+  loop = worker.runStrikeWorkerLoop(createProductionStrikeHost(env), { env, intervalMs: 1_000 })
     .then(() => undefined)
     .finally(() => { loop = null; });
 }
@@ -62,7 +75,8 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
       if (leased.rowCount !== 1) return { ok: false, reason: "strike_lease_unavailable", workerStarted: false };
       started.set(key(input.userId, input.accountId), { ownerId: input.userId, accountId: input.accountId, stoppingEntries: false });
       await ensureLoop(pool, env);
-      if (!strikeWorkerState()?.running) {
+      const worker = await loadWorker();
+      if (!worker.strikeWorkerState()?.running) {
         started.delete(key(input.userId, input.accountId));
         return { ok: false, reason: "STRIKE_WORKER_UNAVAILABLE", workerStarted: false };
       }
@@ -87,7 +101,7 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
         [input.accountId])).rows[0];
         if (Number(exposure?.positions) === 0 && Number(exposure?.intents) === 0) started.delete(key(input.userId, input.accountId));
       }
-      if (![...started.values()].length) stopStrikeWorker("strike-owner-session");
+      if (![...started.values()].length) await stopLoadedWorker();
       // Entry scheduling stops immediately. Exposure management may continue.
       return { workerStopped: true, managingExposure: started.has(key(input.userId, input.accountId)) };
     },
@@ -98,7 +112,7 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
     },
     async quiesce() {
       started.clear();
-      stopStrikeWorker("strike-owner-session");
+      await stopLoadedWorker();
       return { stopped: true, managingExposure: false };
     },
   };
