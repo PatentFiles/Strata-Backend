@@ -118,6 +118,40 @@ export function provisionalSettlementWindow(ticks: BrtiTick[], closeMs: number) 
   };
 }
 
+export function executableBookPrices(book: unknown): { yesAskMicros: number; noAskMicros: number } | null {
+  if (!book || typeof book !== "object") return null;
+  const fp = (book as { orderbook_fp?: { yes_dollars?: unknown; no_dollars?: unknown } }).orderbook_fp;
+  const best = (levels: unknown) => {
+    if (!Array.isArray(levels) || !levels.length) return null;
+    let price = -1;
+    for (const item of levels) {
+      if (!Array.isArray(item) || item.length < 1) continue;
+      const value = Number(item[0]);
+      if (Number.isFinite(value) && value > price) price = value;
+    }
+    return price > 0 && price < 1 ? price : null;
+  };
+  const yesBid = best(fp?.yes_dollars);
+  const noBid = best(fp?.no_dollars);
+  if (yesBid == null || noBid == null) return null;
+  return {
+    yesAskMicros: Math.round((1 - noBid) * 1_000_000),
+    noAskMicros: Math.round((1 - yesBid) * 1_000_000),
+  };
+}
+
+export function recentBrtiGapsIncomplete(ticks: BrtiTick[]) {
+  const last = ticks.at(-1);
+  if (!last) return true;
+  const recent = ticks.filter(tick => tick.sourceAtMs >= last.sourceAtMs - 120_000);
+  if (recent.length < 41) return true;
+  for (let i = 1; i < recent.length; i++) {
+    const gap = recent[i]!.sourceAtMs - recent[i - 1]!.sourceAtMs;
+    if (gap < 500 || gap > 1_500) return true;
+  }
+  return false;
+}
+
 export function buildMarketInput(input: {
   ticker: string; openMs: number; closeMs: number; targetUsd: string; nowMs: number;
   ticks: BrtiTick[]; book: unknown; bookReceivedMs: number; seq: number;
@@ -129,6 +163,8 @@ export function buildMarketInput(input: {
   if (!frame) return { ok: false, reason: "BOOK_MISSING" };
   const ticks = input.ticks.slice(-121).map(tick => ({ sourceAtMs: tick.sourceAtMs, receivedAtMs: tick.receivedAtMs, priceUsd: tick.priceUsd }));
   const last = ticks.at(-1)!;
+  // Before the final settlement minute, future closing samples do not exist and
+  // must not be required. Inside the window, only already-published seconds count.
   const window = provisionalSettlementWindow(ticks, input.closeMs);
   if (window === undefined) return { ok: false, reason: "SETTLEMENT_WINDOW_INCOMPLETE" };
   return {

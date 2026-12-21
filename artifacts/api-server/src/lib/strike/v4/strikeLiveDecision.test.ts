@@ -84,6 +84,24 @@ test("missing market evidence stays observable and does not invent crossing metr
   assert.equal(facts.decisionReason, "brti_unavailable");
 });
 
+test("independently available BRTI facts persist when the snapshot cannot be built", () => {
+  const facts = strikeObservationFacts({
+    accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111",
+    observedAtMs: Date.now(), stage: "OBSERVATION", outcome: "BLOCKED", reason: "WARMING_UP", market: ticker,
+    facts: {
+      btcPrice: 45010.25, target: 45023.61, btcPriceStale: false, brtiSourceAtMs: 1_800_000_000_000,
+      availableHistoricalSamples: 20, requiredHistoricalSamples: 121, missingSampleCount: 101,
+      executableYesPriceMicros: 65_000, remainingMs: 500_000, refusalStage: "WARMUP", refusalReason: "WARMING_UP",
+      yesProbability: null,
+    },
+  });
+  assert.equal(facts.btcPrice, 45010.25);
+  assert.equal(facts.target, 45023.61);
+  assert.equal(facts.yesProbability, null);
+  assert.equal(facts.availableHistoricalSamples, 20);
+  assert.equal(facts.executableYesPriceMicros, 65_000);
+});
+
 test("scheduled workers are not reported as evaluating without a successful cycle", () => {
   assert.equal(strikeWorkerPhase({ scheduled: true, monitor: null, nowMs: 10_000 }), "SCHEDULED");
   assert.equal(strikeWorkerPhase({ scheduled: false, monitor: null, nowMs: 10_000 }), "STOPPED");

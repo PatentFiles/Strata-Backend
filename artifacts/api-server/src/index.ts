@@ -9,6 +9,8 @@ import { REVIEWED_RELEASE } from "./lib/strata/reviewedRelease";
 import { isV13DevelopmentStaged } from "./lib/v13DevelopmentStaging";
 import { startKalshiBrtiShadowFeed } from "./lib/kalshiBrtiShadowStream";
 import { recoverStartedStrikeSessions } from "./lib/strike/v4/ownerSession";
+import { startStrikeLiveBrtiSampler } from "./lib/strike/v4/liveBrtiBuffer";
+import { startStrikeReadOnlyProbe } from "./lib/strike/v4/strikeReadOnlyProbe";
 import { startTriangulatedMarketObserver } from "./lib/strataResearchMarketObserver";
 import { startShadowObserver } from "./lib/shadowLive";
 import { startFeeArtifactMonitor } from "./lib/microLiveFeeApproval";
@@ -67,6 +69,9 @@ const server=app.listen(port, "0.0.0.0", (err) => {
     // Isolated Warren has no fleet-wide auto-withdrawal, legacy scheduler or
     // commissioning observers. Authenticated owner START is still required.
     startKalshiBrtiShadowFeed();
+    // Collect genuine BRTI independently of owner START, books, history and orders.
+    startStrikeLiveBrtiSampler();
+    startStrikeReadOnlyProbe();
     // Resume only accounts whose durable lease still records an owner START.
     // Stopped accounts stay stopped. Production live execution remains gated.
     void recoverStartedStrikeSessions(pool).catch((error: unknown) => {
@@ -117,6 +122,12 @@ const server=app.listen(port, "0.0.0.0", (err) => {
   startHeldPrimaryBalanceProbe();
   // GET-only reference monitor, default OFF; no order capability or live gate.
   startKalshiBrtiShadowFeed();
+  // Champion keeps the existing publisher. Live STRIKE sampling and read-only
+  // valuation run only on Warren/combined runtimes so C52/C53 stay isolated.
+  if (executionRuntimeRole() === "WARREN" || executionRuntimeRole() === "COMBINED") {
+    startStrikeLiveBrtiSampler();
+    startStrikeReadOnlyProbe();
+  }
   // Upgraded Warren starts only from an owner START. A restart resumes only
   // accounts whose durable lease still records that START. Stopped accounts stay stopped.
   if (executionRuntimeRole() === "WARREN" || executionRuntimeRole() === "COMBINED") {

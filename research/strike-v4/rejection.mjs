@@ -1,5 +1,5 @@
 const MISSING_MARKET = new Set(['NO_OPEN_MARKET', 'MARKET_TERMS', 'MARKET_UNAVAILABLE', 'MARKET_CLOCK']);
-const MISSING_BRTI = new Set(['BRTI_WINDOW_INCOMPLETE', 'BRTI_MISSING', 'BRTI_STALE', 'BRTI_CLOCK', 'BRTI_PRICE', 'NOT_BRTI']);
+const MISSING_BRTI = new Set(['BRTI_WINDOW_INCOMPLETE', 'WARMING_UP', 'HISTORY_INCOMPLETE', 'BRTI_MISSING', 'BRTI_STALE', 'BRTI_CLOCK', 'BRTI_PRICE', 'NOT_BRTI', 'BRTI_UNAVAILABLE']);
 const VOLATILITY = /volatility_history_gap/;
 const BOOK = new Set(['BOOK_MISSING', 'BOOK_UNAVAILABLE', 'book_provider_clock_invalid', 'strike_book_stale']);
 const INVALID = new Set(['strike_market_invalid', 'rollover_discard', 'SETTLEMENT_WINDOW_INCOMPLETE', 'strike_rollover_discard']);

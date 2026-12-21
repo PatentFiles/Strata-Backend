@@ -531,6 +531,17 @@ export function createDatabaseUserScopePort(
         view.lastStrikeEvaluationAt = monitor?.lastEvaluationAtMs ? new Date(monitor.lastEvaluationAtMs).toISOString() : null;
         view.lastStrikeDecisionReason = monitor?.lastReason ?? null;
         try {
+          const { strikeBrtiDiagnostics } = await import("../strike/v4/liveBrtiBuffer");
+          const diagnostics = strikeBrtiDiagnostics(Date.now(), scheduled);
+          view.strikeMarketData = diagnostics;
+          if (scheduled && diagnostics.state === "WARMING_UP") view.workerPhase = "AWAITING_MARKET_DATA";
+          else if (scheduled && (diagnostics.state === "SOURCE_UNAVAILABLE" || diagnostics.state === "SOURCE_STALE" || diagnostics.state === "HISTORY_INCOMPLETE" || diagnostics.state === "RECOVERING")) {
+            view.workerPhase = diagnostics.state === "RECOVERING" ? "RECOVERING" : "AWAITING_MARKET_DATA";
+          } else if (scheduled && diagnostics.state === "ACTIVELY_EVALUATING") view.workerPhase = "EVALUATING";
+        } catch {
+          view.strikeMarketData = null;
+        }
+        try {
           const latest = await db.query(`SELECT observed_at::text AS observed_at, reason_code
             FROM private.strata_live_decision_log_v1
             WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND facts->>'botId'='strike-quantitative-v4'
