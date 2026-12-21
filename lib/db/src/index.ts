@@ -17,7 +17,10 @@ if (!process.env.DATABASE_URL) {
 import {poolConfig} from './poolConfig';
 export {poolConfig} from './poolConfig';
 
-export const pool = new Pool(poolConfig(process.env.DATABASE_URL));
+import {sharedRuntimeConfig,monitorSharedPool} from './sharedSessionBudget';
+
+export const pool = new Pool(sharedRuntimeConfig(poolConfig(process.env.DATABASE_URL),process.env,process.argv[1]));
+monitorSharedPool(pool, process.env, process.argv[1]);
 installPoolCheckoutTiming(pool);
 observeIdlePoolErrors(pool);
 export const db = drizzle(pool, { schema });

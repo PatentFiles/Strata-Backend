@@ -56,11 +56,14 @@ export type WireRequest = Readonly<{
  operation:'SUBMIT'|'CANCEL'; intentId:string; market:string;
  orderId:string|null; body:Readonly<Record<string,unknown>>;
 }>;
+/** The coordinator invokes send once, synchronously after checking the original
+ * locked transaction and all wire clocks. A failed probe never calls send. */
+export type NativeWireGate = <T>(send:()=>Promise<T>)=>Promise<T>;
 export interface NativeTransport {
  /** Server-authenticated, owner-bound, no-retry transport only.
-  * Call lastCheck synchronously immediately before raw I/O. A response is
+  * Pass raw I/O to the one-use gate after preparing the request. A response is
   * acknowledgment only: no returned amount changes accounting. */
- execute(request:WireRequest, lastCheck:()=>void):Promise<{orderId?:string}>;
+ execute(request:WireRequest, lastCheck:NativeWireGate):Promise<{orderId?:string}>;
 }
 export type NativeRuntime = {
  state:LifecycleState; activeIntentId:string|null; positionIntentId:string|null;

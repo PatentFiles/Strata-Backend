@@ -1,7 +1,7 @@
 import {checkReplacement} from './railway-replacement-guard.mjs';
 import assert from 'node:assert/strict';
 import {admitRoute,routingEnabled} from './railway-api-routing.mjs';
-import {connectReadinessClient,sanitizedReadinessFailure} from './railway-preflight-connect.mjs';
+import {ATTEMPT_MS,connectReadinessClient,sanitizedReadinessFailure} from './railway-preflight-connect.mjs';
 import tls from 'node:tls';
 import {createRequire} from 'node:module';
 import {readFileSync} from 'node:fs';
@@ -16,13 +16,14 @@ try{
  const config=poolConfig(process.env.DATABASE_URL);assert.equal(config.ssl?.rejectUnauthorized,true);
  const applicationName=routingEnabled(process.env)?process.env.PGAPPNAME:'strata_release_readiness';
  client=await connectReadinessClient(()=>{
-  const next=new Client({...config,application_name:applicationName,statement_timeout:6000,connectionTimeoutMillis:10000});
+  const next=new Client({...config,application_name:applicationName,statement_timeout:6000,connectionTimeoutMillis:ATTEMPT_MS});
   next.on('error',()=>{process.exitCode=1;});
   return next;
  });
  stage='database_tls';
  const socket=client.connection.stream;assert.equal(socket.encrypted,true);assert.equal(socket.authorized,true);
  assert.equal(tls.checkServerIdentity(config.ssl.servername,socket.getPeerCertificate()),undefined);
+ stage='database_begin';
  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');stage='runtime_role';
  const role=await client.query(`SELECT current_user=session_user AS session_matches,
   NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolbypassrls AS restricted,
@@ -73,5 +74,5 @@ try{
   checks.route=await admitRoute(client,process.env,'stage');
  }
  console.log(JSON.stringify({event:'railway_readiness',ok:true,checks,ordersSubmitted:0,transfersSubmitted:0,financialWrites:0}));
-}catch(error){console.error(JSON.stringify(sanitizedReadinessFailure(error?.readinessStage??stage,error)));process.exitCode=1;}
+}catch(error){console.error(JSON.stringify(sanitizedReadinessFailure(stage,error)));process.exitCode=1;}
 finally{if(client)await client.end().catch(()=>{});}

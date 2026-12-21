@@ -3,7 +3,7 @@ import {dedicatedSignerFingerprint} from '../../strata/commissioning';
 import {readKalshiV2OrderAcknowledgment} from '../../v13-production/postAcknowledgment';
 import {requireThat,ticker} from '../../warren-value/v3/spec';
 import {WarrenV3NativeExecution} from './native';
-import type {NativeScope,NativeTransport,WireRequest} from './contracts';
+import type {NativeScope,NativeTransport,NativeWireGate,WireRequest} from './contracts';
 
 const ORDER_PATH='/trade-api/v2/portfolio/events/orders';
 const ORDER_ID=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
@@ -16,7 +16,7 @@ type Material={keyId:string;privateKey:string};
 export class OwnerSignedV3Transport implements NativeTransport {
  readonly #key:ReturnType<typeof createPrivateKey>;
  readonly #keyId:string;
- readonly #spent=new WeakSet<()=>void>();
+ readonly #spent=new WeakSet<NativeWireGate>();
  constructor(readonly scope:NativeScope,material:Material,
              readonly fetchImpl:typeof fetch=fetch,readonly now:()=>number=Date.now){
   this.scope=Object.freeze({...scope});
@@ -29,12 +29,13 @@ export class OwnerSignedV3Transport implements NativeTransport {
   requireThat(['rsa','rsa-pss'].includes(this.#key.asymmetricKeyType??'')&&
    (this.#key.asymmetricKeyDetails?.modulusLength??0)>=2048,'native_signer_key_type_invalid');
  }
- async execute(request:WireRequest,lastCheck:()=>void):Promise<{orderId?:string}>{
+ async execute(request:WireRequest,lastCheck:NativeWireGate):Promise<{orderId?:string}>{
   requireThat(WarrenV3NativeExecution.isActiveWireCheck(lastCheck,this.scope,request)&&!this.#spent.has(lastCheck),
    'native_opaque_wire_fence_required');
-  requireThat(process.env.NODE_ENV==='production'&&process.env.LIVE_EXECUTION_ENABLED==='true'&&
+  const checkTransport=()=>requireThat(process.env.NODE_ENV==='production'&&process.env.LIVE_EXECUTION_ENABLED==='true'&&
    process.env.V13_PRODUCTION_EXECUTION_ENABLED==='true'&&process.env.KALSHI_API_ENVIRONMENT==='production'&&
    process.env.NODE_TLS_REJECT_UNAUTHORIZED!=='0','native_production_transport_disabled');
+  checkTransport();
   requireThat(ticker(request.market),'native_wire_market_invalid');
   const submit=request.operation==='SUBMIT';
   requireThat(submit||request.operation==='CANCEL','native_wire_operation_invalid');
@@ -65,8 +66,11 @@ export class OwnerSignedV3Transport implements NativeTransport {
   const options:RequestInit={method,redirect:'error',headers:{'Content-Type':'application/json',
    'KALSHI-ACCESS-KEY':this.#keyId,'KALSHI-ACCESS-TIMESTAMP':timestamp,'KALSHI-ACCESS-SIGNATURE':signature},
    ...(body===undefined?{}:{body}),signal:AbortSignal.timeout(10000)};
-  lastCheck();
-  const response=await this.fetchImpl('https://external-api.kalshi.com'+path,options);
+  const response=await lastCheck(()=>{
+   checkTransport();
+   requireThat(!options.signal!.aborted,'native_transport_deadline_expired');
+   return this.fetchImpl('https://external-api.kalshi.com'+path,options);
+  });
   requireThat(response.ok,'native_exchange_response_unproven');
   if(!submit)return {};
   const ack=await readKalshiV2OrderAcknowledgment(response,String(request.body.client_order_id));

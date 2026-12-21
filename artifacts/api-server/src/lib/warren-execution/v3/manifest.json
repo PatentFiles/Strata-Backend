@@ -1,12 +1,12 @@
 {
   "schema": "WARREN_V3_NATIVE_BINDING_MANIFEST",
   "version": "1.0.0",
-  "implementationSha256": "ffae28b783845b7b842cedd6fe740b671db3304eea37fa5649c09a9eda4bbac1",
+  "implementationSha256": "000140f4bf0765dba18a0e13ef98b277d4e63df1564aa295503a2850d2ec741e",
   "source": {
     "artifacts/api-server/src/lib/warren-execution/v3/admission.ts": "97455d285042f2054a7e9036d784de76d365a582397bcfa8adab95459d64d6f1",
-    "artifacts/api-server/src/lib/warren-execution/v3/contracts.ts": "19e0798933b7091b20c248c94b4f9189f6226f234720af2fa3f849e2f97cf82d",
-    "artifacts/api-server/src/lib/warren-execution/v3/native.ts": "4d7e483190cee64a28997566812c139e263ddc5534209c981348cfae93f9ac74",
-    "artifacts/api-server/src/lib/warren-execution/v3/signedTransport.ts": "34b5b88cc4d36263ff65a2facc71a368d019357af817d3a4e700a7f17f0502aa",
+    "artifacts/api-server/src/lib/warren-execution/v3/contracts.ts": "4b4f080912c02756a00da02362123ea3e6e78653c0ce303637271ae4d368f992",
+    "artifacts/api-server/src/lib/warren-execution/v3/native.ts": "aabe3735b2fe3873c62822c1f545e1603e86b96a0bb8d7da4a0cc7646a0ba9ee",
+    "artifacts/api-server/src/lib/warren-execution/v3/signedTransport.ts": "be18de5a7f91bca90a3f2402ed27d6c5e3079d365e1d80d21fbd3a7bf9d7b9ec",
     "sql/strata_warren_v3_native_execution.sql": "2acf81668970d14e33c830110a2864d5dad0bd787ac126c20b5e6601d7caded0"
   },
   "independentCoreImplementationSha256": "0af9db2c8be0184edb33e5614d9012063ac84a496c89d14054f8806b5e5ab449",

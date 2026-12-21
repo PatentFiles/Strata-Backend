@@ -4,7 +4,7 @@ import {ProductionLedger,type Account} from '../../v13-production/ledger';
 import {canonical,digest,dollars,hash,int,requireThat,WARREN_VALUE_SPEC_HASH,WARREN_VALUE_V3 as S} from '../../warren-value/v3/spec';
 import {cashReservation,fillCash,verifyFees} from '../../warren-value/v3/fees';
 import {initialLifecycle,transition,validateOrderPlan,type LifecycleEvent,type OrderPlan,type EvidenceFill} from '../../warren-value/v3/lifecycle';
-import {accountBinding,NATIVE_BINDING_VERSION,type NativeScope,type NativeAdmission,type NativeTransport,
+import {accountBinding,NATIVE_BINDING_VERSION,type NativeScope,type NativeAdmission,type NativeTransport,type NativeWireGate,
  type NativeEvidenceReader,type NativeSnapshot,type NativeRuntime,type NativeResult,type WireRequest} from './contracts';
 
 type IntentRow={id:string;parent_id:string|null;client_order_id:string;exchange_order_id:string|null;
@@ -21,8 +21,8 @@ const json=<T>(value:T):T=>JSON.parse(JSON.stringify(value)) as T;
  * migration runner, default signer, automatic selection or live enable flag. */
 export class WarrenV3NativeExecution {
  readonly #commands=new WeakMap<object,Command>();
- static readonly #wireChecks=new WeakMap<()=>void,{scope:string;request:string}>();
- static isActiveWireCheck(check:()=>void,scope:NativeScope,request:WireRequest):boolean{
+ static readonly #wireChecks=new WeakMap<NativeWireGate,{scope:string;request:string}>();
+ static isActiveWireCheck(check:NativeWireGate,scope:NativeScope,request:WireRequest):boolean{
   const bound=this.#wireChecks.get(check);return Boolean(bound&&bound.scope===digest(scope)&&bound.request===digest(request));
  }
  constructor(readonly ledger:ProductionLedger,readonly scope:NativeScope,
@@ -196,7 +196,8 @@ export class WarrenV3NativeExecution {
     if(i.terminal||!r.state.order)return {status:'NO_LONGER_NEEDED' as const};
     requireThat(c.fence===this.scope.fence&&plan.planDigest===c.planDigest&&
      r.state.order.plan.planDigest===c.planDigest,'native_wire_plan_changed');
-    const claims=await tx.query(`SELECT * FROM private.strata_warren_v3_wire_claim
+    const claims=await tx.query(`SELECT *,pg_catalog.pg_current_xact_id_if_assigned()::text AS locked_xid
+     FROM private.strata_warren_v3_wire_claim
      WHERE id=$1 AND account_id=$2 AND intent_id=$3`,[c.id,a.id,i.id]);
     requireThat(claims.rows.length===1&&claims.rows[0].body_bytes===canonical(c.request)&&
      claims.rows[0].body_digest===digest(c.request),'native_wire_claim_changed');
@@ -209,10 +210,20 @@ export class WarrenV3NativeExecution {
     await this.ledger.assertConservation(tx,a);
     const authority=await this.admission.lock(tx,a,c.request.operation,plan,this.now());
     this.ledger.setFinalWireClock(()=>authority.lastCheck());
-    let called=false,active=true;
+    const xid=claims.rows[0].locked_xid,scope=this.ledger.currentWireScopeToken();
+    requireThat(typeof xid==='string'&&/^[1-9][0-9]*$/.test(xid)&&scope,'native_wire_transaction_unbound');
+    const sameScope=()=>this.ledger.currentTransaction()===tx&&this.ledger.currentWireScopeToken()===scope;
+    let started=false,called=false,active=true;
     const request=json(c.request);Object.freeze(request.body);Object.freeze(request);
-    const check=()=>{
-     requireThat(active&&!called,'native_wire_check_reused_or_expired');
+    const check:NativeWireGate=async<T>(send:()=>Promise<T>)=>{
+     requireThat(active&&!started&&sameScope()&&typeof send==='function','native_wire_check_reused_or_expired');
+     started=true;
+     // A disconnect can precede the driver's error event. Probe the original
+     // locked client after all transport preparation and never reconnect.
+     const proof=await tx.query('SELECT pg_catalog.pg_current_xact_id_if_assigned()::text AS locked_xid');
+     requireThat(active&&sameScope()&&proof.rows.length===1&&proof.rows[0].locked_xid===xid,
+      'native_wire_transaction_changed');
+     // No asynchronous gap from the original synchronous fence to I/O.
      this.ledger.assertFinalWireClock();
      if(c.request.operation==='SUBMIT'){
       validateOrderPlan(plan,r.state,this.now());
@@ -220,6 +231,7 @@ export class WarrenV3NativeExecution {
        'native_exchange_expiration_reached');
      }
      called=true;
+     return send();
     };
     WarrenV3NativeExecution.#wireChecks.set(check,{scope:digest(this.scope),request:digest(request)});
     try{
