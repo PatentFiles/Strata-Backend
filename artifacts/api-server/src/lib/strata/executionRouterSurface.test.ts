@@ -26,8 +26,11 @@ test('legacy PDF administrative upload preserves bytes and intent for original s
  await f.run();assert.equal(f.queried(),0);assert.equal(f.sent.length,1);assert.ok(f.sent[0].url.startsWith('https://existing-champion.example/'));assert.ok(Buffer.isBuffer(f.sent[0].init.body));assert.deepEqual(f.sent[0].init.body,f.req.body);
  const h=f.sent[0].init.headers as Record<string,string>;assert.equal(h['content-type'],'application/pdf');assert.equal(h['x-strata-confirmation'],'REVIEW_PLATFORM_KALSHI_FEE_PDF_V1');assert.equal(h['x-strata-fee-digest'],'a'.repeat(64));assert.equal(h['x-owner-id'],undefined);assert.equal(h['x-forwarded-host'],undefined);
 });
-for(const path of ['/api/healthz','/api/strata/live-history','/api/strata/live-history/accounts?scope=all'])test('local read surface '+path+' remains authenticated by its downstream router',async()=>{
+for(const path of ['/api/healthz','/api/strata/release','/api/strata/live-history','/api/strata/live-history/accounts?scope=all'])test('local read surface '+path+' remains authenticated by its downstream router',async()=>{
  const f=fixture(W);f.req.path=path.split('?')[0];f.req.originalUrl=path;f.req.method='GET';await f.run();assert.equal(f.next(),1);assert.equal(f.sent.length,0);assert.equal(f.queried(),0);
+});
+test('POST cannot replace the local reviewed-release identity with an upstream write',async()=>{
+ const f=fixture(W);f.req.path=f.req.originalUrl='/api/strata/release';await f.run();assert.equal(f.next(),0);assert.equal(f.sent.length,1);assert.ok(f.sent[0].url.startsWith('https://existing-champion.example/'));
 });
 test('POST cannot use the read-only local history route to bypass original authentication',async()=>{const f=fixture(W);f.req.path=f.req.originalUrl='/api/strata/live-history';await f.run();assert.equal(f.next(),0);assert.equal(f.sent.length,1);});
 for(const path of ['/api/strata/me/strike-v4','/api/strata/me/strike-v4/console','/api/strata/me/strike-v4/qualification'])test('STRIKE research read '+path+' stays on the Router for a Warren owner',async()=>{
