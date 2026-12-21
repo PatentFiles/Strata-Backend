@@ -7,7 +7,7 @@ const RUN_WRITER='strata_champion_flex_run_issuer';
 const GATE='private.strata_flex_owner_run_issue_v3(uuid,uuid,text,bigint,text,jsonb)';
 // Digest of the exact separately reviewed issuing function. A different SQL body
 // requires its own review and release; never take this comparison from env.
-const GATE_BODY_SHA256='624418dc5eeba5f7a2686d090423bb9dc2a16d97acba782b435a9d6b24401929';
+const GATE_BODY_SHA256='7c64f246bb37146eaa7a83e572837bc5ffaece29c9261a49d3f3c7d5067b1110';
 const COMMON_TRIGGER_A='public.strata_direct_source_immutable()';
 const COMMON_TRIGGER_B='public.strata_intent_source_immutable()';
 const HASH_A='5f9ea29c40b86a5cb7404282c676fb13ad9fa7135b988fec263609fa23c205f1';

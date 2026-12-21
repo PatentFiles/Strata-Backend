@@ -38,7 +38,7 @@ test('native PG: concrete login/gate, exact trigger-only exceptions, never invok
  const admin=new Pool({connectionString:path}), restricted=new Pool({connectionString:url.href,
   options:'-c search_path=pg_catalog -c row_security=on'});
  const body=readFileSync('../../docs/operations/flex-issuer-candidate/issue-gate-body.sql','utf8');
- assert.equal(createHash('sha256').update(body).digest('hex'),'624418dc5eeba5f7a2686d090423bb9dc2a16d97acba782b435a9d6b24401929');
+ assert.equal(createHash('sha256').update(body).digest('hex'),'7c64f246bb37146eaa7a83e572837bc5ffaece29c9261a49d3f3c7d5067b1110');
  const src=readFileSync('../../lib/db/drizzle/0046_strata_direct_entry_source.sql','utf8');
  const triggers=[...src.matchAll(/CREATE FUNCTION public\.strata_(?:direct_source|intent_source)_immutable\(\) RETURNS trigger\n[^]*?END \$\$;/g)].map(x=>x[0]);
  assert.equal(triggers.length,2);
@@ -61,6 +61,10 @@ test('native PG: concrete login/gate, exact trigger-only exceptions, never invok
   await admin.query('DROP TABLE public.fixture_scope; ALTER FUNCTION public.strata_direct_source_immutable() SECURITY DEFINER;');
   assert.equal((await probe()).ok,false,'definer trigger refused');
   await admin.query('ALTER FUNCTION public.strata_direct_source_immutable() SECURITY INVOKER;');
+  assert.equal((await probe()).ok,true);
+  await admin.query('CREATE OR REPLACE FUNCTION '+gate+' RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $gate$'+body+' /* unknown body */$gate$;');
+  assert.equal((await probe()).ok,false,'byte-different gate refused with otherwise unchanged roles');
+  await admin.query('CREATE OR REPLACE FUNCTION '+gate+' RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $gate$'+body+'$gate$;');
   assert.equal((await probe()).ok,true);
   await admin.query('GRANT EXECUTE ON FUNCTION '+gate+' TO '+login+' WITH GRANT OPTION;');
   assert.equal((await probe()).ok,false,'grant option refused');
