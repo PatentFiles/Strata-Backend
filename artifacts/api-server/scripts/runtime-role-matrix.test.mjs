@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {dirname, resolve} from 'node:path';
+import {poolConfig} from '../../../lib/db/src/poolConfig.ts';
+import {sharedRuntimeConfig} from '../../../lib/db/src/sharedSessionBudget.ts';
 import {assertDirectSessionDatabase} from '../src/lib/strata/instanceLock.ts';
 
 const api = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -57,9 +59,26 @@ test('existing legacy session guard rejects known transaction-pool hints but doe
   assert.match(poolConfigSource, /max:\s*10/);
   assert.match(poolConfigSource, /rejectUnauthorized:true/);
   assert.match(poolSource, /import \{poolConfig\} from '\.\/poolConfig'/);
-  assert.match(poolSource, /new Pool\(poolConfig\(process\.env\.DATABASE_URL\)\)/);
+  assert.match(poolSource, /import \{sharedRuntimeConfig,monitorSharedPool\} from '\.\/sharedSessionBudget'/);
+  assert.match(poolSource, /new Pool\(sharedRuntimeConfig\(poolConfig\(process\.env\.DATABASE_URL\),process\.env,process\.argv\[1\]\)\)/);
   const personal = readFileSync(resolve(api, 'src/lib/strata/personalExecutionSupervisor.ts'), 'utf8');
   assert.doesNotMatch(personal, /assertDirectSessionDatabase/);
+});
+
+test('shared session limits preserve the verified base and refuse unbound roles', () => {
+  const url = 'postgresql://fixture@unverified.example.invalid:5432/disposable?sslmode=verify-full';
+  const base = Object.freeze(poolConfig(url, {}));
+  const entry = '/app/dist/index.mjs';
+  const env = {STRATA_SHARED_SESSION_BUDGET:'serialized-v1', STRATA_EXECUTION_RUNTIME_ROLE:'CHAMPION',
+    RAILWAY_REPLICA_ID:'12345678-0000-4000-8000-000000000000', PGAPPNAME:'synthetic-route'};
+  assert.equal(sharedRuntimeConfig(base, {}, entry), base);
+  assert.equal(sharedRuntimeConfig(base, {STRATA_SHARED_SESSION_BUDGET:'off'}, entry), base);
+  assert.equal(base.max, 10);
+  assert.deepEqual(base.ssl, {rejectUnauthorized:true, servername:'unverified.example.invalid'});
+  assert.deepEqual(sharedRuntimeConfig(base, env, entry), {...base, max:3});
+  assert.throws(() => sharedRuntimeConfig(base, {...env, STRATA_EXECUTION_RUNTIME_ROLE:'COMBINED'}, entry),
+    /shared_session_inventory_unproven/);
+  assert.throws(() => poolConfig(url.replace('verify-full','no-verify'), {}), /database_tls_verification_required/);
 });
 
 test('follow-up probes distinguish clean local restoration, dirty baseline persistence and definer ACL review', () => {
