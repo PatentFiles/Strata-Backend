@@ -30,3 +30,5 @@ Live switches `STRATA_CRYPTO_LIVE_EXECUTION_ENABLED` and `STRATA_CRYPTO_OWNER_AC
 Crypto strategy IDs use the `crypto-*-v1` prefix. Router serves `/api/strata/crypto` and `/api/strata/me/crypto` locally so Kalshi bot selection cannot route cryptocurrency requests to Champion or Warren.
 
 The Crypto Railway service builds `docker/crypto.Dockerfile`. A root `Dockerfile` is intentionally absent so Kalshi Router, Champion, Warren, Strike, recorder, review and qualification services remain on Railpack.
+
+Cryptocurrency tables stay in `private` with RLS enabled. `anon` and `authenticated` have no grants. The trusted `strata_api_runtime` role receives least-privilege table access and matching RLS policies so wallet, permission, allocation, evidence and audit records can persist. Evidence older than seven days is deleted by the backend.

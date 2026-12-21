@@ -94,6 +94,8 @@ export function hydrateOwner(ownerUserId: string, data: {
   control?: ControlState;
   wallets?: WalletBinding[];
   permissions?: PermissionGrant[];
+  reservations?: Reservation[];
+  intents?: TxIntent[];
   allocatedCapWei?: bigint;
 }): void {
   const owner = record(ownerUserId);
@@ -107,6 +109,16 @@ export function hydrateOwner(ownerUserId: string, data: {
   if (data.permissions) {
     for (const grant of data.permissions) {
       if (!owner.permissions.some((entry) => entry.id === grant.id)) owner.permissions.push(grant);
+    }
+  }
+  if (data.reservations) {
+    for (const reservation of data.reservations) {
+      if (!owner.reservations.some((entry) => entry.id === reservation.id)) owner.reservations.push(reservation);
+    }
+  }
+  if (data.intents) {
+    for (const intent of data.intents) {
+      if (!owner.intents.some((entry) => entry.id === intent.id)) owner.intents.push(intent);
     }
   }
   if (data.allocatedCapWei !== undefined && owner.allocatedCapWei === 0n) owner.allocatedCapWei = data.allocatedCapWei;
