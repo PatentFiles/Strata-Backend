@@ -1,5 +1,5 @@
-# Used only by Strata-Crypto when Railway cannot clear a leftover Dockerfile builder path.
-# Kalshi services stay on Railpack with the repository railway-build / railway-launch entry points.
+# Used only by Strata-Crypto. Keep this file off the repository root so Railway
+# does not switch Kalshi services from Railpack to this Crypto image.
 FROM node:24.22.3-bookworm-slim
 
 RUN apt-get update \

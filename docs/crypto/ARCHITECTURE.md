@@ -28,3 +28,5 @@ Live switches `STRATA_CRYPTO_LIVE_EXECUTION_ENABLED` and `STRATA_CRYPTO_OWNER_AC
 ## Isolation
 
 Crypto strategy IDs use the `crypto-*-v1` prefix. Router serves `/api/strata/crypto` and `/api/strata/me/crypto` locally so Kalshi bot selection cannot route cryptocurrency requests to Champion or Warren.
+
+The Crypto Railway service builds `docker/crypto.Dockerfile`. A root `Dockerfile` is intentionally absent so Kalshi Router, Champion, Warren, Strike, recorder, review and qualification services remain on Railpack.
