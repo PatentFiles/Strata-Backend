@@ -18,6 +18,7 @@ test('C52 owner remains in original process without a Warren request',async()=>{
 test('Warren process refuses Champion owners and accepts only saved Warren identity',async()=>{
  const denied=harness('WARREN','v13-champion-2-c52-confirm53');await denied.run();assert.equal(denied.res.statusCode,409);assert.equal(denied.next(),0);
  const yes=harness('WARREN');await yes.run();assert.equal(yes.next(),1);assert.equal(yes.res.headers['X-Strata-Execution-Runtime'],'WARREN');
+ const strike=harness('WARREN','strike-quantitative-v4');await strike.run();assert.equal(strike.next(),1);assert.equal(strike.res.headers['X-Strata-Execution-Runtime'],'WARREN');
 });
 test('forwarding preserves verified bearer and body once, never an owner-id impersonation',async()=>{
  const h=harness('CHAMPION');await h.run();assert.equal(h.calls.length,1);assert.equal(h.next(),0);assert.equal(h.res.statusCode,200);

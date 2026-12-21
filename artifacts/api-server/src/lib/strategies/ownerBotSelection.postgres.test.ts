@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {pool} from '@workspace/db';
-import {CHAMPION_BOT,WARREN_BOT,WARREN_BOT_HASH,selectOwnedBot,readRuntimeBotChoice,
- BOT_SELECT_CONFIRM,readOwnerBotCatalog} from './ownerBotCatalog';
+import {CHAMPION_BOT,WARREN_BOT,selectOwnedBot,readRuntimeBotChoice,
+ BOT_SELECT_CONFIRM,readOwnerBotCatalog,STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH} from './ownerBotCatalog';
 import {V13_CHAMPION_PARAMETER_HASH} from '@workspace/v13-strategy';
 const u=process.env.V13_DISPOSABLE_DATABASE_URL;
 assert.ok(u&&/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(u),'disposable database required');
@@ -32,6 +32,8 @@ test('native PostgreSQL: owner-only bot selection retains original policy and re
   const sql=readFileSync('../../lib/db/owner-self-release/009_owner_bot_selection.sql','utf8');
   await pool.query(sql);
   await pool.query(readFileSync('../../lib/db/owner-self-release/010_owner_bot_api_rls.sql','utf8'));
+  await pool.query(readFileSync('../../lib/db/drizzle/0053_strike_owner_selection.sql','utf8'));
+  await pool.query(readFileSync('../../lib/db/drizzle/0054_warren_strike_bot_selection.sql','utf8'));
   await pool.query('INSERT INTO auth.users(id) VALUES($1),($2)',[owner,foreign]);
   await pool.query(`INSERT INTO public.v13_live_money_policy
    (id,version,state,champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,
@@ -55,20 +57,22 @@ test('native PostgreSQL: owner-only bot selection retains original policy and re
   const a=await readOwnerBotCatalog(owner,pool);
   assert.equal(a.ok,true);if(!a.ok)return;
   assert.equal(a.currentBotId,CHAMPION_BOT);assert.equal(a.selectionEnabled,true);
-  const req=body(WARREN_BOT,0);
+  const legacy=await selectOwnedBot(owner,body(WARREN_BOT,0),pool);
+  assert.equal(legacy.ok,false);if(!legacy.ok)assert.equal(legacy.reason,'warren_legacy_not_selectable');
+  const req=body(STRIKE_WARREN_BOT,0);
   const saved=await selectOwnedBot(owner,req,pool);
 
   assert.equal(saved.ok,true,JSON.stringify(saved));
   if(!saved.ok)return;
   assert.equal(saved.selectionRevision,1);
-  assert.equal(await readRuntimeBotChoice(pool,owner,account,policyHash,sha),WARREN_BOT);
+  assert.equal(await readRuntimeBotChoice(pool,owner,account,policyHash,sha),STRIKE_WARREN_BOT);
   const accountRow=(await pool.query('SELECT kill_switch,execution_enabled,owner_control_epoch::text AS epoch,cash_micros::text,reserved_micros::text,policy_id FROM public.v13_production_account WHERE id=$1',[account])).rows[0]!;
   assert.equal(accountRow.kill_switch,true);assert.equal(accountRow.execution_enabled,false);
   assert.equal(accountRow.epoch,'1');assert.equal(accountRow.cash_micros,'25000000');
   assert.equal(accountRow.reserved_micros,'0');assert.equal(accountRow.policy_id,'native-bot-policy');
   const history=(await pool.query('SELECT to_bot_id,bot_fingerprint,policy_hash FROM private.strata_owner_bot_selection_history WHERE execution_account_id=$1',[account])).rows;
-  assert.equal(history.length,1);assert.equal(history[0]!.to_bot_id,WARREN_BOT);
-  assert.equal(history[0]!.bot_fingerprint,WARREN_BOT_HASH);assert.equal(history[0]!.policy_hash,policyHash);
+  assert.equal(history.length,1);assert.equal(history[0]!.to_bot_id,STRIKE_WARREN_BOT);
+  assert.equal(history[0]!.bot_fingerprint,STRIKE_WARREN_BOT_HASH);assert.equal(history[0]!.policy_hash,policyHash);
   // Restricted production API role needs an RLS policy, not just GRANT.
   const apiConn=await pool.connect();
   try{
@@ -100,7 +104,7 @@ test('native PostgreSQL: owner-only bot selection retains original policy and re
   process.env.RAILWAY_GIT_COMMIT_SHA=nextSha;process.env.STRATA_WARREN_BUFFETT_LIVE_SHA=nextSha;
   const stale=await readOwnerBotCatalog(owner,pool);
   assert.equal(stale.ok,true);if(!stale.ok)return;
-  assert.equal(stale.currentBotId,WARREN_BOT);
+  assert.equal(stale.currentBotId,STRIKE_WARREN_BOT);
   assert.equal(stale.currentPolicyVerified,false);
   assert.equal(stale.requiresReauthorization,true);
   assert.equal(stale.reason,'owner_bot_requires_exact_release_reauthorization');
@@ -116,13 +120,13 @@ test('native PostgreSQL: owner-only bot selection retains original policy and re
   await pool.query('UPDATE private.strata_owner_bot_selection SET policy_hash=$2 WHERE execution_account_id=$1',
    [account,policyHash]);
   await assert.rejects(readRuntimeBotChoice(pool,owner,account,policyHash,nextSha),/bot_runtime_selection_stale/);
-  const renewed=await selectOwnedBot(owner,body(WARREN_BOT,1,{expectedSha:nextSha}),pool);
+  const renewed=await selectOwnedBot(owner,body(STRIKE_WARREN_BOT,1,{expectedSha:nextSha}),pool);
   assert.equal(renewed.ok,true,JSON.stringify(renewed));
   if(!renewed.ok)return;
   assert.equal(renewed.selectionRevision,2);
   const stopped=(await pool.query('SELECT kill_switch,execution_enabled FROM public.v13_production_account WHERE id=$1',[account])).rows[0];
   assert.deepEqual(stopped,{kill_switch:true,execution_enabled:false},'switch closes START authority; owner must re-ARM');
-  assert.equal(await readRuntimeBotChoice(pool,owner,account,policyHash,nextSha),WARREN_BOT);
+  assert.equal(await readRuntimeBotChoice(pool,owner,account,policyHash,nextSha),STRIKE_WARREN_BOT);
   assert.equal((await pool.query('SELECT count(*)::int n FROM private.strata_owner_bot_selection_history')).rows[0].n,2);
   // A single real owner funding maintenance plan may stage a strategy while
   // KILLed and ledger-stale, but must NOT release maintenance or touch cash.
@@ -155,10 +159,10 @@ test('native PostgreSQL: owner-only bot selection retains original policy and re
   const replayHold=await selectOwnedBot(owner,body(CHAMPION_BOT,3,{expectedSha:nextSha}),pool);
   assert.equal(replayHold.ok,true);
   // Wrong owner, missing active plan and any live worker must still fail.
-  assert.equal((await selectOwnedBot(foreign,body(WARREN_BOT,0,{expectedSha:nextSha}),pool)).ok,false);
+  assert.equal((await selectOwnedBot(foreign,body(STRIKE_WARREN_BOT,0,{expectedSha:nextSha}),pool)).ok,false);
   await pool.query(`UPDATE private.kalshi_account_worker_lease SET state='owned',arm_requested=true,
    account_kill=false WHERE execution_account_id=$1`,[account]);
-  assert.equal((await selectOwnedBot(owner,body(WARREN_BOT,3,{expectedSha:nextSha}),pool)).ok,false);
+  assert.equal((await selectOwnedBot(owner,body(STRIKE_WARREN_BOT,3,{expectedSha:nextSha}),pool)).ok,false);
   const acl=(await pool.query(`SELECT c.relrowsecurity AS rls,
    has_table_privilege('anon','private.strata_owner_bot_selection','SELECT') AS anon_select,
    has_table_privilege('authenticated','private.strata_owner_bot_selection','UPDATE') AS authed_update

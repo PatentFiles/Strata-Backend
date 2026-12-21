@@ -5,7 +5,11 @@ import { startStrikeRuntimeIfAuthorized, strikeWorkerState } from "./lib/strike/
 const port = Number(process.env.PORT || 8080);
 if (!Number.isInteger(port) || port <= 0) throw new Error("strike_worker_port_invalid");
 
-const started = startStrikeRuntimeIfAuthorized();
+// Order execution for upgraded Warren lives on the Warren owner service.
+// This process stays a health endpoint so two workers cannot trade one account.
+const started = { mode: "DISABLED" as const, workerStarted: false as const, reason: "STRIKE_EXECUTION_HOSTED_BY_WARREN_SERVICE", ordersSubmitted: 0 as const };
+void startStrikeRuntimeIfAuthorized;
+void strikeExecutionAuthorized;
 const server = createServer((req, res) => {
   if (req.method !== "GET" || (req.url !== "/healthz" && req.url !== "/health")) {
     res.writeHead(404, { "content-type": "application/json", "cache-control": "no-store" });

@@ -8,7 +8,7 @@ import { logger } from "./lib/logger";
 import { REVIEWED_RELEASE } from "./lib/strata/reviewedRelease";
 import { isV13DevelopmentStaged } from "./lib/v13DevelopmentStaging";
 import { startKalshiBrtiShadowFeed } from "./lib/kalshiBrtiShadowStream";
-import { startStrikeRuntimeIfAuthorized } from "./lib/strike/v4/worker";
+import { recoverStartedStrikeSessions } from "./lib/strike/v4/ownerSession";
 import { startTriangulatedMarketObserver } from "./lib/strataResearchMarketObserver";
 import { startShadowObserver } from "./lib/shadowLive";
 import { startFeeArtifactMonitor } from "./lib/microLiveFeeApproval";
@@ -61,6 +61,9 @@ const server=app.listen(port, "0.0.0.0", (err) => {
     // Isolated Warren has no fleet-wide auto-withdrawal, legacy scheduler or
     // commissioning observers. Authenticated owner START is still required.
     startKalshiBrtiShadowFeed();
+    // Resume only accounts whose durable lease still records an owner START.
+    // Stopped accounts stay stopped. Production live execution remains gated.
+    void recoverStartedStrikeSessions(pool);
     return;
   }
   startFeeArtifactMonitor();
@@ -105,8 +108,11 @@ const server=app.listen(port, "0.0.0.0", (err) => {
   startHeldPrimaryBalanceProbe();
   // GET-only reference monitor, default OFF; no order capability or live gate.
   startKalshiBrtiShadowFeed();
-  // STRIKE worker starts only when every live activation gate is present.
-  startStrikeRuntimeIfAuthorized();
+  // Upgraded Warren starts only from an owner START. A restart resumes only
+  // accounts whose durable lease still records that START. Stopped accounts stay stopped.
+  if (executionRuntimeRole() === "WARREN" || executionRuntimeRole() === "COMBINED") {
+    void recoverStartedStrikeSessions(pool);
+  }
   // Research-only market-data sockets: default OFF; no trade/order authority.
   startTriangulatedMarketObserver();
 });

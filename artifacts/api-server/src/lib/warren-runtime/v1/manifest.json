@@ -1031,13 +1031,19 @@
       "source": "artifacts/api-server/src/lib/strategies/ownerBotCatalog.ts",
       "path": "strategies/ownerBotCatalog.ts",
       "sourceSha256": "6dd699194a4e6ceaef574a288af377c72d6e03d229a2f61243ef7ef8dce9dd24",
-      "forkSha256": "ad280c179f39b800f9a39dca9efd6287ad44314cc8f37c498bf72d187668c924"
+      "forkSha256": "02be05a425b6232eba7a064c9e5ae71b7475c55a766b74814bb6348730905779"
     },
     {
       "source": "artifacts/api-server/src/lib/strategies/warrenBotIdentity.ts",
       "path": "strategies/warrenBotIdentity.ts",
       "sourceSha256": "b14f29e85bf441b7140a99ac83677244a93d86a30b7630488ae3ace98bb0be4d",
       "forkSha256": "e7fdb64f6bece567e711fbf0c00bcd768d57e97ea0628233448ebd72e52ff467"
+    },
+    {
+      "source": "artifacts/api-server/src/lib/strategies/warrenStrikeIdentity.ts",
+      "path": "strategies/warrenStrikeIdentity.ts",
+      "sourceSha256": "66dc577fb70e02804de0ae77c50f05df0c759f5e2c40bec491c84f035c836587",
+      "forkSha256": "63dfae37d7b56524356f47a7e64a2764683ab43d1982d71b7aee053fd405391f"
     },
     {
       "source": "artifacts/api-server/src/lib/strategies/warrenBuffett.ts",
@@ -1331,7 +1337,7 @@
       "source": null,
       "path": "strata/ownedRuntimeScope.ts",
       "sourceSha256": null,
-      "forkSha256": "1b7547aeecdb98bc7ad9bddb6451fa2b39ca443d18e829f22e558850afdde832"
+      "forkSha256": "097f63757fddba302b426e68d40af30716189689338b2400709eb64674bab027"
     },
     {
       "source": null,

@@ -62,6 +62,9 @@ export async function installFullRecoverySchema(db:Query){
   // Never give production a missing-table fallback or broaden execution authority.
   await db.query(readFileSync(resolve(schemaRoot,'lib/db/owner-self-release/009_owner_bot_selection.sql'),'utf8'));
   await db.query(readFileSync(resolve(schemaRoot,'lib/db/owner-self-release/010_owner_bot_api_rls.sql'),'utf8'));
+  // 0054 runs in the drizzle chain before the selection table exists. Reapply
+  // after that table is installed so strike remains a permitted saved identity.
+  await db.query(readFileSync(resolve(schemaRoot,'lib/db/drizzle/0054_warren_strike_bot_selection.sql'),'utf8'));
 
  }finally{await db.query('ROLLBACK');await db.query('RESET ROLE');}
  return sourceManifest();

@@ -14,7 +14,7 @@ let loop: Promise<void> | null = null;
 export type StrikeWorkerAccount = { accountId: string; ownerId: string; policyHash: string };
 
 export type StrikeWorkerObservation =
-  | { ok: true; snapshot: Snapshot; implementationHash: string; fees: FeeEvidence; exchange: Exchange; identity: Identity; marketFinal: boolean }
+  | { ok: true; snapshot: Snapshot | null; implementationHash: string; fees: FeeEvidence; exchange: Exchange; identity: Identity; marketFinal: boolean }
   | { ok: false; reason: string; market: string | null };
 
 export type StrikeWorkerHost = {
@@ -55,7 +55,7 @@ async function prepareSnapshot(custody: PostgresStrikeCustody, snapshot: Snapsho
   next.risk.cash = String(account.cash_micros);
   next.risk.equity = String(account.cash_micros);
   next.risk.reserved = String(account.reserved_micros);
-  next.risk.stop = account.execution_enabled !== true;
+  next.risk.stop = account.execution_enabled !== true || snapshot.risk.stop === true;
   next.risk.kill = account.kill_switch === true;
   next.risk.unresolved = (await custody.unresolved()) ? 1 : 0;
   next.risk.reconciled = next.risk.unresolved === 0;
@@ -98,6 +98,10 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     }
     if (observation.marketFinal) {
       reason = await host.settle(account, custody, observation);
+      continue;
+    }
+    if (!observation.snapshot) {
+      reason = "INVALID_EVIDENCE";
       continue;
     }
     const prepared = await prepareSnapshot(custody, observation.snapshot, host.now());

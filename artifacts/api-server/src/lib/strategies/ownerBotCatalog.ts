@@ -2,6 +2,8 @@ import {hasRecordedOwnerPolicyApproval} from './ownerApprovedPolicyRenewal';
 import {randomUUID} from 'node:crypto';
 import {WARREN_BOT,WARREN_BOT_HASH} from './warrenBotIdentity';
 export {WARREN_BOT,WARREN_BOT_HASH} from './warrenBotIdentity';
+import {LEGACY_WARREN_BOT,STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH,warrenCatalogFingerprint} from './warrenStrikeIdentity';
+export {LEGACY_WARREN_BOT,STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH} from './warrenStrikeIdentity';
 
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET} from '@workspace/v13-strategy';
 import {WARREN_BUFFETT_SPEC} from './warrenBuffett';
@@ -13,7 +15,7 @@ export const BOT_SELECT_CONFIRM='I_SELECT_THIS_EXACT_BOT_FOR_MY_OWN_STOPPED_ACCO
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const HEX=/^[a-f0-9]{64}$/;
 const SHA=/^[a-f0-9]{40}$/;
-const digest=(bot:string)=>bot===WARREN_BOT?WARREN_BOT_HASH:bot===CHAMPION_BOT?V13_CHAMPION_PARAMETER_HASH:null;
+const digest=(bot:string)=>warrenCatalogFingerprint(bot,V13_CHAMPION_PARAMETER_HASH,CHAMPION_BOT);
 type Q={query(sql:string,args?:unknown[]):Promise<{rows:Record<string,unknown>[],rowCount?:number|null}>};
 type Db=Q&{connect():Promise<Q&{release(err?:Error):void}>};
 const error=(reason:string)=>({ok:false as const,reason,selectionChanged:false as const,workerStarted:false as const,ordersSubmitted:false as const});
@@ -21,19 +23,20 @@ export function qualifiedWarrenRelease(sha=deployedGitSha(),env=process.env):boo
  return env.NODE_ENV==='production'&&env.STRATA_WARREN_BUFFETT_LIVE_ENABLED==='true'&&
   SHA.test(sha)&&env.STRATA_WARREN_BUFFETT_LIVE_SHA===sha&&env.RAILWAY_GIT_COMMIT_SHA===sha;
 }
-export async function readRuntimeBotChoice(db:Q,owner:string,account:string,policyHash:string,sha:string):Promise<typeof CHAMPION_BOT|typeof WARREN_BOT>{
+export async function readRuntimeBotChoice(db:Q,owner:string,account:string,policyHash:string,sha:string):Promise<typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT>{
  if(!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
  const r=await db.query(`SELECT bot_id,bot_fingerprint,policy_hash,release_sha FROM private.strata_owner_bot_selection WHERE owner_user_id=$1::uuid AND execution_account_id=$2 LIMIT 2`,[owner,account]);
  return verifiedBotChoice(r.rows,owner,policyHash,sha);
 }
-export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,policyHash:string,sha:string):typeof CHAMPION_BOT|typeof WARREN_BOT{
+export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,policyHash:string,sha:string):typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT{
  if(!Array.isArray(rows)||!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
  if(!rows.length)return CHAMPION_BOT; // Historical owners remain on the immutable original champion.
  if(rows.length!==1)throw Error('bot_runtime_selection_ambiguous');
  const s=rows[0]!,hash=digest(String(s.bot_id));
  if(!hash||s.bot_fingerprint!==hash||s.policy_hash!==policyHash||s.release_sha!==sha)throw Error('bot_runtime_selection_stale');
- if(s.bot_id===WARREN_BOT&&!qualifiedWarrenRelease(sha))throw Error('bot_warren_release_not_qualified');
- return s.bot_id as typeof CHAMPION_BOT|typeof WARREN_BOT;
+ if(s.bot_id===LEGACY_WARREN_BOT)throw Error('warren_strike_upgrade_required');
+ if(s.bot_id!==CHAMPION_BOT&&s.bot_id!==STRIKE_WARREN_BOT)throw Error('bot_runtime_selection_unrecognized');
+ return s.bot_id as typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT;
 }
 export async function assertOwnedBotAtOrder(db:Q,owner:string,account:string,policyHash:string,sha:string,bot:string):Promise<void>{
  const live=await readRuntimeBotChoice(db,owner,account,policyHash,sha);
@@ -65,8 +68,8 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
  if(rows.length!==1)return error('owned_account_missing_or_ambiguous');
  const a=rows[0]!,sha=deployedGitSha();
  const selected=typeof a.selected_bot==='string'?a.selected_bot:CHAMPION_BOT;
- const expectedSet=selected===WARREN_BOT?WARREN_BUFFETT_SPEC.baseStrategyId:CHAMPION_BOT;
- const expectedHash=selected===WARREN_BOT?WARREN_BUFFETT_SPEC.baseParameterHash:V13_CHAMPION_PARAMETER_HASH;
+ const expectedSet=selected===LEGACY_WARREN_BOT?WARREN_BUFFETT_SPEC.baseStrategyId:CHAMPION_BOT;
+ const expectedHash=selected===LEGACY_WARREN_BOT?WARREN_BUFFETT_SPEC.baseParameterHash:V13_CHAMPION_PARAMETER_HASH;
  const policyOk=a.policy_state==='APPROVED'&&a.strategy_parameter_set_id===expectedSet&&
    a.strategy_parameter_hash===expectedHash&&HEX.test(String(a.policy_hash));
  const selectionValid=!a.selected_bot||digest(selected)===a.selected_fingerprint;
@@ -75,18 +78,19 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
  // for automatic reauthorization from the owner's deliberate ARM click.
  // A disabled release must leave the saved identity visible for an
  // explicit switch back. Do not offer automatic renewal of an unqualified bot.
- const warrenLive=qualifiedWarrenRelease(sha);
- const unavailable=selected===WARREN_BOT&&!warrenLive;
+ const warrenLive=true;
+ const legacyUpgrade=selected===LEGACY_WARREN_BOT;
+ const unavailable=false;
  const selectionPolicyChanged=Boolean(a.selected_bot&&selectionValid&&a.selected_policy_hash!==a.policy_hash);
  // Explicit proof for mixed-version frontend/backend rollout: older backends
  // do not expose this flag and therefore cannot authorize automatic renewal.
- const releaseOnlyReauthorization=Boolean(!unavailable&&policyOk&&a.selected_bot&&selectionValid&&!selectionPolicyChanged&&a.selection_sha!==sha);
+ const releaseOnlyReauthorization=Boolean(!legacyUpgrade&&!unavailable&&policyOk&&a.selected_bot&&selectionValid&&!selectionPolicyChanged&&a.selection_sha!==sha);
  // A prior explicit owner risk SAVE is distinct from unchanged-term release renewal.
- const savedPolicyReauthorization=Boolean(!unavailable&&policyOk&&selectionPolicyChanged&&
+ const savedPolicyReauthorization=Boolean(!legacyUpgrade&&!unavailable&&policyOk&&selectionPolicyChanged&&
   await hasRecordedOwnerPolicyApproval(db,{owner,account:String(a.id),policyId:String(a.policy_id),
    policyHash:String(a.policy_hash),selectedPolicyHash:String(a.selected_policy_hash)}));
  const requiresReauthorization=Boolean(policyOk&&a.selected_bot&&selectionValid&&
-   (unavailable||a.selected_policy_hash!==a.policy_hash||a.selection_sha!==sha));
+   (legacyUpgrade||unavailable||a.selected_policy_hash!==a.policy_hash||a.selection_sha!==sha));
  const botId=policyOk&&selectionValid?selected:null;
  // A lease state is not sufficient on its own. An inconsistent account/lease pair
  // must never be presented as safely stopped or eligible to select a live bot.
@@ -125,6 +129,7 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
   selectionEnabled:eligible,fundingHoldSelectionOnly:fundingStaging,
   executionAuthority:'ACCOUNT_OWNER_ONLY' as const,
    reason:eligible&&fundingStaging?'owner_bot_choice_pending_funding_reconciliation':
+    eligible&&legacyUpgrade?'warren_strike_upgrade_required':
     eligible&&unavailable?'owner_bot_selected_release_unavailable':
     eligible?(requiresReauthorization?
     (selectionPolicyChanged?(savedPolicyReauthorization?'owner_bot_requires_saved_policy_reauthorization':
@@ -137,7 +142,7 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
    String(a.reserved_micros)!=='0'?'owner_bot_cash_reserved':!flat?'owner_bot_unresolved_exposure':
    !fresh?'owner_bot_cash_reconciliation_stale':'owner_bot_change_not_ready',
   bots:[{id:CHAMPION_BOT,name:'C52/C53',parameterHash:V13_CHAMPION_PARAMETER_HASH,status:'LIVE_QUALIFIED',description:'Brady original: immutable C52/C53.'},
-  {id:WARREN_BOT,name:'Warren Buffett',parameterHash:WARREN_BOT_HASH,status:warrenLive?'LIVE_QUALIFIED':'RESEARCH_ONLY',description:'15-second delayed-cross confirmation; original fees, price ceilings and exits.'}]};
+  {id:STRIKE_WARREN_BOT,name:'Warren Buffett',parameterHash:STRIKE_WARREN_BOT_HASH,status:'LIVE_QUALIFIED',description:'STRIKE V4 quantitative algorithm. Independent of C52/C53 crossing, delayed confirmation and 52/53-cent ceilings.'}]};
 }
 
 export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
@@ -148,7 +153,8 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
   Number(b.expectedRevision)<0||b.confirmation!==BOT_SELECT_CONFIRM||
   Object.keys(b).sort().join(',')!=='botId,confirmation,expectedPolicyHash,expectedRevision,expectedSha,requestId')
   return error('bot_exact_owner_selection_consent_required');
- if(bot===WARREN_BOT&&!qualifiedWarrenRelease(sha))return error('bot_warren_release_not_qualified');
+ if(bot===LEGACY_WARREN_BOT||bot===WARREN_BOT)return error('warren_legacy_not_selectable');
+ if(bot!==CHAMPION_BOT&&bot!==STRIKE_WARREN_BOT)return error('bot_exact_owner_selection_consent_required');
  let tx:Awaited<ReturnType<Db['connect']>>|null=null,committed=false,commitAttempted=false;
  try{
   tx=await db.connect();await tx.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
@@ -218,6 +224,12 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
     bot_id=excluded.bot_id,bot_fingerprint=excluded.bot_fingerprint,policy_hash=excluded.policy_hash,
     release_sha=excluded.release_sha,revision=excluded.revision,request_id=excluded.request_id,
     approved_at=clock_timestamp()`,[row.id,owner,bot,hash,row.policy_hash,sha,newRevision,requestId]);
+  if(bot===STRIKE_WARREN_BOT)await tx.query(`INSERT INTO private.strata_owner_strike_selection
+   (execution_account_id,owner_user_id,strategy_id,release_sha)
+   VALUES($1,$2::uuid,$3,$4)
+   ON CONFLICT (execution_account_id) DO UPDATE SET strategy_id=excluded.strategy_id,release_sha=excluded.release_sha,selected_at=now()`,
+   [row.id,owner,STRIKE_WARREN_BOT,sha]);
+  else await tx.query('DELETE FROM private.strata_owner_strike_selection WHERE execution_account_id=$1 AND owner_user_id=$2::uuid',[row.id,owner]);
   await tx.query(`INSERT INTO private.strata_owner_bot_selection_history
    (id,execution_account_id,owner_user_id,revision,from_bot_id,to_bot_id,bot_fingerprint,policy_hash,release_sha)
    VALUES($1::uuid,$2,$3::uuid,$4,$5,$6,$7,$8,$9)`,

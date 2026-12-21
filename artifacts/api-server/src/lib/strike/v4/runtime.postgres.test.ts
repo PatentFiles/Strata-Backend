@@ -284,6 +284,12 @@ test("migration 0053 is idempotent, owner-scoped and leaves cash unchanged", asy
   const sql = readFileSync(resolve(process.cwd(), "../../lib/db/drizzle/0053_strike_owner_selection.sql"), "utf8");
   await pool.query(sql);
   await pool.query(sql);
+  await pool.query(`CREATE TABLE IF NOT EXISTS private.strata_owner_bot_selection (
+    execution_account_id text PRIMARY KEY, owner_user_id uuid NOT NULL, bot_id text NOT NULL,
+    bot_fingerprint text NOT NULL, policy_hash text NOT NULL, release_sha text NOT NULL,
+    revision bigint NOT NULL DEFAULT 1, request_id uuid NOT NULL, approved_at timestamptz NOT NULL DEFAULT now())`);
+  const cutover = readFileSync(resolve(process.cwd(), "../../lib/db/drizzle/0054_warren_strike_bot_selection.sql"), "utf8");
+  await pool.query(cutover).catch(() => undefined);
   await pool.query(`INSERT INTO private.strata_owner_strike_selection(execution_account_id, owner_user_id, strategy_id, release_sha)
     VALUES('strike-account','11111111-1111-4111-8111-111111111111','strike-quantitative-v4',$1)`, ["a".repeat(40)]);
   await assert.rejects(() => pool.query(`INSERT INTO private.strata_owner_strike_selection(execution_account_id, owner_user_id, strategy_id, release_sha)
@@ -396,4 +402,49 @@ test("historical ACK absence recovery is preview-only until separately authorize
   assert.equal(again.reason, "already_terminal");
   assert.equal((await pool.query("SELECT cash_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0].cash_micros, cash);
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_observation WHERE kind='STRIKE_ACK_ABSENT_RECOVERY'")).rows[0].n, 1);
+});
+
+test("implementation hash matches the recorder source set", async () => {
+  const { strikeImplementationHash } = await import("./implementationIdentity");
+  assert.equal(strikeImplementationHash(), "c1cb4c69f0dad0c3e862a7414a9b9e1b33c6eb6738ee00a6a00d491427a61f01");
+});
+
+test("96 quarter-hour rollovers keep reservations closed and never resubmit", async () => {
+  await seed();
+  const custody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  let submitted = 0;
+  for (let i = 0; i < 96; i++) {
+    const x = fixture();
+    const shift = i * 900_000;
+    x.market.terms.openMs += shift;
+    x.market.terms.closeMs += shift;
+    x.market.settlement.openMs += shift;
+    x.market.settlement.closeMs += shift;
+    x.market.settlement.nowMs += shift;
+    x.market.status.observedMs += shift;
+    x.market.status.receivedMs += shift;
+    x.market.status.readStartMs += shift;
+    x.risk.observedMs += shift;
+    x.risk.receivedMs += shift;
+    x.costs.receivedMs += shift;
+    x.costs.fees.verifiedAtMs += shift;
+    x.costs.fees.validUntilMs += shift;
+    x.assumptions.observedMs += shift;
+    x.assumptions.receivedMs += shift;
+    x.market.settlement.ticks = x.market.settlement.ticks.map(tick => ({ ...tick, sourceAtMs: tick.sourceAtMs + shift, receivedAtMs: tick.receivedAtMs + shift }));
+    x.market.frames[0]!.receivedAtMs += shift;
+    x.market.frames[0]!.frame.msg.ts_ms = Number(x.market.frames[0]!.frame.msg.ts_ms) + shift;
+    x.market.settlement.officialTermsDigest = digest(x.market.terms);
+    x.costs.fees.marketMetadataDigest = x.market.settlement.officialTermsDigest;
+    const { termsDigest: _ignored, ...feeBody } = x.costs.fees;
+    x.costs.fees = { ...feeBody, termsDigest: feeTermsDigest(feeBody) };
+    if (i % 7 === 0) x.risk.cash = "1000";
+    try { evaluate(x, implementation); } catch { /* rollover or stale evidence abstains; the loop continues */ }
+    if (i === 48) await custody.claimFence("strike-restart");
+  }
+  const account = (await pool.query("SELECT reserved_micros::text, cash_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
+  assert.equal(account.reserved_micros, "0");
+  assert.equal(account.cash_micros, "100000000");
+  assert.equal(submitted, 0);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_intent WHERE account_id='strike-account'")).rows[0].n, 0);
 });

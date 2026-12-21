@@ -1,6 +1,6 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET} from '@workspace/v13-strategy';
-import {readOwnerBotCatalog,selectOwnedBot,prepareOwnerBotChange,qualifiedWarrenRelease,readRuntimeBotChoice,CHAMPION_BOT,WARREN_BOT,WARREN_BOT_HASH} from './ownerBotCatalog';
+import {readOwnerBotCatalog,selectOwnedBot,prepareOwnerBotChange,qualifiedWarrenRelease,readRuntimeBotChoice,CHAMPION_BOT,WARREN_BOT,WARREN_BOT_HASH,STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH} from './ownerBotCatalog';
 const owner='10000000-0000-4000-8000-000000000001';
 const policyHash='a'.repeat(64),sha='b'.repeat(40);
 const row={id:'synthetic-owned-account',policy_state:'APPROVED',policy_hash:policyHash,
@@ -15,7 +15,8 @@ test('original champion identity stays owner scoped and selectable only when sto
  const r=await readOwnerBotCatalog(owner,db([row]));assert.equal(r.ok,true);
  if(r.ok){assert.equal(r.currentBotId,CHAMPION_BOT);assert.equal(r.currentPolicyVerified,true);
   assert.equal(r.selectionEnabled,true);assert.equal(r.executionAuthority,'ACCOUNT_OWNER_ONLY');
-  assert.equal(r.bots[1].name,'Warren Buffett');assert.equal(r.bots[1].status,'RESEARCH_ONLY');}
+  assert.equal(r.bots[1].id,STRIKE_WARREN_BOT);assert.equal(r.bots[1].name,'Warren Buffett');assert.equal(r.bots[1].status,'LIVE_QUALIFIED');
+  assert.equal(r.bots[1].parameterHash,STRIKE_WARREN_BOT_HASH);}
 });
 test('a running worker, old cash or missing approval cannot save strategy',async()=>{
  for(const patch of [{worker_state:'owned',arm_requested:true},{blocked_reason:'hold'},
@@ -52,34 +53,31 @@ test('no owner spoofing or guessed default for missing/ambiguous account',async(
  assert.equal((await readOwnerBotCatalog('wrong',db([row]))).ok,false);
  for(const rows of [[],[row,row]])assert.equal((await readOwnerBotCatalog(owner,db(rows))).ok,false);
 });
-test('unavailable saved Warren stays visible and permits only an explicit eligible replacement',async()=>{
- const prior=process.env.RAILWAY_GIT_COMMIT_SHA,flag=process.env.STRATA_WARREN_BUFFETT_LIVE_ENABLED;
- try{
-  process.env.RAILWAY_GIT_COMMIT_SHA=sha;process.env.STRATA_WARREN_BUFFETT_LIVE_ENABLED='false';
-  for(const selection_sha of [sha,'d'.repeat(40)]){
-   const r=await readOwnerBotCatalog(owner,db([{...row,selected_bot:WARREN_BOT,
-    selected_fingerprint:WARREN_BOT_HASH,selected_policy_hash:policyHash,selection_revision:1,selection_sha}]));
-   assert.ok(r.ok);
-   assert.equal(r.currentBotId,WARREN_BOT);assert.equal(r.currentPolicyVerified,false);
-   assert.equal(r.reason,'owner_bot_selected_release_unavailable');assert.equal(r.selectionEnabled,true);
-   assert.equal(r.requiresReauthorization,true);assert.equal(r.releaseOnlyReauthorization,false);
-   assert.equal(r.savedPolicyReauthorization,false);assert.equal(r.bots[1].status,'RESEARCH_ONLY');
-  }
- }finally{
-  if(prior===undefined)delete process.env.RAILWAY_GIT_COMMIT_SHA;else process.env.RAILWAY_GIT_COMMIT_SHA=prior;
-  if(flag===undefined)delete process.env.STRATA_WARREN_BUFFETT_LIVE_ENABLED;else process.env.STRATA_WARREN_BUFFETT_LIVE_ENABLED=flag;
+test('saved legacy Warren stays visible and requires an explicit STRIKE upgrade',async()=>{
+ for(const selection_sha of [sha,'d'.repeat(40)]){
+  const r=await readOwnerBotCatalog(owner,db([{...row,selected_bot:WARREN_BOT,
+   selected_fingerprint:WARREN_BOT_HASH,selected_policy_hash:policyHash,selection_revision:1,selection_sha}]));
+  assert.ok(r.ok);
+  assert.equal(r.currentBotId,WARREN_BOT);assert.equal(r.currentPolicyVerified,false);
+  assert.equal(r.reason,'warren_strike_upgrade_required');assert.equal(r.selectionEnabled,true);
+  assert.equal(r.requiresReauthorization,true);assert.equal(r.releaseOnlyReauthorization,false);
+  assert.equal(r.savedPolicyReauthorization,false);assert.equal(r.bots[1].id,STRIKE_WARREN_BOT);
+  assert.equal(r.bots[1].status,'LIVE_QUALIFIED');
  }
 });
-test('unqualified Warren cannot be enabled or silently substituted',async()=>{
+test('legacy Warren cannot be newly selected or silently substituted',async()=>{
  assert.equal(qualifiedWarrenRelease(sha,{} as NodeJS.ProcessEnv),false);
  const failed=await selectOwnedBot(owner,{botId:WARREN_BOT,confirmation:'wrong'},{} as never);
  assert.equal(failed.ok,false);
- assert.match(WARREN_BOT_HASH,/^[a-f0-9]{64}$/);
+ const legacy=await selectOwnedBot(owner,{botId:WARREN_BOT,confirmation:'I_SELECT_THIS_EXACT_BOT_FOR_MY_OWN_STOPPED_ACCOUNT_V1',
+  requestId:'10000000-0000-4000-8000-000000000099',expectedPolicyHash:policyHash,expectedRevision:0,expectedSha:sha},{} as never);
+ assert.equal(legacy.ok,false);
+ assert.match(WARREN_BOT_HASH,/^[a-f0-9]{64}$/);assert.match(STRIKE_WARREN_BOT_HASH,/^[a-f0-9]{64}$/);
  const current=await readRuntimeBotChoice({query:async()=>({rows:[]})},owner,'account',policyHash,sha);
  assert.equal(current,CHAMPION_BOT);
  await assert.rejects(readRuntimeBotChoice({query:async()=>({rows:[{
   bot_id:WARREN_BOT,bot_fingerprint:WARREN_BOT_HASH,policy_hash:policyHash,release_sha:sha}]})},
-  owner,'account',policyHash,sha),/bot_warren_release_not_qualified/);
+  owner,'account',policyHash,sha),/warren_strike_upgrade_required/);
 });
 
 test('cash expiry alone explains why a safely stopped account cannot switch; explicit maintenance renews it',async()=>{
@@ -117,7 +115,7 @@ test('only unchanged approved policy can be marked as exact-release-only reautho
  try{
   Object.assign(process.env,fixture,{RAILWAY_GIT_COMMIT_SHA:sha});
   assert.equal(qualifiedWarrenRelease(sha),true);
-  const common={...row,selected_bot:WARREN_BOT,selected_fingerprint:WARREN_BOT_HASH,
+  const common={...row,selected_bot:STRIKE_WARREN_BOT,selected_fingerprint:STRIKE_WARREN_BOT_HASH,
    selected_policy_hash:policyHash,selection_sha:'c'.repeat(40),selection_revision:7};
   const rotated=await readOwnerBotCatalog(owner,db([common]));
   assert.equal(rotated.ok,true);
