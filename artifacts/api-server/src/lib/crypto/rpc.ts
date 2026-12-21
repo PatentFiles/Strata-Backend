@@ -1,4 +1,4 @@
-import { rpcUrlFor } from './chains';
+import { rpcUrlsFor } from './chains';
 
 export interface RpcResult<T> {
   ok: boolean;
@@ -11,17 +11,12 @@ export interface RpcResult<T> {
 
 const cache = new Map<string, { expires: number; result: RpcResult<unknown> }>();
 
-export async function jsonRpc<T>(chainId: number, method: string, params: unknown[], opts?: {
+async function jsonRpcOnce<T>(url: string, method: string, params: unknown[], opts?: {
   timeoutMs?: number;
-  maxAgeMs?: number;
   fetchImpl?: typeof fetch;
   now?: number;
 }): Promise<RpcResult<T>> {
-  const url = rpcUrlFor(chainId);
   const now = opts?.now ?? Date.now();
-  const key = `${chainId}:${method}:${JSON.stringify(params)}`;
-  const cached = cache.get(key);
-  if (cached && cached.expires > now) return cached.result as RpcResult<T>;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 8000);
   try {
@@ -34,14 +29,34 @@ export async function jsonRpc<T>(chainId: number, method: string, params: unknow
     if (!response.ok) throw new Error(`rpc_http_${response.status}`);
     const body = await response.json() as { result?: T; error?: { message?: string } };
     if (body.error || body.result === undefined) throw new Error(body.error?.message ?? 'rpc_empty');
-    const result: RpcResult<T> = { ok: true, value: body.result, source: url, observedAt: now, stale: false };
-    cache.set(key, { expires: now + (opts?.maxAgeMs ?? 4000), result });
-    return result;
+    return { ok: true, value: body.result, source: url, observedAt: now, stale: false };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : 'rpc_failed', source: url, observedAt: now, stale: true };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function jsonRpc<T>(chainId: number, method: string, params: unknown[], opts?: {
+  timeoutMs?: number;
+  maxAgeMs?: number;
+  fetchImpl?: typeof fetch;
+  now?: number;
+}): Promise<RpcResult<T>> {
+  const now = opts?.now ?? Date.now();
+  const key = `${chainId}:${method}:${JSON.stringify(params)}`;
+  const cached = cache.get(key);
+  if (cached && cached.expires > now) return cached.result as RpcResult<T>;
+  let last: RpcResult<T> | undefined;
+  for (const url of rpcUrlsFor(chainId)) {
+    const result = await jsonRpcOnce<T>(url, method, params, opts);
+    if (result.ok) {
+      cache.set(key, { expires: now + (opts?.maxAgeMs ?? 4000), result });
+      return result;
+    }
+    last = result;
+  }
+  return last ?? { ok: false, error: 'rpc_unavailable', source: rpcUrlsFor(chainId)[0] ?? '', observedAt: now, stale: true };
 }
 
 export function resetRpcCache(): void {

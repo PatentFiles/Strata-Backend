@@ -45,7 +45,7 @@ async function modeledArb(): Promise<ArbQuote | null> {
 
 async function currentSignals() {
   const snapshot = currentIntelligence().observedAt === 0 ? await collectIntelligence() : currentIntelligence();
-  const social = snapshot.social ?? { mentions: 0, priorMentions: 0, uniqueAuthors: 0, promotionalRepeats: 0, liquidityUsdMicros: null, verifiedContract: true };
+  const social = snapshot.social ?? { mentions: 0, priorMentions: 0, uniqueAuthors: 0, promotionalRepeats: 0, liquidityUsdMicros: null, verifiedContract: true, source: null, available: false };
   return evaluateAllStrategies({
     history: ethPriceHistory(),
     whales: snapshot.whales,

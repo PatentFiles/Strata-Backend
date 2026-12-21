@@ -6,7 +6,10 @@ import { jsonRpc } from './rpc';
 import { classifyWhaleEvent, type WhaleEvent } from './strategies';
 
 const TRANSFER_TOPIC = `0x${Buffer.from(keccak_256(new TextEncoder().encode('Transfer(address,address,uint256)'))).toString('hex')}`;
-const LOOKBACK = 20n;
+function lookbackBlocks(chainId: number): bigint {
+  // Cover roughly five minutes of canonical blocks without exceeding public getLogs windows.
+  return chainId === 8453 ? 300n : 25n;
+}
 const MIN_WETH = 50n * 10n ** 18n;
 const MIN_USDC = 100_000n * 10n ** 6n;
 
@@ -32,7 +35,8 @@ export async function collectWhaleEvents(now = Date.now()): Promise<{ events: Wh
       continue;
     }
     const head = parseUint(latest.value);
-    const from = head > LOOKBACK ? head - LOOKBACK : 0n;
+    const lookback = lookbackBlocks(chain.chainId);
+    const from = head > lookback ? head - lookback : 0n;
     const tokens = VERIFIED_ASSETS.filter((asset) => asset.chainId === chain.chainId && asset.address && (asset.symbol === 'WETH' || asset.symbol === 'USDC'));
     for (const token of tokens) {
       const logs = await jsonRpc<Array<{ address?: string; topics?: string[]; data?: string; transactionHash?: string; blockNumber?: string }>>(

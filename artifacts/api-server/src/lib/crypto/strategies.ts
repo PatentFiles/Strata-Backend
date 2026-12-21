@@ -120,11 +120,14 @@ export interface SocialObservation {
   promotionalRepeats: number;
   liquidityUsdMicros: bigint | null;
   verifiedContract: boolean;
+  source?: string | null;
+  available?: boolean;
 }
 
 export function evaluateSocialMomentum(observation: SocialObservation, snapshot = currentIntelligence()): StrategySignal {
   const blockers: string[] = [];
   if (ethPrice(snapshot) === null) blockers.push('stale_or_missing_eth_price');
+  if (observation.available === false) blockers.push('social_unavailable');
   if (!observation.verifiedContract) blockers.push('unqualified_token');
   if (observation.liquidityUsdMicros === null || observation.liquidityUsdMicros < 250_000_000_000n) blockers.push('insufficient_liquidity');
   if (observation.promotionalRepeats > observation.uniqueAuthors) blockers.push('promotional_or_bot_pattern');

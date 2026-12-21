@@ -12,6 +12,7 @@ export interface CryptoChain {
   activated: boolean;
   executionCandidate: boolean;
   publicRpc: string;
+  publicRpcFallbacks: readonly string[];
   explorer: string;
   finality: 'ethereum-pos' | 'op-stack';
 }
@@ -20,12 +21,12 @@ export interface CryptoChain {
  * registered for observation only until liquidity, fees, RPC, and execution
  * feasibility are qualified. Base is the preferred low-cost execution candidate. */
 export const CRYPTO_CHAINS: readonly CryptoChain[] = Object.freeze([
-  { chainId: 1, name: 'Ethereum', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: true, executionCandidate: true, publicRpc: 'https://ethereum.publicnode.com', explorer: 'https://etherscan.io', finality: 'ethereum-pos' },
-  { chainId: 8453, name: 'Base', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: true, executionCandidate: true, publicRpc: 'https://mainnet.base.org', explorer: 'https://basescan.org', finality: 'op-stack' },
-  { chainId: 42161, name: 'Arbitrum One', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://arb1.arbitrum.io/rpc', explorer: 'https://arbiscan.io', finality: 'ethereum-pos' },
-  { chainId: 10, name: 'Optimism', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://mainnet.optimism.io', explorer: 'https://optimistic.etherscan.io', finality: 'op-stack' },
-  { chainId: 137, name: 'Polygon', family: 'evm', nativeSymbol: 'POL', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://polygon-rpc.com', explorer: 'https://polygonscan.com', finality: 'ethereum-pos' },
-  { chainId: 56, name: 'BNB Chain', family: 'evm', nativeSymbol: 'BNB', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://bsc-dataseed.binance.org', explorer: 'https://bscscan.com', finality: 'ethereum-pos' },
+  { chainId: 1, name: 'Ethereum', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: true, executionCandidate: true, publicRpc: 'https://ethereum.publicnode.com', publicRpcFallbacks: ['https://ethereum-rpc.publicnode.com', 'https://1rpc.io/eth'], explorer: 'https://etherscan.io', finality: 'ethereum-pos' },
+  { chainId: 8453, name: 'Base', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: true, executionCandidate: true, publicRpc: 'https://mainnet.base.org', publicRpcFallbacks: ['https://base-rpc.publicnode.com', 'https://base.publicnode.com', 'https://1rpc.io/base'], explorer: 'https://basescan.org', finality: 'op-stack' },
+  { chainId: 42161, name: 'Arbitrum One', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://arb1.arbitrum.io/rpc', publicRpcFallbacks: [], explorer: 'https://arbiscan.io', finality: 'ethereum-pos' },
+  { chainId: 10, name: 'Optimism', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://mainnet.optimism.io', publicRpcFallbacks: [], explorer: 'https://optimistic.etherscan.io', finality: 'op-stack' },
+  { chainId: 137, name: 'Polygon', family: 'evm', nativeSymbol: 'POL', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://polygon-rpc.com', publicRpcFallbacks: [], explorer: 'https://polygonscan.com', finality: 'ethereum-pos' },
+  { chainId: 56, name: 'BNB Chain', family: 'evm', nativeSymbol: 'BNB', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://bsc-dataseed.binance.org', publicRpcFallbacks: [], explorer: 'https://bscscan.com', finality: 'ethereum-pos' },
 ]);
 
 export function chainById(chainId: number): CryptoChain | undefined {
@@ -37,10 +38,19 @@ export function activatedChains(): CryptoChain[] {
 }
 
 export function rpcUrlFor(chainId: number, env: NodeJS.ProcessEnv = process.env): string {
+  return rpcUrlsFor(chainId, env)[0]!;
+}
+
+export function rpcUrlsFor(chainId: number, env: NodeJS.ProcessEnv = process.env): string[] {
   const chain = chainById(chainId);
   if (!chain) throw new Error('unsupported_chain');
   const override = chainId === 1 ? env.STRATA_CRYPTO_RPC_ETHEREUM
     : chainId === 8453 ? env.STRATA_CRYPTO_RPC_BASE
     : undefined;
-  return (override && /^https:\/\//.test(override) ? override : chain.publicRpc);
+  const urls = [
+    override && /^https:\/\//.test(override) ? override : null,
+    chain.publicRpc,
+    ...chain.publicRpcFallbacks,
+  ].filter((url): url is string => Boolean(url && /^https:\/\//.test(url)));
+  return [...new Set(urls)];
 }
