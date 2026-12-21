@@ -15,4 +15,5 @@ test('Coinbase lead-lag stays descriptive and is not adopted', () => {
   assert.equal(report.role, 'READ_ONLY_MARKET_INTELLIGENCE');
   assert.ok(report.alignedBrtiSeconds >= 80);
   assert.equal(JSON.stringify(report).includes('100000'), false);
+  assert.equal(report.coinbaseVsKalshi.strongestLagMs, null);
 });

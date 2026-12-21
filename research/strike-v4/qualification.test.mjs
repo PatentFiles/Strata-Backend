@@ -153,6 +153,8 @@ test('a later empty book does not erase an earlier executable midpoint', t => {
   assert.equal(report.discovery.adopted, false);
   assert.equal(report.makerTaker.passiveOrdersEnabled, false);
   assert.equal(report.savedStrategyUnchanged, true);
+  assert.equal(report.candidateRegimes.promoted, false);
+  assert.equal(report.officialSettlementSpec.verified, true);
 });
 
 test('recent cadence ignores old gaps and book freshness stays aggregate', t => {

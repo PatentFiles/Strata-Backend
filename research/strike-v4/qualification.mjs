@@ -11,6 +11,7 @@ import { classifyEvaluation, countBy, primaryConstraint } from './rejection.mjs'
 import { complementaryReport } from './complementary.mjs';
 import { discoveryReport } from './discovery.mjs';
 import { allocationReport, bottleneckReport, makerTakerReport, settlementWindowEconomics } from './edgeScan.mjs';
+import { candidateReport } from './candidates.mjs';
 
 const SCORE_HORIZON_MS = 30_000;
 const BOOK_SYNC_MS = 8_000;
@@ -353,6 +354,10 @@ export function qualify(root, extras = {}) {
       liquidityContracts: quotes.liquidityContracts,
       momentum: quotedDecision?.momentum ?? null,
       normalizedDistance: quotedDecision?.normalizedDistance ?? null,
+      meanReversionGap: quotedDecision?.meanReversionGap ?? null,
+      observedSamples: quotedDecision?.observedSamples ?? null,
+      remainingSamples: quotedDecision?.remainingSamples ?? null,
+      candidateModels: quotedDecision?.candidateModels ?? null,
       entryEligible: Boolean(quotedDecision?.entryEligible),
       evaluationReason: quotedDecision ? quotedDecision.reason : (rawDecisions.length ? 'CORE_DECISION_INCOMPLETE' : 'NO_CORE_DECISION'),
       rejectionClass: quotedDecision ? classifyEvaluation(quotedDecision) : primaryConstraint(quotedDecisions),
@@ -412,7 +417,23 @@ export function qualify(root, extras = {}) {
     savedStrategyUnchanged: true,
     legacyWarrenId: 'warren-buffett-delayed-cross-v1',
     complementaryScan: complementaryReport(matched.map(row => latestExecutable(bookHistory.get(row.market) ?? [], row.closeMs))),
-    discovery: discoveryReport({ brti: [...brti.values()], coinbase }),
+    discovery: discoveryReport({
+      brti: [...brti.values()],
+      coinbase,
+      books: [...bookHistory.values()].flat(),
+    }),
+    candidateRegimes: candidateReport(scored),
+    officialSettlementSpec: {
+      series: 'KXBTC15M',
+      source: 'KALSHI_MARKET_RULES',
+      comparison: 'greater_or_equal',
+      roundingDigits: 2,
+      window: 'simple average of 60 CF BRTI prices before close versus the simple average of 60 CF BRTI prices before open',
+      feeType: 'quadratic',
+      feeMultiplier: 1,
+      makerMultiplier: 0,
+      verified: true,
+    },
     bottleneckAttribution: bottleneckReport(matched),
     makerTaker: makerTakerReport(scored),
     settlementWindowEconomics: settlementWindowEconomics(scored, performance.horizonReports),
