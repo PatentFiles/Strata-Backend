@@ -10,7 +10,8 @@ type Scope = { accountId: string; ownerId: string; sha: string; requestId?: stri
 type Stake = { cents: number; revision: number };
 const authorityError = 'flex_shadow_permission_changed';
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
-export const flexShadowRequested = () => process.env.STRATA_TEST_FLEX_SHADOW_SHA !== undefined;
+export const flexShadowRequested = () =>
+  process.env.NODE_ENV === 'test' && process.env.STRATA_TEST_FLEX_SHADOW_SHA !== undefined;
 export function rejectUnapprovedFlex(policySource: unknown) {
   if (policySource === 'DIRECT_CHAMPION_FLEX_ALL_IN_V1') throw Error('flex_execution_not_authorized');
 }
@@ -139,7 +140,7 @@ export async function refuseUnpinnedShadow(tx: ArmQuery, account: string) {
 
 export async function recordFlexShadowClaim(tx: ArmQuery, f: OwnerArmFence, holder: string, token: number) {
   const r = await read(tx, 'CLAIM', f);
-  if (!f.flexShadow || f.flexShadow !== r.pin || r.holder !== hash(holder) || r.token !== String(token))
+  if (!('flexShadow' in f) || f.flexShadow !== r.pin || r.holder !== hash(holder) || r.token !== String(token))
     throw Error(authorityError);
   const result = await tx.query(
     `WITH witness AS (SELECT jsonb_build_object('pin',$3::text,'holder',$4::text,
@@ -154,7 +155,7 @@ export async function recordFlexShadowClaim(tx: ArmQuery, f: OwnerArmFence, hold
 
 export async function checkFlexShadowClaim(tx: ArmQuery, f: OwnerArmFence) {
   const r = await read(tx, 'CLAIMED', f);
-  if (f.flexShadow !== r.pin) throw Error(authorityError);
+  if (!('flexShadow' in f) || f.flexShadow !== r.pin) throw Error(authorityError);
   await witness(tx, f.accountId, r);
 }
 

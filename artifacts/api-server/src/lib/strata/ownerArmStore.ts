@@ -219,7 +219,7 @@ export async function finishPreparedStart(fence:OwnerArmFence,db:ArmDatabase=poo
     reason='worker_start_recorded',updated_at=clock_timestamp()
     WHERE request_id=$1::uuid AND owner_user_id=$2::uuid AND state='STARTING' RETURNING request_id`,
     [fence.requestId,fence.ownerId]);
-  const shadow=flexShadowRequested()||fence.flexShadow!==undefined;
+  const shadow=flexShadowRequested()||'flexShadow' in fence;
   if(!shadow&&process.env.STRATA_DIRECT_OWNER_RUN_SHA===undefined){await update(db);return;}
   await armTransaction(db,async tx=>{
     const scope={ownerId:fence.ownerId,accountId:fence.accountId,releaseSha:fence.sha};

@@ -1767,7 +1767,7 @@ export async function claimWorkerLease(
       const result=await claimWorkerLeaseUnfenced(tx,input);
       if(!result.ok)throw Error(result.reason);
       await recordDirectRunClaim(tx,fence,input.holderId,result.fencingToken);
-      if(flexShadowRequested()||fence.flexShadow!==undefined)
+      if(flexShadowRequested()||'flexShadow' in fence)
         await recordFlexShadowClaim(tx,fence,input.holderId,result.fencingToken);
       return result;
     });
