@@ -5,7 +5,9 @@ import { formatUnits, parseUnits, parseUint } from './amounts';
 import { addressFromPublicKey, eip191Hash } from './eip191';
 import { findVerifiedAsset, looksLikeTickerImpersonation } from './assets';
 import { activatedChains, chainById } from './chains';
-import { applyControl, advanceIsolatedLifecycle, createIntent, grantPermission, issueChallenge, ownerSnapshot, planAllocation, refuseLiveSubmission, reserveCapital, resetCryptoEngine, revokePermission, verifyChallenge } from './engine';
+import { applyControl, advanceIsolatedLifecycle, createIntent, grantPermission, hydrateOwner, issueChallenge, ownerSnapshot, planAllocation, refuseLiveSubmission, reserveCapital, resetCryptoEngine, revokePermission, verifyChallenge } from './engine';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { IsolatedChain } from './isolatedChain';
 import { liveCryptoExecutionEnabled } from './identities';
 import { rpcUrlsFor } from './chains';
@@ -200,6 +202,31 @@ test('RPC fallbacks stay HTTPS and skip a failed primary endpoint', async () => 
   assert.equal(result.value, '0x10');
   assert.equal(result.source, 'https://base-rpc.publicnode.com');
   assert.equal(seen[0], 'https://mainnet.base.org');
+});
+
+test('runtime access migration grants least privilege and RLS policies without browser roles', () => {
+  const candidates = [
+    join(process.cwd(), '../../supabase/migrations/20261221180000_strata_crypto_runtime_access_v1.sql'),
+    join(process.cwd(), 'supabase/migrations/20261221180000_strata_crypto_runtime_access_v1.sql'),
+    join(process.cwd(), '../../../supabase/migrations/20261221180000_strata_crypto_runtime_access_v1.sql'),
+  ];
+  const path = candidates.find((candidate) => existsSync(candidate));
+  assert.ok(path, 'runtime access migration must be readable');
+  const sql = readFileSync(path, 'utf8');
+  assert.match(sql, /GRANT SELECT, INSERT, UPDATE ON private\.strata_crypto_wallet_v1 TO strata_api_runtime/);
+  assert.match(sql, /GRANT SELECT, INSERT, DELETE ON private\.strata_crypto_evidence_v1 TO strata_api_runtime/);
+  assert.match(sql, /CREATE POLICY strata_crypto_evidence_api/);
+  assert.doesNotMatch(sql, /GRANT .* TO (anon|authenticated)/);
+  assert.doesNotMatch(sql, /STRATA_CRYPTO_LIVE_EXECUTION_ENABLED/);
+});
+
+test('hydrated reservations survive a process-local owner reload and still block double spend', () => {
+  resetCryptoEngine();
+  hydrateOwner(owner, {
+    reservations: [{ id: 'res-1', ownerUserId: owner, strategyId: 'crypto-smart-swing-v1', amountWei: 40n, released: false }],
+  });
+  assert.equal(ownerSnapshot(owner).reservedWei, '40');
+  assert.throws(() => reserveCapital(owner, 'crypto-arbitrage-v1', 70n, 100n), /insufficient/);
 });
 
 test('social intelligence uses public news when Reddit is unavailable and does not invent liquidity', async () => {
