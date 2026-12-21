@@ -8,6 +8,8 @@ import type {IssuerScope} from './config';
 const rev='a'.repeat(40);
 const login='strata_direct_flex_run_service', writer='strata_champion_flex_run_issuer';
 const gate='private.strata_flex_owner_run_issue_v3(uuid,uuid,text,bigint,text,jsonb)';
+const declaration=gate.slice(0,gate.indexOf('('))+
+ '(p_owner uuid,p_request uuid,p_session text,p_expiry bigint,p_release text,p_binding jsonb)';
 const legacy={user:'strata_direct_review_service',host:'db.aaaaaaaaaaaaaaaaaaaa.supabase.co',database:'postgres',port:5432,
   password:'fixture-existing-not-a-credential',ssl:{rejectUnauthorized:true,servername:'db.aaaaaaaaaaaaaaaaaaaa.supabase.co'}};
 const env={STRATA_FLEX_OWNER_PREFLIGHT_SHA:rev,STRATA_FLEX_OWNER_ISSUER_DB_PASSWORD:'fixture-dedicated-not-a-credential',
@@ -47,10 +49,31 @@ test('native PG: concrete login/gate, exact trigger-only exceptions, never invok
   await admin.query('CREATE SCHEMA IF NOT EXISTS private; CREATE ROLE '+login+' LOGIN NOINHERIT; CREATE ROLE '+writer+' NOLOGIN NOINHERIT;');
   assert.equal((await probe()).ok,false);
   await admin.query(triggers.join('\n'));
-  await admin.query('CREATE FUNCTION '+gate+' RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $gate$'+body+'$gate$;');
-  await admin.query('ALTER FUNCTION '+gate+' OWNER TO '+writer+'; REVOKE ALL ON FUNCTION '+gate+' FROM PUBLIC; GRANT USAGE ON SCHEMA private TO '+login+';');
-  assert.equal((await probe()).ok,false);
+  const installFixture=async(signature:string)=>{
+   await admin.query('CREATE FUNCTION '+signature+' RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $gate$'+body+'$gate$;');
+   await admin.query('ALTER FUNCTION '+gate+' OWNER TO '+writer+'; REVOKE ALL ON FUNCTION '+gate+' FROM PUBLIC;');
+  };
+  await admin.query('GRANT USAGE ON SCHEMA private TO '+login+','+writer+'; GRANT USAGE ON SCHEMA public TO '+writer);
+  // regprocedure and prosrc alone cannot distinguish swapped UUID inputs or an
+  // unnamed signature. PL/pgSQL can accept both definitions without executing.
+  for(const [signature,why] of [
+   [gate,'missing parameter names'],
+   [declaration.replace('p_owner uuid,p_request uuid','p_request uuid,p_owner uuid'),'swapped owner/request'],
+   [declaration.replace('p_binding jsonb','p_binding jsonb DEFAULT NULL'),'optional binding'],
+  ] as const){
+   await installFixture(signature);
+   await admin.query('GRANT EXECUTE ON FUNCTION '+gate+' TO '+login);
+   assert.equal((await probe()).ok,false,why);
+   await admin.query('DROP FUNCTION '+gate);
+  }
+  await installFixture(declaration);
+  assert.equal((await probe()).ok,false,'no execute privilege');
   await admin.query('GRANT EXECUTE ON FUNCTION '+gate+' TO '+login);
+  for(const role of [login,writer]){
+   await admin.query('REVOKE USAGE ON SCHEMA private FROM '+role);
+   assert.equal((await probe()).ok,false,'missing private schema usage for '+role);
+   await admin.query('GRANT USAGE ON SCHEMA private TO '+role);
+  }
   const good=await probe();
   assert.deepEqual(good,{ok:true,reason:'flex_isolated_gate_ready',revision:rev,permissionRecorded:false,
     workerStarted:false,ordersSubmitted:false,executionAuthority:'NONE'});
@@ -62,9 +85,9 @@ test('native PG: concrete login/gate, exact trigger-only exceptions, never invok
   assert.equal((await probe()).ok,false,'definer trigger refused');
   await admin.query('ALTER FUNCTION public.strata_direct_source_immutable() SECURITY INVOKER;');
   assert.equal((await probe()).ok,true);
-  await admin.query('CREATE OR REPLACE FUNCTION '+gate+' RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $gate$'+body+' /* unknown body */$gate$;');
+  await admin.query('CREATE OR REPLACE FUNCTION '+declaration+' RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $gate$'+body+' /* unknown body */$gate$;');
   assert.equal((await probe()).ok,false,'byte-different gate refused with otherwise unchanged roles');
-  await admin.query('CREATE OR REPLACE FUNCTION '+gate+' RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $gate$'+body+'$gate$;');
+  await admin.query('CREATE OR REPLACE FUNCTION '+declaration+' RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $gate$'+body+'$gate$;');
   assert.equal((await probe()).ok,true);
   await admin.query('GRANT EXECUTE ON FUNCTION '+gate+' TO '+login+' WITH GRANT OPTION;');
   assert.equal((await probe()).ok,false,'grant option refused');
