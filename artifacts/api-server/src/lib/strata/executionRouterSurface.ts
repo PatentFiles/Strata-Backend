@@ -11,6 +11,10 @@ export function executionRouterSurface(deps:{db:Pick<Pool,'query'>;requireOwner:
  return async(req,res,next)=>{
   const path=req.path;
   if(path==='/api/healthz')return next();
+  // Public reviewed-release identity must report this Router process SHA.
+  // Forwarding it to Champion made the dashboard compare Router health with a
+  // different Champion SHA and block every owner control after an independent deploy.
+  if(req.method==='GET'&&path==='/api/strata/release')return next();
   // Reporting is read-only and reads the common authoritative journal. This
   // exposes new profile attribution without replacing the old worker process.
   if(req.method==='GET'&&(path==='/api/strata/live-history'||path.startsWith('/api/strata/live-history/')))return next();
