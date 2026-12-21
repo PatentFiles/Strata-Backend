@@ -4,6 +4,10 @@ on:
     paths:
       - 'artifacts/api-server/src/lib/v13-production/**'
       - 'artifacts/api-server/src/lib/strata/liveHistory*'
+      - 'artifacts/api-server/src/lib/strike/v4/strikeLiveDecision.ts'
+      - 'artifacts/api-server/src/lib/strike/v4/strikeWorkerMonitor.ts'
+      - 'artifacts/api-server/src/lib/strike/v4/worker.ts'
+      - 'artifacts/api-server/src/lib/strategies/warrenStrikeIdentity.ts'
       - 'artifacts/api-server/src/routes/liveHistoryRouter.ts'
       - 'artifacts/api-server/src/routes/strataRouter.ts'
       - 'artifacts/api-server/scripts/run-v13-disposable-postgres.mjs'

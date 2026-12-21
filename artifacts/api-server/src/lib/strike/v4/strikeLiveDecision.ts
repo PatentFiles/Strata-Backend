@@ -1,0 +1,239 @@
+import { randomUUID } from "node:crypto";
+import type { Pool, PoolClient } from "@workspace/db";
+import { dedicatedTelemetryPool } from "../../v13-production/telemetryWriterPool";
+import { writeLiveDecisionBatch } from "../../v13-production/liveDecisionAnalytics";
+import { deployedGitSha } from "../../strata/deployedGitSha";
+import { STRIKE_WARREN_BOT } from "../../strategies/warrenStrikeIdentity";
+import { strikeExecutionAuthorized } from "./activation";
+import type { Snapshot } from "./engine";
+import { PARAMETER_HASH, STRIKE } from "./spec";
+import {
+  noteStrikeAccountMonitor, strikeAccountMonitor, strikeDecisionOutcome, strikeReasonCode, strikeWorkerPhase,
+  type StrikeAccountMonitor, type StrikeMonitorOutcome,
+} from "./strikeWorkerMonitor";
+
+export {
+  noteStrikeAccountMonitor, strikeAccountMonitor, strikeDecisionOutcome, strikeReasonCode, strikeWorkerPhase,
+};
+export type { StrikeAccountMonitor };
+
+type Query = Pick<Pool | PoolClient, "query">;
+type Outcome = StrikeMonitorOutcome;
+type Stage = "OBSERVATION" | "ENTRY_GATE" | "PREPARE" | "DISPATCH";
+type Fact = number | string | boolean | null;
+
+export type StrikeDecisionEvaluation = {
+  intent: { side: "YES" | "NO"; action: "BUY" | "SELL"; centicontracts: number; priceMicros: number } | null;
+  observation: { reason: string; action: string; ticker: string; pYes: number };
+  estimate: {
+    market: string; remainingMs: number; yesProbability: number; noProbability: number;
+    uncertainty: number; yesAskMicros: number; noAskMicros: number;
+    grossEdgeMicros: number | null; netEdgeMicros: number | null; feeMicros: number | null;
+  };
+  diagnostics: {
+    forecastUsd?: number; remainingMs?: number; yesProbability?: number; noProbability?: number;
+    uncertainty?: number; yesAskMicros?: number; noAskMicros?: number; sigma?: number;
+    book?: { yesBids?: { quantityHundredths: number }[]; noBids?: { quantityHundredths: number }[] };
+  };
+};
+
+export type StrikeLiveDecisionInput = {
+  accountId: string;
+  ownerId: string;
+  policyHash?: string | null;
+  observedAtMs: number;
+  stage: Stage;
+  outcome: Outcome;
+  reason: string;
+  reasonDetail?: string | null;
+  market?: string | null;
+  direction?: "UP" | "DOWN" | "NONE" | null;
+  signal?: "PASS" | "WATCH" | "SCOUT" | "CONFIRM" | "EXIT" | null;
+  snapshot?: Snapshot | null;
+  evaluation?: StrikeDecisionEvaluation | null;
+  orderId?: string | null;
+  intentId?: string | null;
+  fillStatus?: string | null;
+  settlementStatus?: string | null;
+  facts?: Record<string, Fact>;
+};
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA = /^[a-f0-9]{40}$/;
+const HASH = /^[a-f0-9]{64}$/;
+let injectedWriter: Query | null = null;
+let persistFailures = 0;
+
+export function setStrikeLiveDecisionWriter(db: Query | null) {
+  injectedWriter = db;
+}
+
+export function strikeLiveDecisionPersistFailures() {
+  return persistFailures;
+}
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function releaseSha(env: NodeJS.ProcessEnv): string | null {
+  const sha = deployedGitSha(env);
+  if (SHA.test(sha)) return sha.toLowerCase();
+  if (env.STRATA_STRIKE_V4_ISOLATED_EXECUTION === "true") return "a".repeat(40);
+  return null;
+}
+
+function ladderHundredths(raw: unknown): number | null {
+  if (!Array.isArray(raw)) return null;
+  let qty = 0;
+  for (const level of raw) {
+    if (level && typeof level === "object" && "quantityHundredths" in level) {
+      const value = Number((level as { quantityHundredths: unknown }).quantityHundredths);
+      if (Number.isFinite(value) && value > 0) qty += value;
+      continue;
+    }
+    if (Array.isArray(level) && level.length >= 2) {
+      const contracts = Number(level[1]);
+      if (Number.isFinite(contracts) && contracts > 0) qty += Math.round(contracts * 100);
+    }
+  }
+  return qty;
+}
+
+function liquidity(input: StrikeLiveDecisionInput): number | null {
+  const book = input.evaluation?.diagnostics?.book;
+  if (book) {
+    const yes = ladderHundredths(book.yesBids);
+    const no = ladderHundredths(book.noBids);
+    if (yes === null && no === null) return null;
+    return (yes ?? 0) + (no ?? 0);
+  }
+  const frame = input.snapshot?.market.frames.at(-1)?.frame.msg;
+  if (!frame) return null;
+  const yes = ladderHundredths(frame.yes_dollars_fp);
+  const no = ladderHundredths(frame.no_dollars_fp);
+  if (yes === null && no === null) return null;
+  return (yes ?? 0) + (no ?? 0);
+}
+
+function velocityUsdPerMin(snapshot: Snapshot | null): number | null {
+  const ticks = snapshot?.market.settlement.ticks;
+  if (!ticks || ticks.length < 2) return null;
+  const last = ticks.at(-1)!;
+  const prev = ticks.at(-2)!;
+  const elapsedMs = last.sourceAtMs - prev.sourceAtMs;
+  const lastPrice = Number(last.priceUsd);
+  const prevPrice = Number(prev.priceUsd);
+  if (!(elapsedMs > 0) || !Number.isFinite(lastPrice) || !Number.isFinite(prevPrice)) return null;
+  return (lastPrice - prevPrice) * (60_000 / elapsedMs);
+}
+
+export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<string, Fact> {
+  const snapshot = input.snapshot ?? null;
+  const evaluation = input.evaluation ?? null;
+  const tick = snapshot?.market.settlement.ticks.at(-1);
+  const btc = tick ? Number(tick.priceUsd) : null;
+  const target = snapshot ? Number(snapshot.market.settlement.targetUsd) : null;
+  const distance = btc !== null && target !== null && Number.isFinite(btc) && Number.isFinite(target) ? btc - target : null;
+  const remaining = evaluation?.estimate.remainingMs ?? (snapshot
+    ? snapshot.market.settlement.closeMs - snapshot.market.settlement.nowMs : null);
+  const facts: Record<string, Fact> = {
+    botId: STRIKE_WARREN_BOT,
+    botParameterHash: PARAMETER_HASH,
+    strategyId: STRIKE.id,
+    strategyVersion: STRIKE.version,
+    evaluationAtMs: input.observedAtMs,
+    btcPrice: Number.isFinite(btc) ? btc : null,
+    target: Number.isFinite(target) ? target : null,
+    distance: Number.isFinite(distance) ? distance : null,
+    previousBuffer: null,
+    velocity: velocityUsdPerMin(snapshot),
+    remainingMs: numberOrNull(remaining),
+    yesProbability: numberOrNull(evaluation?.estimate.yesProbability),
+    noProbability: numberOrNull(evaluation?.estimate.noProbability),
+    modelUncertainty: numberOrNull(evaluation?.estimate.uncertainty),
+    executableYesPriceMicros: numberOrNull(evaluation?.estimate.yesAskMicros),
+    executableNoPriceMicros: numberOrNull(evaluation?.estimate.noAskMicros),
+    availableLiquidityHundredths: liquidity(input),
+    grossExpectedEdgeMicros: numberOrNull(evaluation?.estimate.grossEdgeMicros),
+    estimatedFeesMicros: numberOrNull(evaluation?.estimate.feeMicros),
+    feeAdjustedExpectedEdgeMicros: numberOrNull(evaluation?.estimate.netEdgeMicros),
+    calculatedPositionSize: evaluation?.intent ? evaluation.intent.centicontracts / 100 : null,
+    decisionStatus: input.outcome,
+    decisionReason: strikeReasonCode(input.reason),
+    orderId: input.orderId ?? null,
+    intentId: input.intentId ?? null,
+    fillStatus: input.fillStatus ?? null,
+    settlementStatus: input.settlementStatus ?? null,
+    marketTicker: input.market ?? evaluation?.estimate.market ?? snapshot?.market.settlement.market ?? null,
+  };
+  for (const [name, value] of Object.entries(input.facts ?? {})) {
+    if (value === null || typeof value === "boolean" || typeof value === "string" ||
+      (typeof value === "number" && Number.isFinite(value))) facts[name] = value;
+  }
+  return facts;
+}
+
+export function normalizeStrikeLiveDecision(input: StrikeLiveDecisionInput, env: NodeJS.ProcessEnv = process.env) {
+  const sha = releaseSha(env);
+  const reason = strikeReasonCode(input.reason);
+  if (!UUID.test(input.ownerId) || !sha || !input.accountId || input.accountId.length > 200 ||
+    !Number.isSafeInteger(input.observedAtMs) || input.observedAtMs <= 0) return null;
+  const facts = strikeObservationFacts(input);
+  if (Buffer.byteLength(JSON.stringify(facts), "utf8") > 16384) return null;
+  return {
+    id: randomUUID(),
+    execution_account_id: input.accountId,
+    owner_user_id: input.ownerId,
+    observed_at: new Date(input.observedAtMs).toISOString(),
+    release_commit_sha: sha,
+    stage: input.stage,
+    outcome: input.outcome,
+    reason_code: reason,
+    reason_detail: typeof input.reasonDetail === "string" ? input.reasonDetail.slice(0, 512) : input.reason.slice(0, 512),
+    market_ticker: input.market && input.market.length <= 128 ? input.market : null,
+    direction: input.direction && ["UP", "DOWN", "NONE"].includes(input.direction) ? input.direction : "NONE",
+    signal: input.signal && ["PASS", "WATCH", "SCOUT", "CONFIRM", "EXIT"].includes(input.signal) ? input.signal : "PASS",
+    direct_source_id: null,
+    policy_hash: input.policyHash && HASH.test(input.policyHash) ? input.policyHash : null,
+    policy_revision: null,
+    configured_stake_cents: null,
+    allocation_preset: null,
+    strategy_version: STRIKE.version,
+    strategy_parameter_hash: PARAMETER_HASH,
+    facts,
+  };
+}
+
+async function writer(): Promise<Query> {
+  if (injectedWriter) return injectedWriter;
+  return dedicatedTelemetryPool();
+}
+
+export async function persistStrikeLiveDecision(input: StrikeLiveDecisionInput, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  if (!strikeExecutionAuthorized(env)) return false;
+  const row = normalizeStrikeLiveDecision(input, env);
+  if (!row) {
+    persistFailures++;
+    return false;
+  }
+  try {
+    const written = await writeLiveDecisionBatch(await writer(), [row]);
+    if (written !== 1) persistFailures++;
+    return written === 1;
+  } catch {
+    persistFailures++;
+    return false;
+  }
+}
+
+export async function heartbeatStrikeLease(db: Query, ownerId: string, accountId: string): Promise<void> {
+  try {
+    await db.query(`UPDATE private.kalshi_account_worker_lease
+      SET heartbeat_at=clock_timestamp()
+      WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND state='owned' AND arm_requested=true AND account_kill=false`,
+    [accountId, ownerId]);
+  } catch {
+    // Heartbeat is monitoring evidence. A missing lease table must not stop evaluation.
+  }
+}
