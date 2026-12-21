@@ -133,11 +133,22 @@ export async function openVolumeSigner({directory,masterKey,authorize,providerIO
      return Object.freeze({scope:'read',keyType:'rsa',subaccount:scope.subaccount,publicFingerprint:meta.publicFingerprint});
    },
    async openExactPair(scope,handle,venueRef,ticker,signal,expectedFingerprint){
-     if(typeof ticker!=='string'||!TICKER.test(ticker))return refuse();
+     if(ticker!==scope.ticker||typeof ticker!=='string'||!TICKER.test(ticker))return refuse();
      const {key,meta}=await proof(scope,handle,venueRef,signal);
      if(expectedFingerprint!==undefined&&meta.publicFingerprint!==expectedFingerprint)return refuse();
-     const result=await timeout(s=>providerIO.pairedFeed(Object.freeze({origin:'wss://'+PROVIDER,path:WS,method:'GET',
-       headers:signHeaders(key,venueRef,WS),ticker,exchangeIndex:scope.exchangeIndex,channels:pairs,signal:s})),timeoutMs,signal);
+     let used=false;
+     // Only a single status GET for this credential's exact ticker. No arbitrary
+     // path, method, second market, or ability to repeat after the pair closes.
+     let result;
+     try {result=await timeout(s=>providerIO.pairedFeed(Object.freeze({origin:'wss://'+PROVIDER,path:WS,method:'GET',
+       headers:signHeaders(key,venueRef,WS),ticker,exchangeIndex:scope.exchangeIndex,channels:pairs,signal:s,
+       signExactStatus:async()=>{
+         if(used||s.aborted)return refuse();
+         used=true;
+         await guard(scope,s);
+         s.throwIfAborted();
+         return signHeaders(key,venueRef,'/trade-api/v2/markets/'+ticker);
+       }})),timeoutMs,signal);}finally{used=true;}
      await guard(scope,signal);
      // Only readiness metadata is exposed; no provider raw frame, key ID or header.
      return Object.freeze({paired:result?.exactTicker===ticker&&result?.bothAcks===true,
