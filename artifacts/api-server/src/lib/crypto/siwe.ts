@@ -1,5 +1,5 @@
-import { recoverMessageAddress } from 'viem';
 import { normalizeAddress } from './assets';
+import { recoverPersonalSignAddress } from './eip191';
 
 export interface SiweFields {
   domain: string;
@@ -68,8 +68,7 @@ function required(lines: string[], prefix: string): string {
 
 export async function recoverSiweAddress(message: string, signature: string): Promise<string> {
   if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(signature)) throw new Error('invalid_signature');
-  const recovered = await recoverMessageAddress({ message, signature: signature as `0x${string}` });
-  return normalizeAddress(recovered);
+  return normalizeAddress(recoverPersonalSignAddress(message, signature));
 }
 
 export function assertSiweBinding(fields: SiweFields, expected: {

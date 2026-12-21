@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { privateKeyToAccount } from 'viem/accounts';
+import { secp256k1 } from '@noble/curves/secp256k1';
 import { formatUnits, parseUnits, parseUint } from './amounts';
+import { addressFromPublicKey, eip191Hash } from './eip191';
 import { findVerifiedAsset, looksLikeTickerImpersonation } from './assets';
 import { activatedChains, chainById } from './chains';
 import { applyControl, advanceIsolatedLifecycle, createIntent, grantPermission, issueChallenge, ownerSnapshot, planAllocation, refuseLiveSubmission, reserveCapital, resetCryptoEngine, revokePermission, verifyChallenge } from './engine';
@@ -16,8 +17,19 @@ import { walkForwardMomentum } from './validation';
 
 const owner = '11111111-1111-4111-8111-111111111111';
 const other = '22222222-2222-4222-8222-222222222222';
-const key = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
-const account = privateKeyToAccount(key);
+const key = '59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+const keyBytes = Uint8Array.from(key.match(/.{2}/g)!.map((byte) => Number.parseInt(byte, 16)));
+const account = {
+  address: addressFromPublicKey(secp256k1.getPublicKey(keyBytes, false)),
+  async signMessage({ message }: { message: string }): Promise<string> {
+    const signature = secp256k1.sign(eip191Hash(message), keyBytes, { prehash: false });
+    const compact = signature.toBytes('compact');
+    const bytes = new Uint8Array(65);
+    bytes.set(compact, 0);
+    bytes[64] = signature.recovery + 27;
+    return `0x${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+  },
+};
 
 test('integer amounts never accept floating point and preserve token decimals', () => {
   assert.equal(formatUnits(1n, 18), '0.000000000000000001');

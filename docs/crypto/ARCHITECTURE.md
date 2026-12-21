@@ -6,7 +6,7 @@ This module is independent of Kalshi C52/C53 Champion and Warren/STRIKE V4.
 
 - EIP-6963 / EIP-1193 browser wallets already present in TradingApp. MetaMask (`io.metamask`) and Coinbase Wallet (`com.coinbase.wallet`) remain distinct from Coinbase Exchange.
 - EIP-4361 Sign-In with Ethereum for ownership. `personal_sign` proves control of an address. It does not authorize spending.
-- `viem` for EIP-191 recovery. No seed phrases, no frontend private keys.
+- `@noble/curves` and `@noble/hashes` for EIP-191 recovery. No seed phrases, no frontend private keys.
 - Official Uniswap v3 SwapRouter02 / QuoterV2 addresses from Uniswap documentation.
 - Circle USDC addresses from Circle documentation.
 - Base chain ID 8453 from Base documentation. Public Base RPC is best-effort; production should set `STRATA_CRYPTO_RPC_BASE`.
