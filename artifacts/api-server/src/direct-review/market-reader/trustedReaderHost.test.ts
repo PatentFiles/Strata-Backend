@@ -150,3 +150,10 @@ test('absent, ambiguous or expired custody cannot touch the provisioner', async 
   }
   assert.equal(reads, 0);
 });
+
+test('documented volume name and mount path alone cannot attest a volume UUID', () => {
+  const env = mock();
+  delete env.RAILWAY_VOLUME_ID;
+  env.RAILWAY_VOLUME_NAME = 'reader-store';
+  assert.throws(() => trustedPlan(env, release), /reader_host_unavailable/);
+});

@@ -133,7 +133,11 @@ INSERT INTO private.strata_reader_provider_one_post_v1
 INSERT INTO private.strata_reader_host_intent_v1
  SELECT reference,repeat('c',64),release_sha,owner_id,account_id,session_digest,ticker,
    subaccount,exchange_index,order_fingerprint,repeat(right(account_id,1),64),
-   encode(sha256(convert_to('intent-'||account_id,'UTF8')),'hex'),now(),expires_at,NULL
+   encode(sha256(convert_to('intent-'||account_id,'UTF8')),'hex'),now(),expires_at,NULL,
+   'SCOUT','314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161',
+   floor(extract(epoch FROM now()))::bigint*1000 + CASE WHEN account_id='fixture-3' THEN 60000 ELSE -60000 END,
+   floor(extract(epoch FROM now()))::bigint*1000 + CASE WHEN account_id='fixture-3' THEN 960000 ELSE 840000 END,
+   25000,'YES',5200,27
  FROM private.strata_reader_enrollment_grants_v1 WHERE account_id<>'fixture-2';
 
 \connect - strata_private_market_reader_runtime_v1
@@ -148,12 +152,19 @@ BEGIN
    IF EXISTS(SELECT 1 FROM private.read_reader_host_evidence_v1(ref,o,s,r,t,issuer,u,'stage',NULL))
    THEN RAISE EXCEPTION 'stage_replay'; END IF;
    IF (SELECT count(*) FROM private.read_reader_host_evidence_v1(ref,o,s,r,t,issuer,u,'enroll',NULL))
-      <>(CASE WHEN i=2 THEN 0 ELSE 1 END)
+      <>(CASE WHEN i IN (2,3) THEN 0 ELSE 1 END)
    THEN RAISE EXCEPTION 'intent_cardinality'; END IF;
    -- Exercise the original SQL directly to verify the trigger cannot be
    -- skipped by omitting the host-side read (fixture 2 has no host intent).
-   SELECT * INTO STRICT x FROM private.consume_reader_enrollment_guard_v1(ref,o,s,r,t,u);
-   IF i<>2 THEN
+   IF i IN (2,3) THEN
+     BEGIN
+       PERFORM * FROM private.consume_reader_enrollment_guard_v1(ref,o,s,r,t,u);
+       RAISE EXCEPTION 'absent_or_future_terms_consumed';
+     EXCEPTION WHEN raise_exception THEN
+       IF SQLERRM<>'reader_grant_refused' THEN RAISE; END IF;
+     END;
+   ELSE
+     SELECT * INTO STRICT x FROM private.consume_reader_enrollment_guard_v1(ref,o,s,r,t,u);
      SELECT * INTO STRICT x FROM private.read_reader_host_evidence_v1(ref,o,s,r,t,issuer,u,'post',fp);
      IF x.public_fingerprint<>fp OR x.venue_key_ref IS NOT NULL OR
         EXISTS(SELECT 1 FROM private.read_reader_host_evidence_v1(ref,o,s,r,t,issuer,u,'post',repeat('d',64)))
@@ -162,12 +173,14 @@ BEGIN
  END LOOP;
 END $$;
 \connect - v13_test
+SELECT 1/((count(*)=2 AND bool_and(consumed_at IS NULL))::int)
+ FROM private.strata_reader_enrollment_grants_v1 WHERE account_id IN ('fixture-2','fixture-3');
 UPDATE private.strata_reader_host_intent_v1 SET revoked_at=clock_timestamp() WHERE account_id='fixture-4';
 \connect - strata_private_market_reader_runtime_v1
 DO $$
 DECLARE i int; o uuid; ref text; fp text; x record; won boolean; issuer text:=repeat('c',64);
 BEGIN
- FOREACH i IN ARRAY ARRAY[2,4,1] LOOP
+ FOREACH i IN ARRAY ARRAY[4,1] LOOP
    o:=md5('local-reader-owner-'||i)::uuid;
    ref:=encode(sha256(convert_to('["'||o::text||'","fixture-'||i||'"]','UTF8')),'hex');
    fp:=repeat(i::text,64);
@@ -196,7 +209,7 @@ DO $$
 BEGIN
  BEGIN
   INSERT INTO private.strata_reader_host_target_v1
-   SELECT request_ref,intent_digest,repeat('d',64),ticker,exchange_index,1000,901000,
+   SELECT request_ref,intent_digest,repeat('d',64),ticker,exchange_index,open_ms,close_ms,
     25000,'YES',5200,27,repeat('f',64),now(),valid_until,NULL
    FROM private.strata_reader_host_intent_v1 WHERE account_id='fixture-3';
   RAISE EXCEPTION 'cross_association_allowed';
@@ -220,8 +233,7 @@ END $$;
 \connect - v13_test
 INSERT INTO private.strata_reader_host_target_v1
  SELECT request_ref,intent_digest,repeat('d',64),ticker,exchange_index,
-  floor(extract(epoch FROM now()))::bigint*1000-60000,
-  floor(extract(epoch FROM now()))::bigint*1000+840000,
+  open_ms,close_ms,
   25000,'YES',5200,27,repeat('f',64),now(),valid_until,NULL
  FROM private.strata_reader_host_intent_v1 WHERE account_id='fixture-1';
 DO $$

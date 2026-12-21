@@ -1,3 +1,4 @@
+import { observationAllowed } from './reviewedObservation';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
@@ -35,6 +36,8 @@ type Scope = {
 };
 type Request = { ownerId: string; reference: string; ticker: string };
 type Row = {
+  signal_class: string | null;
+  parameter_hash: string | null;
   account_id: string;
   subaccount: number;
   exchange_index: number;
@@ -143,7 +146,8 @@ export function hostAuthority(pins: Pins) {
       !r ||
       r.subaccount !== subaccount ||
       !Number.isSafeInteger(r.exchange_index) ||
-      r.exchange_index < 0 ||
+      r.exchange_index !== 2 ||
+      (phase !== 'stage' && phase !== 'reconcile' && !observationAllowed(r, now())) ||
       !r.account_id ||
       ref(request.ownerId, r.account_id) !== request.reference ||
       !valid(r.order_fingerprint) ||
@@ -195,6 +199,8 @@ export function hostAuthority(pins: Pins) {
       a.review_digest === b.review_digest &&
       a.venue_key_ref === b.venue_key_ref &&
       a.target_digest === b.target_digest &&
+      a.signal_class === b.signal_class &&
+      a.parameter_hash === b.parameter_hash &&
       a.open_ms === b.open_ms &&
       a.close_ms === b.close_ms &&
       a.strike === b.strike &&
@@ -218,6 +224,13 @@ export function hostAuthority(pins: Pins) {
     return {
       ...owner,
       authMiddleware,
+      async consumeEnrollmentOwnerGrant(o, id, t, signal) {
+        const snap = requests.getStore()?.snapshot;
+        if (!snap || snap.phase !== 'enroll' || snap.request.ownerId !== o ||
+            snap.request.reference !== id || snap.request.ticker !== t ||
+            !live(snap) || !observationAllowed(snap.row, now())) return null;
+        return owner.consumeEnrollmentOwnerGrant(o, id, t, signal);
+      },
       async resolveReconciliation(o, id, t, signal) {
         const grant = await owner.resolveReconciliation(o, id, t, signal);
         if (!grant || typeof o !== 'string') return null;
@@ -255,7 +268,7 @@ export function hostAuthority(pins: Pins) {
         return Object.freeze({
           ...grant,
           admit: async () => {
-            if (admitted || !live(snap) || !(await grant.admit())) return false;
+            if (admitted || !live(snap) || !observationAllowed(snap.row, now()) || !(await grant.admit())) return false;
             admitted = true;
             return true;
           },
@@ -338,6 +351,7 @@ export function hostAuthority(pins: Pins) {
       openMs = Number(r.open_ms),
       closeMs = Number(r.close_ms);
     if (
+      !observationAllowed(r, now()) ||
       !Number.isSafeInteger(openMs) ||
       !Number.isSafeInteger(closeMs) ||
       closeMs - openMs !== 900000 ||

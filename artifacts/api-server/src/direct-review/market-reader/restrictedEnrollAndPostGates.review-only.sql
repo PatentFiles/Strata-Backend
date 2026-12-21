@@ -46,7 +46,7 @@ CREATE FUNCTION private.consume_reader_enrollment_guard_v1(
      AND g.release_sha=p_release AND g.ticker=p_ticker AND g.orders_disabled
      AND g.purpose='KALSHI_MARKET_READER_ENROLLMENT'
      AND g.subaccount=a.subaccount AND g.exchange_index=a.exchange_index AND g.order_fingerprint=a.key_fingerprint
-   FOR SHARE OF a
+   FOR SHARE OF a FOR UPDATE OF g
  )
  UPDATE private.strata_reader_enrollment_grants_v1 g SET consumed_at=pg_catalog.clock_timestamp()
  FROM locked

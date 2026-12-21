@@ -32,7 +32,7 @@ CREATE FUNCTION private.consume_reader_probe_guard_v1(
     AND g.purpose='KALSHI_MARKET_READER_PROBE'
     AND g.subaccount=a.subaccount AND g.exchange_index=a.exchange_index
     AND g.order_fingerprint=a.key_fingerprint
-  FOR SHARE OF a
+  FOR SHARE OF a FOR UPDATE OF g
  )
  UPDATE private.strata_reader_probe_grants_v1 g
  SET consumed_at=pg_catalog.clock_timestamp()

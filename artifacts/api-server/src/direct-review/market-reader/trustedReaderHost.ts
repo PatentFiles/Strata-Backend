@@ -129,7 +129,7 @@ export async function checkHostCatalog(pool: Pool, gates: Gates) {
     .sort();
   if (
     !hex.test(gates.reject_reader_host_rewrite_v1!) ||
-    expected.length !== 8 ||
+    expected.length !== 9 ||
     !expected.every((k) => hex.test(gates[k]!))
   )
     return false;
@@ -150,6 +150,14 @@ export async function checkHostCatalog(pool: Pool, gates: Gates) {
          AND EXISTS(SELECT FROM pg_trigger t WHERE t.tgrelid='private.strata_reader_provider_one_post_v1'::regclass
           AND t.tgname='reader_host_claim_v1' AND t.tgfoid=f.oid AND t.tgenabled='O'
           AND t.tgtype=19 AND t.tgqual IS NULL AND t.tgattr::text=(SELECT attnum::text FROM pg_attribute WHERE attrelid=t.tgrelid AND attname='outcome_unknown_at'))
+        WHEN f.proname='guard_reader_host_consumption_v1' THEN
+         NOT has_function_privilege(f.oid,'EXECUTE') AND r.rolname='strata_reader_host_definer_v1'
+         AND f.provolatile='v' AND (SELECT count(*)=2 FROM pg_trigger t
+           WHERE t.tgfoid=f.oid AND t.tgenabled='O' AND t.tgtype=19 AND t.tgqual IS NULL
+           AND t.tgattr::text=(SELECT attnum::text FROM pg_attribute WHERE attrelid=t.tgrelid AND attname='consumed_at')
+           AND (t.tgrelid,t.tgname) IN (
+             ('private.strata_reader_probe_grants_v1'::regclass,'reader_probe_consumption_v1'::name),
+             ('private.strata_reader_enrollment_grants_v1'::regclass,'reader_enrollment_consumption_v1'::name)))
         ELSE has_function_privilege(f.oid,'EXECUTE')
          AND (f.proname NOT LIKE 'read_reader_host_%' OR r.rolname='strata_reader_host_definer_v1') END
     AND (SELECT count(*)=4 AND bool_and(c.relrowsecurity AND c.relforcerowsecurity AND c.relowner<>current_user::regrole::oid

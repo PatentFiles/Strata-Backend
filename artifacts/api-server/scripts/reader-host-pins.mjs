@@ -20,8 +20,9 @@ export function reviewedHostBodies(directory) {
     }
   }
   if (
-    Object.keys(gates).length !== 9 ||
+    Object.keys(gates).length !== 10 ||
     !gates.guard_reader_host_claim_v1 ||
+    !gates.guard_reader_host_consumption_v1 ||
     !gates.reject_reader_host_rewrite_v1
   )
     throw Error('reader_catalog_contract_incomplete');

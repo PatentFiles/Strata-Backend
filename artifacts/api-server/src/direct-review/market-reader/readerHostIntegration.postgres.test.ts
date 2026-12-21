@@ -303,12 +303,16 @@ test('isolated reader host: owner staging, one unknown enrollment, independent a
     assert.equal(await verifyNarrowConnection(pool, role), true);
     const { reviewedHostBodies } = await import(pathToFileURL(resolve('scripts/reader-host-pins.mjs')).href);
     const gates: Record<string, string> = reviewedHostBodies(reader);
-    assert.equal(Object.keys(gates).length, 9);
+    assert.equal(Object.keys(gates).length, 10);
     assert.equal(await checkHostCatalog(pool, gates), true);
     assert.equal(
       await checkHostCatalog(pool, { ...gates, read_reader_host_evidence_v1: hash('unreviewed body') }),
       false,
     );
+    await q('ALTER TABLE private.strata_reader_probe_grants_v1 DISABLE TRIGGER reader_probe_consumption_v1');
+    assert.equal(await checkHostCatalog(pool, gates), false);
+    await q('ALTER TABLE private.strata_reader_probe_grants_v1 ENABLE TRIGGER reader_probe_consumption_v1');
+    assert.equal(await checkHostCatalog(pool, gates), true);
     const guard = 'private.read_reader_host_issuer_v1(text,text)';
     await q('GRANT EXECUTE ON FUNCTION ' + guard + ' TO PUBLIC');
     assert.equal(await checkHostCatalog(pool, gates), false);
@@ -396,11 +400,14 @@ test('isolated reader host: owner staging, one unknown enrollment, independent a
     assert.notEqual(fingerprint, order);
     await denied('enroll');
     assert.deepEqual([posts, reads, pairs], [0, 0, 0]);
-    // Test custodian records the separate owner intent and reviewed matching public half.
-    await q(
+    // Only the fixture custodian can bind reviewed class terms. They are
+    // absent from the owner HTTP body, including on the final probe.
+    const reviewedIntent = (signalClass: string, ticks: number, start = openMs) => q(
       `INSERT INTO private.strata_reader_host_intent_v1
-    (request_ref,issuer_binding,release_sha,owner_id,account_id,session_digest,ticker,subaccount,exchange_index,order_fingerprint,public_fingerprint,intent_digest,reviewed_at,valid_until)
-     VALUES($1,$2,$3,$4,$5,$6,$7,1,2,$8,$9,$10,clock_timestamp(),$11)`,
+    (request_ref,issuer_binding,release_sha,owner_id,account_id,session_digest,ticker,subaccount,exchange_index,order_fingerprint,public_fingerprint,intent_digest,reviewed_at,valid_until,
+     signal_class,parameter_hash,open_ms,close_ms,strike,side,limit_ticks,contracts)
+     VALUES($1,$2,$3,$4,$5,$6,$7,1,2,$8,$9,$10,clock_timestamp(),$11,
+       $12,'314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161',$13,$14,25000,'YES',$15,27)`,
       [
         ref,
         issuerBinding,
@@ -412,9 +419,19 @@ test('isolated reader host: owner staging, one unknown enrollment, independent a
         order,
         fingerprint,
         intent,
-        expires,
+        expires, signalClass, start, start + 900_000, ticks,
       ],
     );
+    const unspent = async (table: 'enrollment'|'probe') => {
+      const state = await q('SELECT consumed_at FROM private.strata_reader_'+table+'_grants_v1 WHERE reference=$1',[ref]);
+      assert.deepEqual(state.rows,[{consumed_at:null}]);
+    };
+    for (const [name, limit] of [['SCOUT',5201],['CONFIRM',5301],['UNKNOWN',4900]] as const) {
+      await assert.rejects(reviewedIntent(name,limit),{code:'23514'});
+      await denied('enroll');
+      await unspent('enrollment');
+    }
+    await reviewedIntent('SCOUT',5200);
     await q('INSERT INTO private.strata_reader_provider_one_post_v1 VALUES($1,$2,$3,$4,$5,$6,$7,1,2,$8)', [
       ref,
       fingerprint,
@@ -425,6 +442,14 @@ test('isolated reader host: owner staging, one unknown enrollment, independent a
       releaseSha,
       expires,
     ]);
+    // An in-flight withdrawal of issuer authority must leave this grant unspent.
+    await q('BEGIN');
+    try {
+      await q('SELECT pg_advisory_xact_lock(hashtextextended($1,713542))',[issuerBinding]);
+      await denied('enroll');
+      await unspent('enrollment');
+      assert.equal(posts,0);
+    } finally { await q('ROLLBACK'); }
     await denied('enroll', other);
     await denied('enroll', wrongSession);
     assert.deepEqual(await call('enroll'), [
@@ -453,12 +478,22 @@ test('isolated reader host: owner staging, one unknown enrollment, independent a
     ]);
     await denied('verify-pair');
     assert.deepEqual([posts, reads, pairs], [1, 1, 0]);
-    await q(
+    const reviewedTarget = (ticks: number) => q(
       `INSERT INTO private.strata_reader_host_target_v1
    (request_ref,intent_digest,review_digest,ticker,exchange_index,open_ms,close_ms,strike,side,limit_ticks,contracts,target_digest,reviewed_at,valid_until)
-   VALUES($1,$2,$3,$4,2,$5,$6,25000,'YES',5200,27,$7,clock_timestamp(),$8)`,
-      [ref, intent, review, ticker, openMs, closeMs, target, expires],
+   VALUES($1,$2,$3,$4,2,$5,$6,25000,'YES',$9,27,$7,clock_timestamp(),$8)`,
+      [ref, intent, review, ticker, openMs, closeMs, target, expires, ticks],
     );
+    await assert.rejects(reviewedTarget(5300),{code:'23503'});
+    await unspent('probe');
+    await reviewedTarget(5200);
+    await q('BEGIN');
+    try {
+      await q('SELECT pg_advisory_xact_lock(hashtextextended($1,713543))',[ref]);
+      await denied('verify-pair');
+      await unspent('probe');
+      assert.deepEqual([posts,reads,pairs],[1,1,0]);
+    } finally { await q('ROLLBACK'); }
     await denied('verify-pair', wrongSession);
     await denied('verify-pair', other);
     const results = await Promise.all([call('verify-pair'), call('verify-pair')]);

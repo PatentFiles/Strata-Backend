@@ -34,7 +34,7 @@ CREATE TABLE private.strata_reader_host_intent_v1 (
  session_digest text NOT NULL CHECK (session_digest ~ '^[a-f0-9]{64}$'),
  ticker text NOT NULL CHECK (ticker ~ '^KXBTC15M-[A-Z0-9]{5,90}-[0-9]{2}$'),
  subaccount integer NOT NULL CHECK (subaccount BETWEEN 1 AND 63),
- exchange_index integer NOT NULL CHECK (exchange_index>=0),
+ exchange_index integer NOT NULL CHECK (exchange_index=2),
  order_fingerprint text NOT NULL CHECK (order_fingerprint ~ '^[a-f0-9]{64}$'),
  public_fingerprint text NOT NULL UNIQUE CHECK (public_fingerprint ~ '^[a-f0-9]{64}$'
                                               AND public_fingerprint<>order_fingerprint),
@@ -42,6 +42,18 @@ CREATE TABLE private.strata_reader_host_intent_v1 (
  reviewed_at timestamptz NOT NULL CHECK (isfinite(reviewed_at)),
  valid_until timestamptz NOT NULL CHECK (isfinite(valid_until) AND valid_until>reviewed_at),
  revoked_at timestamptz,
+ -- The custodian pins the observation terms BEFORE consuming enrollment.
+ -- No price/class/window is accepted from the private client.
+ signal_class text NOT NULL CHECK (signal_class IN ('SCOUT','CONFIRM')),
+ parameter_hash text NOT NULL CHECK (parameter_hash='314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161'),
+ open_ms bigint NOT NULL CHECK (open_ms>0 AND open_ms%1000=0),
+ close_ms bigint NOT NULL CHECK (close_ms-open_ms=900000 AND close_ms<=8640000000000000),
+ strike double precision NOT NULL CHECK (strike>0 AND strike<'Infinity'::double precision),
+ side text NOT NULL CHECK (side IN ('YES','NO')),
+ limit_ticks integer NOT NULL CHECK (limit_ticks BETWEEN 1 AND
+     CASE signal_class WHEN 'SCOUT' THEN 5200 WHEN 'CONFIRM' THEN 5300 ELSE 0 END),
+ contracts integer NOT NULL CHECK (contracts BETWEEN 1 AND 1000000),
+ UNIQUE(request_ref,open_ms,close_ms,strike,side,limit_ticks,contracts),
  FOREIGN KEY (issuer_binding,release_sha)
    REFERENCES private.strata_reader_host_issuer_v1(issuer_binding,release_sha),
  UNIQUE (request_ref,intent_digest,public_fingerprint),
@@ -75,13 +87,15 @@ CREATE TABLE private.strata_reader_host_target_v1 (
  close_ms bigint NOT NULL CHECK (close_ms-open_ms=900000 AND close_ms<=8640000000000000),
  strike double precision NOT NULL CHECK (strike>0 AND strike<'Infinity'::double precision),
  side text NOT NULL CHECK (side IN ('YES','NO')),
- limit_ticks integer NOT NULL CHECK (limit_ticks BETWEEN 1 AND 9999),
+ limit_ticks integer NOT NULL CHECK (limit_ticks BETWEEN 1 AND 5300),
  contracts integer NOT NULL CHECK (contracts BETWEEN 1 AND 1000000),
  target_digest text NOT NULL UNIQUE CHECK (target_digest ~ '^[a-f0-9]{64}$'
                                            AND target_digest NOT IN (intent_digest,review_digest)),
  reviewed_at timestamptz NOT NULL CHECK (isfinite(reviewed_at)),
  valid_until timestamptz NOT NULL CHECK (isfinite(valid_until) AND valid_until>reviewed_at),
  revoked_at timestamptz,
+ FOREIGN KEY (request_ref,open_ms,close_ms,strike,side,limit_ticks,contracts)
+   REFERENCES private.strata_reader_host_intent_v1(request_ref,open_ms,close_ms,strike,side,limit_ticks,contracts),
  FOREIGN KEY (request_ref,intent_digest,ticker,exchange_index)
    REFERENCES private.strata_reader_host_intent_v1(request_ref,intent_digest,ticker,exchange_index),
  FOREIGN KEY (request_ref,intent_digest,review_digest)
@@ -99,6 +113,8 @@ BEGIN
  THEN
     IF TG_TABLE_NAME IN ('strata_reader_host_issuer_v1','strata_reader_host_intent_v1') THEN
       PERFORM pg_advisory_xact_lock(hashtextextended(OLD.issuer_binding,713542));
+    ELSE
+      PERFORM pg_advisory_xact_lock(hashtextextended(OLD.request_ref,713543));
     END IF;
     RETURN NEW;
  END IF;
@@ -202,7 +218,7 @@ CREATE FUNCTION private.read_reader_host_evidence_v1(
 ) RETURNS TABLE(account_id text,subaccount integer,exchange_index integer,order_fingerprint text,
  public_fingerprint text,expires_at timestamptz,intent_digest text,venue_key_ref text,
  review_digest text,open_ms bigint,close_ms bigint,strike double precision,side text,
- limit_ticks integer,contracts integer,target_digest text)
+ limit_ticks integer,contracts integer,target_digest text,signal_class text,parameter_hash text)
  LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $read$
  WITH actual AS (
    SELECT g.account_id,g.owner_id,g.subaccount,g.exchange_index,g.order_fingerprint,g.ticker,
@@ -236,9 +252,10 @@ CREATE FUNCTION private.read_reader_host_evidence_v1(
  )
  SELECT g.account_id,g.subaccount,g.exchange_index,g.order_fingerprint,h.public_fingerprint,
         least(p_session_until,g.expires_at,g.issuer_until,h.valid_until,p.valid_until,
-              s.valid_until,b.expires_at,t.valid_until,to_timestamp(t.close_ms/1000)),
-        h.intent_digest,s.venue_key_ref,s.review_digest,t.open_ms,t.close_ms,t.strike,t.side,
-        t.limit_ticks,t.contracts,t.target_digest
+              s.valid_until,b.expires_at,t.valid_until,
+              CASE WHEN p_phase<>'reconcile' THEN to_timestamp(h.close_ms/1000) END),
+        h.intent_digest,s.venue_key_ref,s.review_digest,h.open_ms,h.close_ms,h.strike,h.side,
+        h.limit_ticks,h.contracts,t.target_digest,h.signal_class,h.parameter_hash
  FROM actual g
  LEFT JOIN private.strata_reader_host_intent_v1 h ON h.request_ref=g.reference
  LEFT JOIN private.strata_reader_provider_one_post_v1 p ON p.request_ref=g.reference
@@ -256,6 +273,15 @@ CREATE FUNCTION private.read_reader_host_evidence_v1(
    AND h.subaccount=g.subaccount AND h.exchange_index=g.exchange_index AND h.order_fingerprint=g.order_fingerprint
    AND h.reviewed_at>=greatest(g.issuer_at,g.verified_at) AND h.reviewed_at<=clock_timestamp()
    AND h.valid_until>clock_timestamp() AND h.revoked_at IS NULL
+   -- A previous unknown enrollment must still be reconcilable after close.
+   AND (p_phase='reconcile' OR (
+       p_phase IN ('enroll','post','probe','probe_current') AND h.exchange_index=2
+       AND h.parameter_hash='314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161'
+       AND h.limit_ticks BETWEEN 1 AND CASE h.signal_class WHEN 'SCOUT' THEN 5200 WHEN 'CONFIRM' THEN 5300 ELSE 0 END
+       AND h.side IN ('YES','NO') AND h.contracts BETWEEN 1 AND 1000000
+       AND h.strike>0 AND h.strike<'Infinity'::double precision
+       AND h.close_ms-h.open_ms=900000 AND h.open_ms>0 AND h.open_ms%1000=0
+       AND to_timestamp(h.open_ms/1000)<=clock_timestamp() AND to_timestamp(h.close_ms/1000)>clock_timestamp()))
    AND p.key_fingerprint=h.public_fingerprint AND p.key_fingerprint<>g.order_fingerprint
    AND p.owner_id=h.owner_id AND p.account_id=h.account_id AND p.issuer_binding=h.issuer_binding
    AND p.session_digest=h.session_digest AND p.release_sha=h.release_sha
@@ -279,6 +305,8 @@ CREATE FUNCTION private.read_reader_host_evidence_v1(
                AND isfinite(b.expires_at) AND b.expires_at>clock_timestamp()
                AND t.intent_digest=s.intent_digest AND t.review_digest=s.review_digest
                AND t.ticker=g.ticker AND t.exchange_index=g.exchange_index
+               AND (t.open_ms,t.close_ms,t.strike,t.side,t.limit_ticks,t.contracts)=
+                   (h.open_ms,h.close_ms,h.strike,h.side,h.limit_ticks,h.contracts)
                AND t.reviewed_at>=s.reviewed_at AND t.reviewed_at<=clock_timestamp()
                AND t.valid_until>clock_timestamp() AND t.revoked_at IS NULL AND to_timestamp(t.close_ms/1000)>clock_timestamp()
                AND ((p_phase='probe' AND b.consumed_at IS NULL)
@@ -331,4 +359,37 @@ ALTER FUNCTION private.guard_reader_host_claim_v1() OWNER TO strata_reader_host_
 REVOKE ALL ON FUNCTION private.guard_reader_host_claim_v1() FROM PUBLIC;
 CREATE TRIGGER reader_host_claim_v1 BEFORE UPDATE OF outcome_unknown_at ON private.strata_reader_provider_one_post_v1
  FOR EACH ROW EXECUTE FUNCTION private.guard_reader_host_claim_v1();
+-- This volatile trigger runs after the UPDATE obtains the grant lock.
+-- Acquire the same locks as revocations and read a fresh committed snapshot.
+-- A busy reviewer or missing exact evidence aborts the entire consumption.
+CREATE FUNCTION private.guard_reader_host_consumption_v1() RETURNS trigger
+ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $guard$
+DECLARE phase text; binding text; fp text;
+BEGIN
+ IF session_user<>'strata_private_market_reader_runtime_v1' OR current_user<>'strata_reader_host_definer_v1'
+    OR current_setting('transaction_isolation')<>'read committed'
+    OR OLD.consumed_at IS NOT NULL OR NEW.consumed_at IS NULL OR OLD.revoked_at IS NOT NULL
+    OR NEW.consumed_at>clock_timestamp() OR OLD.expires_at<=clock_timestamp()
+    OR (to_jsonb(OLD)-'consumed_at')<>(to_jsonb(NEW)-'consumed_at')
+ THEN RAISE EXCEPTION 'reader_grant_refused'; END IF;
+ IF TG_RELID='private.strata_reader_enrollment_grants_v1'::regclass THEN phase:='enroll';
+ ELSIF TG_RELID='private.strata_reader_probe_grants_v1'::regclass THEN phase:='probe';
+ ELSE RAISE EXCEPTION 'reader_grant_refused'; END IF;
+ SELECT h.issuer_binding,h.public_fingerprint INTO binding,fp
+   FROM private.strata_reader_host_intent_v1 h WHERE h.request_ref=OLD.reference;
+ IF binding IS NULL OR NOT pg_try_advisory_xact_lock(hashtextextended(binding,713542))
+    OR NOT pg_try_advisory_xact_lock(hashtextextended(OLD.reference,713543))
+ THEN RAISE EXCEPTION 'reader_grant_refused'; END IF;
+ IF 1<>(SELECT count(*) FROM private.read_reader_host_evidence_v1(
+    OLD.reference,OLD.owner_id,OLD.session_digest,OLD.release_sha,OLD.ticker,binding,OLD.expires_at,
+    phase,CASE WHEN phase='probe' THEN fp END))
+ THEN RAISE EXCEPTION 'reader_grant_refused'; END IF;
+ RETURN NEW;
+END $guard$;
+ALTER FUNCTION private.guard_reader_host_consumption_v1() OWNER TO strata_reader_host_definer_v1;
+REVOKE ALL ON FUNCTION private.guard_reader_host_consumption_v1() FROM PUBLIC;
+CREATE TRIGGER reader_enrollment_consumption_v1 BEFORE UPDATE OF consumed_at ON private.strata_reader_enrollment_grants_v1
+ FOR EACH ROW EXECUTE FUNCTION private.guard_reader_host_consumption_v1();
+CREATE TRIGGER reader_probe_consumption_v1 BEFORE UPDATE OF consumed_at ON private.strata_reader_probe_grants_v1
+ FOR EACH ROW EXECUTE FUNCTION private.guard_reader_host_consumption_v1();
 COMMIT;
