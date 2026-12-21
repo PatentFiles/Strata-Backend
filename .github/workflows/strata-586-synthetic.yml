@@ -53,7 +53,7 @@ jobs:
             ":(exclude)$scope/**" ':(exclude).github/workflows/strata-586-synthetic.yml'
           git -C review ls-tree -r "$HARNESS_HEAD:$scope" | awk '$1 != "100644" {bad=1} END{exit bad}'
           git -C review archive "$HARNESS_HEAD:$scope" | tar -x -C inputs
-          echo '8f68778c3a77cb6b4282bc29809cdab9fdcad103e36cbe7f03e2c92bf238be24  inputs/REVIEW.sha256' | sha256sum --check
+          echo '7a12acc09f3210d932fd215579af14d67339c6f2c9924f5c8e381dd360b88943  inputs/REVIEW.sha256' | sha256sum --check
           (cd inputs && sha256sum --quiet --check REVIEW.sha256 &&
             test "$(find . -type f | wc -l)" = 27 && test -z "$(find . -mindepth 1 ! -type f -print -quit)")
           echo "Harness $HARNESS_HEAD. Candidate 2c7929fc256515415dd68e06ffc694a7b1e2a764. Synthetic components only."
