@@ -1,6 +1,6 @@
 import type {RequestHandler} from 'express';
 import type {Pool} from '@workspace/db';
-const WARREN='warren-buffett-delayed-cross-v1';
+import {warrenServiceRuntime} from './ownedRuntimeScope';
 /** Preserve only documented request-intent fields. No host, proxy, owner-id,
  * service-role or arbitrary header is accepted as upstream authority. */
 export function forwardedIntentHeaders(headers:Record<string,string|string[]|undefined>):Record<string,string>{
@@ -38,12 +38,13 @@ export function warrenOwnerBoundary(deps:{db:Pick<Pool,'query'>;role:ExecutionRu
     WHERE a.owner_user_id=$1::uuid AND a.subaccount=1 AND a.exchange_index=2`,[owner]);
    if(r.rows.length>1)return void res.status(409).json({ok:false,reason:'execution_runtime_account_ambiguous'});
    const selected=r.rows[0]?.bot_id;
+   const isWarren=warrenServiceRuntime(selected);
    if(deps.role==='WARREN'){
-    if(selected!==WARREN)return void res.status(409).json({ok:false,reason:'warren_selected_owned_account_required'});
+    if(!isWarren)return void res.status(409).json({ok:false,reason:'warren_selected_owned_account_required'});
     res.setHeader('X-Strata-Execution-Runtime','WARREN');return next();
    }
-   if(selected!==WARREN&&deps.role!=='ROUTER')return next();
-   const isWarren=selected===WARREN,target=isWarren?warrenTarget:championTarget;
+   if(!isWarren&&deps.role!=='ROUTER')return next();
+   const target=isWarren?warrenTarget:championTarget;
    if(!target)return void res.status(503).json({ok:false,reason:'warren_service_unavailable',retryAuthorized:false});
    const bearer=req.headers.authorization;
    if(!bearer?.startsWith('Bearer '))return void res.status(401).json({error:'Unauthorized'});

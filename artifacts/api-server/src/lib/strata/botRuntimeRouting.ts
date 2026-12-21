@@ -1,16 +1,18 @@
 import type {PersonalSessionControl} from './personalExecutionSupervisor';
-import {ownedRuntimeBot,CHAMPION_RUNTIME_BOT,WARREN_RUNTIME_BOT,type RuntimeBotId,type RuntimeScopeDb} from './ownedRuntimeScope';
+import {ownedRuntimeBot,CHAMPION_RUNTIME_BOT,STRIKE_RUNTIME_BOT,WARREN_RUNTIME_BOT,type RuntimeBotId,type RuntimeScopeDb} from './ownedRuntimeScope';
 type Start=Parameters<PersonalSessionControl['start']>[0];
 type Pending={owner:string;cancelled:boolean;engine?:PersonalSessionControl};
 const refused=(reason:string)=>({ok:false,reason,workerStarted:false});
-/** One routing boundary, two independent implementation/state graphs. Shared
- * owner-account locks conserve actual cash. No balances or journal rows are
- * duplicated, and a switch never moves another bot's open position. */
-export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessionControl,warren:PersonalSessionControl):PersonalSessionControl{
- const engines=[champion,warren] as const,pending=new Map<string,Pending>();
+/** One routing boundary. Upgraded Warren uses STRIKE V4. Legacy delayed-cross
+ * never starts and never falls back to Champion or STRIKE. */
+const unavailableStrike:PersonalSessionControl={isScheduled:()=>false,start:async()=>({ok:false,reason:'strike_engine_unavailable',workerStarted:false}),
+ stop:async()=>({workerStopped:true,managingExposure:false}),stopOwner:async()=>({workerStopped:true,managingExposure:false}),
+ quiesce:async()=>({stopped:true,managingExposure:false})};
+export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessionControl,warren:PersonalSessionControl,strike:PersonalSessionControl=unavailableStrike):PersonalSessionControl{
+ const engines=[champion,warren,strike] as const,pending=new Map<string,Pending>();
  let closing=false;const ownerStops=new Map<string,number>();
  const active=(owner:string,account:string)=>engines.filter(e=>e.isScheduled(owner,account));
- const select=(bot:RuntimeBotId)=>bot===WARREN_RUNTIME_BOT?warren:champion;
+ const select=(bot:RuntimeBotId)=>bot===STRIKE_RUNTIME_BOT?strike:bot===CHAMPION_RUNTIME_BOT?champion:null;
  return {
   isScheduled:(owner,account)=>active(owner,account).length>0,
   async start(input:Start){
@@ -20,11 +22,10 @@ export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessio
    if(pending.has(input.accountId))return refused('bot_runtime_start_in_progress');
    const pin:Pending={owner:input.userId,cancelled:false};pending.set(input.accountId,pin);
    try{
-    if(process.env.STRATA_STRIKE_V4_LIVE_ENABLED==='true'){
-     const strike=await db.query(`SELECT strategy_id FROM private.strata_owner_strike_selection WHERE owner_user_id=$1::uuid AND execution_account_id=$2`,[input.userId,input.accountId]).catch(()=>({rows:[]}));
-     if(strike.rows[0]?.strategy_id==='strike-quantitative-v4')return refused('strike_runtime_selected');
-    }
-    const chosen=select(await ownedRuntimeBot(db,input.userId,input.accountId));
+    const bot=await ownedRuntimeBot(db,input.userId,input.accountId);
+    if(bot===WARREN_RUNTIME_BOT)return refused('warren_strike_upgrade_required');
+    const chosen=select(bot);
+    if(!chosen)return refused('strike_engine_unavailable');
     if(pin.cancelled)return refused('bot_runtime_start_cancelled');
     const scheduled=active(input.userId,input.accountId);
     if(scheduled.some(e=>e!==chosen))return refused('bot_runtime_other_engine_active');
@@ -41,8 +42,6 @@ export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessio
    if(pin&&pin.owner!==input.userId)return {workerStopped:false,managingExposure:false};
    if(pin)pin.cancelled=true;
    const targets=new Set(active(input.userId,input.accountId));if(pin?.engine)targets.add(pin.engine);
-   // Do not consult a changed/invalid selection for STOP: stop the actual
-   // running instance. An unresolved startup remains cancellation-fenced.
    if(!targets.size)return {workerStopped:true,managingExposure:false};
    const results=await Promise.all([...targets].map(e=>e.stop(input)));
    return {workerStopped:results.every(r=>r.workerStopped),managingExposure:results.some(r=>r.managingExposure===true)};

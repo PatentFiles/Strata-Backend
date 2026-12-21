@@ -27,6 +27,9 @@ test('native PostgreSQL: two owners renew saved approved risk, stale cash and re
    CREATE TABLE IF NOT EXISTS public.strata_configured_stake(id text primary key,execution_account_id text unique,
     configured_stake_cents integer,revision integer,updated_at timestamptz,risk_preset_id text,risk_preset_revision integer,risk_capital_cents integer);`);
   await pool.query(readFileSync('../../lib/db/owner-self-release/009_owner_bot_selection.sql','utf8'));
+  // Champion renewal clears any leftover strike row; the table is part of the
+  // current selection schema and must exist before selectOwnedBot writes.
+  await pool.query(readFileSync('../../lib/db/drizzle/0053_strike_owner_selection.sql','utf8'));
   const fixtures=[ownerPolicyApprovalFixture(),ownerPolicyApprovalFixture()];
   const insertPolicy=async(row:Record<string,unknown>)=>{
    const keys=Object.keys(row);

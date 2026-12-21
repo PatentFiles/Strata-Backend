@@ -1,5 +1,6 @@
 import {V13_CHAMPION_PARAMETER_SET} from '@workspace/v13-strategy';
 import {WARREN_BOT} from '../strategies/warrenBotIdentity';
+import {STRIKE_WARREN_BOT} from '../strategies/warrenStrikeIdentity';
 
 /** Export evidence, never execution authority. Historical attribution is
  * explicitly labelled as inferred unless the immutable event records a bot. */
@@ -11,10 +12,10 @@ type HistoryRow={row_id:string;observed_at:string;account_id:string;record_type:
 type Selection={execution_account_id:string;to_bot_id:string;approved_at:string;release_sha:string};
 type Reader={query(sql:string,args?:unknown[]):Promise<{rows:Record<string,unknown>[]}>};
 const CHAMPION=V13_CHAMPION_PARAMETER_SET.id;
-const isBot=(value:unknown):value is string=>value===CHAMPION||value===WARREN_BOT;
+const isBot=(value:unknown):value is string=>value===CHAMPION||value===WARREN_BOT||value===STRIKE_WARREN_BOT;
 const object=(v:unknown):v is Record<string,unknown>=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const clean=(value:unknown)=>isBot(value)?value:null;
-const label=(bot:string|null)=>bot===WARREN_BOT?'Warren Buffett':bot===CHAMPION?'C52/C53':null;
+const label=(bot:string|null)=>bot===STRIKE_WARREN_BOT?'Warren Buffett — STRIKE V4':bot===WARREN_BOT?'Warren Buffett (legacy delayed-cross)':bot===CHAMPION?'C52/C53':null;
 
 /** Prefer an immutable execution source over a mutable current selection.
  * If the source lacks bot identity, a same-release historical selection can

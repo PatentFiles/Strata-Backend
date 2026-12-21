@@ -21,9 +21,11 @@ const cooperativeHeldFlag="STRATA_COOPERATIVE_HELD_INCUMBENT_ENABLED";
 const bundled=await build({entryPoints:[entry],bundle:true,write:false,platform:"node",format:"cjs",
   plugins:[{name:"offline-construction-dependencies",setup(b){
     b.onResolve({filter:/warren-runtime\/v1\/strata\/personalExecutionSupervisor$/},()=>({path:'warren-supervisor',namespace:'offline'}));
+    b.onResolve({filter:/strike\/v4\/ownerSession$/},()=>({path:'strike-session',namespace:'offline'}));
     b.onResolve({filter:/^(?:@workspace\/db|\.\/personalExecutionSupervisor|\.\/userScopeDatabase)$/},args=>({path:args.path,namespace:"offline"}));
     b.onLoad({filter:/.*/,namespace:"offline"},args=>({loader:"js",contents:
       args.path==="@workspace/db" ? `export const pool=Object.freeze({offlinePool:true});` :
+      args.path==="strike-session" ? `export function createStrikeOwnerSession(){return Object.freeze({session:true,strike:true});}` :
       (args.path==="./personalExecutionSupervisor"||args.path==="warren-supervisor") ? `
         export function createProductionPersonalSession(pool,options={}) {
           globalThis.calls.push({kind:"supervisor",pool,options});

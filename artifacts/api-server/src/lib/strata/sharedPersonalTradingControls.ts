@@ -3,6 +3,8 @@ import {executionRuntimeRole,closedRuntime} from './warrenRuntimeBoundary';
 import { pool } from "@workspace/db";
 import {createBotRuntimeRouter} from './botRuntimeRouting';
 import {CHAMPION_RUNTIME_BOT,WARREN_RUNTIME_BOT} from './ownedRuntimeScope';
+import {createStrikeOwnerSession} from '../strike/v4/ownerSession';
+import {closedRuntime as closedStrikeRuntime} from './warrenRuntimeBoundary';
 import {createProductionPersonalSession as createFrozenWarrenSession} from '../warren-runtime/v1/strata/personalExecutionSupervisor';
 import {selectDirectPrecisionSizing} from "./directPrecisionRollout";
 import {createDirectRoundingRegistry} from "./directRoundingRegistry";
@@ -70,9 +72,11 @@ const warrenSession=(runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRun
  overlapFinalAccountSnapshot:process.env.STRATA_WARREN_FINAL_ACCOUNT_SNAPSHOT_OVERLAP_ENABLED==='true',
  boundedHistoryReads:process.env.STRATA_WARREN_BOUNDED_HISTORY_READS_ENABLED==='true',
 });
+const strikeSession=(runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStrikeRuntime():createStrikeOwnerSession(pool);
 export const personalTradingSession = createBotRuntimeRouter(pool,
  (runtimeRole==='WARREN'||runtimeRole==='ROUTER')?closedRuntime():championSession,
- (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRuntime():warrenSession);
+ (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRuntime():warrenSession,
+ strikeSession);
 export const personalTradingControls = createDatabaseUserScopePort(pool, {
   session: personalTradingSession,
 });
