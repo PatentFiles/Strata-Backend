@@ -183,33 +183,97 @@ export function buildMarketInput(input: {
   };
 }
 
-export async function fetchPublicMarket(fetchImpl: typeof fetch = fetch) {
-  try {
-    const response = await fetchImpl(`${KALSHI}/markets?series_ticker=KXBTC15M&status=open&limit=5`, {
-      method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
-      headers: { accept: "application/json" },
-    });
-    if (!response.ok) return { ok: false as const, reason: "MARKET_UNAVAILABLE" };
-    const body = await response.json() as { markets?: Array<Record<string, unknown>> };
-    const row = (body.markets ?? []).find(item => typeof item.ticker === "string" && TICKER.test(item.ticker)
-      && (item.status === "active" || item.status === "open"));
-    if (!row || typeof row.ticker !== "string") return { ok: false as const, reason: "MARKET_UNAVAILABLE" };
-    const openMs = Date.parse(String(row.open_time ?? ""));
-    const closeMs = Date.parse(String(row.close_time ?? ""));
-    const targetUsd = String(row.floor_strike ?? "");
-    if (!Number.isFinite(openMs) || !Number.isFinite(closeMs)) return { ok: false as const, reason: "MARKET_CLOCK" };
-    const bookResponse = await fetchImpl(`${KALSHI}/markets/${encodeURIComponent(row.ticker)}/orderbook`, {
-      method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
-      headers: { accept: "application/json" },
-    });
-    if (!bookResponse.ok) return { ok: false as const, reason: "BOOK_UNAVAILABLE" };
-    return {
-      ok: true as const, ticker: row.ticker, openMs, closeMs, targetUsd,
-      book: await bookResponse.json(), bookReceivedMs: Date.now(),
-    };
-  } catch {
-    // A timeout, reconnect or temporary exchange error abstains this cycle.
-    // The continuous worker stays up and evaluates the next observation.
-    return { ok: false as const, reason: "MARKET_UNAVAILABLE" };
+export type PublicMarketFetchDiagnostics = {
+  attempts: number;
+  lastMarketHttpStatus: number | null;
+  lastBookHttpStatus: number | null;
+  lastError: string | null;
+  lastDurationMs: number | null;
+  failures: number;
+  successes: number;
+};
+
+let publicMarketFetchDiagnostics: PublicMarketFetchDiagnostics = {
+  attempts: 0, lastMarketHttpStatus: null, lastBookHttpStatus: null, lastError: null,
+  lastDurationMs: null, failures: 0, successes: 0,
+};
+
+export function strikePublicMarketFetchDiagnostics(): PublicMarketFetchDiagnostics {
+  return { ...publicMarketFetchDiagnostics };
+}
+
+function retryableHttp(status: number) {
+  return status === 429 || status >= 500;
+}
+
+async function getPublicJson(fetchImpl: typeof fetch, url: string) {
+  const response = await fetchImpl(url, {
+    method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
+    headers: { accept: "application/json" },
+  });
+  return { response, json: response.ok ? await response.json() : null };
+}
+
+export async function fetchPublicMarket(
+  fetchImpl: typeof fetch = fetch,
+  options: { attempts?: number; retryDelayMs?: number } = {},
+) {
+  const attempts = Math.max(1, options.attempts ?? 3);
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 150);
+  const started = Date.now();
+  let lastReason: "MARKET_UNAVAILABLE" | "BOOK_UNAVAILABLE" | "MARKET_CLOCK" = "MARKET_UNAVAILABLE";
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    publicMarketFetchDiagnostics.attempts++;
+    try {
+      const marketRead = await getPublicJson(fetchImpl, `${KALSHI}/markets?series_ticker=KXBTC15M&status=open&limit=5`);
+      publicMarketFetchDiagnostics.lastMarketHttpStatus = marketRead.response.status;
+      if (!marketRead.response.ok) {
+        lastReason = "MARKET_UNAVAILABLE";
+        publicMarketFetchDiagnostics.lastError = `MARKET_HTTP_${marketRead.response.status}`;
+        if (!retryableHttp(marketRead.response.status) || attempt === attempts) break;
+      } else {
+        const body = marketRead.json as { markets?: Array<Record<string, unknown>> };
+        const row = (body.markets ?? []).find(item => typeof item.ticker === "string" && TICKER.test(item.ticker)
+          && (item.status === "active" || item.status === "open"));
+        if (!row || typeof row.ticker !== "string") {
+          lastReason = "MARKET_UNAVAILABLE";
+          publicMarketFetchDiagnostics.lastError = "MARKET_ROW_MISSING";
+        } else {
+          const openMs = Date.parse(String(row.open_time ?? ""));
+          const closeMs = Date.parse(String(row.close_time ?? ""));
+          const targetUsd = String(row.floor_strike ?? "");
+          if (!Number.isFinite(openMs) || !Number.isFinite(closeMs)) {
+            publicMarketFetchDiagnostics.lastError = "MARKET_CLOCK";
+            publicMarketFetchDiagnostics.lastDurationMs = Date.now() - started;
+            publicMarketFetchDiagnostics.failures++;
+            return { ok: false as const, reason: "MARKET_CLOCK" };
+          }
+          const bookRead = await getPublicJson(fetchImpl, `${KALSHI}/markets/${encodeURIComponent(row.ticker)}/orderbook`);
+          publicMarketFetchDiagnostics.lastBookHttpStatus = bookRead.response.status;
+          if (!bookRead.response.ok) {
+            lastReason = "BOOK_UNAVAILABLE";
+            publicMarketFetchDiagnostics.lastError = `BOOK_HTTP_${bookRead.response.status}`;
+            if (!retryableHttp(bookRead.response.status) || attempt === attempts) break;
+          } else {
+            publicMarketFetchDiagnostics.lastError = null;
+            publicMarketFetchDiagnostics.lastDurationMs = Date.now() - started;
+            publicMarketFetchDiagnostics.successes++;
+            return {
+              ok: true as const, ticker: row.ticker, openMs, closeMs, targetUsd,
+              book: bookRead.json, bookReceivedMs: Date.now(),
+            };
+          }
+        }
+      }
+    } catch (error) {
+      lastReason = "MARKET_UNAVAILABLE";
+      publicMarketFetchDiagnostics.lastError = error instanceof Error ? error.name : "MARKET_FETCH_ERROR";
+    }
+    if (attempt < attempts && retryDelayMs > 0) await new Promise(resolve => setTimeout(resolve, retryDelayMs));
   }
+  publicMarketFetchDiagnostics.lastDurationMs = Date.now() - started;
+  publicMarketFetchDiagnostics.failures++;
+  // A timeout, reconnect or temporary exchange error abstains this cycle.
+  // The continuous worker stays up and evaluates the next observation.
+  return { ok: false as const, reason: lastReason };
 }

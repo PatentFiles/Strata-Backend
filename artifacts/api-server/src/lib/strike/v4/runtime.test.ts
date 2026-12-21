@@ -271,7 +271,17 @@ test("worker BRTI ingestion preserves milliseconds and rejects Coinbase, duplica
   assert.equal(settlementWindowComplete(window.slice(1), closeMs), false);
   assert.equal(bookFrame(ticker, { orderbook_fp: { yes_dollars: [["0.59", "2"]], no_dollars: [["0.40", "2"]] } }, now, 1)?.frame.msg.ts_ms, now);
   assert.equal(startStrikeRuntimeIfAuthorized({ NODE_ENV: "production" }).mode, "DISABLED");
-  const unavailable = await fetchPublicMarket(async () => { throw new Error("temporary_exchange_timeout"); });
+  const unavailable = await fetchPublicMarket(async () => { throw new Error("temporary_exchange_timeout"); }, { attempts: 3, retryDelayMs: 0 });
   assert.equal(unavailable.ok, false);
   if (!unavailable.ok) assert.equal(unavailable.reason, "MARKET_UNAVAILABLE");
+  let calls = 0;
+  const recovered = await fetchPublicMarket(async (url) => {
+    calls++;
+    if (calls === 1) throw new Error("temporary_exchange_timeout");
+    if (String(url).includes("/orderbook")) {
+      return new Response(JSON.stringify({ orderbook_fp: { yes_dollars: [["0.40", "2"]], no_dollars: [["0.55", "3"]] } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ markets: [{ ticker, status: "active", open_time: new Date(openMs).toISOString(), close_time: new Date(closeMs).toISOString(), floor_strike: "45023.61" }] }), { status: 200 });
+  }, { attempts: 3, retryDelayMs: 0 });
+  assert.equal(recovered.ok, true);
 });
