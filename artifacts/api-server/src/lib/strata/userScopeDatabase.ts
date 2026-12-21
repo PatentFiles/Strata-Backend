@@ -38,6 +38,7 @@ import {ownerTopupStatus,prepareOwnerTopup,executeOwnerTopup,reconcileOwnerTopup
 import { accountCredentialControls } from "./accountCredentialControls";
 import type { PersonalSessionControl } from "./personalExecutionSupervisor";
 import { verifyPersonalStartupAuthority } from "./personalStartupAuthority";
+import { strikeAccountMonitor, strikeWorkerPhase } from "../strike/v4/strikeWorkerMonitor";
 import {
   approveOwnedPolicyForUser,
   readOwnedApprovedFeeEvidence,
@@ -99,7 +100,7 @@ const ACCOUNT_SQL = `
          s.configured_stake_cents, s.revision AS stake_revision,
          s.risk_preset_id, s.risk_preset_revision, s.risk_capital_cents,
          wl.state AS worker_lease_state, wl.arm_requested AS worker_arm_requested,
-         wl.account_kill AS worker_account_kill
+         wl.account_kill AS worker_account_kill, wl.heartbeat_at AS worker_heartbeat_at
   FROM v13_production_account a
   LEFT JOIN v13_live_money_policy p ON p.id = a.policy_id
   LEFT JOIN strata_configured_stake s ON s.execution_account_id = a.id
@@ -299,6 +300,7 @@ function accountFrom(userId: string, row: Record<string, unknown>): ScopedAccoun
     workerArmRequested: row.worker_arm_requested===null||row.worker_arm_requested===undefined
       ?null:flag(row.worker_arm_requested),
     workerLeaseState: text(row.worker_lease_state),
+    workerHeartbeatAt: text(row.worker_heartbeat_at),
     killSwitch: row.kill_switch === null || row.kill_switch === undefined ? true : flag(row.kill_switch),
     ...cash,
     configuredStakeCents: integer(row.configured_stake_cents),
@@ -349,6 +351,11 @@ function viewFrom(userId: string, account: ScopedAccount | null): UserExecutionV
     policyApproved: account.policyApproved,
     policyVersion: account.policyVersion,
     workerRunning: account.workerRunning === true,
+    workerPhase: account.workerRunning === true ? "SCHEDULED" : "STOPPED",
+    workerCycleCount: null,
+    workerHeartbeatAt: account.workerHeartbeatAt ?? null,
+    lastStrikeEvaluationAt: null,
+    lastStrikeDecisionReason: null,
     // Actual lease ARM intent, not durable account execution permission.
     armed: account.workerArmRequested===true && account.executionEnabled===true &&
       account.killSwitch===false,
@@ -515,6 +522,32 @@ export function createDatabaseUserScopePort(
       const account = await ownedAccount(userId);
       if (account && options.session?.isScheduled(userId, account.id) === true) account.workerRunning = true;
       const view = viewFrom(userId, account);
+      if (account) {
+        const scheduled = options.session?.isScheduled(userId, account.id) === true;
+        const monitor = strikeAccountMonitor(userId, account.id);
+        view.workerPhase = strikeWorkerPhase({ scheduled, monitor, nowMs: Date.now() });
+        view.workerCycleCount = monitor?.cycles ?? null;
+        view.workerHeartbeatAt = account.workerHeartbeatAt ?? (monitor?.heartbeatAtMs ? new Date(monitor.heartbeatAtMs).toISOString() : null);
+        view.lastStrikeEvaluationAt = monitor?.lastEvaluationAtMs ? new Date(monitor.lastEvaluationAtMs).toISOString() : null;
+        view.lastStrikeDecisionReason = monitor?.lastReason ?? null;
+        try {
+          const latest = await db.query(`SELECT observed_at::text AS observed_at, reason_code
+            FROM private.strata_live_decision_log_v1
+            WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND facts->>'botId'='strike-quantitative-v4'
+            ORDER BY observed_at DESC, id DESC LIMIT 1`, [account.id, userId]);
+          if (latest.rows[0]) {
+            view.lastStrikeEvaluationAt = String(latest.rows[0].observed_at);
+            view.lastStrikeDecisionReason = String(latest.rows[0].reason_code);
+          }
+        } catch {
+          // History may be unavailable during isolated fixtures; worker schedule remains authoritative for STOP.
+        }
+        if (scheduled && view.workerPhase === "SCHEDULED" && view.lastStrikeEvaluationAt) {
+          const age = Date.now() - Date.parse(view.lastStrikeEvaluationAt);
+          if (Number.isFinite(age) && age > 8_000) view.workerPhase = "STALE";
+          else if (Number.isFinite(age)) view.workerPhase = "EVALUATING";
+        }
+      }
       // The dashboard must not infer release eligibility from the cash or
       // worker-arm flags. Avoid extra authorization reads on running accounts.
       if (account && account.commissioned && account.executionEnabled &&

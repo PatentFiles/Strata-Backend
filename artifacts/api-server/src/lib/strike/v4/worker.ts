@@ -4,6 +4,9 @@ import { strikeExecutionAuthorized, strikeOwnerAllowed } from "./activation";
 import { evaluate, type Snapshot } from "./engine";
 import { PostgresStrikeCustody } from "./postgresCustody";
 import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgresRuntime";
+import {
+  heartbeatStrikeLease, noteStrikeAccountMonitor, persistStrikeLiveDecision, strikeDecisionOutcome, strikeReasonCode,
+} from "./strikeLiveDecision";
 import { PARAMETER_HASH, STRIKE } from "./spec";
 
 type WorkerState = { holder: string; fence: number; running: boolean; cycles: number; lastReason: string };
@@ -67,6 +70,42 @@ async function prepareSnapshot(custody: PostgresStrikeCustody, snapshot: Snapsho
   return { snapshot: next, parentId: held?.id ?? null, kill: next.risk.kill, stop: next.risk.stop };
 }
 
+function directionOf(side: string | null | undefined): "UP" | "DOWN" | "NONE" {
+  return side === "YES" ? "UP" : side === "NO" ? "DOWN" : "NONE";
+}
+
+async function record(account: StrikeWorkerAccount, input: {
+  nowMs: number; reason: string; market?: string | null; snapshot?: Snapshot | null;
+  evaluation?: ReturnType<typeof evaluate> | null; stage?: "OBSERVATION" | "ENTRY_GATE" | "PREPARE" | "DISPATCH";
+  orderId?: string | null; intentId?: string | null; fillStatus?: string | null; settlementStatus?: string | null;
+  phase: "SCHEDULED" | "EVALUATING" | "AWAITING_MARKET_DATA" | "RECOVERING" | "STALE" | "STOPPED" | "ERROR";
+  evaluated: boolean; env: NodeJS.ProcessEnv;
+}) {
+  const outcome = strikeDecisionOutcome(input.reason, Boolean(input.evaluation?.intent) && input.stage !== "DISPATCH");
+  const qualified = Boolean(input.evaluation?.intent) || ["RECONCILED", "RECOVERED", "SETTLED", "ACK_UNKNOWN"].includes(input.reason);
+  const recordedOutcome = input.stage === "DISPATCH" ? (input.reason === "ACK_UNKNOWN" ? "ERROR" : "QUALIFIED") : qualified && input.evaluated ? "QUALIFIED" : outcome;
+  noteStrikeAccountMonitor({
+    ownerId: account.ownerId, accountId: account.accountId, phase: input.phase, reason: input.reason,
+    outcome: recordedOutcome, evaluated: input.evaluated, nowMs: input.nowMs,
+  });
+  await persistStrikeLiveDecision({
+    accountId: account.accountId, ownerId: account.ownerId, policyHash: account.policyHash,
+    observedAtMs: input.nowMs, stage: input.stage ?? "OBSERVATION", outcome: recordedOutcome,
+    reason: input.reason, market: input.market ?? input.evaluation?.estimate.market ?? null,
+    direction: directionOf(input.evaluation?.intent?.side ?? (input.evaluation?.observation.action === "ABSTAIN" ? null : input.evaluation?.observation.action)),
+    signal: recordedOutcome === "QUALIFIED" ? (input.evaluation?.intent?.action === "SELL" ? "EXIT" : "CONFIRM") : "PASS",
+    snapshot: input.snapshot ?? null, evaluation: input.evaluation ?? null,
+    orderId: input.orderId ?? null, intentId: input.intentId ?? null,
+    fillStatus: input.fillStatus ?? null, settlementStatus: input.settlementStatus ?? null,
+  }, input.env);
+  try {
+    const { pool } = await import("@workspace/db");
+    await heartbeatStrikeLease(pool, account.ownerId, account.accountId);
+  } catch {
+    // Isolated unit tests may evaluate without a database. Production still heartbeats.
+  }
+}
+
 /** One continuous cycle: recover, ingest, evaluate, reserve, dispatch, reconcile or settle.
  * Missing BRTI or books abstain. The same client order id is never resubmitted. */
 export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.ProcessEnv = process.env): Promise<{
@@ -79,6 +118,7 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
   for (const account of accounts) {
     if (!strikeOwnerAllowed(account.ownerId, env)) {
       reason = "OWNER_NOT_ALLOWED";
+      await record(account, { nowMs: host.now(), reason, phase: "ERROR", evaluated: false, env });
       continue;
     }
     const custody = host.custody(account);
@@ -86,6 +126,7 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       if (!custody.holder || !custody.fence) await custody.claimFence("strike-worker");
     } catch {
       reason = "STRIKE_FENCE_UNAVAILABLE";
+      await record(account, { nowMs: host.now(), reason, phase: "ERROR", evaluated: false, env });
       continue;
     }
     let observation: StrikeWorkerObservation;
@@ -93,10 +134,14 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       observation = await host.observe(account, host.now());
     } catch {
       reason = "MARKET_UNAVAILABLE";
+      await record(account, { nowMs: host.now(), reason, phase: "AWAITING_MARKET_DATA", evaluated: false, env });
       continue;
     }
     if (!observation.ok) {
       reason = observation.reason;
+      await record(account, {
+        nowMs: host.now(), reason, market: observation.market, phase: "AWAITING_MARKET_DATA", evaluated: false, env,
+      });
       continue;
     }
     const open = await custody.unresolved();
@@ -105,34 +150,61 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
         custody, exchange: observation.exchange, identity: observation.identity, nowMs: host.now(), env,
       });
       reason = recovered.reason;
+      await record(account, {
+        nowMs: host.now(), reason, market: observation.snapshot?.market.settlement.market ?? null,
+        snapshot: observation.snapshot, stage: "DISPATCH", intentId: recovered.intentId, phase: "RECOVERING",
+        evaluated: false, env, fillStatus: recovered.reconciled ? "RECONCILED" : "UNKNOWN",
+      });
       continue;
     }
     if (observation.marketFinal) {
       reason = await host.settle(account, custody, observation);
+      await record(account, {
+        nowMs: host.now(), reason, market: observation.snapshot?.market.settlement.market ?? null,
+        snapshot: observation.snapshot, phase: reason === "SETTLED" ? "EVALUATING" : "AWAITING_MARKET_DATA",
+        evaluated: reason === "SETTLED", env, settlementStatus: reason,
+      });
       continue;
     }
     if (!observation.snapshot) {
       reason = "INVALID_EVIDENCE";
+      await record(account, { nowMs: host.now(), reason, phase: "ERROR", evaluated: false, env });
       continue;
     }
     const prepared = await prepareSnapshot(custody, observation.snapshot, host.now());
     if (prepared.kill) {
       reason = "KILL";
+      await record(account, {
+        nowMs: host.now(), reason, snapshot: prepared.snapshot, market: prepared.snapshot.market.settlement.market,
+        phase: "ERROR", evaluated: true, env,
+      });
       continue;
     }
     let decision;
     try {
       decision = evaluate(prepared.snapshot, observation.implementationHash);
-    } catch {
-      reason = "INVALID_EVIDENCE";
+    } catch (error) {
+      reason = error instanceof Error && error.message.startsWith("strike_") ? error.message.slice(7).toUpperCase() : "INVALID_EVIDENCE";
+      await record(account, {
+        nowMs: host.now(), reason, snapshot: prepared.snapshot, market: prepared.snapshot.market.settlement.market,
+        phase: "ERROR", evaluated: false, env,
+      });
       continue;
     }
     if (!decision.intent) {
-      reason = "NO_INTENT";
+      reason = decision.observation.reason;
+      await record(account, {
+        nowMs: host.now(), reason, snapshot: prepared.snapshot, evaluation: decision,
+        market: decision.estimate.market, phase: "EVALUATING", evaluated: true, env,
+      });
       continue;
     }
     if (prepared.stop && decision.intent.action === "BUY") {
       reason = "STOP";
+      await record(account, {
+        nowMs: host.now(), reason, snapshot: prepared.snapshot, evaluation: decision,
+        market: decision.estimate.market, phase: "EVALUATING", evaluated: true, env,
+      });
       continue;
     }
     const result = await runStrikePostgresCycle({
@@ -142,6 +214,29 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     });
     ordersSubmitted += result.ordersSubmitted;
     reason = result.reason;
+    let orderId: string | null = null;
+    let fillStatus = result.reconciled ? "RECONCILED" : result.submitted ? "SUBMITTED" : "NOT_SUBMITTED";
+    if (result.intentId) {
+      try {
+        const intent = await custody.intent(result.intentId);
+        orderId = intent?.exchange_order_id ?? null;
+        const filled = intent ? Number(intent.filled_hundredths) : 0;
+        const requested = decision.intent.centicontracts;
+        if (intent && Number.isFinite(filled) && filled > 0 && filled < requested) fillStatus = "PARTIAL";
+        else if (intent && Number.isFinite(filled) && filled >= requested && requested > 0) fillStatus = "FILLED";
+        else if (result.reconciled) fillStatus = "ACKNOWLEDGED";
+      } catch {
+        // Fill evidence is observational. A missing intent row must not stop evaluation.
+      }
+    }
+    await record(account, {
+      nowMs: host.now(), reason: decision.observation.reason, snapshot: prepared.snapshot, evaluation: decision,
+      market: decision.estimate.market, phase: "EVALUATING", evaluated: true, env, intentId: result.intentId, orderId,
+    });
+    await record(account, {
+      nowMs: host.now(), reason, snapshot: prepared.snapshot, evaluation: decision, market: decision.estimate.market,
+      stage: "DISPATCH", phase: "EVALUATING", evaluated: true, env, intentId: result.intentId, orderId, fillStatus,
+    });
   }
   if (state) state = { ...state, cycles: state.cycles + 1, lastReason: reason };
   return { reason, ordersSubmitted, accounts: accounts.length };
@@ -159,6 +254,15 @@ export async function runStrikeWorkerLoop(host: StrikeWorkerHost, options: {
       await runStrikeWorkerCycle(host, env);
     } catch {
       // One failed cycle must not stop continuous evaluation of later markets.
+      if (state) state = { ...state, lastReason: "STRIKE_CYCLE_FAILED" };
+      try {
+        const accounts = await host.accounts();
+        for (const account of accounts) {
+          await record(account, { nowMs: host.now(), reason: "STRIKE_CYCLE_FAILED", phase: "ERROR", evaluated: false, env });
+        }
+      } catch {
+        // Recording the failure is advisory; the loop continues either way.
+      }
     }
     cycles++;
     if (cycles < maxCycles && state?.running) await new Promise(resolve => setTimeout(resolve, intervalMs));
@@ -179,3 +283,5 @@ export function startStrikeRuntimeIfAuthorized(env: NodeJS.ProcessEnv = process.
   // separately gated and does not reach this path while the flag is unset.
   return { ...started, ordersSubmitted: 0 as const, mode: "AUTHORIZED_RUNNING" as const };
 }
+
+export { strikeReasonCode };

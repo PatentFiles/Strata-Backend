@@ -69,7 +69,10 @@ const server=app.listen(port, "0.0.0.0", (err) => {
     startKalshiBrtiShadowFeed();
     // Resume only accounts whose durable lease still records an owner START.
     // Stopped accounts stay stopped. Production live execution remains gated.
-    void recoverStartedStrikeSessions(pool);
+    void recoverStartedStrikeSessions(pool).catch((error: unknown) => {
+      logger.error({ errorType: error instanceof Error ? error.name : "UnknownError" },
+        "STRIKE owner-session recovery failed; stopped accounts stay stopped");
+    });
     return;
   }
   startFeeArtifactMonitor();
@@ -117,7 +120,10 @@ const server=app.listen(port, "0.0.0.0", (err) => {
   // Upgraded Warren starts only from an owner START. A restart resumes only
   // accounts whose durable lease still records that START. Stopped accounts stay stopped.
   if (executionRuntimeRole() === "WARREN" || executionRuntimeRole() === "COMBINED") {
-    void recoverStartedStrikeSessions(pool);
+    void recoverStartedStrikeSessions(pool).catch((error: unknown) => {
+      logger.error({ errorType: error instanceof Error ? error.name : "UnknownError" },
+        "STRIKE owner-session recovery failed; stopped accounts stay stopped");
+    });
   }
   // Research-only market-data sockets: default OFF; no trade/order authority.
   startTriangulatedMarketObserver();
