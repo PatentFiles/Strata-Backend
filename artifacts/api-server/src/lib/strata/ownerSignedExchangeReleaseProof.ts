@@ -1,3 +1,4 @@
+import {orderHistoryDiagnostic} from "./orderHistoryDiagnostic";
 import {digest as maintenanceDigest} from "../v13-production/types";
 import {currentExpectedHistoryRequests} from './retainedZeroFillOrderEvidence';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
@@ -9,7 +10,7 @@ import {readNeverPostedReleaseHistory} from "./neverPostedReleaseHistory";
  */
 import {pool} from "@workspace/db";
 import {loadedMaterial} from "./inAppProtectiveRelease";
-import {readOwnerDischargeFeeds,readOwnedKalshiFeeds,personalAccountSnapshot,type OwnedKalshiRead} from "./personalExchangeRead";
+import {getOwnedProductionKalshiJson,readOwnerDischargeFeeds,readOwnedKalshiFeeds,personalAccountSnapshot,type OwnedKalshiRead} from "./personalExchangeRead";
 import {migrationFlatHistoryCheck} from "./ownerApiFeePolicyMigration";
 import {probeCurrentKalshiFeeApi} from "./twoSourceFeeEvidence";
 import {inspectWalletV4Readiness} from "./walletV4CommissioningReadiness";
@@ -25,6 +26,8 @@ export type MaintenanceFlatEvidence = {
  cashMicros:string; historyDigest:string; snapshotDigest:string;
 };
 type ProofDeps={
+ /** Only the explicit, owner-scoped Wallets read. No internal collectors. */
+ compareOrderHistory?:boolean;
  /** Internal read-only capture. Cannot collect commissioning evidence or authorize execution. */
  captureMaintenanceFlat?:(e:MaintenanceFlatEvidence)=>void;
  db?:Db;now?:()=>number;
@@ -51,6 +54,7 @@ const no=(reason:string,signedExchangeReadAttempted=false,settlementRefusalStage
  recordPersisted:false as const,
 });
 export type SignedReleaseProof=ReturnType<typeof no>|{
+ orderComparison?:ReturnType<ReturnType<typeof orderHistoryDiagnostic>["compare"]>;
  ok:true;reason:"owner_signed_exchange_diagnostic_completed";readOnly:true;
  ordersSubmitted:false;tradingAuthorized:false;liveEligible:false;
  signedExchangeReadAttempted:true;authenticatedExchangeFlat:boolean;
@@ -121,6 +125,8 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  const collecting=Boolean(deps.captureCommissioningEvidence||deps.captureMaintenanceFlat);
  const originalCashProof=deps.allowStoppedUncommissioned===true&&
   typeof deps.captureCommissioningEvidence==="function";
+ const audit=deps.compareOrderHistory===true&&!collecting&&!deps.allowStoppedUncommissioned
+   ?orderHistoryDiagnostic():null;
  const accountSql=originalCashProof?OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL:OWNER_SIGNED_PROOF_ACCOUNT_SQL;
  let account:Row;const requests:Request[]=[];
  let history:Awaited<ReturnType<typeof readNeverPostedReleaseHistory>>;
@@ -128,6 +134,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
   const a=await db.query(accountSql,[ownerId]);
   if(a.rows.length!==1)return no("owned_execution_account_missing_or_ambiguous");
   account=a.rows[0]!;
+  if(audit&&account.owner_id!==ownerId)return no("owned_execution_account_missing_or_ambiguous");
   const eligible=account.commissioned===true||(deps.allowStoppedUncommissioned===true&&
     account.commissioned===false&&account.execution_enabled===false&&account.kill_switch===true);
   // No policy-less signed diagnostic is ever eligible for a routine release.
@@ -156,7 +163,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  try{creds=await (deps.material??loadedMaterial)(db as never,
   account as never);}catch{return no("restricted_signer_read_unavailable");}
  if(!creds)return no("restricted_signer_not_verified");
- if(collecting&&dedicatedSignerFingerprint(creds.keyId,creds.privateKey)!==account.key_fingerprint)
+ if((audit&&!account.key_fingerprint)||((collecting||audit)&&dedicatedSignerFingerprint(creds.keyId,creds.privateKey)!==account.key_fingerprint))
   return no("restricted_signer_not_verified");
  const started=clock();
  if(!Number.isSafeInteger(started)||started<=0)
@@ -166,7 +173,11 @@ export async function inspectOwnerSignedExchangeReleaseProof(
   const reader=deps.read??readOwnedKalshiFeeds;
   read=collecting&&history.economicDischarges?.length
    ?await readOwnerDischargeFeeds(ownerId,creds,started,reader)
-   :await reader(creds,started);
+   :audit?await reader(creds,started,async (...args)=>{
+     const response=await getOwnedProductionKalshiJson(...args);
+     audit.observe(args[1],args[2]??"",response);
+     return response;
+   }):await reader(creds,started);
  }
  catch{return no("authenticated_exchange_read_unavailable",true);}
  finally{creds=null;}
@@ -212,14 +223,15 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  }catch{/* remain false; never grant permission */}
  // Final read is after ALL exchange/fee/readiness awaits. No locks span network.
  try{
-  if(history!.neverPosted.length>0||collecting){
+  if(history!.neverPosted.length>0||collecting||audit){
    const finalHistory=await readNeverPostedReleaseHistory(db,String(account.id),false,{expiredExitOwnerId:ownerId,
     batchDischargeEvidence:Boolean(collecting&&history!.economicDischarges?.length)});
    if(finalHistory.historyDigest!==history!.historyDigest)return no("financial_history_changed_during_signed_diagnostic",true);
   }
   const final=await db.query(accountSql,[ownerId]);
   if(final.rows.length!==1||final.rows[0]!.id!==account.id||
-    final.rows[0]!.diagnostic_held!==true||!sameRevision(account.hold_revision,final.rows[0]!.hold_revision))
+    (audit&&(final.rows[0]!.owner_id!==ownerId||final.rows[0]!.key_fingerprint!==account.key_fingerprint))||
+   final.rows[0]!.diagnostic_held!==true||!sameRevision(account.hold_revision,final.rows[0]!.hold_revision))
    return no("account_changed_during_signed_diagnostic",true);
  }catch{return no("signed_diagnostic_final_hold_unavailable",true);}
  const completed=clock();
@@ -251,6 +263,8 @@ export async function inspectOwnerSignedExchangeReleaseProof(
   completeIssuerMonetaryAuthorityVerified:false,
   protectiveExitQualified:exit,ownerShaReleasePresent:ownerSha,
   recordPersisted:false,observedAt:new Date(started).toISOString(),
+  ...(audit&&read.historicalCoverageComplete===true&&!contradicted
+    ?{orderComparison:audit.compare(String(account.id),history!.rows,currentExpected,mapped)}:{}),
   blockedReasons,
  };
 }
