@@ -35,7 +35,7 @@ jobs:
           workflow=.github/workflows/strata-586-synthetic.yml
           test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/$workflow@refs/heads/main"
           # Historical host anchor only. No application files on main are executed.
-          workflow_sha256=d4a40e1dd38f5c641596a10ff6cf194bc316520539917485ce424a8ff421bdcb
+          workflow_sha256=08a1599c5ffc2fd94d41f0f528d26ad9967322871dee8ad42c3928804a6954b9
           base=47506ac23ade276ac9891c642de023a7f738a602
           base_tree=75ee951688c317048d531b816802211bb9cde8a5
           strike_head=8fcfcc6011d110cd1fae4126e66b3ce802f796d2
@@ -53,14 +53,14 @@ jobs:
             refs/heads/main:refs/remotes/check/main refs/pull/592/head:refs/remotes/check/592
           test "$(git -C review rev-parse --is-shallow-repository)" = false
           scope=.github/strata-586-synthetic
-          payload=0e1812e20e5e9524e6b08ba11619f762965afae8
+          payload=8096405fb5750d9bb0895a4ed0b1fe1fdae58793
           test "$(git -C review show -s --format='%H %T %P' "$base")" = "$base $base_tree $prior_host $strike_head"
           test "$(git -C review rev-parse "$prior_host^1")" = "$previous"
           test "$(git -C review rev-parse "$previous^1")" = "$tested_app"
           git -C review diff --quiet "$prior_host" "$base" -- "$scope" "$workflow"
           git -C review diff --quiet "$tested_app" "$prior_host" -- . \
             ":(exclude)$scope/**" ":(exclude)$workflow"
-          # Retain the immutable prior reviewed fixture and #594 as the new anchor.
+          # Retain the immutable reviewed history through the socket diagnostic.
           old=ed415b18674ce5c79098e51f192cbf599dbba52a
           anchor=d7055bfd8e45fe9eaefdd46f1948088a800b8471
           test "$(git -C review rev-parse refs/remotes/check/592)" = f2510482ecdaffb137e7690a5e070357b472bb62
@@ -68,6 +68,14 @@ jobs:
           test "$(git -C review rev-parse "$old~2")" = "$base"
           test "$(git -C review rev-parse "$anchor^1")" = "$old"
           git -C review diff --quiet "$old" "$anchor" -- "$scope" "$workflow"
+          socket_merge=848bafe03851e6fb7b7842feffedc1d74758d153
+          test "$(git -C review rev-parse "$socket_merge^1")" = 8b56d6010feeecc40bcf8ffd683d80860957224e
+          test "$(git -C review rev-parse "$socket_merge^2")" = df992b63d8e8effc7b1d1352eae3a9d4ad99c60c
+          test "$(git -C review rev-parse "$socket_merge:$scope")" = 0e1812e20e5e9524e6b08ba11619f762965afae8
+          git -C review merge-base --is-ancestor "$anchor" "$socket_merge^1"
+          git -C review diff --quiet "$anchor" "$socket_merge^1" -- "$scope" "$workflow"
+          git -C review diff --quiet "$socket_merge^2" "$socket_merge" -- "$scope" "$workflow"
+          anchor="$socket_merge"
           # Require the protected introduction merge, its exact PR head and the
           # independently pinned bytes. Never check out application code from main.
           python3 -I - "$anchor" "$HARNESS_HEAD" "$scope" "$payload" "$workflow" "$workflow_sha256" <<'PY'
@@ -90,7 +98,7 @@ jobs:
           require(len(change) == 3, 'expected_reviewed_merge')
           intro, before, reviewed = change
           subject = git('show', '-s', '--format=%s', intro).strip()
-          match = re.fullmatch(rb'Merge pull request #([1-9][0-9]{0,8}) from PatentFiles/review/586-private-socket-diagnostics', subject)
+          match = re.fullmatch(rb'Merge pull request #([1-9][0-9]{0,8}) from PatentFiles/review/586-reader-pair-evidence', subject)
           require(match is not None, 'unexpected_review_branch')
           ref = 'refs/pull/' + match[1].decode('ascii') + '/head'
           remote = git('-c', 'credential.helper=', '-c', 'core.hooksPath=/dev/null',
@@ -131,7 +139,7 @@ jobs:
           PY
           git -C review ls-tree -r "$HARNESS_HEAD:$scope" | awk '$1 != "100644" {bad=1} END{exit bad}'
           git -C review archive "$payload" | tar -x -C inputs
-          echo '75f31b7c13d59c9e388c54033626073fec4c24da6f8674dfd45e8bb1db3a4f0f  inputs/REVIEW.sha256' | sha256sum --check
+          echo 'c9e48073dbee7b42283400b817c515c7f1323ba5474399fa3fae5b18dbb037e5  inputs/REVIEW.sha256' | sha256sum --check
           (cd inputs && sha256sum --quiet --check REVIEW.sha256 &&
             test "$(find . -type f | wc -l)" = 30 && test -z "$(find . -mindepth 1 ! -type f -print -quit)")
           echo "Synthetic #586 candidate 2c7929fc256515415dd68e06ffc694a7b1e2a764 only. No qualification of the application on main."
@@ -176,6 +184,7 @@ jobs:
             grep -Ex 'STRATA_UNIX native (pass ok|(identity|directory|file|socket|bind|listen|mode|connect|accept|cleanup) (scope|eperm|eacces|readonly|inuse|unsupported|other))' proof.log | tail -1 || true
             grep -Ex 'STRATA_UNIX node (pass ok|(identity|directory|listen|mode|connect|close|cleanup|unknown) (scope|eperm|eacces|readonly|inuse|unsupported|timeout|other))' proof.log | tail -1 || true
             grep -Ex 'STRATA_READER_SITE (UNKNOWN|R[0-9]{3} (host_mount|restricted_role|catalog_acl|provider_binding|denied_route|fixture_transport|owner_stage|enroll_restart|reconcile|target|paired_probe|postconditions)( C[0-9]{3})?)' proof.log | tail -1 || true
+            grep -Ex 'STRATA_READER_PAIR (accepted_once|both_refused|double_success|refused_exception|success_exception|double_exception|other) (used|unspent|unknown) (idle|inventory|open|closed|depth_ready|verified) (unseen|started|empty|error|row|accepted)' proof.log | tail -1 || true
             grep -Ex 'STRATA_PAIR_FAILURE (reader|flex) (bootstrap|initdb|start|createdb|schema|bundle|load|test|stop) (timeout|checkout|network|local_socket|package|dependency|compile|sql_permission|sql_object|sql_constraint|sql_wait|access|missing|assertion|postgres|unknown)' proof.log | tail -1 || true
             if [[ "$(grep -cx 'NATIVE_LOOPBACK_OK_DENY_V4_V6_PARENT_AND_CHILD' proof.log)" == 1 &&
                   "$(grep -cE '^native_ipv4_denied errno=[0-9]+$' proof.log)" == 2 &&
