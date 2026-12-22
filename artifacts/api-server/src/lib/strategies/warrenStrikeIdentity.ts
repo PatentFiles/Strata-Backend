@@ -1,9 +1,13 @@
-import { PARAMETER_HASH, STRIKE } from "../strike/v4/spec";
+import { STRIKE } from "../strike/v4/spec";
+import { PARAMETER_HASH as FROZEN_SELECTION_FINGERPRINT } from "../strike/v4_0/spec";
 import { WARREN_BOT as LEGACY_WARREN_BOT, WARREN_BOT_HASH as LEGACY_WARREN_BOT_HASH } from "./warrenBotIdentity";
 
 /** User-facing Warren Buffett executes this independent STRIKE V4 identity. */
 export const STRIKE_WARREN_BOT = STRIKE.id;
-export const STRIKE_WARREN_BOT_HASH = PARAMETER_HASH;
+/** Immutable saved catalog identity. Releasing V4.1 changes execution rules,
+ * not the identity the owner previously selected under V4.0. The active
+ * strategy parameter hash remains separately versioned in STRIKE/spec. */
+export const STRIKE_WARREN_BOT_HASH = FROZEN_SELECTION_FINGERPRINT;
 export { LEGACY_WARREN_BOT, LEGACY_WARREN_BOT_HASH };
 
 export function isWarrenServiceBot(bot: unknown): boolean {

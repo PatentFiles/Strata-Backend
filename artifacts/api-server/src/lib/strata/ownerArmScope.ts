@@ -1,5 +1,6 @@
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {readOwnerBotCatalog} from '../strategies/ownerBotCatalog';
+import {ownerArmBotBinding} from './ownerArmBotBinding';
 import {platformFeeUploadEnabled} from './platformFeeUploadMode';
 import {isDurableFeeVersion} from './durableOwnerFeePolicy';
 import {parseV3FeeSource} from './ownerFeeV3Authority';
@@ -59,11 +60,9 @@ export async function readOwnerArmScope(owner:string):Promise<OwnerArmScope> {
   requireArm(Number(p.minimum_exit_micros)===10000,'owner_arm_exit_policy_requires_review');
   requireArm(HASH.test(String(p.fee_artifact_digest))&&p.policy_hash===a.policyHash,'owner_arm_fee_or_policy_unverified');
   const bot=await readOwnerBotCatalog(owner,pool);
-  requireArm(bot.ok&&bot.currentPolicyVerified&&!!bot.currentBotId,'owner_arm_bot_selection_unverified');
-  const spec=bot.bots.find(x=>x.id===bot.currentBotId);
-  requireArm(spec&&typeof spec.parameterHash==='string'&&spec.status==='LIVE_QUALIFIED','owner_arm_bot_release_not_qualified');
+  const selection=ownerArmBotBinding(bot);
   const core={ownerId:owner,accountId:a.accountId,releaseSha:sha,policyId:String(p.policy_id),
-    botId:bot.currentBotId!,botRevision:bot.selectionRevision,botSpecHash:spec!.parameterHash!,
+    botId:selection.botId,botRevision:selection.botRevision,botSpecHash:selection.botSpecHash,
     policyHash:a.policyHash,policyVersion:Number(p.version),controlEpoch:String(p.control_epoch),initialLeaseRequired,stakeCents:a.stakeCents,
     feeDigest:String(p.fee_artifact_digest),feeSource:String(p.fee_source_url),
     feeVersion:String(p.fee_policy_version),fingerprint:a.keyFingerprint,minimumExitMicros:10000,limits};

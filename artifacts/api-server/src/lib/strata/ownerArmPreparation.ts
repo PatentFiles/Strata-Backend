@@ -14,6 +14,7 @@ import {durableReleaseMatch} from './durableFeeReleaseBinding';
 import {HISTORICAL_RISK_ACCEPTANCE} from './historicalOwnerFeeBaseline';
 import {publicReleaseAction,REVIEW_PUBLIC_RELEASE,CONFIRM_PUBLIC_RELEASE} from './publicCommissioningRelease';
 import {verifyPersonalStartupAuthority} from './personalStartupAuthority';
+import {renewWarrenReleaseOnArm} from './ownerWarrenSelectionRenewal';
 
 const isRecord=(v:unknown):v is Record<string,unknown>=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const derivedUuid=(input:string)=>{
@@ -148,6 +149,11 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
             const recovery=await port.recoverArmLease(owner);requireArm(recovery.ok,recovery.reason);
           }
           await holdForOwnerArm(started,scope);
+          // The owner has explicitly requested ARM for this exact SHA. Rotate
+          // only an unchanged saved Warren release binding; never select a new
+          // strategy or alter financial limits. This happens AFTER the local
+          // stopped/flat fencing and BEFORE the final exact-SHA checks.
+          await renewWarrenReleaseOnArm(scope);
         },
         reconcile:()=>refreshOwnerCommissioningCash(owner),
         fee:()=>ensureArmFee(scope,started),
