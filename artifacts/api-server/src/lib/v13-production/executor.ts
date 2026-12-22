@@ -1,3 +1,4 @@
+import {inspectionBudget,type CommittedInspection} from "../strata/committedRecrossInspection";
 import {refusedAskMicros} from "./championPriceRefusal";
 import {flexShadowRequested,readFlexShadowEntry,refuseUnpinnedShadow,rejectUnapprovedFlex} from "../strata/flexShadow";
 import {withFirstEntryReads} from "./firstEntryReadScope";
@@ -119,6 +120,47 @@ export function isLockedExactPreparedExit(row:Intent&{marker_exists:boolean},
 
 export class ProductionExecutor {
   static #fences = new WeakSet<() => Promise<void>>();
+
+  static #assertPinnedStake(pinned:unknown,revision:unknown,stake:{cents:number;revision:number},
+    limit:number):asserts pinned is number {
+    requireProof(typeof pinned==="number"&&pinned===stake.cents&&typeof revision==="number"&&
+      revision===stake.revision&&stake.cents<=limit,"production_pinned_stake_changed_or_unproven");
+  }
+
+  static #wireCashAndDepth(stored:MarketEvidence,book:MarketEvidence,n:number,pinnedCash:V13EntryCashProof,
+    reserved:string,limitMicros:number,budget:number) {
+    return samePinnedCashModel(stored.fee,book.fee)&&
+      canonical(entryCashProof(stored.fee,n,pinnedCash.budgetCents,pinnedCash.holdPolicyHash))===canonical(pinnedCash)&&
+      pinnedCash.plannedAllInCents<=budget&&BigInt(pinnedCash.plannedAllInCents)*10000n===money(reserved)&&
+      pinnedEntryDepthAvailable(book.bestAskDollars,book.asks,n,limitMicros);
+  }
+
+  // No executor instance, exchange or callback. This path cannot enter the
+  // submit fence set. The live class path below continues to require V2.
+  static async inspectCommittedRecrossFinal(w:CommittedInspection,tx:PoolClient,gate:NativeTerminalZero,
+    a:Account,source:DirectEvaluation,terms:ClassExecutionCeiling,stored:MarketEvidence,book:MarketEvidence,
+    snapshot:Snapshot,claim:{id:string;reserved:string},sealed:{pin:string;revision:number;proof:V13EntryCashProof}) {
+    const limit=inspectionBudget(w,terms), proof=sealed.proof;
+    requireProof(w.stage==="FINAL"&&sealed.pin===w.pin&&source.native_zero&&
+      source.signal===terms.signal&&source.entry_offer===terms.observedOffer&&
+      terms.cashModel===stored.fee.cashRisk?.modelFingerprint&&stored.fee.cashRisk?.artifactDigest===w.fee&&
+      proof.holdPolicyHash===w.policy&&proof.version===DIRECT_ENTRY_CASH_RISK_VERSION&&
+      proof.reservedExitFeeCents===0&&proof.limitMicros===terms.executionCeilingMicros,
+      "recross_inspection_final_scope");
+    ProductionExecutor.#assertPinnedStake(proof.budgetCents,sealed.revision,w,limit);
+    await gate.inspectCommittedClaim(w,tx,a,source,w.policy,Date.now(),{...claim,state:"DISPATCHED",snapshot},terms);
+    const now=Date.now();
+    gate.assertClock(source,now);
+    requireProof(snapshot.observedAtMs>=source.original_oldest_ms&&snapshot.observedAtMs>=w.reconciledAt&&
+      snapshot.cashMicros===w.cash&&money(snapshot.cashMicros)>=BigInt(limit)*10000n&&
+      digest({...snapshot,observedAtMs:w.reconciledAt})===w.evidence,
+      "recross_inspection_final_history");
+    requireProof([book.observedAtMs,book.fee.verifiedAtMs,snapshot.observedAtMs].every(
+      ms=>Number.isSafeInteger(ms)&&ms<=now&&now-ms<=5000)&&
+      ProductionExecutor.#wireCashAndDepth(stored,book,proof.contracts,proof,claim.reserved,proof.limitMicros,limit),
+      "direct_class_wire_terms_changed");
+    return Object.freeze({executionAuthority:false as const,outcome:"CHECKED_WITHOUT_SUBMIT" as const});
+  }
   static readonly #seenFirstReadErrors = new WeakSet<object>();
   static readonly #ambiguousFirstReadErrors = new WeakSet<object>();
   static readonly #simulationFirstRead = new WeakMap<object,FirstOwnedMarketFeeRefusal>();
@@ -1407,10 +1449,7 @@ export class ProductionExecutor {
               requireProof(typeof n==="number"&&n===pinnedCash.contracts&&
                 canonical(bindClassCeiling(p,a.id,a.owner_user_id,origin,book.fee.cashRisk))===canonical(terms)&&
                 i.capability_digest===digest({id:i.id,request:i.request,decision:i.decision,policyHash:i.policy_hash,fee:i.fee_fingerprint})&&
-                samePinnedCashModel(stored.fee,book.fee)&&
-                canonical(entryCashProof(stored.fee,n,pinnedCash.budgetCents,pinnedCash.holdPolicyHash))===canonical(pinnedCash)&&
-                pinnedCash.plannedAllInCents<=1500&&BigInt(pinnedCash.plannedAllInCents)*10000n===money(i.reserved_micros)&&
-                pinnedEntryDepthAvailable(book.bestAskDollars,book.asks,n,i.request.limitMicros),
+                ProductionExecutor.#wireCashAndDepth(stored,book,n,pinnedCash,i.reserved_micros,i.request.limitMicros,1500),
                 "direct_class_wire_terms_changed");
             }
           };
@@ -1458,9 +1497,7 @@ export class ProductionExecutor {
             const pinnedStake = i.decision.configuredStakeCents;
             const pinnedRevision = i.decision.stakeRevision;
             const stake = await this.readConfiguredStake(tx);
-            requireProof(typeof pinnedStake === "number" && pinnedStake === stake.cents &&
-              typeof pinnedRevision === "number" && pinnedRevision === stake.revision &&
-              stake.cents <= p.maxEntryStakeCents, "production_pinned_stake_changed_or_unproven");
+            ProductionExecutor.#assertPinnedStake(pinnedStake,pinnedRevision,stake,p.maxEntryStakeCents);
             if(shadow){
               requireProof(this.independentSimulationBound&&this.accountOwnerUserId&&a.owner_user_id===this.accountOwnerUserId,
                 "flex_shadow_requires_champion_simulation");

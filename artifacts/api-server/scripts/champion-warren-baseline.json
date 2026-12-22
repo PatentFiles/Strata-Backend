@@ -16,7 +16,10 @@
     {
       "path": "artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts",
       "sha256": "aa0019e88a548e6943377c3d9b70d8e776d35d64b7d6a5a22e8c398e19e59ea4",
-      "previousSha256": "66595ec4969479b0481bd9e021c7c59da1025d3625a5d2376c84f22bd98c1327"
+      "previousSha256": "66595ec4969479b0481bd9e021c7c59da1025d3625a5d2376c84f22bd98c1327",
+      "earlierSha256": [
+        "83c220967ede0272a104845bd8a1ffbb571a0f070cbb8e96454c2a1213eb75eb"
+      ]
     },
     {
       "path": "artifacts/api-server/src/lib/strata/accountProductionSession.ts",
@@ -24,8 +27,12 @@
     },
     {
       "path": "artifacts/api-server/src/lib/v13-production/executor.ts",
-      "sha256": "12b25d005191ce09da460e5b3f2e43318f820f071b83b8222707ad8e9c66706f",
-      "previousSha256": "06bfde46dfca058e6a5e984db866b6819a4bb10c24a0f1be1d32803e89b169a8"
+      "sha256": "d2479d7672d27587bd63e5fe389dfe68c36bcdf259d0a953ad6709245cd11b05",
+      "previousSha256": "12b25d005191ce09da460e5b3f2e43318f820f071b83b8222707ad8e9c66706f",
+      "earlierSha256": [
+        "06bfde46dfca058e6a5e984db866b6819a4bb10c24a0f1be1d32803e89b169a8",
+        "587930b7f06fd913409ac6ee73fd74a021f7c8a5dacf86fec5e32e804882bb64"
+      ]
     },
     {
       "path": "artifacts/api-server/src/lib/v13-production/ledger.ts",
@@ -48,7 +55,8 @@
     },
     {
       "path": "artifacts/api-server/src/lib/v13EntryCashRisk.ts",
-      "sha256": "dbe8a701e503f2eeeeb6c08f0cf149f8322615048a900bbdc1dcf013f3a5212a"
+      "sha256": "771eafd97eab9f87ec2ab93ccddc5ac44103bffd76ac91cc34745591071abfb9",
+      "previousSha256": "dbe8a701e503f2eeeeb6c08f0cf149f8322615048a900bbdc1dcf013f3a5212a"
     },
     {
       "path": "artifacts/api-server/src/lib/v13LiveMoneyEntryPreflight.ts",
@@ -62,9 +70,20 @@
     "diagnosticIntegration": "Price-bound refusal and exact recross mismatch diagnostics; no cap or freshness change"
   },
   "proposedChampionUpdate": {
-    "pr": 586,
-    "parent": "20f813c4e6ebd498959a0db34fb523c16fbfd444",
-    "scope": "Candidate only. Champion lease and entry verification of one inert receipt through locked FINAL. Refuse V3 execution. No Warren runtime, sizing, class cap or freshness change. Requires owner review and release checks."
+    "pr": 600,
+    "parent": "15062d898290ef869614f8033ebbe5e9d4fdce28",
+    "sourceTree": "02e46f405d751679b77175e3efb0cac2503a2f93",
+    "scope": "Review only. Preserve the inherited supervisor claim check. Pin the offline recross inspection and shared executor and cash checks. The live V2 budget remains 1500 cents. No trading permission or deployment.",
+    "paths": [
+      "artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts",
+      "artifacts/api-server/src/lib/v13-production/executor.ts",
+      "artifacts/api-server/src/lib/v13EntryCashRisk.ts"
+    ],
+    "previousProposal": {
+      "pr": 586,
+      "parent": "20f813c4e6ebd498959a0db34fb523c16fbfd444",
+      "scope": "Candidate only. Champion lease and entry verification of one inert receipt through locked FINAL. Refuse V3 execution. No Warren runtime, sizing, class cap or freshness change. Requires owner review and release checks."
+    }
   },
   "priorProposal": {
     "scope": "Retry only a proven post-ACK fill-order visibility gap before Champion disarms. No change to Warren, strategy parameters, or live execution authority. CODEOWNER review and release checks remain required.",
