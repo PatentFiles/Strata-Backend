@@ -117,3 +117,48 @@ test('shared assertions retain the exact restart or denial caller only when unam
   assert.equal(site(raw(3,8),sites),'STRATA_READER_SITE R427 enroll_restart C432');
   for(const body of [raw(1,4,5),raw(2,4),raw(3,6)])assert.equal(site(body,sites),'STRATA_READER_SITE UNKNOWN');
 });
+
+import {watchPair,observeFixture} from './reader-assertion.mjs';
+test('R500 observer retains the original SQL promise, frame proof, grant and final result',async t=>{
+  const output=[];
+  t.mock.method(console,'log',line=>output.push(line));
+  const sentinel={executionAuthority:'NONE',enough:true};
+  class Observer{readCompletedDepth(){return sentinel}}
+  const promise=Promise.resolve({rowCount:1});
+  const pool={query(){return promise}};
+  const depth=Observer.prototype.readCompletedDepth, query=pool.query;
+  let state={reads:1,pairs:0,closed:0};
+  const finish=watchPair(pool,async()=>({rows:[{used:true}]}),'fixture',()=>state,Observer);
+  const observer=new Observer();
+  assert.equal(observer.readCompletedDepth({ready:true}),sentinel);
+  state={reads:2,pairs:1,closed:1};
+  const result=pool.query('SELECT * FROM private.read_reader_host_evidence_v1(',Array(7).fill(null).concat('probe_current'));
+  assert.equal(result,promise);
+  await result;
+  await finish([[403,{}],[409,{}]]);
+  assert.equal(pool.query,query);
+  assert.equal(Observer.prototype.readCompletedDepth,depth);
+  assert.deepEqual(output,['STRATA_READER_PAIR refused_exception used depth_ready row']);
+  assert.throws(()=>observeFixture('unreviewed'));
+});
+test('R500 distinguishes consumed timeout, refusal, duplicate success and untrusted inputs',async t=>{
+  const output=[];
+  t.mock.method(console,'log',line=>output.push(line));
+  class Observer{readCompletedDepth(){return null}}
+  for(const [codes,spent,expected] of [
+    [[403,403],false,'both_refused unspent idle unseen'],
+    [[403,409],true,'refused_exception used closed unseen'],
+    [[409,409],false,'double_exception unspent idle unseen'],
+    [[200,200],true,'double_success used closed accepted'],
+    [[409,200],true,'success_exception used closed accepted'],
+    [[200,403],true,'accepted_once used closed accepted'],
+    [[777,999],null,'other unknown idle unseen'],
+  ]){
+    const finish=watchPair({},async()=>{
+      if(spent===null)throw Error('::warning::sensitive');
+      return {rows:[{used:spent}]};
+    },'private',()=>({reads:1,pairs:0,closed:spent?1:0}),Observer);
+    await finish(codes.map(code=>[code,{unknown:'::warning::sensitive'}]));
+    assert.equal(output.pop(),'STRATA_READER_PAIR '+expected);
+  }
+});
