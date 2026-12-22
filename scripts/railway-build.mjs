@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync,spawnSync} from 'node:child_process';
-import {existsSync,mkdtempSync,renameSync,rmSync} from 'node:fs';
+import {existsSync,mkdtempSync,readFileSync,renameSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {resolve,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -43,12 +43,29 @@ export function ensureExactBuildCheckout(directory=root,env=process.env){
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try{
-  const target=process.argv[2];assert.ok(['api','review'].includes(target)&&process.argv.length===3);
+  const target=process.argv[2];assert.ok(['api','review','reader'].includes(target)&&process.argv.length===3);
+  if(target==='reader'){
+   assert.equal(process.env.RAILWAY_GIT_REPO_OWNER,'PatentFiles');
+   assert.equal(process.env.RAILWAY_GIT_REPO_NAME,'Strata-Backend');
+  }
   const identity=ensureBuildCheckout();
   console.log(JSON.stringify({event:'railway_build_source',...identity,fixedCommitPin:false}));
-  const commands=target==='api'?[[process.platform==='win32'?'pnpm.cmd':'pnpm',['--filter','@workspace/api-server','run','build']]]:
+  const commands=target!=='review'?[[process.platform==='win32'?'pnpm.cmd':'pnpm',['--filter','@workspace/api-server','run','build']]]:
    [[process.execPath,['artifacts/api-server/scripts/build-direct-review.mjs']],
     [process.execPath,['artifacts/api-server/scripts/build-direct-review.mjs','--private-owner']]];
+  // The API build clears dist. Always build the separate private artifact last.
+  if(target==='reader')commands.push([process.execPath,['artifacts/api-server/scripts/build-private-reader.mjs']]);
   for(const [command,args] of commands){const r=spawnSync(command,args,{cwd:root,env:process.env,stdio:'inherit',shell:command.endsWith('.cmd')});if(r.error||r.status!==0)throw Error('build_command_failed');}
+  if(target==='reader'){
+   assert.deepEqual(ensureBuildCheckout(),identity);
+   const {assertReaderArtifacts}=await import('./railway-market-reader-preflight.mjs');
+   const dir=resolve(root,'artifacts/api-server/dist');
+   const api=JSON.parse(readFileSync(join(dir,'build-manifest.json'),'utf8'));
+   const reader=JSON.parse(readFileSync(join(dir,'private-reader-manifest.json'),'utf8'));
+   assert.equal(api.revision,identity.revision);
+   assert.equal(api.tree,identity.tree);
+   assertReaderArtifacts(api,reader,readFileSync(join(dir,'private-reader.mjs')));
+   console.log(JSON.stringify({event:'railway_reader_built',...identity,bundleDigest:reader.bundleDigest,executionAuthority:'NONE'}));
+  }
  }catch(error){console.error(error instanceof Error?error.message:'railway_build_failed');process.exitCode=1;}
 }

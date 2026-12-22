@@ -176,3 +176,67 @@ test('Warren deployment refuses missing or invalid ARM lookup indexes and progre
  const preflight=readFileSync(new URL('railway-preflight.mjs',import.meta.url),'utf8');
  assert.match(preflight,/STRATA_EXECUTION_RUNTIME_ROLE==='WARREN'[\s\S]*checkOwnerActivationReadbackSchema\(client\)/);
 });
+
+test('retry admission leaves time for unchanged checks under slow transient failures',async()=>{
+ let elapsed=0,calls=0,ends=0;
+ const run=()=>connectReadinessClient(()=>({
+  async connect(){calls++;elapsed+=10_000;throw Error('timeout expired');},
+  async end(){ends++;elapsed+=1500;},
+ }),{now:()=>elapsed,random:()=>0.99,sleep:async ms=>{elapsed+=ms;}});
+ await assert.rejects(run(),/timeout expired/);
+ assert.equal(calls,4);assert.equal(ends,calls);
+ assert.equal(elapsed,75850);
+ assert.ok(elapsed<90_000);
+});
+test('staggered admission waits, oversleep and expiry never invite a late connection',async()=>{
+ for(const jitter of [0,0.5,0.999]){
+  let elapsed=0,calls=0,ends=0;const waits=[];
+  await assert.rejects(connectReadinessClient(()=>({
+   async connect(){calls++;throw Object.assign(Error('pool'),{code:'EMAXCONNSESSION'});},
+   async end(){ends++;},
+  }),{now:()=>elapsed,random:()=>jitter,sleep:async ms=>{waits.push(ms);elapsed+=ms;if(calls===2)elapsed+=90_000;}}),/database_connect_budget/);
+  assert.deepEqual(waits,[3000+Math.floor(jitter*3000),6000+Math.floor(jitter*6000)]);
+  assert.equal(calls,2);assert.equal(ends,2);
+ }
+ let calls=0,ends=0,elapsed=0;
+ await assert.rejects(connectReadinessClient(()=>({
+  async connect(){calls++;elapsed=90_001;},async end(){ends++;}
+ }),{now:()=>elapsed}),/database_connect_budget/);
+ assert.equal(calls,1);assert.equal(ends,1);
+});
+test('failed close aborts admission before a second client is created',async()=>{
+ let calls=0;
+ await assert.rejects(connectReadinessClient(()=>({
+  async connect(){calls++;throw Error('EMAXCONNSESSION');},
+  async end(){throw Error('close failed');}
+ })),/close failed/);
+ assert.equal(calls,1);
+});
+test('permanent failures win over transient text and no diagnostic echoes opaque values',async()=>{
+ for(const [code,message] of [['ERR_TLS_CERT_ALTNAME_INVALID','connection timeout'],['28P01','EMAXCONNSESSION'],
+   ['42501','max clients reached in session mode'],['','database_tls_ca_invalid secret private'],['PRIVATE_DATA','timeout detail private']]){
+  let calls=0;
+  const error=Object.assign(Error(message),{code});
+  await assert.rejects(connectReadinessClient(()=>({
+   async connect(){calls++;throw error;},async end(){}
+  })),e=>e===error);
+  assert.equal(calls,1);
+  assert.doesNotMatch(JSON.stringify(sanitizedReadinessFailure('database_connect',error)),/private/i);
+ }
+ assert.equal(sanitizedReadinessFailure('candidate_routing',Error('EMAXCONNSESSION')).stage,'candidate_routing');
+});
+test('driver and close watchdogs terminate a hung attempt without overlapping a retry',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ for(const hang of ['connect','end']){
+  let calls=0,destroys=0;
+  const run=connectReadinessClient(()=>({
+   connection:{stream:{destroy(){destroys++;}}},
+   async connect(){calls++;if(hang==='connect')return new Promise(()=>{});throw Error('EMAXCONNSESSION');},
+   async end(){if(hang==='end')return new Promise(()=>{});}
+  }));
+  const check=assert.rejects(run,/database_connect_budget/);
+  await new Promise(resolve=>setImmediate(resolve));
+  t.mock.timers.tick(hang==='connect'?10_500:2000);
+  await check;assert.equal(calls,1);assert.equal(destroys,1);
+ }
+});
