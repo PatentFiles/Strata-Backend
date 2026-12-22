@@ -1,3 +1,4 @@
+import {checkMissingOrderMarkets} from "./checkMissingOrderMarkets";
 import {orderHistoryDiagnostic} from "./orderHistoryDiagnostic";
 import {digest as maintenanceDigest} from "../v13-production/types";
 import {currentExpectedHistoryRequests} from './retainedZeroFillOrderEvidence';
@@ -54,6 +55,7 @@ const no=(reason:string,signedExchangeReadAttempted=false,settlementRefusalStage
  recordPersisted:false as const,
 });
 export type SignedReleaseProof=ReturnType<typeof no>|{
+ marketRecheck?:Awaited<ReturnType<typeof checkMissingOrderMarkets>>;
  orderComparison?:ReturnType<ReturnType<typeof orderHistoryDiagnostic>["compare"]>;
  ok:true;reason:"owner_signed_exchange_diagnostic_completed";readOnly:true;
  ordersSubmitted:false;tradingAuthorized:false;liveEligible:false;
@@ -169,6 +171,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  if(!Number.isSafeInteger(started)||started<=0)
   return no("signed_exchange_clock_invalid");
  let read:Awaited<ReturnType<typeof readOwnedKalshiFeeds>>;
+ let marketRecheck:Awaited<ReturnType<typeof checkMissingOrderMarkets>>|undefined;
  try{
   const reader=deps.read??readOwnedKalshiFeeds;
   read=collecting&&history.economicDischarges?.length
@@ -178,6 +181,28 @@ export async function inspectOwnerSignedExchangeReleaseProof(
      audit.observe(args[1],args[2]??"",response);
      return response;
    }):await reader(creds,started);
+  // Supplemental visibility only on an incomplete owner diagnostic. A collector,
+  // a custom reader, or a request carrying incomplete evidence cannot take this path.
+  if(audit && read.ok && !deps.read && !deps.map && !deps.flat &&
+     read.observedAtMs===started && read.historicalCoverageComplete===true &&
+     read.cashMicros===String(account.cash_micros) && account.blocked_reason==null &&
+     read.orders.length<history.expectedRequests.length){
+   try {
+    const baseline=personalAccountSnapshot({subaccount:1,exchangeIndex:2,
+     keyFingerprint:String(account.key_fingerprint)},read,requests);
+    if("identity" in baseline){
+     const expected=currentExpectedHistoryRequests(history,baseline);
+     const comparison=audit.compare(String(account.id),history.rows,expected,baseline);
+     if(comparison.status==="COMPARED" && comparison.absentOther===0 &&
+        comparison.expected>comparison.observed){
+      const material=creds;
+      marketRecheck=await checkMissingOrderMarkets({account:String(account.id),rows:history.rows,
+       expected,baseline,read,comparison,now:clock,
+       get:(path,query,signal)=>getOwnedProductionKalshiJson(material,path,query,undefined,undefined,ownerId,signal)});
+     }
+    }
+   }catch{/* Unavailable comparison never changes the primary proof. */}
+  }
  }
  catch{return no("authenticated_exchange_read_unavailable",true);}
  finally{creds=null;}
@@ -250,6 +275,18 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  }
  const blockedReasons:string[]=[];
  if(!exchangeFlat)blockedReasons.push(flat.ok?"exchange_flatness_unverified":flat.reason);
+ // Existing Wallets shows only these fixed, account-safe reasons. A targeted
+ // response never resolves a discrepancy with the complete signed history.
+ if(marketRecheck && !exchangeFlat && !contradicted){
+  const message={
+   RETURNED:"market_lookup_found_missing_orders_but_full_signed_history_still_disagrees",
+   PARTIAL:"market_lookup_returned_only_some_missing_orders",
+   NOT_RETURNED:"market_lookup_did_not_return_the_missing_orders",
+   CONFLICT:"market_lookup_conflicts_with_saved_order_evidence",
+   UNVERIFIED:"market_lookup_could_not_verify_all_requested_records",
+  } as const;
+  blockedReasons.push(message[marketRecheck.status]);
+ }
  if(!cashMatch)blockedReasons.push("exchange_cash_differs_from_persisted_ledger");
  if(!feeMetadata)blockedReasons.push("current_series_market_fee_metadata_unverified");
  blockedReasons.push("complete_issuer_monetary_terms_and_owner_fee_authority_not_verified_here");
@@ -263,6 +300,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
   completeIssuerMonetaryAuthorityVerified:false,
   protectiveExitQualified:exit,ownerShaReleasePresent:ownerSha,
   recordPersisted:false,observedAt:new Date(started).toISOString(),
+  ...(marketRecheck&&!exchangeFlat&&!contradicted?{marketRecheck}:{}),
   ...(audit&&read.historicalCoverageComplete===true&&!contradicted
     ?{orderComparison:audit.compare(String(account.id),history!.rows,currentExpected,mapped)}:{}),
   blockedReasons,
