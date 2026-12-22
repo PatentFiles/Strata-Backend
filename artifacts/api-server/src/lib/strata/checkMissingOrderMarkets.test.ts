@@ -58,7 +58,8 @@ test("partial evidence and no evidence remain distinguishable and blocked",async
 });
 for(const [k,v] of Object.entries({exchange_index:0,subaccount_number:0,subaccount:0,order_id:"else",
  client_order_id:"else",ticker:tickerB,side:"no",action:"sell",status:"executed",fill_count_fp:"1.00",
- remaining_count_fp:"1.00",initial_count_fp:"1.00",yes_price_dollars:"0.49",reduce_only:true})){
+ time_in_force:"good_till_canceled",fill_count:1,remaining_count:1,initial_count:3,yes_price:51,
+ no_price:51,price_dollars:"0.51",no_price_dollars:"0.61",remaining_count_fp:"1.00",initial_count_fp:"1.00",yes_price_dollars:"0.49",reduce_only:true})){
  test("conflict blocks "+k,async()=>{
   assert.equal((await exercise([page([{...order(0),[k]:v}]),full()[1]])).check.status,"CONFLICT");
  });
@@ -160,5 +161,20 @@ test("explicit owner diagnostic rechecks account, hold and history after the las
     assert.ok(res.blockedReasons.includes("market_lookup_did_not_return_the_missing_orders"));
    }else assert.equal("marketRecheck" in res,false);
   }
+ }
+});
+
+test("all redundant count, time-in-force and price fields agree",async()=>{
+ const o={...order(0),time_in_force:"immediate_or_cancel",initial_count:2,fill_count:0,remaining_count:"0",
+   yes_price:50,no_price:50,no_price_dollars:"0.5000",price_dollars:"0.50"};
+ assert.equal((await exercise([page([o]),full()[1]])).check.status,"RETURNED");
+});
+test("slow baseline leaves the remaining time to the primary diagnostic",async()=>{
+ const exact=await exercise(full(),{now:()=>37000});
+ assert.equal(exact.check.status,"RETURNED");
+ for(const clock of [37001, 45900, 46001]){
+  const declined=await exercise(full(),{now:()=>clock});
+  assert.equal(declined.urls.length,0);
+  assert.equal(declined.check.status,"UNVERIFIED");
  }
 });

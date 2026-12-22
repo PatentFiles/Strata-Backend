@@ -6,6 +6,29 @@ type Row = Record<string, unknown>;
 type Comparison = ReturnType<ReturnType<typeof orderHistoryDiagnostic>["compare"]>;
 type Get = (path: "/trade-api/v2/historical/orders", query: string, signal: AbortSignal) => Promise<unknown>;
 const row = (v:unknown):v is Row => !!v && typeof v === "object" && !Array.isArray(v);
+// A modern order can still carry older parallel fields. Require every explicit
+// amount to agree exactly, even when the primary mapper prefers its newer alias.
+function units(v:unknown, places:number) {
+  if(typeof v!=="string" && typeof v!=="number")return null;
+  const n=String(v);
+  if(!/^\d{1,12}(?:\.\d+)?$/.test(n) || n.length>19)return null;
+  const [whole,fraction=""]=n.split(".");
+  if(!whole||fraction.length>places)return null;
+  return BigInt(whole+fraction.padEnd(places,"0"));
+}
+function consistent(o:Row,r:Request){
+  const size=r.quantityVersion==="EXIT_HUNDREDTHS_V1"?BigInt(r.quantityHundredths):BigInt(r.contracts)*100n;
+  const yes=BigInt(r.side==="YES"?r.limitMicros:1000000-r.limitMicros);
+  const fields:[string,number,bigint][]=[
+   ["initial_count",2,size],["initial_count_fp",2,size],["remaining_count",2,0n],["fill_count",2,0n],
+   ["yes_price_dollars",6,yes],["no_price_dollars",6,1000000n-yes],["price_dollars",6,yes],
+   ["price",6,yes],["yes_price",4,yes],["no_price",4,1000000n-yes]
+  ];
+  return fields.every(([key,precision,value])=>!(key in o)||units(o[key],precision)===value) &&
+    (!("time_in_force" in o)||o.time_in_force==="immediate_or_cancel") &&
+    (!("action" in o)||o.action===r.action.toLowerCase()) &&
+    (!("side" in o)||o.side==="bid"||o.side==="ask"||o.side===r.side.toLowerCase());
+}
 const report = (status:"UNVERIFIED"|"CONFLICT"|"NOT_RETURNED"|"PARTIAL"|"RETURNED", missing=0, matched=0) =>
   ({status, missing, matched, readOnly:true as const, tradingAuthorized:false as const});
 
@@ -56,8 +79,10 @@ export async function checkMissingOrderMarkets(input:{
       existing.set(r.order_id,r);
     }
     const evidence:Row[]=[], observed=new Set<string>();
-    const start=now(),end=Math.min(start+4000,read.observedAtMs+45000);
-    if(!Number.isSafeInteger(start)||start<read.observedAtMs||start>=end)return report("UNVERIFIED");
+    // Allow a full four seconds for the optional comparison only when at least
+    // five more remain for the original hold, history and final freshness checks.
+    const start=now(),end=start+4000;
+    if(!Number.isSafeInteger(start)||start<read.observedAtMs||end>read.observedAtMs+40000)return report("UNVERIFIED");
     const signal=AbortSignal.timeout(end-start);
     let last=start,pages=0;
     const late=()=>{
@@ -91,7 +116,7 @@ export async function checkMissingOrderMarkets(input:{
           }
           const request=requests.get(o.client_order_id);
           if(!missing.has(o.order_id)||!request||request.market!==ticker||
-            local.get(o.client_order_id)?.exchange_order_id!==o.order_id||
+            local.get(o.client_order_id)?.exchange_order_id!==o.order_id||!consistent(o,request)||
             o.status!=="canceled"||o.fill_count_fp!=="0.00"||o.remaining_count_fp!=="0.00"||
             (o.reduce_only!==undefined && o.reduce_only!==request.reduceOnly))return report("CONFLICT");
           evidence.push(o);
