@@ -9,6 +9,7 @@ import {
 import { strikeImplementationHash } from "./implementationIdentity";
 import { openStrikeOwnedExchange } from "./ownedExchange";
 import { strikeEntriesBlocked, strikeScheduledAccounts } from "./ownerSession";
+import { approvedStrikeStakeMicros } from "./stakeBudget";
 import type { Snapshot } from "./engine";
 import type { StrikeWorkerAccount, StrikeWorkerHost, StrikeWorkerObservation } from "./worker";
 import {
@@ -129,7 +130,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       const cash = BigInt(String(accountRow.cash_micros));
       const reserved = BigInt(String(accountRow.reserved_micros));
       const available = cash > reserved ? cash - reserved : 0n;
-      const stakeMicros = BigInt(Math.min(Number(accountRow.max_entry_stake_cents), Number(accountRow.max_entry_all_in_cents))) * 10_000n;
+      const stakeMicros = BigInt(approvedStrikeStakeMicros(accountRow.max_entry_stake_cents,accountRow.max_entry_all_in_cents));
       const allocation = available < stakeMicros ? available : stakeMicros;
       const scope = { accountBinding: digest({ accountId: account.accountId, ownerId: account.ownerId }), policyHash: String(accountRow.policy_hash) };
       const fees = feeEvidence({
@@ -143,7 +144,11 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
         risk: {
           ...scope, observedMs: observedAt, receivedMs: observedAt, cash: String(cash), equity: String(cash), reserved: String(reserved),
           stakeLimit: String(stakeMicros), allocationRemaining: String(allocation), marketRisk: "0", correlatedRisk: "0",
-          exchangeRemaining: 100, stop: accountRow.execution_enabled !== true || strikeEntriesBlocked(account.accountId), kill: accountRow.kill_switch === true,
+          // Exchange transport validates the actual venue order limits. Here we bound
+          // the local strategy by owner-approved cash and a finite contract cap,
+          // not an unexplained 100-contract ceiling.
+          exchangeRemaining: Math.min(STRIKE.maxContractsPerOrder,Number(stakeMicros/10_000n)),
+          stop: accountRow.execution_enabled !== true || strikeEntriesBlocked(account.accountId), kill: accountRow.kill_switch === true,
           unresolved: 0, reconciled: true, held: null,
         },
         assumptions: { observedMs: observedAt, receivedMs: observedAt, sha256: digest({ YES: friction, NO: friction }) },

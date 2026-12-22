@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { constants, open } from "node:fs/promises";
 import type { RequestHandler } from "express";
 import { deployedGitSha } from "../lib/strata/deployedGitSha";
-import { productionDispatch } from "../lib/strike/v4/production";
+import { productionDispatch } from "../lib/strike/v4_0/production";
 import { selectStrikeStrategy } from "../lib/strike/v4/selection";
-import { PARAMETER_HASH, STRIKE } from "../lib/strike/v4/spec";
+import { PARAMETER_HASH, STRIKE } from "../lib/strike/v4_0/spec";
 
 const recorderStatuses = new Set(["UNAVAILABLE", "RECORDING", "STALE", "MISSING_BRTI"]);
 

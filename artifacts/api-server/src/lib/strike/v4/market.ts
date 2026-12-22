@@ -105,7 +105,7 @@ export function intelligence(input: MarketInput) {
     remainingSamples: baseline.remainingSamples, forecastUsd: baseline.forecastClosingAverageUsd,
     requiredRemainingAverageUsd: baseline.requiredRemainingAverageUsd - halfCent / scale,
     sigma: baseline.sigmaUsdPerSqrtSecond, std, shortSigma, regime, momentum, acceleration,
-    meanReversionGap, basis, normalizedDistance, yesProbability, noProbability: 1 - yesProbability,
+    meanReversionGap, threeMinuteMoveUsd: spot - Number(ticks.at(-180)?.priceUsd ?? ticks[0]!.priceUsd), basis, normalizedDistance, yesProbability, noProbability: 1 - yesProbability,
     uncertainty, calibrated: false as const,
   };
 }
