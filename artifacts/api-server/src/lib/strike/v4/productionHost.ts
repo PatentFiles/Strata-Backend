@@ -2,7 +2,7 @@ import { pool } from "@workspace/db";
 import { feeTermsDigest, type FeeEvidence } from "../../warren-value/v3/fees";
 import type { Exchange, Identity } from "../../v13-production/types";
 import { digest, STRIKE } from "./spec";
-import { PostgresStrikeCustody } from "./postgresCustody";
+import { PostgresStrikeCustody, type StrikeEconomicEvidence } from "./postgresCustody";
 import {
   buildMarketInput, executableBookPrices, fetchPublicMarket, recentBrtiGapsIncomplete, type BrtiTick,
 } from "./marketFeed";
@@ -85,6 +85,19 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       if (!bound) return { ok: false, reason: "OWNER_EXCHANGE_UNAVAILABLE", market: null };
       const custody = new PostgresStrikeCustody(pool, account.accountId, account.policyHash);
       const held = await custody.held();
+      // Acquire signed history before the public quote. This carry grants no
+      // order authority; PREPARE and the final wire fence recheck it under lock.
+      // In particular, acquisition must not reject a new legitimate settlement
+      // before the market-rollover branch can reach the normal reconciler.
+      let economicEvidence: StrikeEconomicEvidence | undefined;
+      try {
+        economicEvidence = await custody.captureEconomicEvidence(bound.exchange, bound.identity, account.ownerId, () => Date.now());
+      } catch (error) {
+        const code = error instanceof Error && /^[a-zA-Z][a-zA-Z0-9_]{0,127}$/.test(error.message)
+          ? error.message : "signed_account_lookup_failed";
+        return { ok: false, reason: "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE", market: held?.market ?? null,
+          facts: { refusalStage: "ACCOUNT_HISTORY", refusalReason: code } };
+      }
       const market = await fetchPublicMarket();
       const observedAt = Date.now();
       if (held && (!market.ok || market.ticker !== held.market)) {
@@ -136,7 +149,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
         assumptions: { observedMs: observedAt, receivedMs: observedAt, sha256: digest({ YES: friction, NO: friction }) },
       };
       noteStrikeMarketContext({ market: market.ticker, evaluating: true, rejection: null, workerCycleAtMs: observedAt });
-      return { ok: true, snapshot, implementationHash, fees, exchange: bound.exchange, identity: bound.identity, marketFinal: false };
+      return { ok: true, snapshot, implementationHash, fees, exchange: bound.exchange, identity: bound.identity, marketFinal: false, economicEvidence };
     },
     async settle(_account, custody, observation) {
       const snapshot = await observation.exchange.snapshot(observation.identity, 0);

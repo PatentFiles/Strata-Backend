@@ -2,8 +2,9 @@ import type { FeeEvidence } from "../../warren-value/v3/fees";
 import type { Exchange, Identity } from "../../v13-production/types";
 import { strikeExecutionAuthorized, strikeOwnerAllowed } from "./activation";
 import { evaluate, type Snapshot } from "./engine";
-import { PostgresStrikeCustody } from "./postgresCustody";
+import { PostgresStrikeCustody, type StrikeEconomicEvidence } from "./postgresCustody";
 import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgresRuntime";
+import { strikeRiskClockRefusalFacts } from "./riskClock";
 import {
   heartbeatStrikeLease, noteStrikeAccountMonitor, persistStrikeLiveDecision, strikeDecisionOutcome, strikeReasonCode,
 } from "./strikeLiveDecision";
@@ -17,7 +18,7 @@ let loop: Promise<void> | null = null;
 export type StrikeWorkerAccount = { accountId: string; ownerId: string; policyHash: string };
 
 export type StrikeWorkerObservation =
-  | { ok: true; snapshot: Snapshot | null; implementationHash: string; fees: FeeEvidence; exchange: Exchange; identity: Identity; marketFinal: boolean }
+  | { ok: true; snapshot: Snapshot | null; implementationHash: string; fees: FeeEvidence; exchange: Exchange; identity: Identity; marketFinal: boolean; economicEvidence?: StrikeEconomicEvidence }
   | { ok: false; reason: string; market: string | null; facts?: Record<string, number | string | boolean | null> };
 
 export type StrikeWorkerHost = {
@@ -49,18 +50,23 @@ export function strikeWorkerState() {
   return state;
 }
 
-async function prepareSnapshot(custody: PostgresStrikeCustody, snapshot: Snapshot, nowMs: number) {
+async function prepareSnapshot(custody: PostgresStrikeCustody, snapshot: Snapshot, clock: () => number) {
+  // These are the actual projection-read bounds, not the signed reconciliation
+  // timestamp. Include all awaited reads so slow evidence cannot look fresh.
+  const observedMs = clock();
   const account = await custody.ledger.readAccount();
   const held = await custody.held();
+  const unresolved = await custody.unresolved();
+  const receivedMs = clock();
   const next = structuredClone(snapshot);
-  next.risk.observedMs = nowMs;
-  next.risk.receivedMs = nowMs;
+  next.risk.observedMs = observedMs;
+  next.risk.receivedMs = receivedMs;
   next.risk.cash = String(account.cash_micros);
   next.risk.equity = String(account.cash_micros);
   next.risk.reserved = String(account.reserved_micros);
   next.risk.stop = account.execution_enabled !== true || snapshot.risk.stop === true;
   next.risk.kill = account.kill_switch === true;
-  next.risk.unresolved = (await custody.unresolved()) ? 1 : 0;
+  next.risk.unresolved = unresolved ? 1 : 0;
   next.risk.reconciled = next.risk.unresolved === 0;
   next.risk.held = held ? {
     ...next.scope, strategyId: STRIKE.id, parameterHash: PARAMETER_HASH, market: held.market,
@@ -165,7 +171,7 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       await record(account, { nowMs: host.now(), reason, phase: "ERROR", evaluated: false, env });
       continue;
     }
-    const prepared = await prepareSnapshot(custody, observation.snapshot, host.now());
+    const prepared = await prepareSnapshot(custody, observation.snapshot, () => host.now());
     if (prepared.kill) {
       reason = "KILL";
       await record(account, {
@@ -175,6 +181,11 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       continue;
     }
     const open = await custody.unresolved();
+    // settlement.nowMs is the decision clock, not a provider timestamp. Move it
+    // after the risk reads while preserving every market, book, fee and other
+    // evidence timestamp, so the existing age checks still see real latency.
+    // The same coherent snapshot is also used by the dispatch reevaluation.
+    prepared.snapshot.market.settlement.nowMs = host.now();
     const evaluationSnapshot = structuredClone(prepared.snapshot);
     if (open) {
       // Frozen STRIKE capital() refuses unresolved risk. Read-only valuation uses
@@ -195,12 +206,13 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       await record(account, {
         nowMs: host.now(), reason, snapshot: prepared.snapshot, market: prepared.snapshot.market.settlement.market,
         phase: "ERROR", evaluated: false, env,
+        facts: reason === "RISK_UNVERIFIED" ? strikeRiskClockRefusalFacts(evaluationSnapshot) : undefined,
       });
       continue;
     }
     if (open) {
       const recovered = await recoverStrikePostgresDispatch({
-        custody, exchange: observation.exchange, identity: observation.identity, nowMs: host.now(), env,
+        custody, exchange: observation.exchange, identity: observation.identity, nowMs: host.now(), now: () => host.now(), env,
         currentMarket: decision.estimate.market,
       });
       reason = recovered.reason;
@@ -253,7 +265,7 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     const result = await runStrikePostgresCycle({
       snapshot: prepared.snapshot, implementationHash: observation.implementationHash, custody,
       exchange: observation.exchange, identity: observation.identity, fees: observation.fees,
-      parentId: prepared.parentId, nowMs: host.now(), env,
+      parentId: prepared.parentId, nowMs: host.now(), now: () => host.now(), economicEvidence: observation.economicEvidence, env,
     });
     ordersSubmitted += result.ordersSubmitted;
     reason = result.reason;

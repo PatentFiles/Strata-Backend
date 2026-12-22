@@ -1,8 +1,8 @@
 import type { FeeEvidence } from "../../warren-value/v3/fees";
-import type { Exchange, Identity } from "../../v13-production/types";
+import { canonical, requireProof, type Exchange, type Identity } from "../../v13-production/types";
 import { strikeExecutionAuthorized } from "./activation";
 import { evaluate, type Snapshot as StrikeSnapshot } from "./engine";
-import { PostgresStrikeCustody } from "./postgresCustody";
+import { PostgresStrikeCustody, type StrikeEconomicEvidence } from "./postgresCustody";
 import { classifyCustodyObligation, classifyDispatchedIntent } from "./recovery";
 import {
   loadRecoveryProgress, nextRecoveryProgress, recoveryRetryDue, saveRecoveryProgress,
@@ -23,30 +23,47 @@ export async function runStrikePostgresCycle(input: {
   fees: FeeEvidence;
   parentId?: string | null;
   nowMs: number;
+  now?: () => number;
+  economicEvidence?: StrikeEconomicEvidence;
   env?: NodeJS.ProcessEnv;
 }): Promise<StrikeCycleResult> {
+  const now = input.now ?? Date.now;
   if (!strikeExecutionAuthorized(input.env ?? process.env)) return refused("STRIKE_LIVE_DISABLED");
   const decision = evaluate(input.snapshot, input.implementationHash);
   if (!decision.intent) return { ...refused(decision.observation.reason), authorized: true, evaluated: true };
   const parent = input.parentId ?? null;
   if (decision.intent.action === "SELL" && !parent) throw new Error("strike_exit_parent_required");
   if (!input.custody.holder || !input.custody.fence) await input.custody.claimFence("strike-worker");
-  const prepared = await input.custody.prepare(input.snapshot.scope, decision.intent, input.fees, parent, input.nowMs);
-  const claimed = await input.custody.markDispatched(prepared.id, input.nowMs);
+  const prepared = await input.custody.prepare(input.snapshot.scope, decision.intent, input.fees, parent,
+    input.nowMs, input.economicEvidence, now);
+  const claimed = await input.custody.markDispatched(prepared.id, now());
   if (!claimed) return { authorized: true, evaluated: true, reserved: true, dispatched: false, submitted: false, reconciled: false, intentId: prepared.id, reason: "CLAIM_ALREADY_USED", ordersSubmitted: 0 };
-  try {
-    const ack = await input.exchange.submit(prepared.request, async () => {
-      const row = await input.custody.intent(prepared.id);
-      if (!row || row.state !== "DISPATCHED") throw new Error("strike_dispatch_fence");
-    });
-    if (ack.orderId) await input.custody.recordAck(prepared.id, ack.orderId);
-  } catch {
-    await input.custody.markUnknown(prepared.id);
-  }
+  const pinned = decision.intent;
+  const economicOrder = (intent: NonNullable<typeof decision.intent>) => ({
+    action: intent.action, market: intent.market, side: intent.side, mode: intent.mode,
+    priceMicros: intent.priceMicros, centicontracts: intent.centicontracts,
+  });
+  const dispatched = await input.custody.dispatchPrepared({
+    id: prepared.id, exchange: input.exchange, economicEvidence: input.economicEvidence, now,
+    revalidate() {
+      requireProof(strikeExecutionAuthorized(input.env ?? process.env), "STRIKE_LIVE_DISABLED");
+      const current = structuredClone(input.snapshot);
+      // Only evaluation time advances. The original book, BRTI, fee, risk and
+      // assumption observation timestamps retain their true ages.
+      current.market.settlement.nowMs = now();
+      const checked = evaluate(current, input.implementationHash);
+      requireProof(checked.intent && canonical(economicOrder(checked.intent)) === canonical(economicOrder(pinned)),
+        "strike_final_order_changed_or_expired");
+    },
+  });
+  if (!dispatched.submitted) return {
+    authorized: true, evaluated: true, reserved: false, dispatched: false, submitted: false,
+    reconciled: false, intentId: prepared.id, reason: dispatched.reason ?? "FINAL_CHECK_REFUSED", ordersSubmitted: 0,
+  };
   const exchangeSnap = await input.exchange.snapshot(input.identity, 0);
   const seen = exchangeSnap.orders.find(order => order.request.clientOrderId === prepared.request.clientOrderId);
   if (!seen) await input.custody.markUnknown(prepared.id);
-  else await input.custody.reconcile(exchangeSnap, input.nowMs);
+  else await input.custody.reconcile(exchangeSnap, now());
   return {
     authorized: true, evaluated: true, reserved: true, dispatched: true, submitted: true,
     reconciled: Boolean(seen), intentId: prepared.id,
@@ -99,10 +116,12 @@ export async function recoverStrikePostgresDispatch(input: {
   exchange: Exchange;
   identity: Identity;
   nowMs: number;
+  now?: () => number;
   env?: NodeJS.ProcessEnv;
   currentMarket?: string | null;
   marketFinalized?: boolean | null;
 }): Promise<StrikeRecoveryResult> {
+  const now = input.now ?? Date.now;
   if (!strikeExecutionAuthorized(input.env ?? process.env)) return recoveryResult(refused("STRIKE_LIVE_DISABLED"));
   await input.custody.claimFence("strike-recovery");
   const open = await input.custody.unresolved();
@@ -187,7 +206,7 @@ export async function recoverStrikePostgresDispatch(input: {
   }
   if (!open.request || seen.request.clientOrderId !== open.client_order_id) throw new Error("strike_recovery_identity_mismatch");
   try {
-    await input.custody.reconcile(exchangeSnap, input.nowMs);
+    await input.custody.reconcile(exchangeSnap, now());
   } catch {
     const progress = await saveRecoveryProgress(input.custody.pool, input.custody.accountId, nextRecoveryProgress(previous, {
       intentId: open.id, clientOrderId: open.client_order_id, nowMs: input.nowMs, result: "RECONCILIATION_REQUIRED",

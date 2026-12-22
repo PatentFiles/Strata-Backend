@@ -4,6 +4,7 @@ import {readEconomicExitDischarges,verifyEconomicExitDischargeRows} from './econ
 import {digest,type Request} from '../v13-production/types';
 import {validateExpiredExitNoSend} from './expiredExitNoSendEvidence';
 import {validateLocalExitNoSend} from './localExitNoSendEvidence';
+import {isStrikeExitNoSendCandidate,validateStrikeExitNoSend} from './strikeExitNoSendEvidence';
 type Row=Record<string,unknown>;
 type Query={query(sql:string,args?:unknown[]):Promise<{rows:Row[]}>};
 const object=(v:unknown):v is Row=>!!v&&typeof v==='object'&&!Array.isArray(v);
@@ -67,11 +68,22 @@ export async function readNeverPostedReleaseHistory(db:Query,accountId:string,lo
   FROM private.strata_protective_exit_local_no_send n WHERE client_order_id=ANY($1::text[])
   ORDER BY reservation_id LIMIT 1001 ${lock?'FOR SHARE':''}`,[dispatched.map(i=>String(i.client_order_id))])).rows:[]);
  if(localNoSends.length>MAX_HISTORY)throw Error('release_history_bound_exceeded');
+ if(exits.some(isStrikeExitNoSendCandidate)){
+  const owners=(await db.query('SELECT owner_user_id::text AS owner_user_id FROM public.v13_production_account WHERE id=$1',[accountId])).rows;
+  if(owners.length!==1||owners[0]!.owner_user_id!==diagnostic?.expiredExitOwnerId)
+   throw Error('release_strike_exit_no_send_owner_unverified');
+ }
  const neverPosted=[];
  for(const i of candidates){
   const r=json(i.request) as Row,d=json(i.decision);
   const matches=observations.filter(o=>{const p=json(o.payload);return object(p)&&p.id===i.id;});
   const receipt=matches[0],payload=receipt?json(receipt.payload):null;
+  if(isStrikeExitNoSendCandidate(i)){
+   const proof=validateStrikeExitNoSend(i,rows,matches,markers,localNoSends,accountId,diagnostic!.expiredExitOwnerId);
+   neverPosted.push({intentId:String(i.id),clientOrderId:String(i.client_order_id),requestDigest:digest(r),
+    capabilityDigest:String(i.capability_digest),observationId:String(proof.id),observationDigest:String(proof.digest)});
+   continue;
+  }
   if(i.kind==='EXIT'&&i.dispatch_at!==null){
    const n=validateLocalExitNoSend(i,rows,matches,markers,localNoSends,accountId,diagnostic!.expiredExitOwnerId);
    neverPosted.push({intentId:String(i.id),clientOrderId:String(i.client_order_id),requestDigest:digest(r),
