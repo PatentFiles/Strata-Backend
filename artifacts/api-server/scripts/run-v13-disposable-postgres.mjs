@@ -96,6 +96,12 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
+const committedRecross=process.argv[2]==='src/lib/strata/flexRecrossShadow.postgres.test.ts';
+if(committedRecross){
+  if(process.argv.length!==3)throw Error('isolated_recross_arguments');
+  env.STRATA_OFFLINE_ORDERS_DISABLED='true';
+  env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED='false';
+}
 const stoppedRepair=process.argv[2]==='src/routes/championStoppedRepair.postgres.test.ts';
 const retirementManaged=process.argv[2]==='src/routes/retiredMaintenanceManaged.postgres.test.ts';
 const maintenanceRetirement=retirementManaged||process.argv[2]==='src/routes/retiredMaintenance.postgres.test.ts';
@@ -302,7 +308,7 @@ try {
   run(executable(bin, "createdb"), ["-h", "127.0.0.1", "-p", String(port), "-U", user, db]);
   // Only the newly created cluster receives DDL. This is test setup, not a
   // migration runner, publish hook, or application startup behavior.
-  if (!rounding && !directReview && !recovery && !restore && !renewal && !auditCursor && !stoppedCashDiagnostic && !liveHistory && !telemetryArchive && !telemetryFkIsolation) run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
+  if (!committedRecross && !rounding && !directReview && !recovery && !restore && !renewal && !auditCursor && !stoppedCashDiagnostic && !liveHistory && !telemetryArchive && !telemetryFkIsolation) run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
     ["--filter", "@workspace/db", "exec", "drizzle-kit", "push", "--force"]);
   if (rounding) {
     run(process.execPath, ["scripts/direct-rounding-postgres.cjs"]);
