@@ -69,3 +69,44 @@ test('discard a failed, disconnected or expired checkout exactly once', async ()
     assert.deepEqual(releases, [true]);
   }
 });
+
+test('deadline or disconnect ends a blocked grant read without exposing a concurrent owner', async () => {
+  for (const failure of ['deadline', 'disconnect']) {
+    const a = mock(), b = mock();
+    const checkouts = [a.client, b.client];
+    const pool = { connect: async () => checkouts.shift() } as unknown as Pool;
+    const ctl = new AbortController(), second = new AbortController();
+    const pending = deferred<void>(), firstEntered = deferred<void>(), finished = deferred<void>();
+    let submissions = 0;
+    const blocked = withProbeClient(pool, ctl.signal, async () => {
+      assert.equal(readerDb(pool), a.client);
+      submissions++;
+      firstEntered.resolve();
+      await pending.promise;
+      assert.throws(() => readerDb(pool), /unavailable/);
+      finished.resolve();
+      return 'late';
+    });
+    const result = blocked.then(() => 'unexpected', () => 'rejected');
+    await firstEntered.promise;
+    try {
+      await withProbeClient(pool, second.signal, async () => {
+        assert.equal(readerDb(pool), b.client);
+        if (failure === 'deadline') ctl.abort();
+        else a.client.emit('error', Error('lost'));
+        const turn = new Promise<string>((ok) => setImmediate(() => ok('still waiting')));
+        assert.equal(await Promise.race([turn, result]), 'rejected');
+        assert.deepEqual(a.releases, [true]);
+        assert.equal(readerDb(pool), b.client);
+        assert.deepEqual(b.releases, []);
+      });
+    } finally {
+      pending.resolve();
+      await result;
+    }
+    await finished.promise;
+    assert.deepEqual(a.releases, [true]);
+    assert.deepEqual(b.releases, [false]);
+    assert.equal(submissions, 1);
+  }
+});

@@ -40,12 +40,28 @@ export async function withProbeClient<T>(
     );
   });
   const probe: Probe = { pool, client, signal, closed: false };
-  const lost = () => { probe.closed = true; };
+  // If the database does not answer, a late continuation cannot retain the
+  // checkout or spend another grant. A sent statement's outcome is unknown.
+  // Never retry the statement or undo its possible grant consumption.
+  let interrupt!: (err: Error) => void;
+  const cancelled = new Promise<never>((_, reject) => { interrupt = reject; });
+  const end = (reason: string) => {
+    if (probe.closed) return;
+    probe.closed = true;
+    interrupt(Error(reason));
+  };
+  const lost = () => end('reader_probe_disconnected');
+  const abort = () => end('reader_probe_expired');
   client.on('error', lost);
+  signal.addEventListener('abort', abort, { once: true });
   let reusable = false;
   try {
-    signal.throwIfAborted();
-    const result = await active.run(probe, work);
+    const pending = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      if (probe.closed) throw Error('reader_probe_disconnected');
+      return active.run(probe, work);
+    });
+    const result = await Promise.race([cancelled, pending]);
     signal.throwIfAborted();
     if (probe.closed) throw Error('reader_probe_disconnected');
     reusable = true;
@@ -54,6 +70,7 @@ export async function withProbeClient<T>(
     // A broker deadline can race a still-pending query. Destroy its client
     // and reject any late continuation instead of lending it to a new owner.
     probe.closed = true;
+    signal.removeEventListener('abort', abort);
     client.removeListener('error', lost);
     client.release(!reusable);
   }

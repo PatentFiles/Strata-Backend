@@ -41,13 +41,18 @@ export async function startPrivateReaderService(options){
  if(!broker)return null;
  const app=express();app.disable('x-powered-by');
  app.post('/reader/verify-pair',options.authMiddleware,async(req,res)=>{
+  const peer=new AbortController();
+  const disconnected=()=>peer.abort();
+  res.once('close',disconnected);
   try{
    if(req.url!=='/reader/verify-pair'||req.method!=='POST'||req.headers['content-type']!=='application/json'){
      json(res,404,{ok:false});return;
    }
    const match=/^Bearer ([A-Za-z0-9_.-]{20,1024})$/.exec(req.headers.authorization??'');
    if(!match){json(res,401,{ok:false});return}
-   const params=await body(req);const signal=AbortSignal.timeout(options.timeLimitMs);
+   const params=await body(req);
+   if(res.destroyed||peer.signal.aborted)return;
+   const signal=AbortSignal.any([peer.signal,AbortSignal.timeout(options.timeLimitMs)]);
    const grant=await options.resolveCurrentOwnerGrant(res.locals.strata?.subject,params.id,params.ticker,signal);
    if(!grant||grant.reference!==params.id||grant.scope?.ownerId!==res.locals.strata?.subject){
      json(res,403,{ok:false});return;
@@ -59,6 +64,8 @@ export async function startPrivateReaderService(options){
    json(res,200,{ok:true,paired:reply?.paired===true,observationsVerified:reply?.observationsVerified===true});
   }catch{
    if(!res.headersSent&&!res.destroyed)json(res,409,{ok:false});
+  }finally{
+   res.removeListener('close',disconnected);
   }
  });
 
