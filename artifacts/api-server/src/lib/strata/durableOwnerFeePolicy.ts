@@ -7,6 +7,7 @@ import {HISTORICAL_FEE_VERSION,HISTORICAL_SOURCE_KIND,HISTORICAL_BASELINE_ID,HIS
 /** Local candidate; not wired to production. A fee proof is not trading authority. */
 import {probeCurrentKalshiFeeApi} from './twoSourceFeeEvidence';
 import {preparePdfFreeApiFeePolicyReview} from './apiFeePolicyReviewCandidate';
+import {annotateFeeFailure,getFeeFailureDiagnostics} from './feeFailureDiagnostics';
 export const DURABLE_FEE_VERSION='owner_approved_canonical_terms_v1';
 export const isDurableFeeVersion=(v:unknown)=>v===DURABLE_FEE_VERSION||v===HISTORICAL_FEE_VERSION;
 export type DurableModel={owner:string;account:string;sha:string;policyHash:string;digest:string;
@@ -161,7 +162,18 @@ async function verifyLockedDurableOwnerFee(tx:FeeDb,locked:LockedScope,ticker:st
  integrityValid:historical?historicalIntegrity:r.genuine_source_verified===true&&(!r.source_kind||r.source_kind==='FRESH_CANONICAL_CAPTURE'),knownPublicationChange:r.known_publication_change===true,
  monitorState:r.monitor_state as DurableModel['monitorState']},scope,intent,
  {ok:candidate.ok&&candidate.marketTicker===ticker,ticker,verifiedAt:sourceStartedAt},assessedAt);
- if(!proof.ok)return proof;
+ if(!proof.ok){
+  // Preserve the bounded provider failure that made this market unverified.
+  // No raw response, owner identity or approved terms enter logs; diagnostics
+  // do not change the refusal or grant any fee/execution authority.
+  const diagnostic=getFeeFailureDiagnostics(candidate);
+  if(diagnostic){
+   annotateFeeFailure(proof,{phase:'authorization',reason:proof.reason},candidate);
+   try{console.warn(JSON.stringify({event:'strata_durable_fee_verification_failed',...diagnostic}));}
+   catch{/* Optional logging cannot replace the original refusal. */}
+  }
+  return proof;
+ }
  // Process-local capability, never serialized or reconstructed from a receipt.
  // Retains the SAME source clock through signing/fences and final send.
  const sourceFresh=()=>{const wall=now(),mono=monotonic(),elapsed=mono-sourceStartedMono;

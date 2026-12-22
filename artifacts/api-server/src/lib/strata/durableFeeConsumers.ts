@@ -5,7 +5,7 @@ import {durableReleaseMatch} from './durableFeeReleaseBinding';
 import {HISTORICAL_FEE_VERSION,HISTORICAL_SOURCE_KIND,historicalBaselineEnabled} from './historicalOwnerFeeBaseline';
 /** Server-only candidate consumers; no route accepts authority substitutions. */
 import {createHash} from 'node:crypto';import {pool} from '@workspace/db';
-import {deployedGitSha} from './deployedGitSha';import {probeCurrentKalshiFeeApi} from './twoSourceFeeEvidence';
+import {deployedGitSha} from './deployedGitSha';import {selectCurrentKalshiMarketTicker} from './twoSourceFeeEvidence';
 import {verifyDurableOwnerFee,verifyDurableOwnerFeeSource,DURABLE_FEE_VERSION} from './durableOwnerFeePolicy';
 export const parseDurableFeeSource=(source:string)=>/^strata-durable-owner-fee:\/\/([a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/i.exec(source)?.[1]??null;
 type Query={query(sql:string,args?:unknown[]):Promise<{rows:Record<string,unknown>[]}>};
@@ -51,7 +51,9 @@ export async function verifyDurableFeeStage(owner:string,account:string,source:s
  WHERE a.id=$1 AND a.owner_user_id=$2::uuid AND p.fee_source_url=$3 AND p.state='APPROVED'`,[account,owner,source]);
  if(r.rows.length!==1)return {ok:false as const,reason:'durable_policy_scope_unverified'};
  let selected=ticker;
- if(!selected){const observation=await probeCurrentKalshiFeeApi();if(!observation.ok)return {ok:false as const,reason:observation.reason};selected=observation.marketTicker;}
+ // Discover identity only. The locked verifier below independently reads all
+ // exact fee metadata once; discovery never supplies or refreshes a fee proof.
+ if(!selected){const observation=await selectCurrentKalshiMarketTicker();if(!observation.ok)return observation;selected=observation.marketTicker;}
  if(!selected)return {ok:false as const,reason:'durable_exact_market_missing'};
  return verifyDurableOwnerFee(db,{owner,account,sha:deployedGitSha(),policyHash:String(r.rows[0].policy_hash)},selected,intent,{},prepareMetadata,finalMetadata?{phase:"FINAL_MARKET",handle:finalMetadata}:undefined);
  }catch{return {ok:false as const,reason:'durable_source_or_market_unavailable'};}

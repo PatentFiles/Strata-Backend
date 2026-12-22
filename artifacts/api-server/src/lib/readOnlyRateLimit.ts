@@ -83,3 +83,73 @@ export function emitReadRateLimitDiagnostic(details: ReadRateLimitDetails): void
     }));
   } catch { /* Optional logging cannot change the fail-closed read result. */ }
 }
+
+const ORIGIN = "https://external-api.kalshi.com";
+
+/** Only the existing unsigned BTC15M metadata and STRIKE quote reads belong to
+ * this budget. Account reads, credentials and order paths never enter it. */
+function publicKalshiEndpoint(path: string): string {
+  if (path === "/markets?series_ticker=KXBTC15M&status=open&limit=5"
+      || /^\/markets\?series_ticker=KXBTC15M&status=open&limit=100(?:&cursor=[^&]*)?$/.test(path)) {
+    return "/trade-api/v2/markets";
+  }
+  if (/^\/markets\/KXBTC15M-[A-Za-z0-9-]+$/.test(path)) return "/trade-api/v2/markets/:ticker";
+  if (/^\/markets\/KXBTC15M-[A-Za-z0-9-]+\/orderbook$/.test(path)) return "/trade-api/v2/markets/:ticker/orderbook";
+  if (path === "/series/KXBTC15M") return "/trade-api/v2/series/KXBTC15M";
+  if (path === "/series/fee_changes?series_ticker=KXBTC15M&show_historical=false") return "/trade-api/v2/series/fee_changes";
+  if (/^\/events\/KXBTC15M-[A-Za-z0-9-]+$/.test(path)) return "/trade-api/v2/events/:ticker";
+  if (/^\/events\/fee_changes\?event_ticker=KXBTC15M-[A-Za-z0-9-]+&limit=100$/.test(path)) return "/trade-api/v2/events/fee_changes";
+  throw Error("public_metadata_rate_limit_scope_invalid");
+}
+
+export function createPublicKalshiReadBackoff(
+  wallNow = Date.now,
+  monotonicNow = () => performance.now(),
+) {
+  const limiter = createReadOnlyRateLimit(wallNow, monotonicNow);
+  let originUntil = 0;
+  let lastNow = 0;
+  const now = () => {
+    const value = monotonicNow();
+    if (!Number.isFinite(value) || value < 0) throw Error("read_rate_limit_clock_invalid");
+    lastNow = Math.max(lastNow, value);
+    return lastNow;
+  };
+  return (path: string) => {
+    const label = publicKalshiEndpoint(path);
+    const before = now();
+    if (originUntil > before) {
+      return { blocked: { provider: "kalshi", endpoint: label, responseReceived: false,
+        retryAfterMs: null, remainingMs: Math.ceil(originUntil - before) } as ReadRateLimitDetails };
+    }
+    const attempt = limiter.begin(ORIGIN + label, label);
+    if (attempt.blocked) return attempt;
+    return {
+      blocked: null,
+      limited(retryAfterHeader: string | null) {
+        const details = attempt.limited(retryAfterHeader);
+        // Preserve each endpoint's existing exponential backoff. Mirroring the
+        // longest deadline avoids escalating one parallel 429 burst once per
+        // endpoint (30s -> 60s -> 120s), while also pausing background quote reads.
+        originUntil = Math.max(originUntil, now() + details.remainingMs);
+        return { ...details, remainingMs: Math.ceil(originUntil - now()) };
+      },
+      // Only the original endpoint state may be cleared by its valid success.
+      // The origin deadline expires naturally; a late in-flight 200 must never
+      // erase a 429 observed by another endpoint.
+      success: attempt.success,
+    };
+  };
+}
+
+// Shared by the isolated Warren fee wrapper and STRIKE public-market reader.
+// Retains only cooldown state per transport, never payloads or financial proof.
+const limiters = new WeakMap<typeof fetch, ReturnType<typeof createPublicKalshiReadBackoff>>();
+export function beginPublicKalshiRead(fetchImpl: typeof fetch, path: string) {
+  let limiter = limiters.get(fetchImpl);
+  if (!limiter) {
+    limiter = createPublicKalshiReadBackoff();
+    limiters.set(fetchImpl, limiter);
+  }
+  return limiter(path);
+}
