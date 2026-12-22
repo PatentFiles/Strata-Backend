@@ -94,3 +94,34 @@ test('a failed diagnostic log cannot replace the original refusal',async()=>{
   assert.equal('retryAuthorized' in result,false);
  }finally{console.warn=warn;}
 });
+
+
+test('failed or ambiguous activation readback cannot trigger a second activation',async()=>{
+ process.env.STRATA_OWNER_SELF_ACTIVATION_ENABLED='true';
+ process.env.STRATA_PROTECTIVE_EXIT_SIGNED_RELEASE='true';
+ for(const mode of ['query_error','ambiguous'] as const){
+  let queries=0,connects=0,signedReads=0;
+  const result=await activateOwnerSelfAccount(owner,body,{sha:()=>sha,scope:()=>({ownerId:owner,accountId:account}),
+   db:{query:async()=>{queries++;if(mode==='query_error')throw Object.assign(Error('private SQL detail'),{code:'57014'});
+    return {rows:[{id:'first'},{id:'second'}]};},connect:async()=>{connects++;throw Error('must not mutate');}},
+   signedEvidence:async()=>{signedReads++;throw Error('must not call exchange');}});
+  assert.equal(result.ok,false);
+  assert.equal(result.reason,mode==='query_error'?'owner_self_activation_readback_unavailable':'owner_self_activation_receipt_ambiguous');
+  assert.equal(queries,1);assert.equal(connects,0);assert.equal(signedReads,0);
+  assert.equal(result.ordersSubmitted,false);assert.equal(result.workerStarted,false);
+ }
+});
+
+test('activation readback diagnostics expose duration and SQLSTATE, never SQL or credentials',async()=>{
+ const messages:string[]=[],info=console.info;
+ console.info=(value:unknown)=>{messages.push(String(value));};
+ try{
+  const result=await ownerSelfActivationOutcome(owner,sha,{query:async()=>{throw Object.assign(Error('secret password and SQL'),{code:'42501'});}});
+  assert.equal(result.outcome,'UNKNOWN');assert.equal(result.reason,'activation_readback_query_failed');
+  assert.equal(messages.length,1);
+  const event=JSON.parse(messages[0]);
+  assert.equal(event.event,'owner_activation_readback');assert.equal(event.sqlState,'42501');
+  assert.ok(Number.isFinite(event.elapsedMs)&&event.elapsedMs>=0);
+  assert.equal(messages[0].includes('secret'),false);assert.equal(messages[0].includes(owner),false);
+ }finally{console.info=info;}
+});

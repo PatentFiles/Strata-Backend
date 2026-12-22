@@ -68,10 +68,10 @@ const validBody=(raw:unknown):raw is {
 /** Readback of a prior COMMIT, including a transaction whose HTTP ACK was
  * lost. Never infer approval from an old SHA or UI cache.
  */
-export async function ownerSelfActivationOutcome(owner:string,sha:string,db:Query=pool){
- if(!UUID.test(owner)||!SHA.test(sha))return {outcome:'UNKNOWN' as const};
- try{
-  const r=await db.query(`SELECT o.id,o.payload,a.id AS account_id,a.execution_enabled,a.kill_switch,
+// The partial activation index bounds this read by owner + release rather
+// than scanning every market observation on each ARM. Native PostgreSQL tests
+// exercise this exact query with a substantial unrelated observation history.
+export const OWNER_SELF_ACTIVATION_OUTCOME_SQL=`SELECT o.id,o.payload,a.id AS account_id,a.execution_enabled,a.kill_switch,
        l.state,l.account_kill,l.arm_requested
     FROM public.v13_production_observation o
     JOIN public.v13_production_account a ON a.id=o.account_id
@@ -85,15 +85,32 @@ export async function ownerSelfActivationOutcome(owner:string,sha:string,db:Quer
     AND l.owner_user_id=a.owner_user_id
     WHERE o.kind='OWNER_SELF_ACCOUNT_ACTIVATED'
     AND o.payload->>'sha'=$2 AND o.payload->>'ownerId'=$1::text
-    ORDER BY o.observed_at DESC LIMIT 2`,[owner,sha]);
-  if(r.rows.length!==1)return {outcome:'UNKNOWN' as const};
+    ORDER BY o.observed_at DESC LIMIT 2`;
+export async function ownerSelfActivationOutcome(owner:string,sha:string,db:Query=pool){
+ if(!UUID.test(owner)||!SHA.test(sha))return {outcome:'UNKNOWN' as const,reason:'activation_scope_invalid' as const};
+ const started=Date.now();
+ const diagnostic=(outcome:string,reason:string,sqlState?:string)=>{
+  try{console.info(JSON.stringify({event:'owner_activation_readback',outcome,reason,
+   elapsedMs:Date.now()-started,...(sqlState?{sqlState}:{})}));}catch{/* Diagnostics never grant authority. */}
+ };
+ try{
+  const r=await db.query(OWNER_SELF_ACTIVATION_OUTCOME_SQL,[owner,sha]);
+  if(r.rows.length!==1){
+   const reason=r.rows.length===0?'activation_receipt_missing' as const:'activation_receipt_ambiguous' as const;
+   diagnostic('UNKNOWN',reason);return {outcome:'UNKNOWN' as const,reason};
+  }
+  diagnostic('RECORDED','activation_receipt_found');
   const a=r.rows[0]!;
   return {outcome:'RECORDED' as const,
    accountId:str(a.account_id),activationId:str(a.id),sha,
    eligibilityCurrent:a.execution_enabled===true&&a.kill_switch===false&&
     a.state==='released'&&a.account_kill===false&&a.arm_requested===false,
    tradingAuthorized:false as const,workerStarted:false as const,ordersSubmitted:false as const};
- }catch{return {outcome:'UNKNOWN' as const};}
+ }catch(error){
+  const safe=ownerActivationFailureDiagnostic(error,'outcome_readback');
+  diagnostic('UNKNOWN','activation_readback_query_failed',safe.sqlState);
+  return {outcome:'UNKNOWN' as const,reason:'activation_readback_query_failed' as const};
+ }
 }
 
 /** Validated financial-control transition. The caller must be the signed AAL2
@@ -122,6 +139,11 @@ export async function activateOwnerSelfAccount(owner:string,raw:unknown,deps:Dep
   const readback=await ownerSelfActivationOutcome(owner,sha,db);
   if(readback.outcome==='RECORDED')
    return no('owner_self_activation_already_recorded_use_readback');
+  // A failed query or ambiguous commit is not evidence that activation never
+  // happened. Only a successful, empty read permits the first activation.
+  if(readback.reason!=='activation_receipt_missing')
+   return no(readback.reason==='activation_receipt_ambiguous'
+    ?'owner_self_activation_receipt_ambiguous':'owner_self_activation_readback_unavailable');
   diagnosticStage='owner_scope';
   const current=await readReleaseOwner(db,owner);
   if(!current.ok)return no(current.reason);

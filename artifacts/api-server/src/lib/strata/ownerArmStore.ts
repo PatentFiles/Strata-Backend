@@ -29,13 +29,16 @@ export function requireArm(value: unknown, reason: string): asserts value {
 
 /** No transaction may report success after an ambiguous commit. Destroy that
  * connection rather than returning its unknown transaction to the pool. */
-export async function armTransaction<T>(db: ArmDatabase, work: (tx: ArmClient) => Promise<T>): Promise<T> {
+export async function armTransaction<T>(db: ArmDatabase, work: (tx: ArmClient) => Promise<T>, compactSetup=false): Promise<T> {
   const tx = await db.connect();
   let committed = false, commitSent = false, discard: Error | undefined;
   try {
-    await tx.query('BEGIN');
-    await tx.query("SET LOCAL lock_timeout='1500ms'");
-    await tx.query("SET LOCAL statement_timeout='12000ms'");
+    if(compactSetup)await tx.query("BEGIN; SET LOCAL lock_timeout='1500ms'; SET LOCAL statement_timeout='12000ms'");
+    else {
+      await tx.query('BEGIN');
+      await tx.query("SET LOCAL lock_timeout='1500ms'");
+      await tx.query("SET LOCAL statement_timeout='12000ms'");
+    }
     const value = await work(tx);
     commitSent = true;
     await tx.query('COMMIT');
@@ -64,6 +67,7 @@ export async function readOwnerArmOutcome(owner: string, requestId: string, db: 
   try {
     const found = await db.query(`SELECT r.request_id::text,r.state,r.stage,r.reason,r.expires_at,
       r.release_commit_sha,r.final_policy_hash,r.final_fee_digest,r.final_stake_cents,st.configured_stake_cents,
+      r.created_at,r.updated_at,COALESCE(to_jsonb(r)->'progress_events','[]'::jsonb) AS progress_events,
       r.control_epoch=a.owner_control_epoch AS current_epoch,
       a.execution_enabled,a.kill_switch,a.blocked_reason,
       p.policy_hash,p.state AS policy_state,a.fee_artifact_digest,
@@ -92,7 +96,9 @@ export async function readOwnerArmOutcome(owner: string, requestId: string, db: 
     // still running. The dashboard reads its independent live worker status.
     return {ok: true as const, version: 'OWNER_ARM_V1' as const, requestId,
       state, stage: String(row.stage), reason, ready, releaseSha: String(row.release_commit_sha),
-      expiresAt: new Date(String(row.expires_at)).toISOString()};
+      expiresAt: new Date(String(row.expires_at)).toISOString(),
+      progress:{startedAt:new Date(String(row.created_at)).toISOString(),
+        stages:Array.isArray(row.progress_events)?row.progress_events:[]}};
   } catch { return armNo('owner_arm_outcome_unavailable'); }
 }
 
@@ -149,11 +155,22 @@ export async function beginOwnerArm(input: {
 }
 
 export async function ownerArmProgress(fence: OwnerArmFence, stage: string, db: ArmDatabase = pool) {
-  return armTransaction(db, async tx => {
-    await assertOwnerArmFence(tx,fence.ownerId);
-    await tx.query(`UPDATE private.strata_owner_arm_attempt SET stage=$3,updated_at=clock_timestamp()
-      WHERE request_id=$1::uuid AND owner_user_id=$2::uuid AND state='PREPARING'`, [fence.requestId,fence.ownerId,stage]);
-  });
+  requireArm(fence.phase==='PREPARING','owner_arm_progress_phase_invalid');
+  // Progress changes diagnostic metadata only. A conditional UPDATE with
+  // batched transaction setup uses three network round trips instead of seven. Financial transitions
+  // still use assertOwnerArmFence inside their account-first transactions;
+  // a concurrent STOP remains authoritative even if this metadata write races.
+  return armTransaction(db,async tx=>{
+  const changed=await tx.query(`UPDATE private.strata_owner_arm_attempt r
+    SET stage=$3,updated_at=clock_timestamp()
+    FROM public.v13_production_account a
+    WHERE r.request_id=$1::uuid AND r.owner_user_id=$2::uuid AND r.state='PREPARING'
+      AND r.execution_account_id=$4 AND r.control_epoch=$5::bigint AND r.release_commit_sha=$6
+      AND r.expires_at>clock_timestamp() AND a.id=r.execution_account_id
+      AND a.owner_user_id=r.owner_user_id AND a.owner_control_epoch=r.control_epoch
+    RETURNING r.request_id`,[fence.requestId,fence.ownerId,stage,fence.accountId,fence.epoch,fence.sha]);
+  requireArm(changed.rows.length===1,'owner_arm_expired_or_interrupted');
+  },true);
 }
 
 export async function blockOwnerArm(fence: OwnerArmFence, reason: string, db: ArmQuery = pool) {
