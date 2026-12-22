@@ -99,6 +99,7 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
 const committedRecross=process.argv[2]==='src/lib/strata/flexRecrossShadow.postgres.test.ts';
 if(committedRecross){
   if(process.argv.length!==3)throw Error('isolated_recross_arguments');
+  env.STRATA_TEST_COMMITTED_RECROSS='committed_v1';
   env.STRATA_OFFLINE_ORDERS_DISABLED='true';
   env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED='false';
 }
@@ -348,6 +349,7 @@ try {
     } else if(warrenIsolation)run(process.execPath,['scripts/bundle-warren-runtime-tests.mjs',testFile,join(root,'acceptance.cjs')]);
     else run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
       ["exec", "esbuild", testFile, "--bundle", "--platform=node", "--format=cjs",
+    ...(committedRecross?["--define:__STRATA_DISPOSABLE_COMMITTED_RECROSS__=true"]:[]),
     ...(managedRelease?["--define:__STRATA_BUILD__="+JSON.stringify({revision:(schedulerOnly?"1":"2").repeat(40),tree:(schedulerOnly?"a":"b").repeat(40),dirty:false,provenance:"git-at-build"})]:[]),
     ...(generationFixture?["--define:__STRATA_BUILD__="+JSON.stringify({revision:"2".repeat(40),tree:"3".repeat(40),dirty:false})]:[]),
     `--outfile=${root}/acceptance.cjs`, "--external:pg-native", "--external:pdfjs-dist",

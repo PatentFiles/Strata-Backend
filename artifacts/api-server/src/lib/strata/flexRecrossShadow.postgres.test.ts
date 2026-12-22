@@ -1,3 +1,7 @@
+import pg from 'pg';
+import { ProductionExecutor } from '../v13-production/executor';
+import { inspectRecrossCash } from '../v13EntryCashRisk';
+import { inspectCommitted, inspectionBudget, type CommittedInspection } from './committedRecrossInspection';
 // Executable only in the disposable test harness. This contract never exports or
 // issues authority. Even a successful FINAL can produce only a shadow receipt.
 import assert from 'node:assert/strict';
@@ -54,13 +58,19 @@ const market = 'KXBTC15M-TEST',
 const origin = 'https://synthetic.invalid';
 const nonceIssuer = 'urn:fixture:committed-recross';
 const variant = 'DIRECT_CHAMPION_FLEX_ALL_IN_V1';
-after(() => pool.end());
+const workerUrl = new URL(db);
+workerUrl.username = 'v13_inspection_worker';
+const worker = new pg.Pool({ connectionString: workerUrl.href, max: 3 });
+after(async () => {
+  await worker.end();
+  await pool.end();
+});
 
 function check(condition: unknown, label: string): asserts condition {
   if (!condition) throw Error(label);
 }
-async function atomic<T>(fn: (tx: PoolClient) => Promise<T>) {
-  const tx = await pool.connect();
+async function atomic<T>(fn: (tx: PoolClient) => Promise<T>, client = pool) {
+  const tx = await client.connect();
   try {
     await tx.query('BEGIN');
     const value = await fn(tx);
@@ -74,7 +84,7 @@ async function atomic<T>(fn: (tx: PoolClient) => Promise<T>) {
   }
 }
 
-// No migrations or grants. Only the columns read by the real native check,
+// No migrations. Only the disposable worker can use the inspection entry point,
 // and a separate inert projection for the proposed committed-state protocol.
 async function setup() {
   const actual = (
@@ -121,8 +131,34 @@ async function setup() {
       execution_authority boolean NOT NULL DEFAULT false CHECK(NOT execution_authority));
     CREATE TABLE shadow_slot(account_id text, market text, original_id text UNIQUE, receipt uuid UNIQUE,
       pin text NOT NULL, reserved bigint NOT NULL CHECK(reserved>0), state text NOT NULL
-      CHECK(state IN ('OBSERVED','CHECKED_WITHOUT_SUBMIT')), PRIMARY KEY(account_id,market));
+      CHECK(state IN ('OBSERVED','CLAIM_CHECKED','CHECKED_WITHOUT_SUBMIT')), PRIMARY KEY(account_id,market));
+    CREATE ROLE v13_inspection_worker LOGIN NOSUPERUSER NOINHERIT NOBYPASSRLS;
+    GRANT USAGE ON SCHEMA private TO v13_inspection_worker;
+    GRANT SELECT ON v13_production_position, v13_production_observation TO v13_inspection_worker;
+    GRANT SELECT, INSERT, UPDATE(state) ON shadow_slot TO v13_inspection_worker;
+    -- Disposable non-orders only. The inspector cannot insert into the parent.
+    CREATE TABLE inspection_stub (
+      CHECK(request IS NULL AND client_order_id IS NULL AND exchange_order_id IS NULL AND
+            state IS NOT NULL AND state IN ('PREPARED','DISPATCHED') AND kind='ENTRY')
+    ) INHERITS (v13_production_intent);
+    GRANT INSERT ON inspection_stub TO v13_inspection_worker;
   `);
+  for (const relation of [
+    'configured',
+    'saved',
+    'ready',
+    'active',
+    'private.kalshi_account_worker_lease',
+    'v13_production_intent',
+    'strata_direct_entry_source',
+  ]) {
+    // A no-value column permits native FOR SHARE / FOR UPDATE, without
+    // delegating mutation of any real field to the synthetic reader.
+    await pool.query(
+      'ALTER TABLE ' + relation + ' ADD COLUMN lock_only boolean NOT NULL DEFAULT false CHECK(NOT lock_only)',
+    );
+    await pool.query('GRANT SELECT, UPDATE(lock_only) ON ' + relation + ' TO v13_inspection_worker');
+  }
 }
 
 type Mode = typeof variant | typeof CLASS_IOC_V2;
@@ -392,7 +428,7 @@ async function locked(
   );
   // Commit the START observation in the identity. Later observations must be
   // independently current; requiring their digests to stay equal breaks recross.
-  const pin = digest({ scope: row.scope, lease: x.lease, start: row.start_cash_digest });
+  const pin = digest({ scope: row.scope, lease: x.lease, start: row.start_cash_digest, proof: row.proof });
   check(phase === 'START' ? row.start_cash_digest === row.evidence_digest : priorPin === pin, 'pin_changed');
   return { cents, pin, cash: row.cash_micros, evidence: row.evidence_digest };
 }
@@ -524,7 +560,7 @@ function project(x: Fixture, cents: number, b: ReturnType<typeof book>, observed
   const incumbent = planCashBoundEntry(input);
   if (x.mode === CLASS_IOC_V2) {
     check(cents === 1500 && incumbent.ok, 'legacy_scope');
-    return { ceiling, proof: incumbent.cashRisk, selected: incumbent.feeEvidence };
+    return { ceiling, proof: incumbent.cashRisk, selected: incumbent.feeEvidence, input };
   }
   // Preserve the negative control: the shipped planner STILL denies a larger Flex stake.
   if (cents !== 1500)
@@ -552,7 +588,7 @@ function project(x: Fixture, cents: number, b: ReturnType<typeof book>, observed
       Math.ceil((count * cap) / 10000) <= cents,
     'budget_changed',
   );
-  return { ceiling, proof, selected };
+  return { ceiling, proof, selected, input };
 }
 
 test('isolated settled-zero recross, committed revision and fee-inclusive stake, no transport', async (t) => {
@@ -832,7 +868,180 @@ test('isolated settled-zero recross, committed revision and fee-inclusive stake,
           await tx.query('ROLLBACK TO SAVEPOINT control');
         }
       });
-    return { x, scope, inspect, final, source, gate, previous, current, legacyClaimControl };
+    // Separate three worker transactions. The input amount and saved revision
+    // travel in the START pin. Only a shadow receipt may survive a transaction.
+    const claimId = randomUUID();
+    type Fault =
+      | 'reserve'
+      | 'source'
+      | 'missing_final'
+      | 'stake'
+      | 'invalid_pin'
+      | 'stale_book'
+      | 'late_fee'
+      | 'wrong_revision'
+      | 'bad_depth'
+      | 'wrong_tx'
+      | 'released_ticket'
+      | 'no_selector'
+      | 'aligned_reserve'
+      | 'balance'
+      | 'other_order'
+      | 'stale_history'
+      | 'other_client_id';
+    let leaked: CommittedInspection | undefined;
+    const native = async (phase: CommittedInspection['stage'], fault?: Fault) =>
+      atomic(async (tx) => {
+        const binding = await locked(tx, x, scope, pin, phase === 'PREPARE' ? 'PREPARE' : 'FINAL');
+        check(binding.evidence === digest(newer) && binding.cash === newer.cashMicros, 'evidence_changed');
+        return inspectCommitted(
+          tx,
+          x.account,
+          x.id,
+          fault === 'invalid_pin' ? digest('different') : pin,
+          phase,
+          async (w) => {
+            const startBook = book(x, w.cents, now + 2175, 0.5, '100');
+            const oracle = project(x, w.cents, startBook, source.entry_offer);
+            if (fault === 'wrong_tx')
+              await atomic(
+                async (other) =>
+                  gate.inspectCommittedClaim(
+                    w,
+                    other,
+                    account as never,
+                    source,
+                    x.policy,
+                    Date.now(),
+                    undefined,
+                    oracle.ceiling,
+                  ),
+                worker,
+              );
+            if (fault === 'released_ticket') inspectionBudget(leaked!, oracle.ceiling);
+            if (fault === 'no_selector') {
+              const original = process.env.STRATA_TEST_COMMITTED_RECROSS;
+              try {
+                delete process.env.STRATA_TEST_COMMITTED_RECROSS;
+                inspectionBudget(w, oracle.ceiling);
+              } finally {
+                process.env.STRATA_TEST_COMMITTED_RECROSS = original;
+              }
+            }
+            leaked = w;
+            const computed = inspectRecrossCash(w, {
+              ...oracle.input,
+              budgetCents: fault === 'stake' ? w.cents - 1 : w.cents,
+            });
+            assert.equal(computed.executionAuthority, false);
+            assert.deepEqual(computed.proof, oracle.proof);
+            const { proof } = computed;
+            const stored = { ...startBook, fee: computed.fee };
+            const reserve = String(proof.plannedAllInCents * 10000);
+            const sealed = digest({ pin: w.pin, revision: w.revision, source, origin, proof, claimId });
+            const args = [x.account, market, x.originalId, x.nonce, sealed, reserve];
+            if (phase === 'PREPARE') {
+              await gate.inspectCommittedClaim(
+                w,
+                tx,
+                account as never,
+                source,
+                x.policy,
+                Date.now(),
+                undefined,
+                oracle.ceiling,
+              );
+              const saved = await tx.query(
+                `INSERT INTO shadow_slot VALUES($1,$2,$3,$4,$5,$6,'OBSERVED')
+            ON CONFLICT DO NOTHING RETURNING pin`,
+                args,
+              );
+              check(saved.rowCount === 1, 'duplicate_recross');
+              return proof;
+            }
+            const last = phase === 'CLAIM' ? 'OBSERVED' : 'CLAIM_CHECKED';
+            const slot = await tx.query(
+              `SELECT pin FROM shadow_slot WHERE account_id=$1 AND market=$2 AND
+          original_id=$3 AND receipt=$4 AND pin=$5 AND reserved=$6 AND state=$7 FOR UPDATE`,
+              [...args, last],
+            );
+            check(slot.rowCount === 1, 'slot_changed');
+            const rowReserve = fault === 'aligned_reserve' ? String(BigInt(reserve) - 1n) : reserve;
+            const activeAccount = { ...account, reserved_micros: rowReserve };
+            await tx.query('SAVEPOINT inert_claim');
+            try {
+              await tx.query(
+                `INSERT INTO inspection_stub
+            (id,account_id,kind,market,side,policy_hash,crossing_key,direct_source_id,
+             state,terminal,cancel_attempted,filled_hundredths,reserved_micros)
+            VALUES($1,$2,'ENTRY',$3,'YES',$4,$5,$6,$7,false,false,0,$8)`,
+                [
+                  claimId,
+                  x.account,
+                  market,
+                  x.policy,
+                  source.crossing_key,
+                  fault === 'source' ? randomUUID() : source.id,
+                  phase === 'CLAIM' ? 'PREPARED' : 'DISPATCHED',
+                  fault === 'reserve' ? String(BigInt(reserve) + 1n) : rowReserve,
+                ],
+              );
+              const claim = { id: claimId, reserved: rowReserve };
+              if (phase === 'CLAIM') {
+                await gate.inspectCommittedClaim(
+                  w,
+                  tx,
+                  activeAccount as never,
+                  source,
+                  x.policy,
+                  Date.now(),
+                  { ...claim, state: 'PREPARED' },
+                  oracle.ceiling,
+                );
+              } else {
+                const latest = book(
+                  x,
+                  w.cents,
+                  now + 2200,
+                  x.signal === 'CONFIRM' ? 0.53 : 0.52,
+                  fault === 'bad_depth' ? '1' : '100',
+                );
+                if (fault === 'stale_book') latest.observedAtMs = Date.now() - 5001;
+                if (fault === 'late_fee') latest.fee = { ...latest.fee, verifiedAtMs: Date.now() - 5001 };
+                const history = structuredClone(final);
+                if (fault === 'balance') history.cashMicros = String(BigInt(final.cashMicros) - 1n);
+                if (fault === 'other_order') history.orders[0]!.orderId = randomUUID();
+                if (fault === 'stale_history') history.observedAtMs = now + 1750;
+                if (fault === 'other_client_id') history.orders[0]!.request.clientOrderId = 'v13p-' + randomUUID();
+                const checked = await ProductionExecutor.inspectCommittedRecrossFinal(
+                  w,
+                  tx,
+                  gate,
+                  activeAccount as never,
+                  source,
+                  oracle.ceiling,
+                  stored,
+                  latest,
+                  fault === 'missing_final' ? (undefined as never) : history,
+                  claim,
+                  { pin, revision: fault === 'wrong_revision' ? w.revision - 1 : w.revision, proof },
+                );
+                assert.deepEqual(checked, { executionAuthority: false, outcome: 'CHECKED_WITHOUT_SUBMIT' });
+              }
+            } finally {
+              await tx.query('ROLLBACK TO SAVEPOINT inert_claim');
+            }
+            const checked = await tx.query(
+              `UPDATE shadow_slot SET state=$3
+          WHERE account_id=$1 AND market=$2 AND state=$4 RETURNING pin`,
+              [x.account, market, phase === 'CLAIM' ? 'CLAIM_CHECKED' : 'CHECKED_WITHOUT_SUBMIT', last],
+            );
+            check(checked.rowCount === 1, 'already_checked');
+            return proof;
+          },
+        );
+      }, worker);
+    return { x, scope, inspect, final, source, gate, previous, current, legacyClaimControl, native, pin };
   }
 
   for (const [cents, mode, contracts, total] of [
@@ -1039,6 +1248,128 @@ test('isolated settled-zero recross, committed revision and fee-inclusive stake,
     ]);
     await assert.rejects(inspect('FINAL'), /scope_changed/);
   });
+  await t.test('disposable worker cannot issue, mutate, revoke or store an order', async () => {
+    const privileges = (
+      await worker.query(`SELECT current_user=session_user AND session_user='v13_inspection_worker'
+      AND NOT has_table_privilege('saved','INSERT') AND NOT has_column_privilege('saved','scope','UPDATE')
+      AND NOT has_table_privilege('active','INSERT') AND NOT has_column_privilege('active','revoked','UPDATE')
+      AND NOT has_column_privilege('configured','cents','UPDATE') AND NOT has_column_privilege('ready','started','UPDATE')
+      AND NOT has_table_privilege('v13_production_intent','INSERT') AS ok`)
+    ).rows[0];
+    assert.equal(privileges.ok, true);
+    await assert.rejects(worker.query('UPDATE active SET revoked=true'), /permission denied/);
+    const { x, pin } = await scenario(2001);
+    await assert.rejects(
+      atomic((tx) => inspectCommitted(tx, x.account, x.id, pin, 'PREPARE', async () => null)),
+      /recross_inspection_role/,
+    );
+  });
+  for (const [cents, signal] of [
+    [2001, 'SCOUT'],
+    [2503, 'SCOUT'],
+    [1739, 'CONFIRM'],
+    [503, 'SCOUT'],
+  ] as const) {
+    await t.test('shared planner, native claim and worker final check ' + cents + ' ' + signal, async () => {
+      const { native } = await scenario(cents, variant, signal);
+      const proof = await native('PREPARE');
+      assert.equal(proof.budgetCents, cents);
+      assert.ok(proof.plannedAllInCents <= cents);
+      assert.equal(proof.limitMicros, signal === 'SCOUT' ? 520000 : 530000);
+      await assert.rejects(native('PREPARE'), /duplicate_recross/);
+      const claimed = await Promise.allSettled([native('CLAIM'), native('CLAIM')]);
+      assert.deepEqual(claimed.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+      assert.equal(claimed.find((r) => r.status === 'rejected')?.reason.message, 'slot_changed');
+      assert.deepEqual(await native('FINAL'), proof);
+      await assert.rejects(native('FINAL'), /slot_changed/);
+    });
+  }
+  for (const [fault, stage, reason] of [
+    ['invalid_pin', 'PREPARE', /recross_inspection_pin/],
+    ['wrong_tx', 'PREPARE', /recross_inspection_inactive/],
+    ['no_selector', 'PREPARE', /recross_inspection_off/],
+    ['stake', 'PREPARE', /recross_inspection_budget/],
+    ['released_ticket', 'CLAIM', /recross_inspection_inactive/],
+    ['source', 'CLAIM', /native_recross_claim_changed/],
+    ['reserve', 'CLAIM', /native_recross_claim_changed/],
+    ['source', 'FINAL', /native_recross_claim_changed/],
+    ['reserve', 'FINAL', /native_recross_claim_changed/],
+    ['aligned_reserve', 'FINAL', /direct_class_wire_terms_changed/],
+    ['balance', 'FINAL', /recross_inspection_final_history/],
+    ['other_order', 'FINAL', /native_recross_signed_order_changed/],
+    ['other_client_id', 'FINAL', /native_recross_signed_order_changed/],
+    ['stale_history', 'FINAL', /recross_inspection_final_history/],
+    ['wrong_revision', 'FINAL', /production_pinned_stake_changed_or_unproven/],
+    ['missing_final', 'FINAL', /recross_inspection_claim_scope/],
+    ['stale_book', 'FINAL', /direct_class_wire_terms_changed/],
+    ['late_fee', 'FINAL', /direct_class_wire_terms_changed/],
+    ['bad_depth', 'FINAL', /direct_class_wire_terms_changed/],
+  ] as const)
+    await t.test('closed ' + stage + ' ' + fault, async () => {
+      const { native } = await scenario(2503);
+      if (stage !== 'PREPARE') await native('PREPARE');
+      if (stage === 'FINAL') await native('CLAIM');
+      await assert.rejects(native(stage, fault), reason);
+    });
+  await t.test('incumbent receipt cannot select the Flex checker', async () => {
+    const { native } = await scenario(1500, CLASS_IOC_V2);
+    await assert.rejects(native('PREPARE'), /recross_inspection_scope/);
+  });
+  for (const [reason, sql] of [
+    ['revoked', 'UPDATE active SET revoked=true WHERE request_id=$1'],
+    ['same cents and different revision', 'UPDATE configured SET revision=revision+1 WHERE account_id=$1'],
+    ['fee model withdrawn', 'UPDATE configured SET fee_active=false WHERE account_id=$1'],
+    ['credential withdrawn', 'UPDATE configured SET credential=NULL WHERE account_id=$1'],
+    ['lost cash headroom', 'UPDATE configured SET cash_micros=20009999 WHERE account_id=$1'],
+    ['other exposure', 'INSERT INTO v13_production_position VALUES($1,1,1)'],
+    ['STOP', 'UPDATE configured SET stopped=true WHERE account_id=$1'],
+    ['new lease', 'UPDATE private.kalshi_account_worker_lease SET fencing_token=10 WHERE execution_account_id=$1'],
+    ['absent', 'DELETE FROM active WHERE request_id=$1'],
+    ['UNKNOWN', "UPDATE v13_production_intent SET state='UNKNOWN',terminal=false WHERE account_id=$1"],
+    ['partial', 'UPDATE v13_production_intent SET filled_hundredths=1 WHERE account_id=$1'],
+    [
+      'no post',
+      "UPDATE v13_production_intent SET state='PROVEN_NOT_POSTED',exchange_order_id=NULL WHERE account_id=$1",
+    ],
+  ] as const)
+    await t.test('race after CLAIM ' + reason, async () => {
+      const { native, x } = await scenario(2001);
+      await native('PREPARE');
+      await native('CLAIM');
+      const writer = await pool.connect();
+      try {
+        await writer.query('BEGIN');
+        await writer.query('SELECT 1 FROM configured WHERE account_id=$1 FOR UPDATE', [x.account]);
+        await writer.query(sql, [sql.includes('request_id') ? x.id : x.account]);
+        const rejected = assert.rejects(native('FINAL'), /scope_changed|native_recross_original_or_slot_invalid/);
+        let waiting = false;
+        for (let j = 0; j < 100 && !waiting; j++) {
+          waiting = (
+            await writer.query(`SELECT EXISTS(SELECT FROM pg_stat_activity WHERE
+            datname=current_database() AND usename='v13_inspection_worker'
+            AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS blocked`)
+          ).rows[0].blocked;
+          if (!waiting) await new Promise((r) => setTimeout(r, 3));
+        }
+        await writer.query('COMMIT');
+        await rejected;
+        assert.ok(waiting);
+      } finally {
+        await writer.query('ROLLBACK');
+        writer.release();
+      }
+      assert.equal(
+        (await pool.query('SELECT state FROM shadow_slot WHERE account_id=$1', [x.account])).rows[0].state,
+        'CLAIM_CHECKED',
+      );
+    });
+  await t.test('native code rechecks BRTI and signed history on final', async () => {
+    const { native } = await scenario(2503);
+    await native('PREPARE');
+    await native('CLAIM');
+    t.mock.timers.tick(2851);
+    await assert.rejects(native('FINAL'), /native_recross_release_or_clock_changed/);
+  });
   await t.test('same observation and expired BRTI cannot be reused', async () => {
     const { inspect, gate, source, previous, current } = await scenario(2001);
     assert.equal(gate.identify({ ...source, fresh_cross: false }, previous), null);
@@ -1056,7 +1387,7 @@ test('isolated settled-zero recross, committed revision and fee-inclusive stake,
   assert.equal(
     (await pool.query(`SELECT count(*)::int AS n FROM shadow_slot WHERE state='CHECKED_WITHOUT_SUBMIT'`)).rows[0]
       .n,
-    6,
+    10,
   );
   assert.equal((await pool.query('SELECT count(*)::int AS n FROM active WHERE execution_authority')).rows[0].n, 0);
   assert.equal(
