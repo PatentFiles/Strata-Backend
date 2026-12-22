@@ -71,3 +71,49 @@ for (const [inner,label] of [
   const raw='Changes applied\n'+inner+'\nERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL\n::error::DO_NOT_PRINT';
   assert.equal(report('reader',raw),'STRATA_PAIR_FAILURE reader bundle '+label);
 });
+import {failure,owned} from './unix-preflight.mjs';
+import {report as site} from './reader-assertion.mjs';
+const dir = { uid:1000, mode:0o40700, isDirectory:()=>true };
+const sock = { uid:1000, mode:0o140600, isSocket:()=>true };
+test('reader directory and socket must have exact permissions, type and owner',()=>{
+  assert.ok(owned(dir,1000,false) && owned(sock,1000,true));
+  for (const [st,socket] of [[dir,false],[sock,true]]){
+    assert.equal(owned(st,1001,socket),false);
+    assert.equal(owned({...st,mode:st.mode|0o010},1000,socket),false);
+    assert.equal(owned({...st,mode:st.mode|0o4000},1000,socket),false);
+    assert.equal(owned({...st,isDirectory:()=>false,isSocket:()=>false},1000,socket),false);
+  }
+});
+test('Unix preflight reports only known stage and error class',()=>{
+  for(const step of ['directory','listen','mode','connect','close','cleanup']){
+    assert.equal(failure(step,{code:'EPERM',message:'untrusted'}),'STRATA_UNIX node '+step+' eperm');
+  }
+  assert.equal(failure('directory',null),'STRATA_UNIX node directory scope');
+  assert.equal(failure('listen',{code:'EACCES'}),'STRATA_UNIX node listen eacces');
+  assert.equal(failure('unexpected\n::warning::',{code:'hidden'}),'STRATA_UNIX node unknown other');
+});
+test('only exact single-source assertion sites have a label',()=>{
+  const release={fixtureRelease:'2c7929fc256515415dd68e06ffc694a7b1e2a764',
+    tree:'f46e336e09aca5835bd961e2cb3dfe82ac34e2d8',executionAuthority:'NONE'};
+  const prefix=JSON.stringify(release)+'\nERR_ASSERTION\n';
+  const raw=i=>'    at fn (/synthetic/acceptance.cjs:'+i+':1)\n';
+  const map=new Map([[90,'R273'],[91,'R303'],[92,'R500'],[93,'R040']]);
+  for (const [i,want] of [[90,'R273 host_mount'],[91,'R303 restricted_role'],[92,'R500 paired_probe']])
+    assert.equal(site(prefix+raw(i)+'::warning::private',map),'STRATA_READER_SITE '+want);
+  for(const value of [prefix+raw(90)+raw(91),prefix+raw(93),prefix+raw(94),
+    prefix.replace(release.tree,'bad')+raw(90),prefix+prefix+raw(91),
+    prefix.replace('NONE','other')+raw(90),prefix.replace('ERR_ASSERTION','')+raw(90),
+    prefix+raw(90)+'x'.repeat(1_000_000)])
+    assert.equal(site(value,map),'STRATA_READER_SITE UNKNOWN');
+});
+test('shared assertions retain the exact restart or denial caller only when unambiguous',()=>{
+  const raw=(...ids)=>'{"fixtureRelease":"2c7929fc256515415dd68e06ffc694a7b1e2a764","tree":"f46e336e09aca5835bd961e2cb3dfe82ac34e2d8","executionAuthority":"NONE"}\nAssertionError\n'+
+    ids.map(i=>'    at fn (/sample/acceptance.cjs:'+i+':1)\n').join('');
+  const sites=Object.assign(new Map([[1,'R273'],[2,'R130'],[3,'R427']]),
+    {callers:new Map([[4,'C391'],[5,'C463'],[6,'C507'],[7,'C401'],[8,'C432']])});
+  for(const i of [4,5,6])
+    assert.equal(site(raw(1,i),sites),'STRATA_READER_SITE R273 host_mount '+sites.callers.get(i));
+  assert.equal(site(raw(2,7),sites),'STRATA_READER_SITE R130 denied_route C401');
+  assert.equal(site(raw(3,8),sites),'STRATA_READER_SITE R427 enroll_restart C432');
+  for(const body of [raw(1,4,5),raw(2,4),raw(3,6)])assert.equal(site(body,sites),'STRATA_READER_SITE UNKNOWN');
+});
