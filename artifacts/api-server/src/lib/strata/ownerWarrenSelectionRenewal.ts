@@ -1,6 +1,7 @@
 import {randomUUID} from "node:crypto";
 import {pool} from "@workspace/db";
 import {STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH} from "../strategies/warrenStrikeIdentity";
+import {hasRecordedOwnerPolicyApproval} from "../strategies/ownerApprovedPolicyRenewal";
 import {ownerArmFence,assertOwnerArmFence} from "./ownerArmContext";
 import {armTransaction,requireArm,type ArmDatabase} from "./ownerArmStore";
 
@@ -19,7 +20,7 @@ export async function renewWarrenReleaseOnArm(scope:Scope,db:ArmDatabase=pool):P
     await assertOwnerArmFence(tx,scope.ownerId); // Account lock, then attempt lock.
     const rows=(await tx.query(`SELECT s.bot_id,s.bot_fingerprint,s.policy_hash,s.release_sha,
       s.revision::text,a.kill_switch,a.execution_enabled,a.reserved_micros::text,
-      a.blocked_reason,p.state AS policy_state,p.policy_hash AS approved_policy_hash,
+      a.blocked_reason,p.id AS policy_id,p.state AS policy_state,p.policy_hash AS approved_policy_hash,
       w.state AS lease_state,w.arm_requested,w.account_kill
       FROM private.strata_owner_bot_selection s
       JOIN public.v13_production_account a ON a.id=s.execution_account_id
@@ -35,14 +36,20 @@ export async function renewWarrenReleaseOnArm(scope:Scope,db:ArmDatabase=pool):P
     const s=rows[0]!;
     const sameBot=s.bot_id===STRIKE_WARREN_BOT&&s.bot_fingerprint===STRIKE_WARREN_BOT_HASH;
     const samePolicy=s.policy_hash===scope.policyHash&&s.approved_policy_hash===scope.policyHash&&s.policy_state==="APPROVED";
+    // A previous explicit owner risk SAVE can supersede the bot's selected
+    // policy without changing the selected algorithm. Verify its immutable
+    // consent receipt and exact old/new policy chain *inside* this fenced tx.
+    const approvedChange=!samePolicy&&s.approved_policy_hash===scope.policyHash&&s.policy_state==="APPROVED"&&
+      await hasRecordedOwnerPolicyApproval(tx,{owner:scope.ownerId,account:scope.accountId,
+        policyId:String(s.policy_id),policyHash:scope.policyHash,selectedPolicyHash:String(s.policy_hash)});
     const stopped=s.kill_switch===true&&s.execution_enabled===false&&
       s.blocked_reason===null&&String(s.reserved_micros)==="0"&&s.arm_requested===false&&
       ((s.lease_state==="released"&&s.account_kill===false)||
        (s.lease_state==="killed"&&s.account_kill===true));
-    requireArm(sameBot&&samePolicy&&stopped,"owner_arm_bot_release_terms_unverified");
+    requireArm(sameBot&&(samePolicy||approvedChange)&&stopped,"owner_arm_bot_release_terms_unverified");
     const revision=Number(s.revision);
     requireArm(Number.isSafeInteger(revision)&&revision>0,"owner_arm_bot_release_revision_unverified");
-    if(s.release_sha===scope.releaseSha){
+    if(s.release_sha===scope.releaseSha&&samePolicy){
       requireArm(revision===scope.botRevision,"owner_arm_bot_release_revision_changed");
       return;
     }
@@ -57,12 +64,12 @@ export async function renewWarrenReleaseOnArm(scope:Scope,db:ArmDatabase=pool):P
     requireArm(strike.length===1&&strike[0]!.strategy_id===STRIKE_WARREN_BOT&&
       strike[0]!.release_sha===old,"owner_arm_bot_release_binding_unverified");
     const updated=await tx.query(`UPDATE private.strata_owner_bot_selection
-      SET release_sha=$3,revision=revision+1,approved_at=clock_timestamp()
+      SET release_sha=$3,policy_hash=$9,revision=revision+1,approved_at=clock_timestamp()
       WHERE execution_account_id=$1 AND owner_user_id=$2::uuid
         AND bot_id=$4 AND bot_fingerprint=$5 AND policy_hash=$6
         AND release_sha=$7 AND revision=$8 RETURNING revision::text`,
       [scope.accountId,scope.ownerId,scope.releaseSha,STRIKE_WARREN_BOT,
-       STRIKE_WARREN_BOT_HASH,scope.policyHash,old,revision]);
+       STRIKE_WARREN_BOT_HASH,s.policy_hash,old,revision,scope.policyHash]);
     requireArm(updated.rows.length===1&&Number(updated.rows[0]!.revision)===scope.botRevision,
       "owner_arm_bot_release_commit_unverified");
     const bound=await tx.query(`UPDATE private.strata_owner_strike_selection
