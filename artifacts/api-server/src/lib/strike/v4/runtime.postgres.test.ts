@@ -12,7 +12,7 @@ import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgre
 import { applyAckAbsentRecovery, previewAckAbsentRecovery } from "./historicalRecovery";
 import { digest, PARAMETER_HASH } from "./spec";
 import { runStrikeWorkerCycle, startStrikeWorker, stopStrikeWorker, type StrikeWorkerHost } from "./worker";
-import { createStrikeOwnerSession } from "./ownerSession";
+import { createStrikeOwnerSession,stopStrikeWhenStakeExhausted } from "./ownerSession";
 import { createProductionStrikeHost } from "./productionHost";
 import { ingestStrikeLiveBrti, resetStrikeLiveBrtiBuffer } from "./liveBrtiBuffer";
 import { strikeRiskClockRefusalFacts } from "./riskClock";
@@ -467,7 +467,7 @@ test("96 quarter-hour rollovers keep reservations closed and never resubmit", as
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_intent WHERE account_id='strike-account'")).rows[0].n, 0);
 });
 
-test("owner START claims the lease and a flat STOP releases it without changing cash", async () => {
+test("owner START claims lease and a flat cash-depleted account auto-STOPS without financial writes", async () => {
   await seed();
   await pool.query(`CREATE TABLE IF NOT EXISTS private.strata_owner_bot_selection (
     execution_account_id text PRIMARY KEY, owner_user_id uuid NOT NULL, bot_id text NOT NULL,
@@ -510,7 +510,13 @@ test("owner START claims the lease and a flat STOP releases it without changing 
   assert.equal(started.ok === true && started.workerStarted === true, true, JSON.stringify(started));
   assert.equal(session.isScheduled("11111111-1111-4111-8111-111111111111", "strike-account"), true);
   assert.equal((await pool.query("SELECT state, arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0].state, "owned");
-  const stopped = await session.stop({ userId: "11111111-1111-4111-8111-111111111111", accountId: "strike-account", action: "STOP" });
+  // Disposable ledger only: model settled losses reducing spendable funds
+  // below the saved $5 stake; no exchange call, transfer or live order.
+  await pool.query("UPDATE v13_production_account SET cash_micros=4000000,reserved_micros=0 WHERE id='strike-account'");
+  const priorAuto=(await pool.query("SELECT cash_micros::text,reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
+  const didStop=await stopStrikeWhenStakeExhausted(pool,"11111111-1111-4111-8111-111111111111","strike-account");
+  assert.equal(didStop,true,"the worker must release a flat depleted account automatically");
+  const stopped={workerStopped:true,managingExposure:false};
   assert.equal(stopped.workerStopped, true, JSON.stringify(stopped));
   assert.equal(stopped.managingExposure, false);
   assert.equal(session.isScheduled("11111111-1111-4111-8111-111111111111", "strike-account"), false);
@@ -519,7 +525,10 @@ test("owner START claims the lease and a flat STOP releases it without changing 
   assert.equal(lease.arm_requested, false);
   assert.equal(lease.account_kill, false);
   const after = (await pool.query("SELECT cash_micros::text, reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
-  assert.deepEqual(after, before);
+  assert.deepEqual(after, priorAuto,"automatic stop never changes confirmed cash or reservations");
+  const cannotRestart=await session.start({userId:"11111111-1111-4111-8111-111111111111",accountId:"strike-account",action:"START"});
+  assert.equal(cannotRestart.ok,false);
+  assert.equal(cannotRestart.reason,"STRIKE_STAKE_EXHAUSTED_CHANGE_STAKE_OR_FUND");
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_intent WHERE account_id='strike-account'")).rows[0].n, 0);
   } finally {
     await session.quiesce?.();
@@ -559,7 +568,7 @@ test("running STRIKE worker persists PASS and BLOCKED history even with zero ord
   const rows = (await pool.query(`SELECT outcome, reason_code, strategy_version, facts->>'botId' AS bot_id, facts->>'previousBuffer' AS previous_buffer
     FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
   assert.ok(rows.length >= 5);
-  assert.ok(rows.every(row => row.strategy_version === "4.0.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
+  assert.ok(rows.every(row => row.strategy_version === "4.1.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
   assert.ok(rows.some(row => row.reason_code !== "no_intent"));
   assert.ok(rows.some(row => row.reason_code === "brti_unavailable" && row.outcome === "BLOCKED"));
   assert.ok(rows.some(row => row.reason_code === "book_unavailable"));

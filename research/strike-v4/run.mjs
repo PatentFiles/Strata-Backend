@@ -11,7 +11,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const api = resolve(here, '../../artifacts/api-server');
 const require = createRequire(join(api, 'package.json'));
 const { buildSync } = require('esbuild');
-const dir = 'src/lib/strike/v4';
+const dir = 'src/lib/strike/v4_0';
+const activeDir = 'src/lib/strike/v4';
 const files = ['spec', 'market', 'models', 'economics', 'engine', 'lifecycle', 'production'].map(name => `${dir}/${name}.ts`);
 const [command, ...args] = process.argv.slice(2);
 const load = path => JSON.parse(readFileSync(path, 'utf8'), checkJsonPrecision);
@@ -34,14 +35,14 @@ try {
   const core = join(out, relative('src', dir));
   const { STRIKE, PARAMETER_HASH, digest } = require(join(core, 'spec.cjs'));
   const { evaluate } = require(join(core, 'engine.cjs'));
-  const implementationHash = digest(inputs.map(f => [f, sha(readFileSync(join(api, f), 'utf8').replaceAll('\r\n', '\n'))]));
+  const implementationHash = digest(inputs.map(f => [f.replace('/v4_0/', '/v4/'), sha(readFileSync(join(api, f), 'utf8').replaceAll('\r\n', '\n'))]));
   const identity = { strategyId: STRIKE.id, version: STRIKE.version, parameterHash: PARAMETER_HASH, implementationHash };
   if (command === 'identity') {
     emit({ ...identity, inputs, executionAuthority: STRIKE.executionAuthority });
   } else if (command === 'test') {
-    bundle([`${dir}/engine.test.ts`, `${dir}/lifecycle.test.ts`, `${dir}/runtime.test.ts`, `${dir}/strikeLiveDecision.test.ts`, `${dir}/liveBrtiBuffer.test.ts`, 'src/routes/strikeV4.test.ts'], ['express', 'pg', 'pg-native']);
-    const child = spawnSync(process.execPath, ['--test', join(core, 'engine.test.cjs'),
-      join(core, 'lifecycle.test.cjs'), join(core, 'runtime.test.cjs'), join(core, 'strikeLiveDecision.test.cjs'), join(core, 'liveBrtiBuffer.test.cjs'), join(out, 'routes/strikeV4.test.cjs'),
+    bundle([`${activeDir}/engine.test.ts`, `${activeDir}/lifecycle.test.ts`, `${activeDir}/runtime.test.ts`, `${activeDir}/strikeLiveDecision.test.ts`, `${activeDir}/liveBrtiBuffer.test.ts`, 'src/routes/strikeV4.test.ts'], ['express', 'pg', 'pg-native']);
+    const child = spawnSync(process.execPath, ['--test', join(out, relative('src', activeDir), 'engine.test.cjs'),
+      join(out, relative('src', activeDir), 'lifecycle.test.cjs'), join(out, relative('src', activeDir), 'runtime.test.cjs'), join(out, relative('src', activeDir), 'strikeLiveDecision.test.cjs'), join(out, relative('src', activeDir), 'liveBrtiBuffer.test.cjs'), join(out, 'routes/strikeV4.test.cjs'),
       join(here, 'validate.test.mjs'), join(here, 'recorder.test.mjs'),
       join(here, 'calibration.test.mjs'), join(here, 'qualification.test.mjs'),
       join(here, 'service.test.mjs'), join(here, 'brtiConsume.test.mjs'),

@@ -9,7 +9,7 @@ const api = resolve(here, '../../artifacts/api-server');
 const require = createRequire(join(api, 'package.json'));
 const sha = value => createHash('sha256').update(value).digest('hex');
 const hashed = ['spec', 'market', 'models', 'economics', 'engine', 'lifecycle', 'production']
-  .map(name => `src/lib/strike/v4/${name}.ts`);
+  .map(name => `src/lib/strike/v4_0/${name}.ts`);
 
 let cached = null;
 
@@ -35,12 +35,13 @@ export function loadDecisionCore() {
         throw new Error(`Unexpected strategy dependency: ${file}`);
     }
     bundle(buildSync, ['src/lib/strike/v4/marketFeed.ts', 'src/lib/warren-value/v3/fees.ts'], out);
-    const core = join(out, relative('src', 'src/lib/strike/v4'));
+    const core = join(out, relative('src', 'src/lib/strike/v4_0'));
     const spec = require(join(core, 'spec.cjs'));
     const engine = require(join(core, 'engine.cjs'));
-    const feed = require(join(core, 'marketFeed.cjs'));
+    const feed = require(join(out, relative('src', 'src/lib/strike/v4'), 'marketFeed.cjs'));
     const fees = require(join(out, 'lib/warren-value/v3/fees.cjs'));
-    const implementationHash = spec.digest(inputs.map(file => [file, sha(readFileSync(join(api, file), 'utf8').replaceAll('\r\n', '\n'))]));
+    const implementationHash = spec.digest(inputs.map(file => [file.replace('/v4_0/', '/v4/'),
+      sha(readFileSync(join(api, file), 'utf8').replaceAll('\r\n', '\n'))]));
     cached = {
       evaluate: engine.evaluate,
       buildMarketInput: feed.buildMarketInput,

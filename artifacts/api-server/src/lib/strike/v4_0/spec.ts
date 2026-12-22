@@ -1,0 +1,49 @@
+import { createHash } from "node:crypto";
+import { canonical } from "../../warren-value/v3/spec";
+import { IMPLEMENTATION_SHA256 } from "../../warren-value/v3/implementation";
+
+// Research hypotheses only. The immutable V3 digest binds the reused pure math,
+// clock checks and book reconstruction, NOT a Warren policy or trading identity.
+export const STRIKE = Object.freeze({
+  schema: "STRIKE_CONFIG_V4",
+  id: "strike-quantitative-v4",
+  version: "4.0.0",
+  mathSource: IMPLEMENTATION_SHA256,
+  series: "KXBTC15M",
+  roundingDigits: 2,
+  comparison: "greater_or_equal",
+  durationMs: 900_000,
+  windowMs: 60_000,
+  maxBasisSkewMs: 1_000,
+  maxAgeMs: 3_000,
+  maxBookAgeMs: 1_000,
+  minRemainingMs: 5_000,
+  shortVolSeconds: 15,
+  quietRatioPpm: 750_000,
+  volatileRatioPpm: 1_500_000,
+  missingDiscoveryPpm: 20_000,
+  slippageMicros: 2_500,
+  maxRiskAgeMs: 1_000,
+  cooldownMs: 5_000,
+  minEdgeMicros: 10_000,
+  exitBufferMicros: 5_000,
+  uncertaintyFloorPpm: 30_000,
+  volatilityStressPpm: 250_000,
+  kellyDivisor: 4,
+  concentrationPpm: 10_000,
+  correlatedPpm: 50_000,
+  takerRatePpm: 70_000,
+  // quadratic, multiplier 1, no maker surcharge. Other fee classes refused.
+  makerRatePpm: 0,
+  executionAuthority: "NONE",
+} as const);
+
+export const digest = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
+export const PARAMETER_HASH = digest(STRIKE);
+export function check(ok: unknown, reason: string): asserts ok {
+  if (!ok) throw new Error(`strike_${reason}`);
+}
+export function verifyConfig(config: unknown) {
+  check(digest(config) === PARAMETER_HASH, "unreviewed_configuration");
+  return STRIKE;
+}
