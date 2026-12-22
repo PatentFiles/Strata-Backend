@@ -1,0 +1,44 @@
+{
+  "base": "04a254aa65987613e1c33f09a9622ef3406a4859",
+  "baseTree": "63eb29a490fad2caeca5d5e7a36b54c10f749c36",
+  "stages": [
+    [
+      "cb1390e7799ef75fc3247bd96d0d1bb440f8ef61",
+      "6cccf729c982cad4d9ba9ff3cf31527d443e5e71",
+      "04a254aa65987613e1c33f09a9622ef3406a4859",
+      "77e1a0dd05688c5ece7564fdd5287aeb6ac8c54532512916bff4c6cdfec9f484"
+    ],
+    [
+      "0d48e0484c279018715fcec61414a0ab110fb349",
+      "1c9850c76a26d090e65a767ef44d8b369839d796",
+      "cb1390e7799ef75fc3247bd96d0d1bb440f8ef61",
+      "fb9beba67bfdc694a54b25897e74f3f7dde700c2a7e113b508ed42372a4ddd5c"
+    ],
+    [
+      "1ea5d0693e5f70b7efbba45c88cead5dc2e3640c",
+      "1569f0c7ce733e3dd53a8c88ca8cb8bcb49a0af5",
+      "0d48e0484c279018715fcec61414a0ab110fb349",
+      "c9354b15d52ebe20f4b6e608573deff82bee067b0f77a06391d96eb62ce1d96f"
+    ]
+  ],
+  "manifests": {
+    "build": {
+      "source": "b4ff0b72e3ea20fcd9f60f7c0c44cf88a769031f3e18c1b4e7d74131fbe12706",
+      "artifact": "be9dc1e9ce82bee85a83abf895d0850c1fcffcba83d85ebe95294b424d049058"
+    },
+    "direct-owner-private": {
+      "source": "1922be53e4df31b1e43f82355ad1ee7d050329e15502138763c6313b3edc3e76",
+      "artifact": "991b2babc693577d4af06e1c5d523040b7304117965c0307c80fc4f22a2ab3bb"
+    },
+    "private-reader": {
+      "source": "b57ed7de902af0942f2cd3609f48eb18cd81cf4ec01e1e7a82b2c2d7d00320e4",
+      "artifact": "ddf147cb08f33532fa068e9798f88a1cf2760a9f89b6f291234f5af4a5448efe"
+    }
+  },
+  "baseline": "e72b69e0ee0b99257b72df512e84ac32dc355f8e4ed08c375650b38055be6f68",
+  "gates": {
+    "artifacts/api-server/scripts/champion-warren-nonregression.test.mjs": "858d51e83ce419b5dbecb7a146ef2146f5d1f76d58825b1c3bf24579b3321422",
+    "artifacts/api-server/scripts/runtime-role-matrix.test.mjs": "acd76e8a67c2a2065a932dbedb475335feda695198fec63235acbc15c5e09faa",
+    "scripts/railway-release.test.mjs": "7ea927be5ac2ca8d9bd7e79e5ac8e686be28a1a498684c642a7e780784e959de"
+  }
+}
