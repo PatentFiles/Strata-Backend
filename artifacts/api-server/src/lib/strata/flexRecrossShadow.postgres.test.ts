@@ -1,3 +1,4 @@
+import { reviewOnlySchema } from './committedIssuerContract.postgres.fixture';
 import pg from 'pg';
 import { ProductionExecutor } from '../v13-production/executor';
 import { inspectRecrossCash } from '../v13EntryCashRisk';
@@ -167,7 +168,12 @@ const sessionKeys = generateKeyPair('ES256'),
   proofKeys = generateKeyPair('ES256');
 
 // Real owner/session verification with a disposable JWKS and no network.
-async function asOwner<T>(owner: string, sid: string, fn: (sessionDigest: string) => Promise<T>, aal = 'aal2') {
+async function asOwner<T>(
+  owner: string,
+  sid: string,
+  fn: (sessionDigest: string, close: () => void) => Promise<T>,
+  aal = 'aal2',
+) {
   const pair = await sessionKeys;
   const token = await new SignJWT({ role: 'authenticated', aal, session_id: sid })
     .setProtectedHeader({ alg: 'ES256' })
@@ -195,7 +201,7 @@ async function asOwner<T>(owner: string, sid: string, fn: (sessionDigest: string
   });
   let result: Promise<T> | undefined;
   await requireUser(req as never, res as never, () => {
-    result = fn(authenticatedArmSession(owner).digest);
+    result = fn(authenticatedArmSession(owner).digest, () => res.emit('close'));
   });
   check(result, 'session_required');
   try {
@@ -274,48 +280,70 @@ function binding(x: Fixture, session: string) {
   };
 }
 type Binding = ReturnType<typeof binding>;
-async function seed(x: Fixture, startingCash: string) {
-  const scope = await asOwner(x.owner, x.sid, async (session) => binding(x, session));
-  const proof = await new SignJWT({ commitment: digest(scope), executionAuthority: false })
-    .setProtectedHeader({ alg: 'ES256' })
-    .setSubject(x.owner)
-    .setIssuer(nonceIssuer)
-    .setAudience('shadow-only')
-    .setJti(x.nonce)
-    .setExpirationTime('2m')
-    .sign((await proofKeys).privateKey);
-  await atomic(async (tx) => {
-    await tx.query('INSERT INTO saved(nonce,scope,proof) VALUES ($1,$2,$3)', [x.nonce, scope, proof]);
-    await tx.query(`INSERT INTO configured VALUES($1,$2,$3,$4,$5,$6,10,$7,$8,false,45000000,0,$9,$10,true,true)`, [
-      x.account,
-      x.owner,
-      x.revision,
-      x.cents,
-      x.policy,
-      x.mode,
-      sha,
-      key,
-      startingCash,
-      Date.now() - 50,
-    ]);
-    await tx.query('INSERT INTO ready(id,nonce,scope,deadline) VALUES ($1,$2,$3,$4)', [
-      x.id,
-      x.nonce,
-      scope,
-      Date.now() + 30000,
-    ]);
-    await tx.query(
-      `INSERT INTO private.kalshi_account_worker_lease VALUES
+async function seed(x: Fixture, startingCash: string, capture = false) {
+  return asOwner(x.owner, x.sid, async (session) => {
+    const scope = binding(x, session);
+    const proof = await new SignJWT({ commitment: digest(scope), executionAuthority: false })
+      .setProtectedHeader({ alg: 'ES256' })
+      .setSubject(x.owner)
+      .setIssuer(nonceIssuer)
+      .setAudience('shadow-only')
+      .setJti(x.nonce)
+      .setExpirationTime('2m')
+      .sign((await proofKeys).privateKey);
+    await atomic(async (tx) => {
+      await tx.query('INSERT INTO saved(nonce,scope,proof) VALUES ($1,$2,$3)', [x.nonce, scope, proof]);
+      await tx.query(
+        `INSERT INTO configured VALUES($1,$2,$3,$4,$5,$6,10,$7,$8,false,45000000,0,$9,$10,true,true)`,
+        [x.account, x.owner, x.revision, x.cents, x.policy, x.mode, sha, key, startingCash, Date.now() - 50],
+      );
+      await tx.query('INSERT INTO ready(id,nonce,scope,deadline) VALUES ($1,$2,$3,$4)', [
+        x.id,
+        x.nonce,
+        scope,
+        Date.now() + 30000,
+      ]);
+      await tx.query(
+        `INSERT INTO private.kalshi_account_worker_lease VALUES
       ($1,$2,$3,null,8,'released',clock_timestamp(),false,false,$4)`,
-      [x.account, x.owner, x.financial, key],
-    );
+        [x.account, x.owner, x.financial, key],
+      );
+      if (capture) {
+        const verified = await jwtVerify(proof, (await proofKeys).publicKey, {
+          algorithms: ['ES256'],
+          issuer: nonceIssuer,
+          audience: 'shadow-only',
+          subject: x.owner,
+          requiredClaims: ['exp', 'jti'],
+        });
+        check(
+          verified.payload.jti === x.nonce &&
+            verified.payload.commitment === digest(scope) &&
+            verified.payload.executionAuthority === false,
+          'invalid_signed_scope',
+        );
+        await tx.query(
+          `INSERT INTO review_only.origin(request_id,saved_id,account_id,owner_id,release_sha,
+        scope,saved_xid,proof_hash,slot,financial,reviewed_at,expires_at)
+        SELECT $1,nonce,$2,$3,$4,scope,xmin,sha256(convert_to(proof,'UTF8')),$5,$6,clock_timestamp(),
+          to_timestamp($7) FROM saved WHERE nonce=$8 AND xmin::text=pg_current_xact_id()::text`,
+          [x.id, x.account, x.owner, sha, x.custody, x.financial, verified.payload.exp, x.nonce],
+        );
+        await tx.query(
+          `INSERT INTO review_only.custody(request_id,slot,binding,valid_until)
+        VALUES($1,$2,$3,clock_timestamp()+interval '2 minutes')`,
+          [x.id, x.custody, scope.binding],
+        );
+      }
+      check(authenticatedArmSession(x.owner).digest === session, 'save_session_changed');
+    });
+    return scope;
   });
-  return scope;
 }
 
 // Consume READY once, under the verified live request's synthetic session.
 // Never use a mutable configured amount as an authorization or a missing-mode default.
-async function start(x: Fixture, session: string) {
+async function start(x: Fixture, session: string, receipt?: string) {
   return atomic(async (tx) => {
     const scope = binding(x, session);
     await tx.query('SELECT 1 FROM configured WHERE account_id=$1 FOR UPDATE', [x.account]);
@@ -341,6 +369,8 @@ async function start(x: Fixture, session: string) {
       [x.account, x.lease.holderId, x.lease.fencingToken],
     );
     check(changed.rowCount === 1, 'lease_changed');
+    if (receipt !== undefined) await witnessTestStart(tx, x, receipt);
+    check(authenticatedArmSession(x.owner).digest === session, 'start_session_changed');
     return candidate.pin;
   });
 }
@@ -591,12 +621,456 @@ function project(x: Fixture, cents: number, b: ReturnType<typeof book>, observed
   return { ceiling, proof, selected, input };
 }
 
+// Synthetic login sessions. Never a SET ROLE, DSN import or live signer.
+function isolatedLogin(role: 'v13_check_owner' | 'v13_check_worker') {
+  const u = new URL(db!);
+  u.username = role;
+  return new pg.Pool({ connectionString: u.toString(), max: 2, connectionTimeoutMillis: 2000 });
+}
+const ownerCheck = isolatedLogin('v13_check_owner'),
+  workerCheck = isolatedLogin('v13_check_worker');
+after(async () => {
+  await ownerCheck.end();
+  await workerCheck.end();
+});
+
+// The private route accepts exactly one request ID. Its owner is the verified
+// subject. No request fields carry a release, session, expiry, amount or limit.
+async function recordReview(owner: string, body: Record<string, unknown>, afterLock?: () => void) {
+  check(
+    Object.keys(body).length === 1 &&
+      typeof body.requestId === 'string' &&
+      /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.requestId),
+    'request_shape',
+  );
+  const current = authenticatedArmSession(owner);
+  return atomic(async (tx) => {
+    await tx.query("SET LOCAL lock_timeout='2s'");
+    const r = await tx.query(`SELECT review_only.record($1,$2,$3,$4,$5) AS id`, [
+      owner,
+      body.requestId,
+      current.digest,
+      current.expires,
+      sha,
+    ]);
+    check(r.rowCount === 1 && r.rows[0].id, 'review_refused');
+    afterLock?.();
+    const beforeCommit = authenticatedArmSession(owner);
+    check(
+      beforeCommit.expires === current.expires && beforeCommit.digest === current.digest,
+      'review_session_changed',
+    );
+    return String(r.rows[0].id);
+  }, ownerCheck);
+}
+
+async function readyForReview(cents = 2001) {
+  const x = context(cents, variant, 'SCOUT');
+  const scope = await seed(x, digest('review cash ' + x.account), true);
+  const submit = () => asOwner(x.owner, x.sid, () => recordReview(x.owner, { requestId: x.id }));
+  return { x, scope, submit };
+}
+
+// This INSERT is performed by the independent synthetic START actor only,
+// inside its existing test transaction after its signed, released-lease check.
+// The two review sessions cannot start, create, update or rebind a claim.
+async function witnessTestStart(tx: PoolClient, x: Fixture, receipt: string) {
+  // Acquire custody before sampling wall time. An immutable receipt cannot
+  // extend its lifetime by waiting behind an uncommitted revocation.
+  await tx.query("SET LOCAL lock_timeout='2s'");
+  await tx.query('SELECT 1 FROM review_only.custody WHERE request_id=$1 FOR SHARE', [x.id]);
+  const inserted = await tx.query(
+    `INSERT INTO review_only.observed_start
+    (request_id,receipt_id,holder,fence,start_cash,claim_xid)
+    SELECT b.id,q.id,w.holder_id,w.fencing_token,g.start_cash_digest,pg_current_xact_id()
+    FROM review_only.receipt q JOIN review_only.origin o ON o.request_id=q.request_id AND o.saved_id=q.saved_id
+    JOIN review_only.custody c ON c.request_id=o.request_id AND c.slot=o.slot
+    JOIN public.ready b ON b.id=o.request_id AND b.nonce=o.saved_id AND b.scope=o.scope
+    JOIN public.active g ON g.request_id=b.id AND g.scope=o.scope AND g.nonce=b.nonce
+    JOIN public.configured a ON a.account_id=o.account_id AND a.own=o.owner_id
+    JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.account_id AND w.owner_user_id=a.own
+    WHERE b.id=$1 AND q.id=$2 AND q.written_xid<>pg_current_xact_id() AND b.started
+      AND q.valid_before>clock_timestamp() AND NOT q.execution_authority AND NOT g.execution_authority AND NOT g.revoked
+      AND q.scope_hash=sha256(convert_to(o.scope::text,'UTF8')||o.proof_hash)
+      AND g.start_cash_digest=q.cash_at_review AND g.start_cash_digest=a.evidence_digest
+      AND g.xmin::text=pg_current_xact_id()::text AND b.xmin::text=g.xmin::text AND w.xmin::text=g.xmin::text
+      AND w.fencing_token=q.released_token+1 AND w.holder_id=$3 AND w.state='owned' AND w.arm_requested AND NOT w.account_kill
+      AND c.valid_until>clock_timestamp() AND c.binding=o.scope->'binding' AND NOT c.revoked
+    FOR SHARE OF c,o`,
+    [x.id, receipt, x.lease.holderId],
+  );
+  check(inserted.rowCount === 1, 'start_receipt_refused');
+}
+
+type ReviewedRun = Awaited<ReturnType<typeof readyForReview>> & { receipt: string; pin: string };
+async function reviewedRun(cents = 2001): Promise<ReviewedRun> {
+  const ready = await readyForReview(cents);
+  const { x } = ready;
+  const receipt = await ready.submit();
+  const pin = await asOwner(x.owner, x.sid, (s) => start(x, s, receipt));
+  return { ...ready, receipt, pin };
+}
+const checkSql = 'SELECT review_only.check_final($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS status';
+function reviewArgs(run: ReviewedRun) {
+  const { x, scope, receipt } = run;
+  return [
+    x.owner,
+    x.id,
+    receipt,
+    sha,
+    x.lease.holderId,
+    x.lease.fencingToken,
+    x.revision,
+    x.cents,
+    x.policy,
+    scope.ownerSessionDigest,
+  ];
+}
+async function checkFinal(run: ReviewedRun, after?: () => Promise<void>, args = reviewArgs(run)) {
+  return atomic(async (tx) => {
+    await tx.query("SET LOCAL lock_timeout='2s'");
+    const result = await tx.query(checkSql, args);
+    check(result.rows[0]?.status === 'INERT_REVIEW_MATCH', 'final_review_refused');
+    if (after) await after();
+    // Every final recheck repeats current facts under the same lock.
+    const last = await tx.query(checkSql, args);
+    check(last.rows[0]?.status === 'INERT_REVIEW_MATCH', 'final_review_refused');
+    return { executionAuthority: false, orders: 0 };
+  }, workerCheck);
+}
+async function waitingFor(holder: PoolClient, expected: string) {
+  for (let i = 0; i < 140; i++) {
+    const r = await holder.query(
+      `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+      AND usename=$1 AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS blocked`,
+      [expected],
+    );
+    if (r.rows[0].blocked) return;
+    await new Promise((res) => setTimeout(res, 4));
+  }
+  throw Error('did_not_observe_lock');
+}
+
 test('isolated settled-zero recross, committed revision and fee-inclusive stake, no transport', async (t) => {
   await setup();
   let attempted = 0;
   t.mock.method(globalThis, 'fetch', async () => {
     attempted++;
     throw Error('transport_forbidden');
+  });
+  await atomic(async (tx) => {
+    await tx.query(reviewOnlySchema);
+  });
+
+  await t.test('inert assurance logins have one call each and cannot touch account or approval rows', async () => {
+    for (const [dbPool, role, issuerLogin] of [
+      [ownerCheck, 'v13_check_owner', true],
+      [workerCheck, 'v13_check_worker', false],
+    ] as const) {
+      const meta = await dbPool.query(
+        `SELECT current_user=session_user AND session_user=$1 AND NOT rolsuper
+        AND NOT rolinherit AND NOT rolbypassrls AND NOT rolcreaterole AND NOT rolcreatedb
+        AND NOT EXISTS(SELECT FROM pg_auth_members WHERE roleid=r.oid OR member=r.oid)
+        AND NOT has_schema_privilege('review_only','CREATE')
+        AND NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname IN ('private','public','review_only') AND c.relkind IN ('r','p','v')
+          AND (has_any_column_privilege(c.oid,'SELECT,INSERT,UPDATE,REFERENCES')
+            OR has_table_privilege(c.oid,'DELETE,TRUNCATE,TRIGGER')))
+        AND (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+          WHERE n.nspname='review_only' AND has_function_privilege(p.oid,'EXECUTE'))=1
+        AND has_function_privilege('review_only.record(uuid,uuid,text,bigint,text)','EXECUTE')=$2
+        AND has_function_privilege('review_only.check_final(uuid,uuid,uuid,text,text,bigint,bigint,integer,text,text)','EXECUTE')<>$2 AS ok
+        FROM pg_roles r WHERE rolname=current_user`,
+        [role, issuerLogin],
+      );
+      assert.equal(meta.rows[0]?.ok, true);
+      for (const attempt of [
+        'SELECT 1 FROM review_only.receipt',
+        'UPDATE configured SET cents=1 WHERE false',
+        'UPDATE active SET execution_authority=true WHERE false',
+        'INSERT INTO review_only.observed_start DEFAULT VALUES',
+      ]) {
+        await assert.rejects(dbPool.query(attempt), /permission denied/);
+      }
+    }
+    const acl = await pool.query(`SELECT bool_and(NOT rolcanlogin AND NOT rolsuper AND NOT rolbypassrls
+      AND NOT rolinherit AND NOT rolcreaterole AND NOT rolcreatedb AND
+      NOT has_table_privilege(oid,'public.active','INSERT') AND
+      NOT has_column_privilege(oid,'public.configured','cents','UPDATE') AND
+      NOT has_table_privilege(oid,'review_only.observed_start','INSERT') AND
+      NOT has_table_privilege(oid,'review_only.receipt','UPDATE,DELETE') AND
+      has_table_privilege(oid,'review_only.receipt','INSERT')=(rolname='v13_check_writer')) AS ok,
+      count(*)::int AS n FROM pg_roles WHERE rolname IN ('v13_check_writer','v13_check_reader')`);
+    assert.deepEqual(acl.rows[0], { ok: true, n: 2 });
+    await assert.rejects(
+      pool
+        .query(`SELECT review_only.record(NULL,NULL,NULL,NULL,NULL) AS result`)
+        .then((r) => check(r.rows[0].result, 'no_admin_fallback')),
+      /no_admin_fallback/,
+    );
+  });
+  await t.test('only AAL2 owner, same session, one identifier and a still-open request may record', async () => {
+    const { x, submit } = await readyForReview();
+    const call = (who: string, sid: string, aal = 'aal2') =>
+      asOwner(who, sid, () => recordReview(who, { requestId: x.id }), aal);
+    await assert.rejects(call(x.owner, x.sid, 'aal1'), /session_refused/);
+    await assert.rejects(call(randomUUID(), x.sid), /review_refused/);
+    await assert.rejects(call(x.owner, randomUUID()), /review_refused/);
+    await assert.rejects(
+      asOwner(x.owner, x.sid, () => recordReview(x.owner, { requestId: x.id, cents: 1 })),
+      /request_shape/,
+    );
+    await assert.rejects(recordReview(x.owner, { requestId: x.id }), /owner_arm_current_session_required/);
+    await assert.rejects(
+      asOwner(x.owner, x.sid, (_, close) => recordReview(x.owner, { requestId: x.id }, close)),
+      /owner_arm_current_session_required/,
+    );
+    const row = await pool.query('SELECT started FROM ready WHERE id=$1', [x.id]);
+    assert.equal(row.rows[0].started, false);
+    assert.equal(
+      (await pool.query('SELECT count(*)::int AS n FROM review_only.receipt WHERE request_id=$1', [x.id])).rows[0]
+        .n,
+      0,
+    );
+    const results = await Promise.allSettled([submit(), submit()]);
+    assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+    assert.equal(results.find((r) => r.status === 'rejected')?.reason.message, 'review_refused');
+    await assert.rejects(submit(), /review_refused/);
+    assert.deepEqual(
+      (
+        await pool.query(
+          `SELECT NOT q.execution_authority AND NOT b.started AND
+      NOT EXISTS(SELECT FROM active g WHERE g.request_id=b.id) AS inert FROM review_only.receipt q
+      JOIN ready b ON b.id=q.request_id WHERE b.id=$1`,
+          [x.id],
+        )
+      ).rows,
+      [{ inert: true }],
+    );
+  });
+  await t.test('owner closes while waiting for account lock and the inserted receipt rolls back', async () => {
+    const { x } = await readyForReview();
+    const blocker = await pool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT 1 FROM configured WHERE account_id=$1 FOR UPDATE', [x.account]);
+      let close: (() => void) | undefined;
+      const pending = assert.rejects(
+        asOwner(x.owner, x.sid, (_, disconnect) => {
+          close = disconnect;
+          return recordReview(x.owner, { requestId: x.id });
+        }),
+        /owner_arm_current_session_required/,
+      );
+      await waitingFor(blocker, 'v13_check_owner');
+      close!();
+      await blocker.query('COMMIT');
+      await pending;
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+    }
+    assert.equal((await pool.query('SELECT 1 FROM review_only.receipt WHERE request_id=$1', [x.id])).rowCount, 0);
+  });
+  for (const [name, sql] of [
+    ['current release drift', 'UPDATE configured SET release_sha=NULL WHERE account_id=$1'],
+    ['predecessor revision', 'UPDATE configured SET revision=revision-1 WHERE account_id=$1'],
+    ['configured cents', 'UPDATE configured SET cents=cents+1 WHERE account_id=$1'],
+    ['stale evidence', 'UPDATE configured SET observed_ms=observed_ms-5000 WHERE account_id=$1'],
+    ['future evidence', 'UPDATE configured SET observed_ms=observed_ms+60000 WHERE account_id=$1'],
+    ['custody replacement', 'UPDATE review_only.custody SET slot=gen_random_uuid() WHERE request_id=$1'],
+    ['revoked identity', 'UPDATE review_only.custody SET revoked=true WHERE request_id=$1'],
+    ['expired READY', 'UPDATE ready SET deadline=1 WHERE id=$1'],
+    [
+      'owned lease',
+      "UPDATE private.kalshi_account_worker_lease SET state='owned',arm_requested=true WHERE execution_account_id=$1",
+    ],
+    ['open exposure', 'INSERT INTO public.v13_production_position VALUES($1,1,1)'],
+    ['fee withdrawn', 'UPDATE configured SET fee_active=false WHERE account_id=$1'],
+    ['previous epoch', 'UPDATE configured SET epoch=epoch+1 WHERE account_id=$1'],
+    [
+      'wrong original nonce',
+      "UPDATE ready SET scope=jsonb_set(scope,'{nonce}',to_jsonb(gen_random_uuid())) WHERE id=$1",
+    ],
+  ] as const)
+    await t.test('issue refuses ' + name, async () => {
+      const { x, submit } = await readyForReview();
+      await pool.query(sql, [sql.includes('account_id') || sql.startsWith('INSERT') ? x.account : x.id]);
+      await assert.rejects(submit(), /review_refused/);
+    });
+  await t.test('change between review and claim rolls back START and leaves lease released', async () => {
+    const { x, submit } = await readyForReview();
+    const receipt = await submit();
+    await pool.query('UPDATE review_only.custody SET revoked=true WHERE request_id=$1', [x.id]);
+    await assert.rejects(
+      asOwner(x.owner, x.sid, (s) => start(x, s, receipt)),
+      /start_receipt_refused/,
+    );
+    const r = await pool.query(
+      `SELECT NOT b.started AND w.state='released' AND NOT w.arm_requested
+      AND NOT EXISTS(SELECT FROM active g WHERE g.request_id=b.id) AS unchanged
+      FROM ready b JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=$2 WHERE b.id=$1`,
+      [x.id, x.account],
+    );
+    assert.equal(r.rows[0].unchanged, true);
+  });
+  for (const cents of [2001, 2503])
+    await t.test('same inert receipt across owner, claim and worker ' + cents, async () => {
+      const run = await reviewedRun(cents);
+      const { x, scope, pin } = run;
+      const fresh = digest('refreshed ' + x.id);
+      await pool.query('UPDATE configured SET evidence_digest=$2, observed_ms=$3 WHERE account_id=$1', [
+        x.account,
+        fresh,
+        Date.now() - 5,
+      ]);
+      const witness = await atomic((tx) => locked(tx, x, scope, pin, 'FINAL'), worker);
+      assert.equal(witness.cents, cents);
+      assert.equal(witness.evidence, fresh);
+      assert.deepEqual(await checkFinal(run), { executionAuthority: false, orders: 0 });
+      for (const [index, value] of [
+        randomUUID(),
+        randomUUID(),
+        randomUUID(),
+        'b'.repeat(40),
+        randomUUID(),
+        '10',
+        x.revision + 1,
+        cents + 1,
+        digest('different'),
+        digest('other session'),
+      ].entries()) {
+        const args = reviewArgs(run);
+        args[index] = value;
+        await assert.rejects(checkFinal(run, undefined, args), /final_review_refused/);
+      }
+      await assert.rejects(run.submit(), /review_refused/);
+      await assert.rejects(
+        pool.query('DELETE FROM review_only.receipt WHERE id=$1', [run.receipt]),
+        /immutable_shadow_receipt/,
+      );
+    });
+  for (const [label, sql] of [
+    ['STOP', 'UPDATE configured SET stopped=true WHERE account_id=$1'],
+    ['revoked', 'UPDATE active SET revoked=true WHERE request_id=$1'],
+    ['replaced custody', 'UPDATE review_only.custody SET slot=gen_random_uuid() WHERE request_id=$1'],
+    ['stale cash', 'UPDATE configured SET observed_ms=observed_ms-6000 WHERE account_id=$1'],
+    ['new reserve', 'UPDATE configured SET reserved_micros=1 WHERE account_id=$1'],
+    ['insufficient cash', 'UPDATE configured SET cash_micros=0 WHERE account_id=$1'],
+    ['binding no longer exact', "UPDATE review_only.custody SET binding='{}' WHERE request_id=$1"],
+    ['new revision', 'UPDATE configured SET revision=revision+1 WHERE account_id=$1'],
+    [
+      'replaced lease',
+      'UPDATE private.kalshi_account_worker_lease SET holder_id=gen_random_uuid()::text WHERE execution_account_id=$1',
+    ],
+    [
+      'new fencing token',
+      'UPDATE private.kalshi_account_worker_lease SET fencing_token=fencing_token+1 WHERE execution_account_id=$1',
+    ],
+    ['credential change', 'UPDATE configured SET credential=NULL WHERE account_id=$1'],
+    ['withdrawn fee', 'UPDATE configured SET fee_active=false WHERE account_id=$1'],
+  ] as const)
+    await t.test('independent locked final refuses ' + label, async () => {
+      const run = await reviewedRun();
+      await pool.query(sql, [sql.includes('request_id') ? run.x.id : run.x.account]);
+      await assert.rejects(checkFinal(run), /final_review_refused/);
+    });
+  await t.test('worker final holds the account lock and then sees a committed STOP', async () => {
+    const run = await reviewedRun();
+    await checkFinal(run, async () => {
+      const writer = await pool.connect();
+      try {
+        await writer.query('BEGIN');
+        await writer.query("SET LOCAL lock_timeout='100ms'");
+        await assert.rejects(
+          writer.query('UPDATE configured SET stopped=true WHERE account_id=$1', [run.x.account]),
+          (e: unknown) => (e as { code?: string }).code === '55P03',
+        );
+      } finally {
+        await writer.query('ROLLBACK');
+        writer.release();
+      }
+    });
+    await pool.query('UPDATE configured SET stopped=true WHERE account_id=$1', [run.x.account]);
+    await assert.rejects(checkFinal(run), /final_review_refused/);
+  });
+
+  await t.test('expiry during a held READY lock cannot leave a review receipt', async () => {
+    const { x, submit } = await readyForReview();
+    const hold = await pool.connect();
+    try {
+      await hold.query('BEGIN');
+      await hold.query(
+        'UPDATE ready SET deadline=floor(extract(epoch FROM clock_timestamp())*1000)+450 WHERE id=$1',
+        [x.id],
+      );
+      const check = assert.rejects(submit(), /review_refused/);
+      await waitingFor(hold, 'v13_check_owner');
+      await hold.query('SELECT pg_sleep(0.5)');
+      await hold.query('COMMIT');
+      await check;
+      assert.equal(
+        (await pool.query('SELECT 1 FROM review_only.receipt WHERE request_id=$1', [x.id])).rowCount,
+        0,
+      );
+    } finally {
+      await hold.query('ROLLBACK');
+      hold.release();
+    }
+  });
+  await t.test('first worker check rejects custody expiring while blocked on independent START row', async () => {
+    const run = await reviewedRun();
+    const hold = await pool.connect();
+    try {
+      await hold.query('BEGIN');
+      await hold.query('SELECT 1 FROM active WHERE request_id=$1 FOR UPDATE', [run.x.id]);
+      await pool.query(
+        "UPDATE review_only.custody SET valid_until=clock_timestamp()+interval '500 milliseconds' WHERE request_id=$1",
+        [run.x.id],
+      );
+      const pending = atomic(async (tx) => {
+        await tx.query("SET LOCAL lock_timeout='2s'");
+        const r = await tx.query(checkSql, reviewArgs(run));
+        return r.rows[0].status;
+      }, workerCheck);
+      await waitingFor(hold, 'v13_check_worker');
+      await hold.query('SELECT pg_sleep(0.55)');
+      await hold.query('COMMIT');
+      assert.equal(await pending, null, 'stale_custody_under_lock');
+    } finally {
+      await hold.query('ROLLBACK');
+      hold.release();
+    }
+  });
+
+  await t.test('admission blocked on expired custody rolls back the synthetic claim', async () => {
+    const { x, submit } = await readyForReview();
+    await pool.query(
+      "UPDATE review_only.custody SET valid_until=clock_timestamp()+interval '650 milliseconds' WHERE request_id=$1",
+      [x.id],
+    );
+    const receipt = await submit();
+    const hold = await pool.connect();
+    try {
+      await hold.query('BEGIN');
+      await hold.query('SELECT 1 FROM review_only.custody WHERE request_id=$1 FOR UPDATE', [x.id]);
+      const pending = assert.rejects(
+        asOwner(x.owner, x.sid, (s) => start(x, s, receipt)),
+        /start_receipt_refused/,
+      );
+      await waitingFor(hold, 'v13_test');
+      await hold.query('SELECT pg_sleep(0.7)');
+      await hold.query('COMMIT');
+      await pending;
+      assert.equal((await pool.query('SELECT 1 FROM active WHERE request_id=$1', [x.id])).rowCount, 0);
+      assert.equal(
+        (await pool.query('SELECT 1 FROM review_only.observed_start WHERE request_id=$1', [x.id])).rowCount,
+        0,
+      );
+    } finally {
+      await hold.query('ROLLBACK');
+      hold.release();
+    }
   });
   t.mock.timers.enable({ apis: ['Date'], now });
   // Same synthetic ticker/feed mode as nativeRecrossAudit. Execution flags stay off.
