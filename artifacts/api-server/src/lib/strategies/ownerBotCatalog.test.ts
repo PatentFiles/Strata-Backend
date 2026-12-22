@@ -1,5 +1,8 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET} from '@workspace/v13-strategy';
+import {PARAMETER_HASH as ACTIVE_V41_HASH,STRIKE as ACTIVE_V41} from '../strike/v4/spec';
+import {PARAMETER_HASH as FROZEN_V40_HASH} from '../strike/v4_0/spec';
+import {ownerArmBotBinding} from '../strata/ownerArmBotBinding';
 import {readOwnerBotCatalog,selectOwnedBot,prepareOwnerBotChange,qualifiedWarrenRelease,readRuntimeBotChoice,CHAMPION_BOT,WARREN_BOT,WARREN_BOT_HASH,STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH} from './ownerBotCatalog';
 const owner='10000000-0000-4000-8000-000000000001';
 const policyHash='a'.repeat(64),sha='b'.repeat(40);
@@ -11,6 +14,38 @@ const db=(rows:Record<string,unknown>[])=>( {query:async(sql:string,args?:unknow
  assert.match(sql,/owner_user_id/);assert.deepEqual(args,[owner]);
  assert.doesNotMatch(sql,/\b(UPDATE|INSERT|DELETE)\b/);return {rows};
 }} );
+test('V4.1 keeps the existing saved Warren identity while versioning execution independently',()=>{
+ assert.equal(STRIKE_WARREN_BOT_HASH,FROZEN_V40_HASH);
+ assert.equal(STRIKE_WARREN_BOT_HASH,'052de6269548d1cd4f041da469ca3c74f76997dcbeef22456018eb7222f0443e');
+ assert.equal(ACTIVE_V41.version,'4.1.0');
+ assert.notEqual(ACTIVE_V41_HASH,STRIKE_WARREN_BOT_HASH);
+});
+test('owner ARM read-only review projects only exact unchanged-policy SHA renewal',async()=>{
+ const previous=process.env.RAILWAY_GIT_COMMIT_SHA;
+ process.env.RAILWAY_GIT_COMMIT_SHA=sha;
+ try{
+ const old='c'.repeat(40),common={...row,selected_bot:STRIKE_WARREN_BOT,
+  selected_fingerprint:STRIKE_WARREN_BOT_HASH,selected_policy_hash:policyHash,
+  selection_revision:37,selection_sha:old};
+ const stale=await readOwnerBotCatalog(owner,db([common]));
+ assert.equal(stale.ok,true);
+ if(!stale.ok)return;
+ assert.equal(stale.releaseOnlyReauthorization,true);
+ assert.equal(stale.currentPolicyVerified,false);
+ const projected=ownerArmBotBinding(stale);
+ assert.equal(projected.botId,STRIKE_WARREN_BOT);
+ assert.equal(projected.botRevision,38);
+ const renewed=await readOwnerBotCatalog(owner,db([{...common,selection_revision:38,selection_sha:sha}]));
+ assert.equal(renewed.ok,true);
+ if(renewed.ok)assert.deepEqual(ownerArmBotBinding(renewed),{...projected,releaseOnly:false});
+ const changed=await readOwnerBotCatalog(owner,db([{...common,selected_policy_hash:'e'.repeat(64)}]));
+ assert.equal(changed.ok,true);
+ assert.throws(()=>ownerArmBotBinding(changed),/owner_arm_bot_selection_unverified/);
+ const forged=await readOwnerBotCatalog(owner,db([{...common,selected_fingerprint:'f'.repeat(64)}]));
+ assert.throws(()=>ownerArmBotBinding(forged),/owner_arm_bot_selection_unverified/);
+ }finally{if(previous===undefined)delete process.env.RAILWAY_GIT_COMMIT_SHA;
+   else process.env.RAILWAY_GIT_COMMIT_SHA=previous;}
+});
 test('original champion identity stays owner scoped and selectable only when stopped',async()=>{
  const r=await readOwnerBotCatalog(owner,db([row]));assert.equal(r.ok,true);
  if(r.ok){assert.equal(r.currentBotId,CHAMPION_BOT);assert.equal(r.currentPolicyVerified,true);

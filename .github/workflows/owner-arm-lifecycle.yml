@@ -29,6 +29,7 @@ jobs:
         run: |
           pnpm run test:owner-approved-policy-renewal
           pnpm run test:owner-arm-lifecycle
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strata/ownerWarrenSelectionRenewal.postgres.test.ts
           pnpm run test:retained-zero-fill-exit
       - name: Stable owner controls - STOP, DISARM, KILL and cancellation invariants
         working-directory: artifacts/api-server
