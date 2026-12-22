@@ -4,7 +4,7 @@ import {pool} from '@workspace/db';
 import type {UserScopePort} from '../../routes/userExecutionRouter';
 import {deployedGitSha} from './deployedGitSha';
 import {withOwnerArmFence,type OwnerArmFence} from './ownerArmContext';
-import {type ArmDatabase,ARM_PREPARATION_MS,armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,readOwnerArmOutcome,
+import {type ArmDatabase,armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,readOwnerArmOutcome,
   ownerArmProgress,finishOwnerArm,blockOwnerArm,beginPreparedStart,finishPreparedStart,readCurrentOwnerArm} from './ownerArmStore';
 import {readOwnerArmScope,holdForOwnerArm,unchangedArmMoney,OWNER_ARM_CONFIRM,OWNER_START_CONFIRM,type OwnerArmScope} from './ownerArmScope';
 import {refreshOwnerCommissioningCash} from './ownerCommissioningCashTransition';
@@ -173,7 +173,11 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
           lastStage='release_confirmation';
           await ownerArmProgress(started,lastStage);
           console.info(JSON.stringify({event:'owner_arm_stage',stage:lastStage,elapsedMs:Date.now()-armStartedAt}));
-          const result=await publicReleaseAction(owner,{expectedOwnerId:owner,confirmation:CONFIRM_PUBLIC_RELEASE,scopeDigest:r.scopeDigest});
+          const result=await publicReleaseAction(owner,{expectedOwnerId:owner,confirmation:CONFIRM_PUBLIC_RELEASE,scopeDigest:r.scopeDigest},async stage=>{
+            lastStage=stage;
+            await ownerArmProgress(started,stage);
+            console.info(JSON.stringify({event:'owner_arm_stage',stage,elapsedMs:Date.now()-armStartedAt}));
+          });
           return {ok:result.ok&&result.readyToTrade,reason:result.reason};
         }),
         final:async()=>{
