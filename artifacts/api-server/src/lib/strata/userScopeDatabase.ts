@@ -39,6 +39,7 @@ import { accountCredentialControls } from "./accountCredentialControls";
 import type { PersonalSessionControl } from "./personalExecutionSupervisor";
 import { verifyPersonalStartupAuthority } from "./personalStartupAuthority";
 import { strikeAccountMonitor, strikeWorkerPhase } from "../strike/v4/strikeWorkerMonitor";
+import { LATEST_OWNER_STRIKE_DECISION_SQL } from "./ownerStrikeDecisionReadback";
 import {
   approveOwnedPolicyForUser,
   readOwnedApprovedFeeEvidence,
@@ -542,10 +543,7 @@ export function createDatabaseUserScopePort(
           view.strikeMarketData = null;
         }
         try {
-          const latest = await db.query(`SELECT observed_at::text AS observed_at, reason_code
-            FROM private.strata_live_decision_log_v1
-            WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND facts->>'botId'='strike-quantitative-v4'
-            ORDER BY observed_at DESC, id DESC LIMIT 1`, [account.id, userId]);
+          const latest = await db.query(LATEST_OWNER_STRIKE_DECISION_SQL, [account.id, userId]);
           if (latest.rows[0]) {
             view.lastStrikeEvaluationAt = String(latest.rows[0].observed_at);
             view.lastStrikeDecisionReason = String(latest.rows[0].reason_code);
