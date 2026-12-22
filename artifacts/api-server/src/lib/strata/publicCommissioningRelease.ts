@@ -149,17 +149,15 @@ async function finishRelease(owner:string,sha:string,scope:Current,progress?:Rel
   if(!standing.grantExists&&canRestoreRecordedActivationForArm(fence,armScope,1)&&standing.reviewId&&standing.reviewQualificationId){
    // Require the exact immutable activation, current approval and its original
    // owner review. Only a released worker can use this no-prior-grant branch.
-   const receipts=await pool.query(`SELECT o.id FROM public.v13_production_observation o
-     JOIN private.strata_owner_sha_approvals a ON a.approval_id::text=o.payload->>'approvalId'
-       AND a.owner_user_id=$1::uuid AND a.execution_account_id=$2 AND a.release_commit_sha=$3
-       AND a.qualification_id::text=$6 AND a.revoked_at IS NULL
-     JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=o.account_id
-       AND w.owner_user_id=$1::uuid AND w.state='released' AND w.account_kill=false AND w.arm_requested=false
-     WHERE o.account_id=$2 AND o.kind='OWNER_SELF_ACCOUNT_ACTIVATED'
-       AND o.payload->>'ownerId'=$1::text AND o.payload->>'accountId'=$2 AND o.payload->>'sha'=$3
-       AND o.payload->>'policyHash'=$4 AND o.payload->>'reviewId'=$5 AND o.payload->>'qualificationId'=$6
-     LIMIT 2`,[owner,account,sha,policyHash,standing.reviewId,standing.reviewQualificationId]);
-   restoreRecordedActivation=canRestoreRecordedActivationForArm(fence,armScope,receipts.rows.length);
+   const receipt=await ownerSelfActivationOutcome(owner,sha);
+   if(receipt.outcome==='UNKNOWN'&&receipt.reason!=='activation_receipt_missing')
+    return no('public_release_activation_readback_unverified');
+   // The review and immutable approval retain separate qualification bindings.
+   // Reuse the same verified readback as final activation instead of comparing
+   // the review's fresh qualification to the older approval's qualification.
+   const matching=receipt.outcome==='RECORDED'&&receipt.accountId===account&&receipt.leaseReleased&&
+    receipt.reviewId===standing.reviewId&&receipt.reviewQualificationId===standing.reviewQualificationId;
+   restoreRecordedActivation=canRestoreRecordedActivationForArm(fence,armScope,matching?1:0);
   }
   await progress?.('release_qualification');
   if(standing.grantExists||restoreRecordedActivation){

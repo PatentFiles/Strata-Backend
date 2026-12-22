@@ -33,6 +33,7 @@ import {ProductionLedger,type Account} from '../v13-production/ledger';
 import {readUnresolvedIntentMode,unresolvedIntentModeSql,verifiedUnresolvedIntentMode} from './workerUncertainOrderGate';
 import {digest as auditDigest} from '../v13-production/types';
 import {ownerActivationFailureDiagnostic,type OwnerActivationStage} from './ownerActivationFailureDiagnostic';
+import {ownerSelfReviewProofMatches} from './ownerSelfReviewProof';
 
 export const OWNER_SELF_ACTIVATION_CONFIRM='I_AUTHORIZE_MY_OWN_SIGNED_KALSHI_ACCOUNT_ACTIVATION_V1';
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -71,16 +72,38 @@ const validBody=(raw:unknown):raw is {
 // The partial activation index bounds this read by owner + release rather
 // than scanning every market observation on each ARM. Native PostgreSQL tests
 // exercise this exact query with a substantial unrelated observation history.
-export const OWNER_SELF_ACTIVATION_OUTCOME_SQL=`SELECT o.id,o.payload,a.id AS account_id,a.execution_enabled,a.kill_switch,
-       l.state,l.account_kill,l.arm_requested
+export const OWNER_SELF_ACTIVATION_OUTCOME_SQL=`SELECT o.id,o.payload,o.digest AS activation_digest,a.id AS account_id,a.execution_enabled,a.kill_switch,
+       l.state,l.account_kill,l.arm_requested,
+       r.release_id::text AS review_id,r.qualification_id::text AS review_qualification_id,
+       oa.qualification_id::text AS approval_qualification_id,
+       to_jsonb(r) AS review_proof,to_jsonb(rq) AS review_qualification_proof,
+       (oa.approval_id IS NOT NULL AND aq.qualification_id IS NOT NULL AND
+        r.release_id IS NOT NULL AND rq.qualification_id IS NOT NULL) AS qualification_bindings_verified
     FROM public.v13_production_observation o
     JOIN public.v13_production_account a ON a.id=o.account_id
     AND a.owner_user_id=$1::uuid
     JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id
      AND p.state='APPROVED' AND p.policy_hash=o.payload->>'policyHash'
-    JOIN private.strata_owner_sha_approvals oa ON oa.approval_id::text=o.payload->>'approvalId'
+    LEFT JOIN private.strata_owner_sha_approvals oa ON oa.approval_id::text=o.payload->>'approvalId'
      AND oa.owner_user_id=a.owner_user_id AND oa.execution_account_id=a.id AND oa.release_commit_sha=$2
-     AND oa.qualification_id::text=o.payload->>'qualificationId' AND oa.revoked_at IS NULL
+     AND oa.revoked_at IS NULL
+     AND (NOT (o.payload ? 'approvalQualificationId') OR
+       o.payload->>'approvalQualificationId'=oa.qualification_id::text)
+    LEFT JOIN private.strata_protective_release_qualification aq ON aq.qualification_id=oa.qualification_id
+     AND aq.owner_user_id=a.owner_user_id AND aq.execution_account_id=a.id AND aq.release_commit_sha=$2
+     AND aq.evidence_digest=oa.qualification_digest
+     AND aq.observed_at<=oa.confirmed_at AND oa.confirmed_at<aq.expires_at AND oa.confirmed_at<=now()
+    LEFT JOIN private.strata_standing_execution_reviews r ON r.release_id::text=o.payload->>'reviewId'
+     AND r.owner_user_id=a.owner_user_id AND r.execution_account_id=a.id AND r.release_commit_sha=$2
+     AND r.policy_hash=p.policy_hash AND r.qualification_id::text=o.payload->>'qualificationId'
+     AND r.review_authority='OWNER_SELF_V1' AND r.owner_authorizer_id=a.owner_user_id
+     AND r.independent_reviewer_id IS NULL AND r.state='approved' AND r.revoked_at IS NULL
+     AND r.confirmation='I_AUTHORIZE_OWNER_ONLY_STANDING_EXECUTION_FOR_THIS_EXACT_SHA_ACCOUNT_POLICY_V1'
+     AND r.created_at<=now()
+    LEFT JOIN private.strata_protective_release_qualification rq ON rq.qualification_id=r.qualification_id
+     AND rq.owner_user_id=r.owner_user_id AND rq.execution_account_id=r.execution_account_id
+     AND rq.release_commit_sha=r.release_commit_sha
+     AND rq.observed_at<=r.created_at AND r.created_at<rq.expires_at
     LEFT JOIN private.kalshi_account_worker_lease l ON l.execution_account_id=a.id
     AND l.owner_user_id=a.owner_user_id
     WHERE o.kind='OWNER_SELF_ACCOUNT_ACTIVATED'
@@ -99,10 +122,22 @@ export async function ownerSelfActivationOutcome(owner:string,sha:string,db:Quer
    const reason=r.rows.length===0?'activation_receipt_missing' as const:'activation_receipt_ambiguous' as const;
    diagnostic('UNKNOWN',reason);return {outcome:'UNKNOWN' as const,reason};
   }
+  const a=r.rows[0]!,payload=a.payload;
+  if(!payload||typeof payload!=='object'||Array.isArray(payload)||
+   (payload as Row).ownerId!==owner||(payload as Row).sha!==sha||(payload as Row).accountId!==a.account_id||
+   auditDigest(payload)!==a.activation_digest||a.qualification_bindings_verified!==true||
+   !ownerSelfReviewProofMatches(a.review_proof,a.review_qualification_proof,{ownerId:owner,
+    accountId:str(a.account_id),releaseSha:sha,policyHash:str((payload as Row).policyHash),
+    reviewId:str((payload as Row).reviewId),qualificationId:str((payload as Row).qualificationId)})){
+   diagnostic('UNKNOWN','activation_proof_unverified');
+   return {outcome:'UNKNOWN' as const,reason:'activation_proof_unverified' as const};
+  }
   diagnostic('RECORDED','activation_receipt_found');
-  const a=r.rows[0]!;
   return {outcome:'RECORDED' as const,
    accountId:str(a.account_id),activationId:str(a.id),sha,
+   reviewId:str(a.review_id),reviewQualificationId:str(a.review_qualification_id),
+   approvalQualificationId:str(a.approval_qualification_id),
+   leaseReleased:a.state==='released'&&a.account_kill===false&&a.arm_requested===false,
    eligibilityCurrent:a.execution_enabled===true&&a.kill_switch===false&&
     a.state==='released'&&a.account_kill===false&&a.arm_requested===false,
    tradingAuthorized:false as const,workerStarted:false as const,ordersSubmitted:false as const};
@@ -246,7 +281,7 @@ export async function activateOwnerSelfAccount(owner:string,raw:unknown,deps:Dep
       WHERE account_id=$1 AND quantity_hundredths<>0) AS positions,
     (SELECT count(*)::int FROM private.strata_emergency_exit_reservations
       WHERE execution_account_id=$1 AND state IN ('PREPARED','DISPATCHED','UNKNOWN')${economicExitNotDischarged("execution_account_id","client_order_id")}) AS exits`,[raw.accountId]],
-   [`SELECT r.release_id,q.evidence_digest
+   [`SELECT r.release_id,q.evidence_digest,to_jsonb(r) AS review_proof,to_jsonb(q) AS review_qualification_proof
     FROM private.strata_standing_execution_reviews r
     JOIN private.strata_protective_release_qualification q
     ON q.qualification_id=r.qualification_id AND q.owner_user_id=r.owner_user_id
@@ -280,6 +315,9 @@ export async function activateOwnerSelfAccount(owner:string,raw:unknown,deps:Dep
   diagnosticStage='owner_review';
   const review=await checks(4);
   if(review.rows.length!==1)return no('owner_self_review_or_signed_proof_not_current');
+  if(!ownerSelfReviewProofMatches(review.rows[0]!.review_proof,review.rows[0]!.review_qualification_proof,
+   {ownerId:owner,accountId:raw.accountId,releaseSha:sha,policyHash:raw.policyHash,
+    reviewId:raw.reviewId,qualificationId:raw.qualificationId},now()))return no('owner_self_review_proof_unverified');
   if(durable){
    // Hold durable policy/model/state locks in the same activation transaction.
    // A preflight receipt is not sufficient to clear the account KILL.
@@ -324,9 +362,15 @@ export async function activateOwnerSelfAccount(owner:string,raw:unknown,deps:Dep
     FROM private.strata_continuous_execution_grants
     WHERE owner_user_id=$1::uuid AND execution_account_id=$2
       AND release_commit_sha=$3 FOR UPDATE`,[owner,raw.accountId,sha]],
-   [`SELECT approval_id::text,revoked_at FROM private.strata_owner_sha_approvals
-    WHERE owner_user_id=$1::uuid AND execution_account_id=$2 AND release_commit_sha=$3
-    ORDER BY confirmed_at DESC FOR UPDATE`,[owner,raw.accountId,sha]],
+   [`SELECT oa.approval_id::text,oa.qualification_id::text,oa.revoked_at,
+      (q.qualification_id IS NOT NULL) AS approval_qualification_valid
+    FROM private.strata_owner_sha_approvals oa
+    LEFT JOIN private.strata_protective_release_qualification q ON q.qualification_id=oa.qualification_id
+      AND q.owner_user_id=oa.owner_user_id AND q.execution_account_id=oa.execution_account_id
+      AND q.release_commit_sha=oa.release_commit_sha AND q.evidence_digest=oa.qualification_digest
+      AND q.observed_at<=oa.confirmed_at AND oa.confirmed_at<q.expires_at AND oa.confirmed_at<=now()
+    WHERE oa.owner_user_id=$1::uuid AND oa.execution_account_id=$2 AND oa.release_commit_sha=$3
+    ORDER BY oa.confirmed_at DESC FOR UPDATE OF oa`,[owner,raw.accountId,sha]],
    [`SELECT state,account_kill,arm_requested,fencing_token::text
     FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1
     AND owner_user_id=$2::uuid FOR UPDATE`,[raw.accountId,owner]]
@@ -344,7 +388,14 @@ export async function activateOwnerSelfAccount(owner:string,raw:unknown,deps:Dep
   approvals.rows=approvals.rows.filter(a=>!supersededPolicyReleaseRow('approval',a));
   if(approvals.rows.length>1||approvals.rows.some(r=>r.revoked_at!==null))
    return no('owner_self_prior_sha_revocation_or_ambiguous_approval');
-  let approvalId=approvals.rows.length?str(approvals.rows[0]!.approval_id):'';
+  // The immutable SHA approval and the current owner review can legitimately
+  // reference different signed qualifications. Preserve both bindings instead
+  // of writing a receipt that falsely claims they used the same qualification.
+  const priorApproval=approvals.rows[0];
+  if(priorApproval&&(priorApproval.approval_qualification_valid!==true||!UUID.test(str(priorApproval.qualification_id))))
+   return no('owner_self_prior_approval_qualification_unverified');
+  const approvalQualificationId=priorApproval?str(priorApproval.qualification_id):raw.qualificationId;
+  let approvalId=priorApproval?str(priorApproval.approval_id):'';
   const lease=await authorityReads(2);
   if(lease.rows.length!==1||!terminalDisarmedLease(lease.rows[0]))
    return no('owner_self_killed_lease_state_changed');
@@ -363,7 +414,7 @@ export async function activateOwnerSelfAccount(owner:string,raw:unknown,deps:Dep
     AND reserved_micros=0`;
   const observations=(approved:string,newFence:unknown)=>{
    const audit={ownerId:owner,accountId:raw.accountId,sha,reviewId:raw.reviewId,qualificationId:raw.qualificationId,
-    approvalId:approved,feeAuthorityId:authorityId,feePolicyVersion:account.fee_policy_version,policyHash:raw.policyHash,
+    approvalId:approved,approvalQualificationId,feeAuthorityId:authorityId,feePolicyVersion:account.fee_policy_version,policyHash:raw.policyHash,
     observedAtMs:evidence.started,newWorkerFence:newFence,
     note:'Owner-self activation only; ARM/START and execution grant remain separate'};
    const signed={ownerId:owner,accountId:raw.accountId,sha,observedAtMs:evidence.started,qualificationId:raw.qualificationId};

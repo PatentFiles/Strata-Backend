@@ -42,7 +42,20 @@ test('native owner preparation: two tenants, cancellation, duplicate requests, o
   await db.query(migration);
   await db.query(`CREATE TABLE public.v13_production_observation(id text PRIMARY KEY,account_id text,
    kind text,payload jsonb,observed_at timestamptz DEFAULT clock_timestamp())`);
-  await db.query(readFileSync('../../supabase/migrations/20261222002555_owner_activation_readback_progress.sql','utf8'));
+  const progressMigration=readFileSync('../../supabase/migrations/20261222002555_owner_activation_readback_progress.sql','utf8');
+  await db.query(progressMigration);
+  // Reproduce an interrupted prebuild only inside the fenced local fixture.
+  // Both the quoted regclass lookup and REINDEX identifier must be rewritten
+  // to arm_public; the ordinary public schema is not part of this fixture.
+  assert.match(String((await pool.query('SELECT current_database() AS name')).rows[0]!.name),/^v13_disposable_[0-9]+$/);
+  await db.query(`UPDATE pg_index SET indisvalid=false WHERE indexrelid=
+   'public.strata_owner_activation_readback_lookup_v1'::regclass`);
+  await db.query(progressMigration);
+  const repairedIndex=(await db.query(`SELECT i.indisvalid,i.indisready,n.nspname
+   FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE i.indexrelid='public.strata_owner_activation_readback_lookup_v1'::regclass`)).rows[0]!;
+  assert.deepEqual(repairedIndex,{indisvalid:true,indisready:true,nspname:'arm_public'});
+  assert.equal((await pool.query("SELECT to_regclass('public.strata_owner_activation_readback_lookup_v1') IS NULL AS untouched")).rows[0]!.untouched,true);
   const input={owner:ownerA,account:'account-a',requestId:randomUUID(),scopeDigest:digest,sha,expectedEpoch:'0'};
   const fence=await beginOwnerArm(input,db);assert.ok(fence);
   const accepted=await readOwnerArmOutcome(ownerA,input.requestId,db);assert.ok(accepted.ok);
