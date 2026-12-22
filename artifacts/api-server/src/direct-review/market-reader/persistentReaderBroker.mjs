@@ -6,7 +6,7 @@ import {join} from 'node:path';
 
 const HEX=/^[a-f0-9]{64}$/;
 const SAFE=/^[A-Za-z0-9_-]{1,128}$/;
-const armPins=['ownerId','accountId','sessionDigest','releaseSha','subaccount','exchangeIndex','orderFingerprint'];
+const armPins=['ownerId','accountId','sessionDigest','releaseSha','subaccount','exchangeIndex','orderFingerprint','ticker','issuerBinding'];
 const same=(a,b)=>a&&b&&armPins.every(k=>a[k]===b[k]);
 const digest=(x)=>createHash('sha256').update(x).digest('hex');
 const deny=()=>{throw Error('reader_broker_refused')};
@@ -20,7 +20,8 @@ const validScope=(s)=>s&&[s.ownerId,s.accountId].every(v=>typeof v==='string'&&S
  [s.sessionDigest,s.orderFingerprint].every(v=>typeof v==='string'&&HEX.test(v))&&
  typeof s.releaseSha==='string'&&/^[a-f0-9]{40}$/.test(s.releaseSha)&&
  Number.isSafeInteger(s.subaccount)&&s.subaccount>0&&s.subaccount<=63&&
- Number.isSafeInteger(s.exchangeIndex)&&s.exchangeIndex>=0;
+ Number.isSafeInteger(s.exchangeIndex)&&s.exchangeIndex>=0&&typeof s.issuerBinding==='string'&&HEX.test(s.issuerBinding)&&
+ typeof s.ticker==='string'&&/^KXBTC15M-[A-Z0-9]{5,90}-[0-9]{2}$/.test(s.ticker);
 
 export async function openReaderBroker({directory,integrityKey,active,keys,enrollment,clock=Date.now,timeoutMs=500}={}) {
  if(!directory||!integrityKey||!Buffer.isBuffer(integrityKey)||integrityKey.length!==32||
@@ -96,13 +97,17 @@ export async function openReaderBroker({directory,integrityKey,active,keys,enrol
        return readStatus(r);
      });
    },
-   async reconcileReadOnly(id,scope) {
+   async reconcileReadOnly(id,grant,externalSignal) {
+     const {scope,revision,publicFingerprint}=grant;
      return serialized(id,async()=>{
        const r=await load(id);
-       if(r.state!=='OUTCOME_UNKNOWN'||!checkFresh(r,scope))return deny();
+       if(r.state!=='OUTCOME_UNKNOWN'||!checkFresh(r,scope)||externalSignal.aborted||
+          grant.reference!==id||publicFingerprint!==r.fingerprint||typeof revision!=='string'||!HEX.test(revision)||
+          !await grant.current()||externalSignal.aborted||!checkFresh(r,scope))return deny();
        const evidence=await timeout(signal=>enrollment.readIndependentEnrollment(Object.freeze({
-         scope:r.scope,publicFingerprint:r.fingerprint,requestReference:id,venueKeyRefHint:r.hint??null,keyHandle:r.keyHandle,
-       }),signal),timeoutMs);
+         scope:Object.freeze({...r.scope}),publicFingerprint:r.fingerprint,requestReference:id,
+         venueKeyRefHint:r.hint??null,keyHandle:r.keyHandle,
+       }),AbortSignal.any([signal,externalSignal])),timeoutMs);
        // Hint/name is NOT proof. Require a retained, trustworthy public-key association + signed authenticated metadata.
        if(!checkFresh(r,scope)||evidence?.publicFingerprint!==r.fingerprint||evidence?.requestReference!==id||
          evidence?.subaccount!==r.scope.subaccount||evidence?.keyType!=='rsa'||
@@ -110,17 +115,25 @@ export async function openReaderBroker({directory,integrityKey,active,keys,enrol
          typeof evidence?.venueKeyRef!=='string'||!SAFE.test(evidence.venueKeyRef)||
          !Array.isArray(evidence?.scopes)||evidence.scopes.length!==1||evidence.scopes[0]!=='read'||
          (r.hint&&r.hint!==evidence.venueKeyRef))return deny();
+       if(!await grant.current()||externalSignal.aborted||!checkFresh(r,scope))return deny();
+       r.registrationRevision=revision;
        r.state='VERIFIED';r.hint=evidence.venueKeyRef;r.metadataDigest=evidence.metadataDigest;await save(id,r);
        return readStatus(r);
      });
    },
-   async openForVerifiedReader(id,scope,ticker,externalSignal) {
+   async openForVerifiedReader(id,grant,ticker,externalSignal) {
+     const {scope}=grant;
      const r=await load(id);
-     if(r.state!=='VERIFIED'||!check(r,scope)||typeof keys.openVerifiedPair!=='function')return deny();
+     // File and database commits are independent. Never trust a VERIFIED
+     // marker without a fresh matching grant, credential and owner session.
+     if(r.state!=='VERIFIED'||grant.reference!==id||!check(r,scope)||ticker!==scope.ticker||
+        r.fingerprint!==grant.publicFingerprint||typeof grant.revision!=='string'||!HEX.test(grant.revision)||r.registrationRevision!==grant.revision||
+        typeof keys.openVerifiedPair!=='function'||externalSignal.aborted)return deny();
+     if(!await grant.admit()||!await grant.current()||externalSignal.aborted||!check(r,scope))return null;
      return timeout(async signal=>{
        const result=await keys.openVerifiedPair(r.scope,r.keyHandle,r.hint,r.fingerprint,ticker,
          externalSignal?AbortSignal.any([signal,externalSignal]):signal);
-       if(!check(r,scope))return deny();
+       if(!await grant.current()||signal.aborted||externalSignal.aborted||!check(r,scope))return deny();
        return result;
      },timeoutMs);
    },

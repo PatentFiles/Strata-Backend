@@ -3,7 +3,6 @@ import {createHash} from 'node:crypto';
 import express from 'express';
 import {lstat,chmod,unlink} from 'node:fs/promises';
 import {dirname} from 'node:path';
-import {pathToFileURL} from 'node:url';
 import {composeReaderBroker} from './composeReaderBroker.mjs';
 import {kalshiFixedReader} from './fixedKalshiReader.mjs';
 const SOCKET_PATH='wss://api.elections.kalshi.com/trade-api/ws/v2';
@@ -50,11 +49,12 @@ export async function startPrivateReaderService(options){
    if(!match){json(res,401,{ok:false});return}
    const params=await body(req);const signal=AbortSignal.timeout(options.timeLimitMs);
    const grant=await options.resolveCurrentOwnerGrant(res.locals.strata?.subject,params.id,params.ticker,signal);
-   if(!grant||grant.reference!==params.id||grant.aal!=='aal2'||grant.ordersDisabled!==true){
+   if(!grant||grant.reference!==params.id||grant.scope?.ownerId!==res.locals.strata?.subject){
      json(res,403,{ok:false});return;
    }
    signal.throwIfAborted();
-   const reply=await broker.openForVerifiedReader(params.id,grant.scope,params.ticker,signal);
+   const reply=await grant.withConnection(()=>broker.openForVerifiedReader(params.id,grant,params.ticker,signal));
+   if(!reply){json(res,403,{ok:false});return}
    // Do not return frame payload/auth/credentials/transport details to consumer.
    json(res,200,{ok:true,paired:reply?.paired===true,observationsVerified:reply?.observationsVerified===true});
   }catch{
@@ -62,10 +62,63 @@ export async function startPrivateReaderService(options){
   }
  });
 
+ // The only operation on an uncertain enrollment is a bounded metadata
+ // read. Never stage, consume a new grant, or retry key creation here.
+ if(typeof options.resolveReconciliation==='function'){
+   app.post('/reader/reconcile',options.authMiddleware,async(req,res)=>{
+     try{
+       if(req.url!=='/reader/reconcile'||req.method!=='POST'||req.headers['content-type']!=='application/json'){
+         json(res,404,{ok:false});return;
+       }
+       const signal=AbortSignal.timeout(options.timeLimitMs);
+       const params=await body(req),owner=res.locals.strata?.subject;
+       if(typeof owner!=='string'){json(res,403,{ok:false});return}
+       const grant=await options.resolveReconciliation(owner,params.id,params.ticker,signal);
+       if(!grant||grant.reference!==params.id||grant.scope.ownerId!==owner||grant.scope.ticker!==params.ticker||
+          createHash('sha256').update(JSON.stringify([owner,grant.scope.accountId])).digest('hex')!==params.id){
+         json(res,403,{ok:false});return;
+       }
+       const result=await broker.reconcileReadOnly(params.id,grant,signal);
+       signal.throwIfAborted();
+       if(result.status!=='VERIFIED')throw no();
+       json(res,200,{ok:true,registrationVerified:true,executionAuthority:'NONE'});
+     }catch{
+       if(!res.headersSent&&!res.destroyed)json(res,409,{ok:false});
+     }
+   });
+ }
+
+ // Public-key staging is scoped by the existing AAL2 grant. This step neither
+ // consumes that grant nor contacts the provider. Only the digest leaves custody.
+ if(typeof options.stageApprovedOwner==='function'){
+   app.post('/reader/stage',options.authMiddleware,async(req,res)=>{
+     try{
+       if(req.method!=='POST'||req.url!=='/reader/stage'||req.headers['content-type']!=='application/json'){
+         json(res,404,{ok:false});return;
+       }
+       const params=await body(req),owner=res.locals.strata?.subject;
+       const signal=AbortSignal.timeout(options.timeLimitMs);
+       if(typeof owner!=='string'){json(res,403,{ok:false});return}
+       const grant=await options.stageApprovedOwner(Object.freeze({ownerId:owner,reference:params.id,ticker:params.ticker}),signal);
+       if(!grant||grant.scope.ownerId!==owner||grant.scope.ticker!==params.ticker||
+          createHash('sha256').update(JSON.stringify([owner,grant.scope.accountId])).digest('hex')!==params.id){
+         json(res,403,{ok:false});return;
+       }
+       signal.throwIfAborted();
+       const result=await broker.stage(grant.scope);
+       if(result.id!==params.id||result.status!=='STAGED'||!ID.test(result.publicFingerprint)||!await grant.current()){
+         json(res,409,{ok:false});return;
+       }
+       signal.throwIfAborted();
+       json(res,200,{ok:true,publicFingerprint:result.publicFingerprint,executionAuthority:'NONE'});
+     }catch{if(!res.headersSent&&!res.destroyed)json(res,409,{ok:false})}
+   });
+ }
+
  if(typeof options.consumeEnrollmentOwnerGrant==='function'&&typeof options.approveProviderEnrollment==='function'){
    app.post('/reader/enroll',options.authMiddleware,async(req,res)=>{
      try {
-       if(req.headers['content-type']!=='application/json'){json(res,404,{ok:false});return}
+       if(req.url!=='/reader/enroll'||req.method!=='POST'||req.headers['content-type']!=='application/json'){json(res,404,{ok:false});return}
        const params=await body(req), subject=res.locals.strata?.subject;
        if(typeof subject!=='string'){json(res,403,{ok:false});return}
        const signal=AbortSignal.timeout(options.timeLimitMs);
@@ -109,9 +162,4 @@ export async function startPrivateReaderService(options){
  return Object.freeze({broker,close:()=>new Promise((ok,bad)=>{
    server.close(error=>error?bad(error):unlink(options.socketPath).then(ok,e=>e.code==='ENOENT'?ok():bad(e)));
  })});
-}
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
- // Executable deliberately cannot bootstrap live secret/provider enrollment from env.
- // A separate audited private host main must inject verified auth+custody ports.
- process.stdout.write('private-reader: disabled (private composition not configured)\n');
 }
