@@ -166,3 +166,41 @@ test('Router history, account list and exports share one bulk slot until query c
   }
   assert.equal(reads,3);
 });
+
+test('database entry selects the original default or one verified capped pool before checkout',async()=>{
+  const api=createRequire(new URL('../artifacts/api-server/package.json',import.meta.url));
+  const db=createRequire(new URL('../lib/db/package.json',import.meta.url));
+  const {runInNewContext}=await import('node:vm');
+  const {EventEmitter}=await import('node:events');
+  const built=await api('esbuild').build({entryPoints:[new URL('../lib/db/src/index.ts',import.meta.url).pathname],
+    platform:'node',format:'cjs',packages:'external',bundle:true,write:false});
+  const launch=(profile,service='CHAMPION',suffix='')=>{
+    const mod={exports:{}},proc=new EventEmitter();
+    proc.argv=['node',entry(service)];
+    proc.env={...profile,DATABASE_URL:'postgresql://db.invalid/db'+suffix};
+    let timers=0;
+    const invoke=runInNewContext('(function(require,module,exports){'+built.outputFiles[0].text+'})',
+      {URL,process:proc,clearInterval(){},setInterval(){timers++;return {unref(){}}}});
+    invoke(db,mod,mod.exports);
+    return {pool:mod.exports.pool,timers};
+  };
+  for(const [config,service,max,timer] of [
+    [{},'CHAMPION',10,0],[{STRATA_SHARED_SESSION_BUDGET:'off'},'WARREN',10,0],
+    ...Object.entries({CHAMPION:3,WARREN:2,ROUTER:2,CRYPTO:1}).map(([k,n])=>[env(k),k,n,1]),
+  ]){
+    const {pool,timers}=launch(config,service);
+    try{
+      assert.equal(pool.totalCount,0);
+      assert.equal(pool.options.max,max);
+      assert.equal(pool.options.ssl.rejectUnauthorized,true);
+      assert.equal(pool.options.ssl.servername,'db.invalid');
+      assert.equal(pool.options.connectionTimeoutMillis,10000);
+      assert.equal(timers,timer);
+      assert.equal(pool.listenerCount('error'),1);
+    }finally{await pool.end();}
+    assert.throws(()=>launch(config,service,'?sslmode=disable'),/database_tls_verification_required/);
+  }
+  for(const bad of [{STRATA_SHARED_SESSION_BUDGET:'unknown'}, {STRATA_SHARED_SESSION_BUDGET:''},
+    {...env('CHAMPION'),STRATA_TELEMETRY_HEARTBEAT_ENABLED:'true'}])
+    assert.throws(()=>launch(bad),/shared_session_inventory_unproven/);
+});
