@@ -28,9 +28,15 @@ test("native PG: exact ARM renews Warren release only, not account money or stra
  await pool.query(readFileSync("../../lib/db/owner-self-release/010_owner_bot_api_rls.sql","utf8"));
  await pool.query(readFileSync("../../lib/db/drizzle/0053_strike_owner_selection.sql","utf8"));
  await pool.query(readFileSync("../../lib/db/drizzle/0054_warren_strike_bot_selection.sql","utf8"));
+ // The actual ARM fence SQL is parsed even in PREPARING state: provide its
+ // complete final-scope columns in this isolated fixture without granting READY.
  await pool.query(`CREATE TABLE IF NOT EXISTS private.strata_owner_arm_attempt(
    request_id uuid PRIMARY KEY,owner_user_id uuid NOT NULL,execution_account_id text NOT NULL,
-   control_epoch bigint NOT NULL,release_commit_sha text NOT NULL,state text NOT NULL,expires_at timestamptz NOT NULL)`);
+   control_epoch bigint NOT NULL,release_commit_sha text NOT NULL,state text NOT NULL,
+   expires_at timestamptz NOT NULL,final_key_fingerprint text,final_fee_digest text,
+   final_policy_hash text,final_stake_cents integer)`);
+ await pool.query(`CREATE TABLE IF NOT EXISTS public.strata_configured_stake(
+   execution_account_id text PRIMARY KEY,configured_stake_cents integer)`);
  await pool.query("INSERT INTO auth.users(id) VALUES($1)",[owner]);
  await pool.query(`INSERT INTO public.v13_live_money_policy
   (id,version,state,champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,

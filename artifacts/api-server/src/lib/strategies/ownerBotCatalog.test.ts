@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET} from '@workspace/v13-strategy';
 import {PARAMETER_HASH as ACTIVE_V41_HASH,STRIKE as ACTIVE_V41} from '../strike/v4/spec';
 import {PARAMETER_HASH as FROZEN_V40_HASH} from '../strike/v4_0/spec';
-import {ownerArmBotBinding} from '../strata/ownerArmScope';
+import {ownerArmBotBinding} from '../strata/ownerArmBotBinding';
 import {readOwnerBotCatalog,selectOwnedBot,prepareOwnerBotChange,qualifiedWarrenRelease,readRuntimeBotChoice,CHAMPION_BOT,WARREN_BOT,WARREN_BOT_HASH,STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH} from './ownerBotCatalog';
 const owner='10000000-0000-4000-8000-000000000001';
 const policyHash='a'.repeat(64),sha='b'.repeat(40);
