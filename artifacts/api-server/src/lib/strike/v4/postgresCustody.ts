@@ -1,11 +1,18 @@
 import { randomUUID } from "node:crypto";
-import type { Pool } from "@workspace/db";
+import type { Pool, PoolClient } from "@workspace/db";
 import { cashReservation, type FeeEvidence } from "../../warren-value/v3/fees";
-import { ProductionLedger } from "../../v13-production/ledger";
-import { digest, type Request, type Snapshot } from "../../v13-production/types";
+import { ProductionLedger, type Account } from "../../v13-production/ledger";
+import { canonical, digest, money, requireProof, type Exchange, type Identity, type Request, type Snapshot } from "../../v13-production/types";
+import { economicExitFinalityEnabled, readEconomicExitDischarges, unresolvedEconomicExposureSQL } from "../../strata/economicExitDischargeScope";
+import { readEconomicRuntimeEvidence } from "../../strata/economicExitRuntimeEvidence";
 import type { LifecycleScope, OrderIntent } from "./lifecycle";
 import { PARAMETER_HASH, STRIKE } from "./spec";
 import { productionRequest } from "./wire";
+
+/** Internal signed evidence carry. Every use rechecks the canonical receipts,
+ * owner, account and original observation time under the account lock. */
+export type StrikeEconomicEvidence = Readonly<{ ownerId: string; snapshot: Snapshot }>;
+type EconomicProof = Awaited<ReturnType<typeof readEconomicRuntimeEvidence>>;
 
 /** Durable STRIKE custody on the existing production account, intent, position
  * and ledger tables. It does not use Champion crossing, ceilings or executor. */
@@ -36,9 +43,11 @@ export class PostgresStrikeCustody {
   }
 
   async unresolved() {
-    const row = (await this.pool.query(`SELECT id, state, client_order_id, request, decision, market, kind, created_at,
-        reserved_micros::text AS reserved_micros, parent_id, filled_hundredths::text AS filled_hundredths, exchange_order_id
-      FROM v13_production_intent WHERE account_id=$1 AND terminal IS NOT TRUE ORDER BY created_at LIMIT 1`, [this.accountId])).rows[0];
+    const row = (await this.pool.query(`SELECT i.id, i.state, i.client_order_id, i.request, i.decision, i.market, i.kind, i.created_at,
+        i.reserved_micros::text AS reserved_micros, i.parent_id, i.filled_hundredths::text AS filled_hundredths, i.exchange_order_id
+      FROM v13_production_intent i WHERE i.account_id=$1 AND i.terminal IS NOT TRUE
+      ${unresolvedEconomicExposureSQL("i.account_id", "i.client_order_id", "i.kind")}
+      ORDER BY i.created_at, i.id LIMIT 1`, [this.accountId])).rows[0];
     return row as {
       id: string; state: string; client_order_id: string; request: Request; decision: { strategyId?: string } | null;
       market: string; kind: "ENTRY" | "EXIT"; created_at: Date | string; reserved_micros: string; parent_id: string | null;
@@ -52,15 +61,68 @@ export class PostgresStrikeCustody {
     return row as { id: string; market: string; side: "YES" | "NO"; quantity_hundredths: string } | undefined;
   }
 
-  async prepare(scope: LifecycleScope, intent: OrderIntent, fees: FeeEvidence, parentId: string | null, nowMs: number) {
+  private assertEconomicProofFresh(proof: EconomicProof, nowMs: number) {
+    if (!proof) return;
+    requireProof(Number.isSafeInteger(nowMs) && nowMs >= proof.observedAtMs &&
+      nowMs - proof.observedAtMs <= 5_000, "economic_discharge_final_wire_evidence_expired");
+  }
+
+  private async economicProof(tx: PoolClient, account: Account, evidence: StrikeEconomicEvidence | undefined,
+    currentIntentId: string | null, now: () => number): Promise<EconomicProof> {
+    if (!economicExitFinalityEnabled()) return null;
+    if (!evidence) {
+      const receipts = await readEconomicExitDischarges(tx, account.id, true, "bounded-prepare");
+      requireProof(receipts.length === 0, "strike_economic_signed_evidence_required");
+      return null;
+    }
+    const proof = await readEconomicRuntimeEvidence(tx, {
+      account, ownerId: evidence.ownerId, snapshot: evidence.snapshot, nowMs: now(), currentIntentId,
+    }, undefined, true);
+    if (proof) {
+      await this.ledger.finalAccountProof(tx, account, evidence.snapshot, now(), "bounded-prepare");
+      // The signed timestamp is never advanced after network or database work.
+      this.assertEconomicProofFresh(proof, now());
+    }
+    return proof;
+  }
+
+  private async assertUnresolvedCovered(tx: PoolClient, accountId: string, currentIntentId: string | null,
+    proof: EconomicProof) {
+    const rows = (await tx.query(`SELECT id, kind FROM v13_production_intent
+      WHERE account_id=$1 AND terminal IS NOT TRUE AND ($2::text IS NULL OR id<>$2)
+      ORDER BY created_at, id LIMIT 1001`, [accountId, currentIntentId])).rows;
+    requireProof(rows.length <= 1000 && rows.every(row =>
+      row.kind === "EXIT" && proof?.exitIds.includes(row.id)), "strike_unresolved_intent");
+  }
+
+  /** Read signed account history before obtaining the new public quote. Genuine
+   * unresolved orders keep their normal recovery path; only canonical financial
+   * discharges need this additional fresh proof before an eligible order. */
+  async captureEconomicEvidence(exchange: Exchange, identity: Identity, ownerId: string,
+    now: () => number = Date.now): Promise<StrikeEconomicEvidence | undefined> {
+    if (!economicExitFinalityEnabled()) return undefined;
+    const candidate = (await this.pool.query(`SELECT EXISTS(
+      SELECT 1 FROM private.strata_economic_exit_discharge WHERE execution_account_id=$1
+    ) AS present`, [this.accountId])).rows[0];
+    if (candidate?.present !== true || await this.unresolved()) return undefined;
+    const snapshot = await exchange.snapshot(identity, 0);
+    // Acquisition is not admission. Deferring locked proof until PREPARE lets
+    // the host recognize market rollover and reconcile new settlements first.
+    requireProof(Number.isSafeInteger(now()), "strike_clock_invalid");
+    return Object.freeze({ ownerId, snapshot: structuredClone(snapshot) });
+  }
+
+  async prepare(scope: LifecycleScope, intent: OrderIntent, fees: FeeEvidence, parentId: string | null, nowMs: number,
+    economicEvidence?: StrikeEconomicEvidence, now: () => number = Date.now) {
     const request = productionRequest(scope, intent);
     return this.ledger.transaction(async (tx, account) => {
       if (account.kill_switch) throw new Error("strike_kill_switch");
       if (!account.execution_enabled && intent.action === "BUY") throw new Error("strike_stop");
       if (account.blocked_reason) throw new Error("strike_account_blocked");
       if (this.holder && this.fence) await this.assertFence(tx, this.holder, this.fence);
-      const open = await tx.query("SELECT id FROM v13_production_intent WHERE account_id=$1 AND terminal IS NOT TRUE LIMIT 1", [account.id]);
-      if (open.rows.length) throw new Error("strike_unresolved_intent");
+      const economicProof = await this.economicProof(tx, account, economicEvidence, null, now);
+      await this.assertUnresolvedCovered(tx, account.id, null, economicProof);
+      this.assertEconomicProofFresh(economicProof, now());
       const existing = await tx.query("SELECT id FROM v13_production_intent WHERE client_order_id=$1", [request.clientOrderId]);
       if (existing.rows.length) throw new Error("strike_duplicate_client_order");
       const reserve = intent.action === "BUY"
@@ -70,7 +132,10 @@ export class PostgresStrikeCustody {
       if (intent.action === "BUY" && BigInt(account.cash_micros) - BigInt(account.reserved_micros) < reserve) {
         throw new Error("strike_insufficient_cash");
       }
-      const id = randomUUID();
+      // Keep the existing deterministic wire identity and bind the new local ID
+      // to it, as required by the production proven-not-posted history contract.
+      const id = request.clientOrderId.slice("v13p-".length);
+      requireProof(/^v13p-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(request.clientOrderId), "strike_client_order_identity_invalid");
       const evaluationId = intent.action === "BUY" ? randomUUID() : null;
       const crossingKey = intent.action === "BUY" ? `${intent.market}:strike:${digest({ scope, intent }).slice(0, 24)}` : null;
       const decision = {
@@ -129,6 +194,114 @@ export class PostgresStrikeCustody {
       await this.ledger.persist(tx, account);
       return true;
     });
+  }
+
+  /** Use the production dispatch protocol: the final callback must succeed
+   * before a trusted adapter reaches HTTP. Hold account, intent and worker
+   * fences through that boundary. Only an observed callback refusal proves
+   * no send; an exception after admission always retains uncertain custody. */
+  async dispatchPrepared(input: {
+    id: string; exchange: Exchange; economicEvidence?: StrikeEconomicEvidence;
+    now?: () => number; revalidate?: () => void;
+  }): Promise<{ submitted: boolean; orderId?: string; reason?: string }> {
+    const now = input.now ?? Date.now;
+    let admitted = false;
+    let callbackRefused = false;
+    let callbackUsed = false;
+    try {
+      return await this.ledger.transaction(async (tx, account) => {
+        const row = (await tx.query(`SELECT * FROM v13_production_intent
+          WHERE id=$1 AND account_id=$2 FOR UPDATE`, [input.id, account.id])).rows[0];
+        requireProof(row && row.state === "DISPATCHED" && row.terminal !== true &&
+          row.exchange_order_id === null && money(row.filled_hundredths) === 0n &&
+          row.decision?.strategyId === STRIKE.id && row.decision?.version === STRIKE.version &&
+          row.decision?.parameterHash === PARAMETER_HASH &&
+          row.client_order_id === `v13p-${row.id}` &&
+          row.capability_digest === digest({ id: row.id, request: row.request, decision: row.decision,
+            policyHash: row.policy_hash, fee: row.fee_fingerprint }), "strike_dispatch_identity_unverified");
+        const finalCheck = async () => {
+          try {
+            requireProof(!callbackUsed, "strike_final_check_already_used");
+            callbackUsed = true;
+            if (account.kill_switch) throw new Error("strike_kill_switch");
+            if (!account.execution_enabled && row.request.action === "BUY") throw new Error("strike_stop");
+            if (account.blocked_reason) throw new Error("strike_account_blocked");
+            requireProof(this.holder && this.fence, "strike_worker_fence_missing");
+            await this.assertFence(tx, this.holder, this.fence);
+            const proof = await this.economicProof(tx, account, input.economicEvidence, row.id, now);
+            await this.assertUnresolvedCovered(tx, account.id, row.id, proof);
+            input.revalidate?.();
+            // This is after every awaited proof and the final market evaluation.
+            this.assertEconomicProofFresh(proof, now());
+            admitted = true;
+          } catch (error) {
+            callbackRefused = true;
+            throw error;
+          }
+        };
+        const ack = await input.exchange.submit(row.request as Request, finalCheck);
+        requireProof(admitted, "strike_final_check_not_invoked");
+        if (ack.orderId) {
+          await tx.query(`UPDATE v13_production_intent SET exchange_order_id=$3
+            WHERE id=$1 AND account_id=$2 AND exchange_order_id IS NULL`, [row.id, account.id, ack.orderId]);
+        }
+        await tx.query("UPDATE v13_production_intent SET state='UNKNOWN' WHERE id=$1 AND account_id=$2 AND state='DISPATCHED'",
+          [row.id, account.id]);
+        await this.ledger.observe(tx, "POST_ATTEMPT", {
+          id: row.id, clientOrderId: row.client_order_id, outcome: "GET_RECONCILIATION_REQUIRED",
+          ...(ack.orderId ? { acknowledgedOrderId: ack.orderId } : {}),
+        });
+        await this.ledger.persist(tx, account);
+        return { submitted: true, ...(ack.orderId ? { orderId: ack.orderId } : {}) };
+      });
+    } catch (error) {
+      const reason = error instanceof Error && /^[a-zA-Z0-9_]{1,160}$/.test(error.message)
+        ? error.message : "strike_dispatch_unverified";
+      if (callbackRefused && !admitted) {
+        await this.ledger.transaction(async (tx, account) => {
+          const row = (await tx.query(`SELECT * FROM v13_production_intent
+            WHERE id=$1 AND account_id=$2 FOR UPDATE`, [input.id, account.id])).rows[0];
+          requireProof(row && row.state === "DISPATCHED" && row.terminal !== true &&
+            row.exchange_order_id === null && row.cancel_attempted === false &&
+            money(row.filled_hundredths) === 0n && row.decision?.strategyId === STRIKE.id &&
+            row.decision?.version === STRIKE.version && row.decision?.parameterHash === PARAMETER_HASH &&
+            row.client_order_id === `v13p-${row.id}` &&
+            canonical(productionRequest(row.decision.scope, row.decision.intent)) === canonical(row.request) &&
+            row.capability_digest === digest({ id: row.id, request: row.request, decision: row.decision,
+              policyHash: row.policy_hash, fee: row.fee_fingerprint }), "strike_local_abort_identity_changed");
+          const conflict = (await tx.query(`SELECT EXISTS(
+            SELECT 1 FROM v13_production_event WHERE account_id=$1 AND intent_id=$2
+            UNION ALL
+            SELECT 1 FROM v13_production_observation WHERE account_id=$1
+              AND payload->>'id'=$2 AND kind IN ('POST_ATTEMPT','POST_UNCERTAIN','CANCEL_ATTEMPT','PROVEN_NOT_POSTED')
+          ) AS present`, [account.id, row.id])).rows[0];
+          requireProof(conflict?.present === false, "strike_local_abort_history_conflict");
+          requireProof(money(row.reserved_micros) >= 0n && money(account.reserved_micros) >= money(row.reserved_micros),
+            "strike_local_abort_reserve_changed");
+          account.reserved_micros = String(money(account.reserved_micros) - money(row.reserved_micros));
+          await tx.query(`UPDATE v13_production_intent SET state='BLOCKED', terminal=true, reserved_micros=0
+            WHERE id=$1 AND account_id=$2`, [row.id, account.id]);
+          await this.ledger.observe(tx, "PROVEN_NOT_POSTED", {
+            id: row.id, reason, protocol: "STRIKE_FINAL_CHECK_V1", strategyId: STRIKE.id,
+            version: STRIKE.version, parameterHash: PARAMETER_HASH,
+            ownerId: account.owner_user_id, accountId: account.id, clientOrderId: row.client_order_id,
+            requestDigest: digest(row.request), capabilityDigest: row.capability_digest,
+          });
+          await this.ledger.persist(tx, account);
+          await this.ledger.assertConservation(tx, account);
+        });
+        return { submitted: false, reason };
+      }
+      // Neither a POST failure nor an unobserved adapter failure proves absence.
+      // Preserve the reservation and original client identity for signed recovery.
+      await this.ledger.transaction(async (tx, account) => {
+        await tx.query("UPDATE v13_production_intent SET state='UNKNOWN' WHERE id=$1 AND account_id=$2 AND state='DISPATCHED'",
+          [input.id, account.id]);
+        await this.ledger.observe(tx, "POST_UNCERTAIN", { id: input.id, reason });
+        await this.ledger.persist(tx, account);
+      });
+      return { submitted: true, reason: "ACK_UNKNOWN" };
+    }
   }
 
   async markUnknown(id: string) {
