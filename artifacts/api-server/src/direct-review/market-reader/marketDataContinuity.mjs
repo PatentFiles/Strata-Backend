@@ -1,5 +1,6 @@
 // Orders-disabled observation core. Adapters supply normalized provider evidence.
 // Never synthesize fresh clocks from socket liveness or return execution authority.
+import {authenticatedMarketStatus} from './marketStatus.mjs';
 const integer = Number.isSafeInteger;
 const tickerOK = x => typeof x === 'string' && /^KXBTC15M-[A-Z0-9]+-[0-9]{2}$/.test(x);
 const timeOK = (x,now,age) => integer(x) && x > 0 && x <= now && now-x <= age;
@@ -15,13 +16,14 @@ const deny = reason => ({ready:false,reason,executionAuthority:'NONE'});
 export class ObservationContinuity {
   // Market facts survive socket resets; none is an execution capability.
   #confirmedFinality=new Set(); #emptyBookSuspicion=new Map();
+  #corroborated;
   #epoch=0; #target; #life; #book; #states={}; #request; #bookRevision=0; #terminalBook=false; #blockedUntil=0; #clock; #statusConflict=false;
   constructor(clock=Date.now){this.#clock=clock}
   get epoch(){return this.#epoch}
   reset(target){
     if(!tickerOK(target?.ticker)||!integer(target.exchangeIndex)||target.exchangeIndex<0||!integer(target.openMs)||!integer(target.closeMs)||target.closeMs-target.openMs!==900000)
       throw Error('invalid_target');
-    this.#epoch++;this.#statusConflict=false;this.#terminalBook=false;this.#target=Object.freeze({...target});this.#life=undefined;this.#book=undefined;
+    this.#corroborated=undefined;this.#epoch++;this.#statusConflict=false;this.#terminalBook=false;this.#target=Object.freeze({...target});this.#life=undefined;this.#book=undefined;
     this.#states={lifecycle:{seq:0,valid:true},book:{seq:0,valid:true}};
     this.#request?.controller.abort();
     return this.#epoch;
@@ -46,6 +48,7 @@ export class ObservationContinuity {
       this.disconnected(epoch);return false;
     }
     if(stream==='lifecycle'){
+      this.#corroborated=undefined;
       this.#life=Object.freeze({...value});
       if(value.exchangeIndex===this.#target.exchangeIndex&&['EXACT_MARKET_TERMINAL','EXACT_EVENT_FINALIZED'].includes(value.finality)){
         this.#confirmedFinality.add(marketKey(this.#target));
@@ -54,7 +57,7 @@ export class ObservationContinuity {
     }
     else if(value.complete===true)this.#book=Object.freeze({...value});
     else {
-      this.#book=undefined;this.#bookRevision++;
+      this.#corroborated=undefined;this.#book=undefined;this.#bookRevision++;
       if(value.terminalBook===true){
         this.#terminalBook=true;
         const key=marketKey(this.#target);
@@ -87,6 +90,13 @@ export class ObservationContinuity {
     if(this.#confirmedFinality.has(key))return deny('MARKET_FINALIZED');
     if(this.#terminalBook)return deny('TERMINAL_BOOK');
     if(this.#statusConflict)return deny('LIFECYCLE_CONFLICT');
+    // A current completed group may supersede the first group while waiting
+    // for the socket deadline. Never supersede the original status timestamp.
+    if(this.#corroborated&&!this.#life&&!this.#emptyBookSuspicion.has(key)&&
+       active(this.#corroborated,t,now)&&complete(this.#book,t,now)){
+      return {ready:true,source:'REST_STATUS_STREAM_BOOK',meta:this.#corroborated,
+        book:this.#book,executionAuthority:'NONE'};
+    }
     const stream=this.#fromStream(t,now);
     if(stream)return stream;
     if(this.#emptyBookSuspicion.has(key))return deny('BOOK_RECOVERY_UNCONFIRMED');
@@ -138,7 +148,8 @@ export class ObservationContinuity {
       if(!cancel.aborted&&result?.bookUnavailable===true&&result.book==null&&
          active(result.meta,t,checked)&&result.meta.observedAtMs>=now&&complete(this.#book,t,checked)&&
          (!this.#life||this.#life.strike===result.meta.strike)){
-        return {ready:true,source:'REST_STATUS_STREAM_BOOK',meta:Object.freeze({...result.meta}),
+        if(!this.#life&&authenticatedMarketStatus(result.meta,t))this.#corroborated=result.meta;
+        return {ready:true,source:'REST_STATUS_STREAM_BOOK',meta:result.meta===this.#corroborated?result.meta:Object.freeze({...result.meta}),
           book:this.#book,executionAuthority:'NONE'};
       }
       if(cancel.aborted||!result||!active(result.meta,t,checked)||!complete(result.book,t,checked)||
