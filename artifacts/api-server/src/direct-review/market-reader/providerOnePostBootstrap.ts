@@ -1,3 +1,4 @@
+import {authenticatedArmSession} from '../../lib/strata/supabaseAuth';
 import {createPrivateKey} from 'node:crypto';
 import type {Pool} from 'pg';
 import {createPurposeLockedEnrollment,type EnrollmentPin,type EnrollmentGrant} from './scopedReadOnlyEnrollment.mjs';
@@ -17,40 +18,38 @@ export function configuredPurposeLockedProvider({env,db,releaseSha,issuerBinding
  const raw=env.KALSHI_PROVISIONING_PRIVATE_KEY;
  if(!id||!raw)return null;
  let key;try{key=createPrivateKey(raw.replaceAll('\\n','\n'));}catch{return null}
- const base=`FROM private.strata_reader_provider_one_post_v1 p
-    JOIN public.v13_production_account a ON a.id=p.account_id AND a.owner_user_id=p.owner_id
-    WHERE p.request_ref=$1 AND p.key_fingerprint=$2 AND p.issuer_binding=$3
-      AND p.release_sha=$4 AND p.subaccount=$5 AND a.subaccount=p.subaccount
-      AND a.exchange_index=p.exchange_index AND p.revoked_at IS NULL
-      AND p.outcome_unknown_at IS NULL AND p.valid_until>clock_timestamp()`;
- const vals=(pin:EnrollmentPin)=>[pin.requestReference,pin.fingerprint,issuerBinding,releaseSha,pin.subaccount];
+ type SessionPins=EnrollmentGrant & Readonly<{ticker:string;orderFingerprint:string;sessionExpiresMs:number}>;
+ const current=(owner:string,digest:string)=>{try{const a=authenticatedArmSession(owner);return a.digest===digest?a:null}catch{return null}};
  return createPurposeLockedEnrollment({
    purposeCredential:{role:'dedicated_provider_provisioning',id,key,binding:issuerBinding},
    transport,
    async resolveExactOwnerGrant(pin:EnrollmentPin,signal:AbortSignal) {
      if(signal.aborted)return null;
-     const q=await db.query(`SELECT p.owner_id,p.account_id,p.session_digest,p.valid_until,p.exchange_index ${base}`,vals(pin));
+     const q=await db.query(`SELECT * FROM private.read_reader_provider_post_guard_v1($1::text,$2::text,$3::text,$4::text,$5::int)`,
+       [pin.requestReference,pin.fingerprint,issuerBinding,releaseSha,pin.subaccount]);
      if(signal.aborted||q.rows.length!==1)return null;
-     const r=q.rows[0];
-     return {...pin,ownerId:r.owner_id,accountId:r.account_id,sessionDigest:r.session_digest,exchangeIndex:Number(r.exchange_index),
-       releaseSha,approvalUntil:r.valid_until.getTime(),purpose:shape,ordersDisabled:true};
+     const r=q.rows[0],auth=current(r.owner_id,r.session_digest);
+     if(!auth||!(r.valid_until instanceof Date))return null;
+     const exact:SessionPins={...pin,ownerId:r.owner_id,accountId:r.account_id,sessionDigest:r.session_digest,
+       exchangeIndex:Number(r.exchange_index),releaseSha,approvalUntil:r.valid_until.getTime(),
+       purpose:shape,ordersDisabled:true,ticker:r.ticker,orderFingerprint:r.order_fingerprint,sessionExpiresMs:auth.expires};
+     return exact;
    },
    async claimOnePost(verified:EnrollmentGrant,signal:AbortSignal) {
      if(signal.aborted||verified.purpose!==shape||verified.ordersDisabled!==true||
-       verified.issuerBinding!==issuerBinding||verified.releaseSha!==releaseSha)return false;
-     // Conservative unknown if aborted after this atomic commit. Never blindly
-     // retry based on any 201/timeout; a separate independent stage follows.
-     const q=await db.query(`WITH locked AS MATERIALIZED (
-       SELECT p.account_id,p.owner_id,a.subaccount,a.exchange_index ${base} FOR SHARE OF a
-     ) UPDATE private.strata_reader_provider_one_post_v1 p SET outcome_unknown_at=clock_timestamp()
-       FROM locked WHERE p.request_ref=$1 AND p.key_fingerprint=$2 AND p.issuer_binding=$3
-       AND p.release_sha=$4 AND p.subaccount=$5 AND p.account_id=locked.account_id AND p.owner_id=locked.owner_id
-       AND p.subaccount=locked.subaccount AND p.exchange_index=locked.exchange_index
-       AND p.owner_id=$6::uuid AND p.account_id=$7 AND p.session_digest=$8
-       AND p.exchange_index=$9 AND p.valid_until=$10::timestamptz AND p.valid_until>clock_timestamp()
-       AND p.revoked_at IS NULL AND p.outcome_unknown_at IS NULL RETURNING 1`,
-       [...vals(verified),verified.ownerId,verified.accountId,verified.sessionDigest,verified.exchangeIndex,new Date(verified.approvalUntil)]);
-     return q.rowCount===1&&!signal.aborted;
+       verified.issuerBinding!==issuerBinding||verified.releaseSha!==releaseSha||
+       !('ticker' in verified)||typeof verified.ticker!=='string'||
+       !('orderFingerprint' in verified)||typeof verified.orderFingerprint!=='string'||
+       !('sessionExpiresMs' in verified)||typeof verified.sessionExpiresMs!=='number')return false;
+     const auth=current(verified.ownerId,verified.sessionDigest);
+     if(!auth||auth.expires!==verified.sessionExpiresMs)return false;
+     const q=await db.query(`SELECT private.consume_reader_provider_post_guard_v1(
+       $1::text,$2::uuid,$3::text,$4::text,$5::text,$6::text,$7::int,$8::int,$9::text,$10::text,$11::text,$12::timestamptz,$13::timestamptz) AS won`,
+       [verified.requestReference,verified.ownerId,verified.accountId,verified.sessionDigest,verified.releaseSha,
+        verified.ticker,verified.subaccount,verified.exchangeIndex,verified.orderFingerprint,verified.fingerprint,
+        issuerBinding,new Date(auth.expires),new Date(verified.approvalUntil)]);
+     return q.rows.length===1&&q.rows[0].won===true&&!signal.aborted&&
+       current(verified.ownerId,verified.sessionDigest)?.expires===auth.expires;
    },
  });
 }
