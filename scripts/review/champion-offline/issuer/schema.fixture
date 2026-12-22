@@ -1,0 +1,53 @@
+CREATE ROLE strata_direct_flex_run_service LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS;
+CREATE ROLE strata_champion_flex_run_issuer NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS;
+CREATE SCHEMA private;
+REVOKE ALL ON SCHEMA public,private FROM PUBLIC;
+CREATE TABLE public.v13_production_account AS SELECT
+  'strata-account-'||repeat('a',24) id, owner AS owner_user_id,1 subaccount,2 exchange_index,
+  true commissioned,true cash_precision_verified,true execution_enabled,false kill_switch,null::text blocked_reason,
+  0::bigint reserved_micros,repeat('6',64) evidence_digest,clock_timestamp() reconciled_at,33::bigint owner_control_epoch,
+  policy policy_id,fee fee_artifact_digest,repeat('b',64) key_fingerprint,jsonb_build_object('name','HOLD_TO_SETTLEMENT_V1',
+  'ownerId',owner,'accountId','strata-account-'||repeat('a',24),'policyId',policy,'policyHash',repeat('a',64)) owner_held_policy FROM seed;
+CREATE TABLE public.v13_live_money_policy AS SELECT policy id,'strata-account-'||repeat('a',24) execution_account_id,
+  repeat('a',64) policy_hash,'APPROVED'::text state,'DIRECT_CHAMPION_FLEX_ALL_IN_V1'::text entry_limit_source,true require_full_depth,
+  1 max_open_positions,2001 max_entry_stake_cents,2001 max_entry_all_in_cents,'strata-durable-owner-fee://'||model::text fee_source_url,
+  'owner_attested_historical_terms_v1'::text fee_policy_version,formula fee_formula_version,owner::text created_by,owner::text approved_by,
+  owner::text champion_selected_by,'v13-champion-2-c52-confirm53'::text strategy_parameter_set_id,
+  '314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161'::text strategy_parameter_hash,
+  'v13-first-qualifying-cross-v2'::text entry_policy_version,'IOC'::text entry_time_in_force,4500 capital_limit_cents,
+  5000 max_quote_age_ms,5000 max_fee_evidence_age_ms FROM seed;
+CREATE TABLE public.strata_configured_stake AS SELECT id execution_account_id,4::bigint revision,2001 configured_stake_cents FROM public.v13_production_account;
+CREATE TABLE private.strata_owner_arm_attempt AS SELECT a.id execution_account_id,owner owner_user_id,req request_id,
+  'READY'::text state,rev release_commit_sha,33 control_epoch,repeat('a',64) final_policy_hash,
+  fee final_fee_digest,a.key_fingerprint final_key_fingerprint,2001 final_stake_cents,
+  now()-interval '1 minute' created_at,now()+interval '2 minutes' expires_at FROM seed,public.v13_production_account a;
+CREATE TABLE private.strata_champion_flex_ready_v3 AS SELECT req request_id,saved saved_receipt_id,owner owner_id,
+  a.id account_id,33 control_epoch,rev release_sha,session owner_session_digest,false execution_authority,
+  repeat('a',64) policy_hash,fee fee_digest,model fee_model_id,2001 stake_cents,4::bigint stake_revision FROM seed,public.v13_production_account a;
+CREATE TABLE private.strata_champion_flex_transition_v3 AS SELECT saved nonce,owner owner_id,a.id account_id,rev release_sha,
+  false execution_authority,policy next_policy_id,repeat('a',64) next_policy_hash,3::bigint prior_stake_revision,2001 stake_cents,
+  session owner_session_digest,fee fee_digest,model next_fee_model_id,prior prior_fee_model_id,32 control_epoch,
+  'prior'::text prior_policy_id,repeat('3',64) prior_policy_hash,repeat('d',64) decision_digest,
+  now()-interval '2 minutes' confirmed_at,pg_current_xact_id() transition_xid FROM seed,public.v13_production_account a;
+CREATE TABLE private.strata_champion_flex_staged_receipt_v3 AS SELECT nonce,owner_id owner_user_id,account_id execution_account_id,
+  release_sha,execution_authority,stake_cents,prior_stake_revision configured_stake_revision,owner_session_digest,fee_digest fee_artifact_digest,
+  slot custody_id,control_epoch,transition_xid,prior_policy_id previous_policy_id,prior_policy_hash previous_policy_hash,
+  confirmed_at accepted_at,repeat('9',64) challenge_digest FROM private.strata_champion_flex_transition_v3,seed;
+CREATE TABLE private.strata_durable_owner_fee_model AS SELECT model model_id,owner owner_user_id,id execution_account_id,
+  repeat('a',64) approved_policy_hash,fee official_source_digest,'owner_attested_historical_terms_v1'::text policy_version,
+  formula formula_version,'OWNER_ATTESTED_HISTORICAL_BASELINE'::text source_kind,false genuine_source_verified,null::uuid source_capture_id,
+  'I_APPROVE_OWNER_ATTESTED_HISTORICAL_FEE_TERMS_V1'::text confirmation,now()-interval '2 minutes' approved_at,rev release_commit_sha,
+  'repository-july-07-2026-c326a69f-v1'::text historical_baseline_id,'2026-07-07'::date effective_date FROM seed,public.v13_production_account;
+CREATE TABLE private.strata_durable_historical_baseline AS SELECT historical_baseline_id baseline_id,source_kind,formula_version,effective_date,
+  official_source_digest content_sha256,null::bytea original_bytes FROM private.strata_durable_owner_fee_model;
+CREATE TABLE private.strata_platform_uploaded_fee_schedule(upload_id int,baseline_id text,supported_terms_id text);
+CREATE TABLE private.strata_platform_fee_withdrawal(upload_id int);
+CREATE TABLE private.strata_durable_owner_fee_state AS SELECT model model_id,false entry_revoked,false known_publication_change,'observed'::text monitor_state FROM seed
+ UNION ALL SELECT prior,true,false,'observed' FROM seed;
+CREATE TABLE private.kalshi_account_worker_lease AS SELECT id execution_account_id,owner_user_id,'released'::text state,false arm_requested,
+ false account_kill,key_fingerprint credential_fingerprint,9::bigint fencing_token FROM public.v13_production_account;
+CREATE TABLE private.strata_direct_review_custody_v1 AS SELECT a.id account_id,owner owner_user_id,binding service_binding,null::timestamptz revoked_at,
+ now()+interval '2 minutes' valid_until,slot id FROM seed,public.v13_production_account a;
+CREATE TABLE private.strata_champion_flex_active_run_v3(request_id uuid,execution_authority boolean DEFAULT false CHECK(execution_authority IS FALSE));
+GRANT USAGE ON SCHEMA private TO strata_direct_flex_run_service,strata_champion_flex_run_issuer;
+GRANT USAGE ON SCHEMA public TO strata_champion_flex_run_issuer;
