@@ -1,3 +1,4 @@
+import {planFlexOwnerConnection,readFlexOwnerConnection} from './flexOwnerConnection';
 import {serviceReadiness,mountPrivateReadiness} from './readiness';
 import {Pool} from "pg";
 import {once} from "node:events";
@@ -20,6 +21,7 @@ async function main() {
   if((mode!=="--preflight"&&mode!=="--service-preflight"&&!privateBuild)||b.serviceId!==stagedService.serviceId||
       b.projectId!==stagedService.projectId||b.environmentId!==stagedService.environmentId||
       b.authIssuer!==stagedService.authIssuer||BUILD_PROVENANCE?.dirty===true)throw Error();
+  const flexConnection=planFlexOwnerConnection(process.env,mode,config.db,config.scope);
   const db=new Pool(config.db);
   db.on("error",()=>console.error("direct_review_connection_closed"));
   let serving=false;
@@ -28,6 +30,16 @@ async function main() {
     const check=managed?await serviceReadiness(db,config.scope):await preflight(db,config.scope);
     console.info(JSON.stringify(managed?{...check,reviewRecorded:false,executionAuthority:"NONE"}:{ok:check.ok,reason:check.reason,reviewRecorded:false,executionAuthority:"NONE"}));
     if (!check.ok) { process.exitCode=1; return; }
+    if(flexConnection){
+      const dedicated=new Pool(flexConnection.poolConfig);
+      dedicated.on("error",()=>console.error("flex_owner_readiness_connection_closed"));
+      try{
+        const readiness=await readFlexOwnerConnection(dedicated,flexConnection.revision);
+        console.info(JSON.stringify(readiness));
+        if(!readiness.ok)process.exitCode=1;
+      }finally{await dedicated.end();}
+      return;
+    }
     if (mode!=="--serve"&&mode!=="--serve-managed") return;
     const publishable=process.env.STRATA_DIRECT_OWNER_PUBLISHABLE_KEY;
     if(!publishable)throw Error("owner_client_configuration_required");
