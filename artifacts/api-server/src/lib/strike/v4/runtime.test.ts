@@ -12,6 +12,8 @@ import { runStrikeMemoryCycle } from "./runtime";
 import { selectStrikeStrategy, STRIKE_SELECT_CONFIRM } from "./selection";
 import { acceptWorkerBrti, appendBrtiTick, bookFrame, fetchPublicMarket, settlementWindowComplete } from "./marketFeed";
 import { digest, PARAMETER_HASH } from "./spec";
+import { beginPublicMetadataRead } from "../../strata/publicMetadataReadRateLimit";
+import { createEntryMetadataSnapshot } from "../../strata/entryMetadataSnapshot";
 import { startStrikeRuntimeIfAuthorized, startStrikeWorker, stopStrikeWorker } from "./worker";
 
 const closeMs = Date.UTC(2026, 11, 19, 19, 30), openMs = closeMs - 900_000;
@@ -301,4 +303,66 @@ test("worker BRTI ingestion preserves milliseconds and rejects Coinbase, duplica
     return new Response(JSON.stringify({ markets: [{ ticker, status: "active", open_time: new Date(openMs).toISOString(), close_time: new Date(closeMs).toISOString(), floor_strike: "45023.61" }] }), { status: 200 });
   }, { attempts: 3, retryDelayMs: 0 });
   assert.equal(recovered.ok, true);
+});
+
+for (const limitedPath of ["listing", "book"] as const) {
+  test("STRIKE stops on " + limitedPath + " 429, shares ARM cooldown, and resumes with a fresh book", async t => {
+    let clock = 100;
+    let receivedAt = openMs + 10_000;
+    t.mock.method(performance, "now", () => clock);
+    t.mock.method(Date, "now", () => receivedAt);
+    const requests: string[] = [];
+    let limited = false;
+    const transport = (async (url: Parameters<typeof fetch>[0]) => {
+      const value = String(url);
+      requests.push(value);
+      assert.equal(new URL(value).origin, "https://external-api.kalshi.com");
+      const isBook = value.endsWith("/orderbook");
+      if (!limited && (limitedPath === "listing" || isBook)) {
+        limited = true;
+        return Response.json({}, { status: 429 });
+      }
+      if (isBook) {
+        receivedAt += 125;
+        return Response.json({ orderbook_fp: { yes_dollars: [["0.40", "2"]], no_dollars: [["0.55", "3"]] } });
+      }
+      return Response.json({ markets: [{ ticker, status: "active", open_time: new Date(openMs).toISOString(),
+        close_time: new Date(closeMs).toISOString(), floor_strike: "45023.61" }] });
+    }) as typeof fetch;
+    const countAtLimit = limitedPath === "listing" ? 1 : 2;
+    assert.equal((await fetchPublicMarket(transport, { attempts: 3, retryDelayMs: 0 })).ok, false);
+    assert.equal(requests.length, countAtLimit, "429 must stop the current retry loop");
+    assert.throws(() => beginPublicMetadataRead(transport, "/series/KXBTC15M"), /cooldown/);
+    assert.equal((await fetchPublicMarket(transport, { attempts: 3, retryDelayMs: 0 })).ok, false);
+    assert.equal(requests.length, countAtLimit, "next poll must issue no HTTP during origin cooldown");
+    clock = 30_099;
+    assert.equal((await fetchPublicMarket(transport, { attempts: 3, retryDelayMs: 0 })).ok, false);
+    assert.equal(requests.length, countAtLimit);
+    clock = 30_100;
+    const recovered = await fetchPublicMarket(transport, { attempts: 3, retryDelayMs: 0 });
+    assert.equal(recovered.ok, true);
+    assert.equal(requests.length, countAtLimit + 2, "recovery fetches a new listing and book");
+    if (!recovered.ok) throw Error("expected_recovery");
+    assert.equal(recovered.bookReceivedMs, receivedAt, "retain actual fresh book receipt time");
+    assert.equal(recovered.ticker, ticker);
+    assert.doesNotThrow(() => beginPublicMetadataRead(transport, "/series/KXBTC15M"));
+  });
+}
+
+test("ARM metadata 429 pauses the default STRIKE transport without further HTTP", async t => {
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  let calls = 0;
+  const transport = (async () => {
+    calls++;
+    return Response.json({}, { status: 429 });
+  }) as typeof fetch;
+  t.mock.method(globalThis, "fetch", transport);
+  await assert.rejects(createEntryMetadataSnapshot(ticker).read("/series/KXBTC15M"));
+  assert.equal(calls, 1);
+  assert.equal((await fetchPublicMarket(undefined, { attempts: 3, retryDelayMs: 0 })).ok, false);
+  assert.equal(calls, 1, "default ARM and quote reads must share the same fetch identity");
+  clock = 29_999;
+  assert.equal((await fetchPublicMarket(undefined, { attempts: 3, retryDelayMs: 0 })).ok, false);
+  assert.equal(calls, 1);
 });

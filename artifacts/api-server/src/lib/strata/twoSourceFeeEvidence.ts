@@ -51,7 +51,7 @@ export type KalshiMarketFeeReadOnly = {
 const plain = (value: unknown): JsonObject | null =>
   value && typeof value === "object" && !Array.isArray(value)
     ? value as JsonObject : null;
-const fail = (reason: string,source?:unknown): KalshiMarketFeeReadOnly => annotateFeeFailure({
+const fail = (reason: string,source?:unknown): KalshiMarketFeeReadOnly & {ok:false} => annotateFeeFailure({
   ok: false, reason, series: SERIES, exchangeIndex: 2,
   referenceDigest: REVIEWED_REFERENCE_PDF_SHA256,
   pdfProvenanceApproved: false, ownerPolicyApproved: false,
@@ -129,7 +129,7 @@ function safeChanges(data: JsonObject, key: string, windowEnd: number): boolean 
  * duplicate market, malformed response, or a scan beyond its fixed limit.
  * This only supplies a READ-ONLY fee diagnostic, never trading authority.
  */
-async function completeOpenMarketListing(fetchImpl:typeof fetch):
+async function completeOpenMarketListing(fetchImpl:typeof fetch,external?:AbortSignal):
   Promise<{ok:true;markets:JsonObject[]}|{ok:false;reason:string}> {
   const markets:JsonObject[]=[];
   const visited=new Set<string>();
@@ -138,7 +138,7 @@ async function completeOpenMarketListing(fetchImpl:typeof fetch):
   for(let pageNumber=0;pageNumber<MAX_MARKET_PAGES;pageNumber++){
     const query="/markets?series_ticker=KXBTC15M&status=open&limit="+MARKET_PAGE_SIZE+
       (cursor?"&cursor="+encodeURIComponent(cursor):"");
-    const listing=await getJson(query,fetchImpl);
+    const listing=await getJson(query,fetchImpl,external);
     if(!Array.isArray(listing.markets)||listing.markets.length>MARKET_PAGE_SIZE||
        typeof listing.cursor!=="string"||listing.cursor.length>2048||
        (listing.markets.length===0&&listing.cursor!==""))
@@ -158,6 +158,37 @@ async function completeOpenMarketListing(fetchImpl:typeof fetch):
     cursor=listing.cursor;
   }
   return {ok:false,reason:"market_listing_incomplete"};
+}
+
+function currentOpenMarketTarget(markets:JsonObject[],now:number):JsonObject|undefined {
+  const open=markets.filter((m):m is JsonObject=>
+    (m.status==="open"||m.status==="active")&&canonicalTime(m.close_time)!==null&&
+    canonicalTime(m.close_time)!>now&&(m.exchange_index===undefined||m.exchange_index===2)&&
+    tickerPattern.test(String(m.ticker??""))).sort((a,b)=>canonicalTime(a.close_time)!-canonicalTime(b.close_time)!);
+  return !open[0]||(open[1]&&open[0].close_time===open[1].close_time)?undefined:open[0];
+}
+
+/** Discovery supplies only a ticker, never fee evidence or authority. ARM and
+ * startup consumers subsequently lock the CURRENT approved model and perform
+ * one fresh exact-market fee probe. Running a complete fee probe here as well
+ * needlessly spent the public metadata budget twice for the same verification.
+ * Pagination, ambiguity and discovery freshness still fail closed; no public
+ * response is cached, reused, or assigned a newer observation timestamp. */
+export async function selectCurrentKalshiMarketTicker(
+  fetchImpl:typeof fetch=globalThis.fetch,clock:()=>number=Date.now,external?:AbortSignal,
+):Promise<{ok:true;marketTicker:string;tradingEnabled:false}|{ok:false;reason:string}> {
+  const started=clock();
+  try {
+    const listing=await completeOpenMarketListing(fetchImpl,external);
+    if(!listing.ok)return fail(listing.reason);
+    const now=clock(),target=currentOpenMarketTarget(listing.markets,now);
+    if(!target)return fail("market_target_ambiguous");
+    if(typeof target.event_ticker!=="string"||!tickerPattern.test(target.event_ticker))
+      return fail("market_event_identity_invalid");
+    if(!Number.isSafeInteger(started)||!Number.isSafeInteger(now)||now<started||now-started>15_000)
+      return fail("market_fee_evidence_stale");
+    return {ok:true,marketTicker:String(target.ticker),tradingEnabled:false};
+  }catch(error){return fail("official_api_metadata_unavailable",error);}
 }
 
 /** A positive result is an API observation, NOT authorization of the PDF. */
@@ -192,15 +223,11 @@ export async function probeCurrentKalshiFeeApi(
         return fail("exact_market_detail_not_current");
       target=detail;
     }else{
-      const listing=await completeOpenMarketListing(fetchImpl);
+      const listing=await completeOpenMarketListing(fetchImpl,external);
       if(!listing.ok)return fail(listing.reason);
-      const now=clock();
-      const open=listing.markets.filter((m):m is JsonObject=>
-        (m.status==="open"||m.status==="active")&&canonicalTime(m.close_time)!==null&&
-        canonicalTime(m.close_time)!>now&&(m.exchange_index===undefined||m.exchange_index===2)&&
-        tickerPattern.test(String(m.ticker??""))).sort((a,b)=>canonicalTime(a.close_time)!-canonicalTime(b.close_time)!);
-      if(!open[0]||(open[1]&&open[0].close_time===open[1].close_time))return fail("market_target_ambiguous");
-      target=open[0];
+      const selected=currentOpenMarketTarget(listing.markets,clock());
+      if(!selected)return fail("market_target_ambiguous");
+      target=selected;
     }
     const ticker=String(target.ticker),eventTicker=target.event_ticker;
     if(typeof eventTicker!=="string"||!tickerPattern.test(eventTicker))return fail("market_event_identity_invalid");

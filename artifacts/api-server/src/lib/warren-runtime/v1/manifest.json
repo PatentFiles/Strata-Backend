@@ -23,7 +23,7 @@
     },
     {
       "path": "artifacts/api-server/src/lib/readOnlyRateLimit.ts",
-      "baselineSha256": "091478436134275465e11c19bd4f225acdc4478ad6f6d77ffb85d2c5cbc1a7c5"
+      "baselineSha256": "28f84c0e5d73c1943e022adc08c59a6ab7f87fd1d2803f0b96e1ed4d685f5049"
     },
     {
       "path": "artifacts/api-server/src/lib/strata/deployedGitSha.ts",
@@ -911,7 +911,7 @@
       "source": "artifacts/api-server/src/lib/strata/publicMetadataReadRateLimit.ts",
       "path": "strata/publicMetadataReadRateLimit.ts",
       "sourceSha256": "875ce88f84102d2285029aaa25f4f8982ec0518f49b397d3dd9a1a14aba64372",
-      "forkSha256": "845f77c22852ef95d07c0fb109f48427fa63b0bfcb625ea2e74ab43255de176c"
+      "forkSha256": "87f7d3af3839dc3f0498d30d569f56c76c74f3c4faa1da58e6cef56068d0be82"
     },
     {
       "source": "artifacts/api-server/src/lib/strata/reconciledFlatEntryEvidence.ts",
