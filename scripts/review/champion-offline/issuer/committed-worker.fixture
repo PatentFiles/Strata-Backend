@@ -1,0 +1,124 @@
+-- Disposable PG17 contract only. The worker never receives the issuer role.
+DO $fixture$
+BEGIN
+ IF current_database()<>'v13_disposable_321' OR session_user<>'v13_test'
+    OR current_user<>session_user OR inet_server_addr() IS NOT NULL
+    OR current_setting('listen_addresses')<>'' OR current_setting('server_version_num')::int/10000<>17
+    OR to_regclass('pg_temp.seed') IS NULL THEN RAISE EXCEPTION 'disposable_only'; END IF;
+END $fixture$;
+CREATE ROLE v13_check_worker LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS;
+CREATE ROLE v13_check_reader NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS;
+GRANT USAGE ON SCHEMA private TO v13_check_worker,v13_check_reader;
+GRANT USAGE ON SCHEMA public TO v13_check_reader;
+ALTER TABLE private.kalshi_account_worker_lease ADD holder_id text, ADD heartbeat_at timestamptz;
+ALTER TABLE private.strata_champion_flex_active_run_v3 ADD lock_only boolean NOT NULL DEFAULT false CHECK(NOT lock_only);
+GRANT SELECT,UPDATE(lock_only) ON public.v13_production_account,public.v13_live_money_policy,
+ public.strata_configured_stake,private.strata_owner_arm_attempt,private.kalshi_account_worker_lease,
+ private.strata_champion_flex_ready_v3,private.strata_champion_flex_transition_v3,
+ private.strata_champion_flex_staged_receipt_v3,private.strata_champion_flex_active_run_v3,
+ private.strata_durable_owner_fee_state,private.strata_durable_owner_fee_model,
+ private.strata_direct_review_custody_v1 TO v13_check_reader;
+
+-- Reconstruct the issuer's original locked digest from the committed rows.
+-- No supplied timestamp can renew the cash snapshot or the issued deadline.
+CREATE FUNCTION private.review_committed(p_owner uuid,p_request uuid,p_session text,p_expiry bigint,
+ p_release text,p_binding jsonb,p_custody uuid,p_expected text,p_receipt uuid,p_holder text,p_fence bigint)
+ RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $worker$
+DECLARE x record; checked timestamptz;
+BEGIN
+ IF session_user<>'v13_check_worker' OR current_user<>'v13_check_reader'
+    OR current_database()<>'v13_disposable_321' OR inet_server_addr() IS NOT NULL
+    OR current_setting('transaction_isolation')<>'read committed'
+    OR current_setting('session_replication_role')<>'origin'
+    OR p_session IS NULL OR p_expected IS NULL OR p_expiry IS NULL OR p_fence NOT BETWEEN 1 AND 9007199254740991
+    OR p_holder IS NULL OR p_holder='' THEN RETURN NULL; END IF;
+ PERFORM 1 FROM public.v13_production_account a
+ JOIN private.strata_owner_arm_attempt r ON r.execution_account_id=a.id AND r.owner_user_id=a.owner_user_id
+ WHERE a.owner_user_id=p_owner AND r.request_id=p_request AND a.subaccount=1 AND a.exchange_index=2
+ FOR UPDATE OF a;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ BEGIN
+ SELECT g.stake_revision,g.stake_cents,g.policy_id,g.policy_hash,g.start_by,g.issued_at,
+    a.reconciled_at,w.heartbeat_at,
+    least(r.expires_at,c.valid_until,to_timestamp(p_expiry::numeric/1000),a.reconciled_at+interval '5 seconds') AS cutoff,
+    encode(sha256(convert_to(jsonb_build_array('CHAMPION_FLEX_REVIEW_SCOPE_V1',p_owner,p_request,p_session,
+       p_expiry,p_release,p_binding,p_custody,g.account_id,g.control_epoch,r.final_key_fingerprint,
+       g.policy_id,g.policy_hash,g.saved_receipt_id,t.decision_digest,st.challenge_digest,g.stake_revision,
+       g.stake_cents,g.fee_model_id,g.fee_digest,g.cash_digest,extract(epoch FROM a.reconciled_at),
+       w.fencing_token-1,extract(epoch FROM least(r.expires_at,c.valid_until,to_timestamp(p_expiry::numeric/1000),
+       a.reconciled_at+interval '5 seconds')),extract(epoch FROM c.valid_until),
+       extract(epoch FROM r.expires_at))::text,'UTF8')),'hex') AS digest
+ INTO STRICT x
+ FROM public.v13_production_account a
+ JOIN public.v13_live_money_policy p ON p.execution_account_id=a.id AND p.id=a.policy_id
+ JOIN public.strata_configured_stake s ON s.execution_account_id=a.id
+ JOIN private.strata_owner_arm_attempt r ON r.execution_account_id=a.id AND r.owner_user_id=a.owner_user_id
+ JOIN private.strata_champion_flex_ready_v3 b ON b.request_id=r.request_id
+ JOIN private.strata_champion_flex_active_run_v3 g ON g.request_id=r.request_id AND g.saved_receipt_id=b.saved_receipt_id
+ JOIN private.strata_champion_flex_transition_v3 t ON t.nonce=g.saved_receipt_id
+ JOIN private.strata_champion_flex_staged_receipt_v3 st ON st.nonce=t.nonce
+ JOIN private.strata_durable_owner_fee_model m ON m.model_id=g.fee_model_id
+ JOIN private.strata_durable_owner_fee_state f ON f.model_id=m.model_id
+ JOIN private.strata_durable_owner_fee_state prior ON prior.model_id=t.prior_fee_model_id
+ JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
+ JOIN private.strata_direct_review_custody_v1 c ON c.account_id=a.id AND c.owner_user_id=a.owner_user_id
+ WHERE r.request_id=p_request AND g.receipt_id=p_receipt AND g.revoked_at IS NULL
+   AND r.state='STARTED' AND r.release_commit_sha=p_release AND r.control_epoch=a.owner_control_epoch
+   AND g.control_epoch=r.control_epoch AND b.control_epoch=r.control_epoch AND t.control_epoch+1=r.control_epoch
+   AND st.control_epoch=t.control_epoch AND st.transition_xid=t.transition_xid
+   AND g.xmin IS DISTINCT FROM pg_current_xact_id_if_assigned()::xid
+   AND t.transition_xid IS DISTINCT FROM pg_current_xact_id_if_assigned()
+   AND a.commissioned AND a.cash_precision_verified AND a.execution_enabled AND NOT a.kill_switch
+   AND a.blocked_reason IS NULL AND a.reserved_micros=0 AND a.evidence_digest=g.cash_digest
+   AND a.owner_user_id=p_owner AND g.owner_id=p_owner AND b.owner_id=p_owner AND t.owner_id=p_owner AND st.owner_user_id=p_owner
+   AND g.account_id=a.id AND b.account_id=a.id AND t.account_id=a.id AND st.execution_account_id=a.id
+   AND g.release_sha=p_release AND b.release_sha=p_release AND t.release_sha=p_release AND st.release_sha=p_release
+   AND g.owner_session_digest=p_session AND b.owner_session_digest=p_session AND t.owner_session_digest=p_session
+   AND st.owner_session_digest=p_session AND g.custody_id=p_custody AND st.custody_id=p_custody
+   AND c.id=p_custody AND c.service_binding=p_binding AND c.revoked_at IS NULL
+   AND NOT g.execution_authority AND NOT b.execution_authority AND NOT t.execution_authority AND NOT st.execution_authority
+   AND g.policy_id=p.id AND g.policy_hash=p.policy_hash AND t.next_policy_id=p.id AND t.next_policy_hash=p.policy_hash
+   AND r.final_policy_hash=p.policy_hash AND b.policy_hash=p.policy_hash
+   AND t.prior_policy_id=st.previous_policy_id AND t.prior_policy_hash=st.previous_policy_hash
+   AND t.prior_stake_revision=st.configured_stake_revision AND t.prior_stake_revision+1=s.revision
+   AND b.stake_revision=s.revision AND g.stake_revision=s.revision AND g.stake_cents=s.configured_stake_cents
+   AND st.stake_cents=g.stake_cents AND t.stake_cents=g.stake_cents AND b.stake_cents=g.stake_cents
+   AND r.final_stake_cents=g.stake_cents AND p.max_entry_stake_cents=g.stake_cents AND p.max_entry_all_in_cents=g.stake_cents
+   AND p.state='APPROVED' AND p.entry_limit_source='DIRECT_CHAMPION_FLEX_ALL_IN_V1'
+   AND p.created_by=p_owner::text AND p.approved_by=p_owner::text AND p.champion_selected_by=p_owner::text
+   AND p.strategy_parameter_set_id='v13-champion-2-c52-confirm53'
+   AND p.strategy_parameter_hash='314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161'
+   AND p.entry_policy_version='v13-first-qualifying-cross-v2'
+   AND p.max_quote_age_ms BETWEEN 1 AND 5000 AND p.max_fee_evidence_age_ms BETWEEN 1 AND 5000
+   AND g.stake_cents BETWEEN 500 AND p.capital_limit_cents
+   AND st.accepted_at<=t.confirmed_at AND t.confirmed_at<=r.created_at AND r.created_at<=g.issued_at
+   AND p.fee_source_url='strata-durable-owner-fee://'||m.model_id::text AND m.policy_version=p.fee_policy_version
+   AND m.formula_version=p.fee_formula_version AND p.fee_formula_version='standard-quadratic-0.07-v1'
+   AND m.source_kind='OWNER_ATTESTED_HISTORICAL_BASELINE' AND m.policy_version='owner_attested_historical_terms_v1'
+   AND m.approved_at<=r.created_at AND m.release_commit_sha=p_release AND NOT m.genuine_source_verified
+   AND m.source_capture_id IS NULL AND m.confirmation='I_APPROVE_OWNER_ATTESTED_HISTORICAL_FEE_TERMS_V1'
+   AND p.require_full_depth AND p.capital_limit_cents=4500 AND p.max_open_positions=1 AND p.entry_time_in_force='IOC'
+   AND a.owner_held_policy=jsonb_build_object('name','HOLD_TO_SETTLEMENT_V1','ownerId',p_owner,
+        'accountId',a.id,'policyId',p.id,'policyHash',p.policy_hash)
+   AND m.owner_user_id=p_owner AND m.execution_account_id=a.id AND m.approved_policy_hash=p.policy_hash
+   AND g.fee_model_id=b.fee_model_id AND g.fee_model_id=t.next_fee_model_id AND m.official_source_digest=g.fee_digest
+   AND g.fee_digest=b.fee_digest AND g.fee_digest=t.fee_digest AND g.fee_digest=st.fee_artifact_digest
+   AND r.final_fee_digest=g.fee_digest AND a.fee_artifact_digest=g.fee_digest AND prior.entry_revoked
+   AND NOT f.entry_revoked AND NOT f.known_publication_change AND f.monitor_state<>'changed'
+   AND w.state='owned' AND w.arm_requested AND NOT w.account_kill AND w.holder_id=p_holder AND w.fencing_token=p_fence
+   AND w.credential_fingerprint=r.final_key_fingerprint AND r.final_key_fingerprint=a.key_fingerprint
+ FOR SHARE OF p,s,r,b,g,t,st,m,f,prior,w,c;
+ EXCEPTION WHEN NO_DATA_FOUND OR TOO_MANY_ROWS THEN RETURN NULL;
+ END;
+ checked:=clock_timestamp();
+ IF x.digest IS DISTINCT FROM p_expected OR x.reconciled_at IS NULL OR x.reconciled_at>checked
+    OR x.heartbeat_at IS NULL OR x.heartbeat_at<=checked-interval '5 seconds' OR x.heartbeat_at>checked
+    OR x.issued_at>checked OR x.start_by<=checked OR x.start_by> x.cutoff
+    OR x.start_by IS DISTINCT FROM to_timestamp(floor(extract(epoch FROM x.cutoff)*1000)/1000)
+ THEN RETURN NULL; END IF;
+ RETURN jsonb_build_object('policyId',x.policy_id,'policyHash',x.policy_hash,'revision',x.stake_revision,
+    'cents',x.stake_cents,'previewDigest',x.digest,'executionAuthority',false,'permissionRecorded',false);
+END $worker$;
+ALTER FUNCTION private.review_committed(uuid,uuid,text,bigint,text,jsonb,uuid,text,uuid,text,bigint) OWNER TO v13_check_reader;
+REVOKE ALL ON FUNCTION private.review_committed(uuid,uuid,text,bigint,text,jsonb,uuid,text,uuid,text,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION private.review_committed(uuid,uuid,text,bigint,text,jsonb,uuid,text,uuid,text,bigint) TO v13_check_worker;

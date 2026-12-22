@@ -2,6 +2,8 @@
  * Entry point for a separate, digest-pinned private reader process only.
  * Do not import from ordinary HTTP, Railway shared worker, or release scripts.
  */
+import {hostedConfigAllowed} from './readerDeploymentIdentity.mjs';
+export {hostedConfigAllowed};
 import type {hostAuthority} from './hostAuthority';
 import type {Pool} from 'pg';
 import type {JWTVerifyGetKey} from 'jose';
@@ -11,7 +13,6 @@ import {startPrivateReaderService} from './privateReaderService.mjs';
 
 const SHA=/^[a-f0-9]{40}$/, HEX=/^[a-f0-9]{64}$/;
 const absent='market_reader_private_composition_unavailable';
-const mode='private-market-reader-hosted-v1';
 type Target={
  ticker:string;exchangeIndex:number;openMs:number;closeMs:number;strike:number;
  side:'YES'|'NO';limitTicks:number;contracts:number;
@@ -38,14 +39,6 @@ export type ReaderPorts={
   isPrivateOwnerScopeCurrent:(scope:unknown)=>boolean;
   resolveTrustedExactTarget:(ticker:string,exchangeIndex:number)=>Target|null;
 };
-
-export function hostedConfigAllowed(env:NodeJS.ProcessEnv) {
-  return env.STRATA_HOSTED_MARKET_READER_MODE===mode&&
-    env.STRATA_READER_PRIVATE_SERVICE==='isolated-reader'&&
-    env.LIVE_EXECUTION_ENABLED==='false'&&
-    env.V13_PRODUCTION_EXECUTION_ENABLED==='false'&&
-    env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED==='false';
-}
 
 export async function verifyNarrowConnection(pool:Pool,expected:string) {
   // Missing or powerful roles must never reach credentials or provider I/O.

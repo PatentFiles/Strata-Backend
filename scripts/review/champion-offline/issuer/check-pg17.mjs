@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { classify } from './catalog.mjs';
 const flags = {
   NODE_ENV: 'test',
@@ -31,6 +32,10 @@ const root = new URL('../../../../', import.meta.url);
 const { Client } = createRequire(new URL('artifacts/api-server/package.json', root))('pg');
 const here = (f) => new URL(f, import.meta.url);
 const sql = (f) => fs.readFileSync(here(f), 'utf8');
+// Two fixed local entry points, no additional arguments or environment flags.
+const entry = fs.realpathSync(process.argv[1]);
+const committedOnly = entry === fileURLToPath(here('check-committed-pg17.mjs'));
+if (!committedOnly && entry !== fileURLToPath(import.meta.url)) throw Error('unknown_disposable_entry');
 const disposable = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'cr-'));
 const data = join(disposable, 'data');
 const run = (program, ...args) =>
@@ -179,12 +184,14 @@ async function check(path) {
       )
     ).rows[0];
     assert.equal(scope.ok, true);
-    await catalogCases(admin);
+    if (!committedOnly) await catalogCases(admin);
     await admin.query(
       "CREATE TEMP TABLE seed AS SELECT $1::uuid AS owner,$2::uuid req,$3::text session,$4::text rev,$5::jsonb binding,$6::uuid slot,gen_random_uuid() model,gen_random_uuid() prior,gen_random_uuid() saved,'class-flex-v3-'||$4::text||'-'||repeat('d',64) policy,'standard-quadratic-0.07-v1'::text formula,'c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601'::text fee",
       [owner, req, session, rev, binding, slot],
     );
     await admin.query(sql('schema.fixture'));
+    const committed = committedOnly ? await import('./committed-cases.mjs') : null;
+    if (committed) await committed.realColumns(admin, root);
     await admin.query('UPDATE private.strata_durable_historical_baseline SET original_bytes=$1', [
       fs.readFileSync(new URL('attached_assets/0_kalshi-fee-schedule_1790474920034.pdf', root)),
     ]);
@@ -223,6 +230,8 @@ async function check(path) {
     );
     await observer.connect();
     await locker.connect();
+    if (committed)
+      return committed.compare({ admin, observer, locker, open, args, probe, fresh, sleep, sql });
     await assert.rejects(
       observer.query('SELECT * FROM public.v13_production_account'),
       (e) => e.code === '42501',

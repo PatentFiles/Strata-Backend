@@ -1,3 +1,5 @@
+declare const __STRATA_OFFLINE_OWNER_CHAIN__:boolean;
+type ReceiptInspection=ReturnType<typeof import('./flexReceiptInspection').flexReceiptInspection>;
 import express, {type ErrorRequestHandler} from "express";
 import type {Pool,PoolClient} from "pg";
 import {decodeJwt,type JWTVerifyGetKey} from "jose";
@@ -119,7 +121,11 @@ async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|nu
 
 export const preflight=(db:Pool,scope:IssuerScope)=>review(db,scope,"preflight",null,null);
 
-export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey,publishableKey?:string) {
+export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey,publishableKey?:string, inspection?:ReceiptInspection) {
+  // The production build never imports, provisions or mounts a fixture issuer.
+  if(inspection && (typeof __STRATA_OFFLINE_OWNER_CHAIN__==='undefined'||__STRATA_OFFLINE_OWNER_CHAIN__!==true||
+    process.env.NODE_ENV!=='test'||process.env.STRATA_OFFLINE_ORDERS_DISABLED!=='true'||
+    scope.binding.authIssuer!=='https://synthetic.invalid/auth/v1')) throw Error('inspection_requires_disposable');
   const app=express();
   app.disable("x-powered-by");
   app.use((_req,res,next)=>{res.setHeader("Cache-Control","private, no-store");next();});
@@ -127,7 +133,7 @@ export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey,publish
   if(publishableKey)mountOwnerApp(app,scope.binding.authIssuer,publishableKey,!!price);
   app.use(express.json({limit:"4kb",strict:true,inflate:false}));
   const origin=scope.binding.authIssuer.replace(/\/auth\/v1$/,"");
-  for (const action of ["preview","confirm","revoke",...(price?["policy/preview","policy/confirm","policy/revoke"]:[])]) {
+  for (const action of ["preview","confirm","revoke",...(inspection?["inspection/preview","inspection/confirm"]:[]),...(price?["policy/preview","policy/confirm","policy/revoke"]:[])]) {
     app.post("/rounding/direct/owner/"+action,async(req,res)=>{
       if (!req.is("application/json") || Object.keys(req.query).length)
         return void res.status(400).json(refused("invalid_direct_review_request"));
@@ -141,10 +147,11 @@ export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey,publish
             !Number.isSafeInteger(claims.exp*1000)) throw Error();
         session={subject:who.subject.toLowerCase(),expiresMs:claims.exp*1000};
         // Match the verified Supabase session binding, retained only in memory.
-        if(action.startsWith("policy/")&&isUser(claims.session_id))
+        if((action.startsWith("policy/")||action.startsWith("inspection/"))&&isUser(claims.session_id))
           session.sessionBinding=sha256(JSON.stringify([who.subject,who.issuer,claims.session_id]));
       } catch { return void res.status(401).json(refused("verified_aal2_required")); }
-      const result=price&&action.startsWith("policy/")?await price(action,session,req.body):
+      const result=inspection&&action.startsWith("inspection/")?await inspection(action,session,req.body):
+        price&&action.startsWith("policy/")?await price(action,session,req.body):
         await review(db,scope,action as Action,session,req.body);
       res.status(result.ok?200:result.reviewRecorded===null?503:403).json(result);
     });

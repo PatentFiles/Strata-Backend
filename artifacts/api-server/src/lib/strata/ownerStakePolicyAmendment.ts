@@ -1,3 +1,4 @@
+declare const __STRATA_OFFLINE_OWNER_CHAIN__:boolean;
 import {approvedFromRow} from './approvedPolicyRow';
 export {approvedFromRow} from './approvedPolicyRow';
 import {unresolvedEconomicExposureSQL} from "./economicExitDischargeScope";
@@ -413,6 +414,10 @@ export async function amendOwnedStakePolicy(
       await tx.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
         VALUES($1,$2,'OWNER_ACTIVATION_REQUEST',$3::jsonb,$4)`,
         [randomUUID(),accountId,JSON.stringify(payload),v13Digest(payload)]);
+    }
+    if(typeof __STRATA_OFFLINE_OWNER_CHAIN__!=='undefined'&&__STRATA_OFFLINE_OWNER_CHAIN__){
+      const {captureInertOwnerSave}=await import('./flexShadow');
+      await captureInertOwnerSave(tx,ownerId,accountId,stakeCents,expectedRevision);
     }
     await tx.query("COMMIT");
     committed=true;

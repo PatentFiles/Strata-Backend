@@ -1,4 +1,6 @@
+import {inspectionBudget,type CommittedInspection} from "../strata/committedRecrossInspection";
 import {refusedAskMicros} from "./championPriceRefusal";
+import {flexShadowRequested,readFlexShadowEntry,refuseUnpinnedShadow,rejectUnapprovedFlex} from "../strata/flexShadow";
 import {withFirstEntryReads} from "./firstEntryReadScope";
 import {NativeTerminalZero,nativeKey,nativeRecrossSelected} from "./nativeTerminalZero";
 import type {ProtectiveSealFreshness} from "../strata/ownedProtectiveFinancialIntent";
@@ -118,6 +120,47 @@ export function isLockedExactPreparedExit(row:Intent&{marker_exists:boolean},
 
 export class ProductionExecutor {
   static #fences = new WeakSet<() => Promise<void>>();
+
+  static #assertPinnedStake(pinned:unknown,revision:unknown,stake:{cents:number;revision:number},
+    limit:number):asserts pinned is number {
+    requireProof(typeof pinned==="number"&&pinned===stake.cents&&typeof revision==="number"&&
+      revision===stake.revision&&stake.cents<=limit,"production_pinned_stake_changed_or_unproven");
+  }
+
+  static #wireCashAndDepth(stored:MarketEvidence,book:MarketEvidence,n:number,pinnedCash:V13EntryCashProof,
+    reserved:string,limitMicros:number,budget:number) {
+    return samePinnedCashModel(stored.fee,book.fee)&&
+      canonical(entryCashProof(stored.fee,n,pinnedCash.budgetCents,pinnedCash.holdPolicyHash))===canonical(pinnedCash)&&
+      pinnedCash.plannedAllInCents<=budget&&BigInt(pinnedCash.plannedAllInCents)*10000n===money(reserved)&&
+      pinnedEntryDepthAvailable(book.bestAskDollars,book.asks,n,limitMicros);
+  }
+
+  // No executor instance, exchange or callback. This path cannot enter the
+  // submit fence set. The live class path below continues to require V2.
+  static async inspectCommittedRecrossFinal(w:CommittedInspection,tx:PoolClient,gate:NativeTerminalZero,
+    a:Account,source:DirectEvaluation,terms:ClassExecutionCeiling,stored:MarketEvidence,book:MarketEvidence,
+    snapshot:Snapshot,claim:{id:string;reserved:string},sealed:{pin:string;revision:number;proof:V13EntryCashProof}) {
+    const limit=inspectionBudget(w,terms), proof=sealed.proof;
+    requireProof(w.stage==="FINAL"&&sealed.pin===w.pin&&source.native_zero&&
+      source.signal===terms.signal&&source.entry_offer===terms.observedOffer&&
+      terms.cashModel===stored.fee.cashRisk?.modelFingerprint&&stored.fee.cashRisk?.artifactDigest===w.fee&&
+      proof.holdPolicyHash===w.policy&&proof.version===DIRECT_ENTRY_CASH_RISK_VERSION&&
+      proof.reservedExitFeeCents===0&&proof.limitMicros===terms.executionCeilingMicros,
+      "recross_inspection_final_scope");
+    ProductionExecutor.#assertPinnedStake(proof.budgetCents,sealed.revision,w,limit);
+    await gate.inspectCommittedClaim(w,tx,a,source,w.policy,Date.now(),{...claim,state:"DISPATCHED",snapshot},terms);
+    const now=Date.now();
+    gate.assertClock(source,now);
+    requireProof(snapshot.observedAtMs>=source.original_oldest_ms&&snapshot.observedAtMs>=w.reconciledAt&&
+      snapshot.cashMicros===w.cash&&money(snapshot.cashMicros)>=BigInt(limit)*10000n&&
+      digest({...snapshot,observedAtMs:w.reconciledAt})===w.evidence,
+      "recross_inspection_final_history");
+    requireProof([book.observedAtMs,book.fee.verifiedAtMs,snapshot.observedAtMs].every(
+      ms=>Number.isSafeInteger(ms)&&ms<=now&&now-ms<=5000)&&
+      ProductionExecutor.#wireCashAndDepth(stored,book,proof.contracts,proof,claim.reserved,proof.limitMicros,limit),
+      "direct_class_wire_terms_changed");
+    return Object.freeze({executionAuthority:false as const,outcome:"CHECKED_WITHOUT_SUBMIT" as const});
+  }
   static readonly #seenFirstReadErrors = new WeakSet<object>();
   static readonly #ambiguousFirstReadErrors = new WeakSet<object>();
   static readonly #simulationFirstRead = new WeakMap<object,FirstOwnedMarketFeeRefusal>();
@@ -777,6 +820,7 @@ export class ProductionExecutor {
       subtimings.mark("policy_and_window");
       const firstPolicy=first?await this.ledger.firstEntryPolicy(tx,a):null;
       const p=firstPolicy?firstPolicy.p:await this.ledger.policy(tx,a);
+      rejectUnapprovedFlex(p.entryLimitSource);
       // Only the persisted owner-scoped policy, validated under this same
       // account/policy lock, may remove the routine exit reserve.
       let holdPolicyHash:string|undefined;
@@ -840,6 +884,12 @@ export class ProductionExecutor {
         ?await readFirstEntryCapacity((sql,params)=>tx.query(sql,params),a.id,dayStart,this.accountOwnerUserId):null;
       const b=locked?locked.capacity:await readPrepareEntryCapacity((sql,params)=>tx.query(sql,params),a.id,dayStart);
       const stake=locked?this.checkedStake(locked.stake):await this.readConfiguredStake(tx);
+      let flexShadow:string|undefined;
+      if(flexShadowRequested()){
+        requireProof(this.independentSimulationBound&&this.accountOwnerUserId&&a.owner_user_id===this.accountOwnerUserId&&
+          !source.bot_strategy_id&&!pending,"flex_shadow_requires_champion_simulation");
+        flexShadow=await readFlexShadowEntry(tx,"PREPARE",a.id,this.accountOwnerUserId,stake);
+      }else if(this.independentSimulationBound&&this.accountOwnerUserId)await refuseUnpinnedShadow(tx,a.id);
       const noLossCap=this.isNoLossCapStake(stake,p);
       // The selected stake itself must be funded BEFORE selecting any entry,
       // even if allocation=1% and an isolated single contract looks cheap.
@@ -938,6 +988,7 @@ export class ProductionExecutor {
         ?assessWarrenV2Entry(source as DirectEvaluation,preflightInput,pf,preparedBook):undefined;
       const decision = {
         source, book:preparedBook, preflight: pf, policy: p, identity: identity(a),
+        ...(flexShadow?{flexShadow}:{}),
         ...(executionCeiling?{executionCeiling}:{}),
         ...(warrenV2Assessment?{warrenV2Assessment}:{}),
         configuredStakeCents: stake.cents, stakeRevision: stake.revision,
@@ -1204,6 +1255,9 @@ export class ProductionExecutor {
       // The independent database shape also makes every wire state invalid.
       if ((i as Intent&{recross_v2_source_id?:string|null}).recross_v2_source_id!=null) return false;
       if (i.state !== "PREPARED") return false;
+      if(i.kind==="ENTRY"&&("flexShadow" in i.decision||flexShadowRequested()))
+        requireProof(this.independentSimulationBound&&flexShadowRequested()&&typeof i.decision.flexShadow==="string",
+          "flex_shadow_dispatch_unavailable");
       requireProof(i.kind !== "EXIT" || a.owner_held_policy == null, "owner_hold_to_settlement");
       requireProof(!(this.#directSource&&this.exchange.mode==="LIVE"&&i.kind==="EXIT"),"direct_live_exit_requires_signed_protective_dispatch");
       this.assertIntentSourceKind(i);
@@ -1269,6 +1323,8 @@ export class ProductionExecutor {
         const boundedReads=batchEntry||groupNative;
         await this.gate(tx,a,i.kind==="EXIT",id,false,true,undefined,boundedReads?"first-entry":false);
         const lockedPolicy = await this.ledger.policy(tx, a);
+        const shadow=i.kind==="ENTRY"&&("flexShadow" in i.decision||flexShadowRequested());
+        if(i.kind==="ENTRY")rejectUnapprovedFlex(lockedPolicy.entryLimitSource);
         requireProof(lockedPolicy.policyHash === i.policy_hash &&
           canonical(identity(a)) === canonical(i.decision.identity) &&
           i.capability_digest === digest({ id: i.id, request: i.request,
@@ -1393,10 +1449,7 @@ export class ProductionExecutor {
               requireProof(typeof n==="number"&&n===pinnedCash.contracts&&
                 canonical(bindClassCeiling(p,a.id,a.owner_user_id,origin,book.fee.cashRisk))===canonical(terms)&&
                 i.capability_digest===digest({id:i.id,request:i.request,decision:i.decision,policyHash:i.policy_hash,fee:i.fee_fingerprint})&&
-                samePinnedCashModel(stored.fee,book.fee)&&
-                canonical(entryCashProof(stored.fee,n,pinnedCash.budgetCents,pinnedCash.holdPolicyHash))===canonical(pinnedCash)&&
-                pinnedCash.plannedAllInCents<=1500&&BigInt(pinnedCash.plannedAllInCents)*10000n===money(i.reserved_micros)&&
-                pinnedEntryDepthAvailable(book.bestAskDollars,book.asks,n,i.request.limitMicros),
+                ProductionExecutor.#wireCashAndDepth(stored,book,n,pinnedCash,i.reserved_micros,i.request.limitMicros,1500),
                 "direct_class_wire_terms_changed");
             }
           };
@@ -1444,9 +1497,12 @@ export class ProductionExecutor {
             const pinnedStake = i.decision.configuredStakeCents;
             const pinnedRevision = i.decision.stakeRevision;
             const stake = await this.readConfiguredStake(tx);
-            requireProof(typeof pinnedStake === "number" && pinnedStake === stake.cents &&
-              typeof pinnedRevision === "number" && pinnedRevision === stake.revision &&
-              stake.cents <= p.maxEntryStakeCents, "production_pinned_stake_changed_or_unproven");
+            ProductionExecutor.#assertPinnedStake(pinnedStake,pinnedRevision,stake,p.maxEntryStakeCents);
+            if(shadow){
+              requireProof(this.independentSimulationBound&&this.accountOwnerUserId&&a.owner_user_id===this.accountOwnerUserId,
+                "flex_shadow_requires_champion_simulation");
+              await readFlexShadowEntry(tx,"FINAL",a.id,this.accountOwnerUserId,stake,i.decision.flexShadow);
+            }
             const noLossCap=this.isNoLossCapStake(stake,p);
             requireProof(noLossCap===(i.decision.noLossCap===true) &&
               (!("riskPresetId" in i.decision)||stake.presetId===(i.decision.riskPresetId??null)),
@@ -1665,12 +1721,18 @@ export class ProductionExecutor {
           }
           if(economicProof){const now=this.now();requireProof(now>=snapshot.observedAtMs&&now-snapshot.observedAtMs<=5000,
             "economic_discharge_final_wire_evidence_expired");}
+          if(shadow){
+            this.ledger.assertFinalWireClock();
+            throw Error("flex_shadow_locked_final_no_transport");
+          }
           if(i.kind==="ENTRY")wireScope=this.ledger.currentWireScopeToken();
           invoked = true;
           finalTiming("completed",{finalMarketReads});
           }catch(error){if(pendingSnapshot)await pendingSnapshot;finalTiming("rejected",{error,finalSourceGate,finalComparison,finalMarketReads:finalMarketReads??getMarketEvidenceReadTiming(error)});throw error;}
           finally{if(pendingSnapshot)await pendingSnapshot;}
         };
+        // Do not even enter a simulated submit adapter with an inert receipt.
+        if(shadow){await final();throw Error("flex_shadow_transport_forbidden");}
         ProductionExecutor.#fences.add(final);
         // One full fresh proof at the transport's last asynchronous boundary.
         // Durable authorization locks remain held through signing and sending.

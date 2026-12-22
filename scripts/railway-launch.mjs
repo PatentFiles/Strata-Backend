@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import {routeEnvironment} from './railway-api-routing.mjs';
-import {marketReaderPreflight} from './railway-market-reader-preflight.mjs';
 import {launchFailureReason} from './railway-preflight-connect.mjs';
 import {readFileSync} from 'node:fs';
 import {spawn} from 'node:child_process';
@@ -56,7 +55,12 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try{
   const mode=process.argv[2];assert.ok(['api','check','feed-proof','market-reader-preflight','crypto'].includes(mode)&&process.argv.length===3);
   const build=JSON.parse(readFileSync(resolve(root,'artifacts/api-server/dist/build-manifest.json'),'utf8'));
-  if(mode==='market-reader-preflight')console.log(JSON.stringify(marketReaderPreflight(process.env,build)));
+  if(mode==='market-reader-preflight'){
+   const {marketReaderPreflight}=await import('./railway-market-reader-preflight.mjs');
+   const manifest=JSON.parse(readFileSync(resolve(root,'artifacts/api-server/dist/private-reader-manifest.json'),'utf8'));
+   const bundle=readFileSync(resolve(root,'artifacts/api-server/dist/private-reader.mjs'));
+   console.log(JSON.stringify(marketReaderPreflight(process.env,build,manifest,bundle)));
+  }
   else {
   const verified=releaseEnvironment(process.env,build);
   const env=mode==='feed-proof'?verified:routeEnvironment(verified,build);
