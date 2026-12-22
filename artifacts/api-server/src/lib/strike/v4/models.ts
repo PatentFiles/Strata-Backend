@@ -25,6 +25,9 @@ export function candidates(m: Intelligence) {
     E_BOOK: tilt(m.yesProbability, book),
     F_DISCOVERY: discovery,
     G_SETTLEMENT_WINDOW: m.observedSamples > 0 ? window : m.yesProbability,
+    // Public Kalshi bots motivate this three-minute directional feature.
+    // Keep it research-only until genuine chronological validation succeeds.
+    H_MOMENTUM_3M: tilt(m.yesProbability, 0.04 * Math.tanh(m.threeMinuteMoveUsd / Math.max(m.std, 1e-9))),
   };
   return {
     baseline: "A_SETTLEMENT" as const,

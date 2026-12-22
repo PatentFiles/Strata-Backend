@@ -39,9 +39,12 @@ export function capital(scope: LifecycleScope, risk: Risk, costs: Costs, m: Inte
     f.makerRatePpm === S.makerRatePpm && f.takerRatePpm === S.takerRatePpm &&
     f.settlementFeeMicrosPerHundredth === "0", "schedule_changed");
   const equity = dollars(risk.equity);
+  // Owner-approved fee-inclusive stake is the maximum debit for this entry.
+  // Do not silently apply an additional 1%-of-equity cap or quarter-Kelly.
+  // Existing reservations and aggregate exposure still reduce the budget.
   const limit = minMoney(dollars(risk.cash) - dollars(risk.reserved), dollars(risk.stakeLimit),
-    dollars(risk.allocationRemaining), equity * BigInt(S.concentrationPpm) / unit - dollars(risk.marketRisk),
-    equity * BigInt(S.correlatedPpm) / unit - dollars(risk.correlatedRisk));
+    dollars(risk.allocationRemaining), dollars(risk.stakeLimit) - dollars(risk.marketRisk),
+    dollars(risk.stakeLimit) - dollars(risk.correlatedRisk));
   return { limit: limit > 0n ? limit : 0n, equity };
 }
 
@@ -70,33 +73,43 @@ function quotes(m: Intelligence, side: Side) {
 }
 
 export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: ReturnType<typeof capital>, side: Side) {
-  const { bids, asks, lower, fair } = quotes(m, side);
+  const { bids, asks, fair } = quotes(m, side);
+  // A 67% modeled win probability is a research objective, not a guaranteed
+  // 2:1 win/loss ratio. Require the price and costs to justify the trade too.
+  const winProbability = side === "YES" ? m.yesProbability : m.noProbability;
+  const confidenceFair = BigInt(Math.floor(Math.max(0, winProbability -
+    m.uncertainty * S.uncertaintyHaircutPpm / 1_000_000) * 1_000_000));
+  const targetMet = winProbability * 1_000_000 >= S.targetWinProbabilityPpm;
   const f = costs.fees;
   const ioc = friction(costs.friction[side].IOC);
   const passive = friction(costs.friction[side].POST_ONLY_GTC);
   const bid = bids[0]!.priceMicros;
   const passiveCost = BigInt(fillCash(f, "POST_ONLY_GTC", "BUY", bid, 100).cashMicros);
-  const passiveValue = (lower - passiveCost - passive.cost) * passive.fill / unit - passive.risk;
+  const passiveValue = (confidenceFair - passiveCost - passive.cost) * passive.fill / unit - passive.risk;
   let depth = 0;
+  let edgeQualified=false;
+  let quantityAffordable=false;
   const levels = asks.map(({ priceMicros: px, quantityHundredths: q }) => {
     const prior = depth;
     depth += q;
-    // Kelly on the maximum IOC price with single-contract rounding. For a
-    // binary payout of $1, fraction of wealth at risk = (p-c)/(1-c).
+    // Minimum IOC edge from the model after uncertainty and costs. For a
+    // binary payout of $1, do not infer a guaranteed win from p.
     if (!ioc.fill) return null;
     const conditionalCost = BigInt(fillCash(f, "IOC", "BUY", px, 100).cashMicros) + ioc.cost;
-    // Charge unconditional cancellation risk even on a nonfill. Convert to
-    // cost per fill for Kelly, and check the marginal expected value per attempt.
-    const marginal = (lower - conditionalCost) * ioc.fill / unit - ioc.risk;
+    // Charge unconditional cancellation risk even on a nonfill; check the
+    // marginal net value of the actual executable price and fill assumptions.
+    const marginal = (confidenceFair - conditionalCost) * ioc.fill / unit - ioc.risk;
     if (marginal < BigInt(S.minEdgeMicros)) return null;
-    const one = conditionalCost + ceilDiv(ioc.risk * unit, ioc.fill);
-    const budget = one < lower ? funds.equity * (lower - one) /
-      ((unit - one) * BigInt(S.kellyDivisor)) : 0n;
+    edgeQualified=true;
     const reserve = BigInt(cashReservation(f, "IOC", px, 100).allInMicros);
-    const quantity = Number(minMoney(minMoney(funds.limit, budget) / reserve,
-      BigInt(Math.floor(depth / 100)), BigInt(risk.exchangeRemaining)));
+    // Fixed-stake mode: use the affordable quantity within the saved budget,
+    // available order-book depth and the bounded order capacity. No Kelly
+    // multiplier or hidden equity percentage reduces the owner's choice.
+    const quantity = targetMet ? Number(minMoney(funds.limit / reserve,
+      BigInt(Math.floor(depth / 100)), BigInt(risk.exchangeRemaining))) : 0;
     // Do not pay a higher limit for an amount already available more cheaply.
     if (quantity * 100 <= prior || !quantity) return null;
+    quantityAffordable=true;
     let remaining = quantity * 100;
     let gross = 0n, fee = 0n;
     for (const l of asks) {
@@ -108,7 +121,7 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
       if (!remaining) break;
     }
     const n = BigInt(quantity);
-    const conditional = (lower - ioc.cost) * n - gross - fee;
+    const conditional = (confidenceFair - ioc.cost) * n - gross - fee;
     const expected = conditional * ioc.fill / unit - ioc.risk * n;
     if (expected < BigInt(S.minEdgeMicros) * n) return null;
     return { side, quantity, priceMicros: px, reserveMicros: String(reserve * n),
@@ -118,6 +131,11 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
   });
   const best = levels.filter(x => x !== null).sort((a, b) => b.expectedNetMicros - a.expectedNetMicros)[0] ?? null;
   return { side, levelsEvaluated: levels.length, best,
+    rejection: best ? null : !targetMet ? "WIN_PROBABILITY_BELOW_TARGET" : !funds.limit ? "NO_STAKE_BUDGET" :
+      !ioc.fill ? "NO_FILL_PROBABILITY" : asks.length===0 ? "NO_EXECUTABLE_DEPTH" :
+      !edgeQualified ? "NEGATIVE_FEE_ADJUSTED_EDGE" :
+      !quantityAffordable ? "MINIMUM_WHOLE_CONTRACT_UNAFFORDABLE" : "AGGREGATE_DEPTH_OR_EDGE_FAILED",
+    modeledWinProbability: winProbability,confidenceFairMicros:Number(confidenceFair),
     passive: { priceMicros: bid, modeledUnitValueMicros: Number(passiveValue), eligible: false as const } };
 }
 

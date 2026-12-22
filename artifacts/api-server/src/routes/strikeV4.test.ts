@@ -10,7 +10,7 @@ import test, { type TestContext } from "node:test";
 import express from "express";
 import { SignJWT } from "jose";
 import { createStrataAccess, verifySupabaseAccessToken } from "../lib/strata/supabaseAuth";
-import { PARAMETER_HASH } from "../lib/strike/v4/spec";
+import { PARAMETER_HASH } from "../lib/strike/v4_0/spec";
 import { strikeV4Console, strikeV4NoStore, strikeV4Status } from "./strikeV4";
 
 test("STRIKE handlers stay ahead of the Warren runtime boundary", () => {

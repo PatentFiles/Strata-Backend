@@ -286,6 +286,7 @@ test('old observations never borrow current bot; historical inference is explici
  assert.equal(recorded.bot_source,'RECORDED_OBSERVATION');
 });
 
+import {STRIKE} from '../strike/v4/spec';
 import {persistStrikeLiveDecision,setStrikeLiveDecisionWriter} from '../strike/v4/strikeLiveDecision';
 test('STRIKE V4 observations appear in authenticated history and export without relabeling legacy rows',async()=>{
  process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION='true';
@@ -295,16 +296,16 @@ test('STRIKE V4 observations appear in authenticated history and export without 
  assert.equal(await persistStrikeLiveDecision({accountId:'account-a',ownerId:A,observedAtMs:at,stage:'OBSERVATION',
   outcome:'PASS',reason:'NO_NET_EDGE_OR_SIZE',market:'KXBTC15M-TEST',
   facts:{yesProbability:0.51,noProbability:0.49,previousBuffer:null}}),true);
- const screen=await readLiveHistory(owner,{recordType:'LIVE_DECISION',strategy:'4.0.0',limit:'100'});
+ const screen=await readLiveHistory(owner,{recordType:'LIVE_DECISION',strategy:STRIKE.version,limit:'100'});
  const found=screen.rows.find(x=>x.reason_code==='no_net_edge_or_size');
  assert.equal(found?.bot_name,'Warren Buffett — STRIKE V4');
- assert.equal(found?.strategy_version,'4.0.0');
+ assert.equal(found?.strategy_version,STRIKE.version);
  assert.equal(found?.status,'PASS');
- const exported=await readLiveHistoryExportBatch(owner,{recordType:'LIVE_DECISION',strategy:'4.0.0',limit:'1000'});
+ const exported=await readLiveHistoryExportBatch(owner,{recordType:'LIVE_DECISION',strategy:STRIKE.version,limit:'1000'});
  assert.equal(exported.rows.find(x=>x.row_id===found?.row_id)?.bot_id,'strike-quantitative-v4');
  const legacy=await readLiveHistory(owner,{recordType:'LIVE_DECISION',limit:'100'});
  assert.ok(legacy.rows.some(x=>x.bot_name==='Warren Buffett (legacy delayed-cross)'||x.strategy_version==='V1.3'));
- const page=await readLiveHistory(owner,{recordType:'LIVE_DECISION',strategy:'4.0.0',limit:'1'});
+ const page=await readLiveHistory(owner,{recordType:'LIVE_DECISION',strategy:STRIKE.version,limit:'1'});
  assert.equal(page.rows.length,1);
 });
 

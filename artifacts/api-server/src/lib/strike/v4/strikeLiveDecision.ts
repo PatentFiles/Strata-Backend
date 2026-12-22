@@ -23,6 +23,8 @@ type Stage = "OBSERVATION" | "ENTRY_GATE" | "PREPARE" | "DISPATCH";
 type Fact = number | string | boolean | null;
 
 export type StrikeDecisionEvaluation = {
+  reserveMicros?: string;
+  sides?: Array<{rejection?: string | null; modeledWinProbability?: number; confidenceFairMicros?: number}>;
   intent: { side: "YES" | "NO"; action: "BUY" | "SELL"; centicontracts: number; priceMicros: number } | null;
   observation: { reason: string; action: string; ticker: string; pYes: number };
   estimate: {
@@ -159,6 +161,14 @@ export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<s
     estimatedFeesMicros: numberOrNull(evaluation?.estimate.feeMicros),
     feeAdjustedExpectedEdgeMicros: numberOrNull(evaluation?.estimate.netEdgeMicros),
     calculatedPositionSize: evaluation?.intent ? evaluation.intent.centicontracts / 100 : null,
+    savedStakeLimitMicros: snapshot?.risk.stakeLimit ?? null,
+    remainingStakeBudgetMicros: evaluation?.reserveMicros ?? null,
+    yesEntryRejection: evaluation?.sides?.[0]?.rejection ?? null,
+    noEntryRejection: evaluation?.sides?.[1]?.rejection ?? null,
+    modeledYesWinProbability: numberOrNull(evaluation?.sides?.[0]?.modeledWinProbability),
+    modeledNoWinProbability: numberOrNull(evaluation?.sides?.[1]?.modeledWinProbability),
+    yesConfidenceFairMicros: numberOrNull(evaluation?.sides?.[0]?.confidenceFairMicros),
+    noConfidenceFairMicros: numberOrNull(evaluation?.sides?.[1]?.confidenceFairMicros),
     decisionStatus: input.outcome,
     decisionReason: strikeReasonCode(input.reason),
     orderId: input.orderId ?? null,

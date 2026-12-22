@@ -84,7 +84,7 @@ if (!isMainThread) {
   test("scoped immutable passive intent; no cross, stale book, or malformed units", t => {
     const j = journal(t, "lease");
     assert.equal(STRIKE.id, "strike-quantitative-v4");
-    assert.equal(STRIKE.version, "4.0.0");
+    assert.equal(STRIKE.version, "4.1.0");
     assert.equal(client, clientOrderId(scope, { ...plan() }));
     for (const key of ["accountBinding", "policyHash"]) {
       const other = { ...scope, [key]: digest("other") };

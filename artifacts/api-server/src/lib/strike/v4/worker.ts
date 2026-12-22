@@ -5,6 +5,7 @@ import { evaluate, type Snapshot } from "./engine";
 import { PostgresStrikeCustody, type StrikeEconomicEvidence } from "./postgresCustody";
 import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgresRuntime";
 import { strikeRiskClockRefusalFacts } from "./riskClock";
+import {stakeFloorReached} from "./stakeBudget";
 import {
   heartbeatStrikeLease, noteStrikeAccountMonitor, persistStrikeLiveDecision, strikeDecisionOutcome, strikeReasonCode,
 } from "./strikeLiveDecision";
@@ -181,6 +182,22 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       continue;
     }
     const open = await custody.unresolved();
+    // Owner chooses a fee-inclusive MAXIMUM stake. When a flat reconciled
+    // account cannot fund that maximum, automatically STOP/DISARM rather than
+    // silently betting a smaller amount or generating an endless no-budget loop.
+    if (BigInt(prepared.snapshot.risk.stakeLimit) > 0n &&
+        stakeFloorReached({cashMicros:prepared.snapshot.risk.cash,
+          reservedMicros:prepared.snapshot.risk.reserved,
+          approvedStakeMicros:prepared.snapshot.risk.stakeLimit,
+          heldPosition:Boolean(prepared.parentId),unresolvedIntent:Boolean(open)})) {
+      const {stopStrikeWhenStakeExhausted}=await import("./ownerSession");
+      const stopped=await stopStrikeWhenStakeExhausted(custody.pool,account.ownerId,account.accountId);
+      reason=stopped?"STAKE_EXHAUSTED_AUTO_DISARMED":"STAKE_EXHAUSTION_STOP_UNVERIFIED";
+      await record(account,{nowMs:host.now(),reason,snapshot:prepared.snapshot,
+        market:prepared.snapshot.market.settlement.market,
+        phase:stopped?"STOPPED":"ERROR",evaluated:false,env});
+      continue;
+    }
     // settlement.nowMs is the decision clock, not a provider timestamp. Move it
     // after the risk reads while preserving every market, book, fee and other
     // evidence timestamp, so the existing age checks still see real latency.

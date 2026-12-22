@@ -90,9 +90,9 @@ test("runner joins scoped observations without outcomes, preserves missing evide
   assert.match(invalid.stderr, /lost financial precision/);
 });
 
-test("independent, frozen strategy without crossing or 53 cent gate; both sides, entire ladder", () => {
+test("independent V4.1 stake strategy without crossing or 53 cent gate; both sides", () => {
   assert.equal(verifyConfig(JSON.parse(JSON.stringify(STRIKE))), STRIKE);
-  assert.throws(() => verifyConfig({ ...STRIKE, kellyDivisor: 1 }));
+  assert.throws(() => verifyConfig({ ...STRIKE, uncertaintyHaircutPpm: 0 }));
   const x = fixture(), d = run(x);
   assert.equal(d.executionAuthority, "NONE");
   assert.equal(d.observation.action, "YES");
@@ -105,9 +105,20 @@ test("independent, frozen strategy without crossing or 53 cent gate; both sides,
   assert.deepEqual(d, run(x));
   assert.equal(run(fixture(99900)).observation.action, "NO");
   const neutral = fixture(100000);
-  assert.equal(run(neutral).intent?.side, "NO"); // 41¢ NO is not a neutral book.
+  assert.equal(run(neutral).intent, null); // No confidence claim on near-even outcomes.
   neutral.market.frames[0]!.frame.msg.yes_dollars_fp = [["0.49", "20"]];
   assert.equal(run(neutral).intent, null);
+});
+
+test("a $20 approved stake on $50 cash uses more than the previous 1% equity cap", () => {
+  const x=fixture();
+  x.risk.cash="50000000";x.risk.equity="50000000";
+  x.risk.stakeLimit="20000000";x.risk.allocationRemaining="20000000";
+  x.market.frames[0]!.frame.msg.no_dollars_fp=[["0.4000","50"],["0.3900","50"]];
+  const order=run(x);
+  assert.ok(order.intent && order.intent.action==="BUY");
+  assert.ok(order.intent.centicontracts>=2000,"a verified $20 stake can purchase >=20 eligible contracts");
+  assert.ok(BigInt(order.reserveMicros)<=20_000_000n,"all-in fees and reserves fit the approved $20 ceiling");
 });
 
 test("final-minute membership, rounding-adjusted threshold and accumulator verification", () => {
@@ -179,13 +190,13 @@ test("do not backdate late financial evidence or discard original receipt times"
 
 test("strong first unit cannot subsidize a marginal unit below the fill-adjusted floor", () => {
   const x = fixture();
-  x.market.frames[0]!.frame.msg.no_dollars_fp = [["0.4000", "1"], ["0.0800", "1"]];
+  x.market.frames[0]!.frame.msg.no_dollars_fp = [["0.4000", "1"], ["0.0010", "1"]];
   x.costs.friction.YES.IOC.fillPpm = 250000;
   x.assumptions.sha256 = digest(x.costs.friction);
   assert.equal(run(x).intent?.centicontracts, 100);
   x.costs.friction.YES.IOC.fillPpm = 1000000;
   x.assumptions.sha256 = digest(x.costs.friction);
-  assert.equal(run(x).intent?.centicontracts, 200);
+  assert.equal(run(x).intent?.centicontracts, 100);
 });
 
 test("expiry during a single current read is discarded, not a lease or generic feed failure", () => {
@@ -202,7 +213,7 @@ test("expiry during a single current read is discarded, not a lease or generic f
 
 test("owner caps, aggregate exposure, reservations, exchange limits and fill risk bind", () => {
   for (const patch of [{ reserved: "999990000" }, { stakeLimit: "1" }, { allocationRemaining: "0" },
-    { correlatedRisk: "50000000" }, { marketRisk: "10000000" }, { exchangeRemaining: 0 }, { stop: true }]) {
+    { correlatedRisk: "20000000" }, { marketRisk: "20000000" }, { exchangeRemaining: 0 }, { stop: true }]) {
     const x = fixture();
     Object.assign(x.risk, patch);
     assert.equal(run(x).intent, null);
@@ -285,7 +296,7 @@ test("millisecond BRTI clocks, fresh books and current friction remain evaluable
   assert.throws(() => run(x), /assumptions/);
 });
 
-test("same-side scale-in requires hold, recorded exposure and independent edge", () => {
+test("fixed stake refuses new BUY while holding a position, regardless of prior exposure", () => {
   const x = fixture();
   x.risk.held = { ...scope, strategyId: STRIKE.id, parameterHash: PARAMETER_HASH,
     market: ticker, side: "YES", centicontracts: 100 };
@@ -293,8 +304,8 @@ test("same-side scale-in requires hold, recorded exposure and independent edge",
   x.risk.marketRisk = "1000000";
   const scaled = run(x);
   assert.equal(scaled.exit!.reason, "HOLD");
-  assert.equal(scaled.intent?.action, "BUY");
-  assert.equal(scaled.observation.action, "YES");
+  assert.notEqual(scaled.intent?.action, "BUY");
+  assert.equal(scaled.observation.action, "ABSTAIN");
   x.risk.held.side = "NO";
   assert.notEqual(run(x).intent?.action, "BUY");
 });
