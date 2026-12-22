@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test, { after } from "node:test";
+import test, { after, type TestContext } from "node:test";
 import { pool } from "@workspace/db";
 import { feeTermsDigest, fillCash } from "../../warren-value/v3/fees";
 import type { Exchange, Fill, Identity, MarketEvidence, Request, Snapshot as ExchangeSnapshot } from "../../v13-production/types";
@@ -13,6 +13,14 @@ import { applyAckAbsentRecovery, previewAckAbsentRecovery } from "./historicalRe
 import { digest, PARAMETER_HASH } from "./spec";
 import { runStrikeWorkerCycle, startStrikeWorker, stopStrikeWorker, type StrikeWorkerHost } from "./worker";
 import { createStrikeOwnerSession } from "./ownerSession";
+import { createProductionStrikeHost } from "./productionHost";
+import { ingestStrikeLiveBrti, resetStrikeLiveBrtiBuffer } from "./liveBrtiBuffer";
+import { strikeRiskClockRefusalFacts } from "./riskClock";
+import { economicDischargeFixture } from "../../strata/economicExitDischargeFixture";
+import { proveEconomicDischarge } from "../../strata/economicExitDischargeEvidence";
+import { commitEconomicDischarge } from "../../strata/economicExitDischargeCommit";
+import { readNeverPostedReleaseHistory } from "../../strata/neverPostedReleaseHistory";
+import "../../strata/strikeExitNoSendEvidence.test";
 import { persistStrikeLiveDecision, setStrikeLiveDecisionWriter, strikeAccountMonitor } from "./strikeLiveDecision";
 
 process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = "true";
@@ -66,10 +74,10 @@ class FixtureExchange implements Exchange {
   acceptThenTimeout = false;
   partial = false;
   fillOnSubmit = true;
-  constructor(readonly fees: Snapshot["costs"]["fees"]) {}
+  constructor(readonly fees: Snapshot["costs"]["fees"], readonly venueIdentity: Identity = identity) {}
   async market(): Promise<MarketEvidence> { throw new Error("unused"); }
   async snapshot(): Promise<ExchangeSnapshot> {
-    return { identity, observedAtMs: this.now, authenticated: true, complete: true, historyFromMs: 0,
+    return { identity: this.venueIdentity, observedAtMs: this.now, authenticated: true, complete: true, historyFromMs: 0,
       cashMicros: String(this.cash), cashExact: true, orders: structuredClone(this.orders), fills: structuredClone(this.fills),
       settlements: structuredClone(this.settlements), positions: structuredClone(this.positions), unexplainedCashActivity: false };
   }
@@ -136,7 +144,7 @@ test("authorized disposable postgres lifecycle reserves, fills, reconciles and r
   const custody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
   const exchange = new FixtureExchange(x.costs.fees);
   const entry = await runStrikePostgresCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
-    fees: x.costs.fees, nowMs: x.market.settlement.nowMs });
+    fees: x.costs.fees, nowMs: x.market.settlement.nowMs, now: () => x.market.settlement.nowMs });
   assert.equal(entry.reconciled, true);
   assert.equal(exchange.posts.length, 1);
   const account = await custody.ledger.readAccount();
@@ -169,7 +177,7 @@ test("authorized disposable postgres lifecycle reserves, fills, reconciles and r
   const exitEval = evaluate(x, implementation);
   if (exitEval.intent?.action === "SELL") {
     const exit = await runStrikePostgresCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
-      fees: x.costs.fees, parentId: position.id, nowMs: exchange.now });
+      fees: x.costs.fees, parentId: position.id, nowMs: exchange.now, now: () => exchange.now });
     assert.equal(exit.submitted, true);
   }
   const open = (await pool.query("SELECT quantity_hundredths FROM v13_production_position WHERE account_id='strike-account' AND quantity_hundredths>0")).rows[0];
@@ -189,11 +197,11 @@ test("authorized disposable postgres lifecycle reserves, fills, reconciles and r
   await seed();
   const again = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
   const unknown = await runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: again, exchange: replay, identity,
-    fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs });
+    fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs, now: () => fixture().market.settlement.nowMs });
   assert.equal(unknown.reason, "ACK_UNKNOWN");
   assert.equal(replay.posts.length, 1);
   await assert.rejects(() => runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: again, exchange: replay, identity,
-    fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs }), /unresolved_intent/);
+    fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs, now: () => fixture().market.settlement.nowMs }), /unresolved_intent/);
   assert.equal(replay.posts.length, 1);
 });
 
@@ -205,7 +213,7 @@ test("disabled flag refuses the postgres path before any reservation", async () 
   const custody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
   const exchange = new FixtureExchange(x.costs.fees);
   const result = await runStrikePostgresCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
-    fees: x.costs.fees, nowMs: x.market.settlement.nowMs, env: { NODE_ENV: "production" } });
+    fees: x.costs.fees, nowMs: x.market.settlement.nowMs, now: () => x.market.settlement.nowMs, env: { NODE_ENV: "production" } });
   process.env.STRATA_STRIKE_V4_ISOLATED_EXECUTION = previous;
   assert.equal(result.reserved, false);
   assert.equal(exchange.posts.length, 0);
@@ -219,7 +227,7 @@ test("postgres partial fill, unfilled IOC, stop, kill and restart recovery stay 
   partialExchange.partial = true;
   const partialCustody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
   const partial = await runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: partialCustody,
-    exchange: partialExchange, identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs });
+    exchange: partialExchange, identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs, now: () => fixture().market.settlement.nowMs });
   assert.equal(partial.reconciled, true);
   const partialQty = (await pool.query("SELECT quantity_hundredths::text AS quantity FROM v13_production_position WHERE account_id='strike-account' AND quantity_hundredths>0")).rows[0];
   assert.ok(partialQty && BigInt(partialQty.quantity) > 0n);
@@ -235,7 +243,7 @@ test("postgres partial fill, unfilled IOC, stop, kill and restart recovery stay 
   cancelExchange.fillOnSubmit = false;
   const cancelCustody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
   const canceled = await runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: cancelCustody,
-    exchange: cancelExchange, identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs });
+    exchange: cancelExchange, identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs, now: () => fixture().market.settlement.nowMs });
   assert.equal(canceled.reconciled, true);
   assert.equal((await cancelCustody.ledger.readAccount()).reserved_micros, "0");
   assert.equal((await pool.query("SELECT coalesce(sum(quantity_hundredths),0)::text AS quantity FROM v13_production_position WHERE account_id='strike-account'")).rows[0].quantity, "0");
@@ -244,14 +252,14 @@ test("postgres partial fill, unfilled IOC, stop, kill and restart recovery stay 
   await pool.query("UPDATE v13_production_account SET execution_enabled=false WHERE id='strike-account'");
   const stopped = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
   await assert.rejects(() => runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: stopped,
-    exchange: new FixtureExchange(fixture().costs.fees), identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs }), /strike_stop/);
+    exchange: new FixtureExchange(fixture().costs.fees), identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs, now: () => fixture().market.settlement.nowMs }), /strike_stop/);
   assert.equal((await stopped.ledger.readAccount()).reserved_micros, "0");
 
   await seed();
   await pool.query("UPDATE v13_production_account SET kill_switch=true WHERE id='strike-account'");
   const killed = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
   await assert.rejects(() => runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: killed,
-    exchange: new FixtureExchange(fixture().costs.fees), identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs }), /strike_kill_switch/);
+    exchange: new FixtureExchange(fixture().costs.fees), identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs, now: () => fixture().market.settlement.nowMs }), /strike_kill_switch/);
 
   await seed();
   const crashExchange = new FixtureExchange(fixture().costs.fees);
@@ -263,7 +271,7 @@ test("postgres partial fill, unfilled IOC, stop, kill and restart recovery stay 
   await crashExchange.submit(prepared.request, async () => undefined);
   assert.equal(crashExchange.posts.length, 1);
   const restarted = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
-  const recovered = await recoverStrikePostgresDispatch({ custody: restarted, exchange: crashExchange, identity, nowMs: fixture().market.settlement.nowMs });
+  const recovered = await recoverStrikePostgresDispatch({ custody: restarted, exchange: crashExchange, identity, nowMs: fixture().market.settlement.nowMs, now: () => fixture().market.settlement.nowMs });
   assert.equal(recovered.reason, "RECOVERED");
   assert.equal(recovered.ordersSubmitted, 0);
   assert.equal(crashExchange.posts.length, 1);
@@ -279,7 +287,7 @@ test("postgres partial fill, unfilled IOC, stop, kill and restart recovery stay 
   const held = new FixtureExchange(fixture().costs.fees);
   held.throwPost = true;
   const left = await runStrikePostgresCycle({ snapshot: fixture(), implementationHash: implementation, custody: ownerA,
-    exchange: held, identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs });
+    exchange: held, identity, fees: fixture().costs.fees, nowMs: fixture().market.settlement.nowMs, now: () => fixture().market.settlement.nowMs });
   const ownerB = new PostgresStrikeCustody(pool, "strike-account-b", scope.policyHash);
   assert.equal(await ownerB.intent(left.intentId!), undefined);
   assert.equal(await ownerB.unresolved(), undefined);
@@ -317,16 +325,18 @@ test("authorized worker ingests, cycles, recovers and settles without a second s
     now: () => exchange.now,
     accounts: async () => [{ accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111", policyHash: scope.policyHash }],
     custody: account => new PostgresStrikeCustody(pool, account.accountId, account.policyHash),
-    observe: async () => {
+    observe: async (_account, observedAtMs) => {
       const x = fixture();
-      x.market.settlement.nowMs = exchange.now;
-      x.market.settlement.ticks = Array.from({ length: 121 }, (_, i) => ({ sourceAtMs: exchange.now - (120 - i) * 1000, receivedAtMs: exchange.now - (120 - i) * 1000, priceUsd: "100100" }));
-      x.market.status.readStartMs = x.market.status.observedMs = x.market.status.receivedMs = exchange.now;
-      x.market.frames[0]!.receivedAtMs = exchange.now;
-      x.market.frames[0]!.frame.msg.ts_ms = exchange.now;
-      x.risk.observedMs = x.risk.receivedMs = x.costs.receivedMs = x.assumptions.observedMs = x.assumptions.receivedMs = exchange.now;
+      // The recovery host supplies its own exchange clock. Do not accidentally
+      // reuse the earlier host's advanced clock as future source evidence.
+      x.market.settlement.nowMs = observedAtMs;
+      x.market.settlement.ticks = Array.from({ length: 121 }, (_, i) => ({ sourceAtMs: observedAtMs - (120 - i) * 1000, receivedAtMs: observedAtMs - (120 - i) * 1000, priceUsd: "100100" }));
+      x.market.status.readStartMs = x.market.status.observedMs = x.market.status.receivedMs = observedAtMs;
+      x.market.frames[0]!.receivedAtMs = observedAtMs;
+      x.market.frames[0]!.frame.msg.ts_ms = observedAtMs;
+      x.risk.observedMs = x.risk.receivedMs = x.costs.receivedMs = x.assumptions.observedMs = x.assumptions.receivedMs = observedAtMs;
       const { termsDigest: _ignored, ...feeBody } = x.costs.fees;
-      x.costs.fees = { ...feeBody, verifiedAtMs: exchange.now, validUntilMs: exchange.now + 5000, termsDigest: feeTermsDigest({ ...feeBody, verifiedAtMs: exchange.now, validUntilMs: exchange.now + 5000 }) };
+      x.costs.fees = { ...feeBody, verifiedAtMs: observedAtMs, validUntilMs: observedAtMs + 5000, termsDigest: feeTermsDigest({ ...feeBody, verifiedAtMs: observedAtMs, validUntilMs: observedAtMs + 5000 }) };
       return { ok: true, snapshot: x, implementationHash: implementation, fees: x.costs.fees, exchange, identity, marketFinal: phase === "settle" };
     },
     settle: async (_account, custody, observation) => {
@@ -655,7 +665,7 @@ test("historical ACK absence keeps evaluation alive, never resubmits, and stays 
   clearMemoryRecoveryProgress();
   const recovered = await recoverStrikePostgresDispatch({
     custody: new PostgresStrikeCustody(pool, "strike-account", scope.policyHash), exchange, identity,
-    nowMs: exchange.now + 20_000, currentMarket: ticker, marketFinalized: true,
+    nowMs: exchange.now + 20_000, now: () => exchange.now + 20_000, currentMarket: ticker, marketFinalized: true,
   });
   assert.equal(recovered.reason, "ACK_ABSENT_AFTER_FINAL_SETTLEMENT");
   assert.equal(recovered.ordersSubmitted, 0);
@@ -716,7 +726,7 @@ test("lookup timeout, discovered fill, live reservation and wrong identity stay 
   const custody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
   const timeoutExchange = new FixtureExchange(fixture().costs.fees);
   timeoutExchange.snapshot = async () => { throw new Error("lookup_timeout"); };
-  const timedOut = await recoverStrikePostgresDispatch({ custody, exchange: timeoutExchange, identity, nowMs: fixture().market.settlement.nowMs, marketFinalized: false });
+  const timedOut = await recoverStrikePostgresDispatch({ custody, exchange: timeoutExchange, identity, nowMs: fixture().market.settlement.nowMs, now: () => fixture().market.settlement.nowMs, marketFinalized: false });
   assert.equal(timedOut.reason, "LOOKUP_FAILED");
   assert.equal(timedOut.ordersSubmitted, 0);
   const incompleteExchange = new FixtureExchange(fixture().costs.fees);
@@ -725,7 +735,7 @@ test("lookup timeout, discovered fill, live reservation and wrong identity stay 
     cashMicros: "100000000", cashExact: true, orders: [], fills: [], settlements: [], positions: [], unexplainedCashActivity: false,
   });
   const incompleteLookup = await recoverStrikePostgresDispatch({
-    custody, exchange: incompleteExchange, identity, nowMs: fixture().market.settlement.nowMs + 20_000, marketFinalized: false,
+    custody, exchange: incompleteExchange, identity, nowMs: fixture().market.settlement.nowMs + 20_000, now: () => fixture().market.settlement.nowMs + 20_000, marketFinalized: false,
   });
   assert.equal(incompleteLookup.reason, "LOOKUP_FAILED");
   assert.equal(incompleteLookup.lookupResult, "INCOMPLETE_PAGINATION");
@@ -735,20 +745,20 @@ test("lookup timeout, discovered fill, live reservation and wrong identity stay 
     cashMicros: "100000000", cashExact: true, orders: [], fills: [], settlements: [], positions: [], unexplainedCashActivity: false,
   });
   const mismatched = await recoverStrikePostgresDispatch({
-    custody, exchange: wrongSubaccount, identity, nowMs: fixture().market.settlement.nowMs + 50_000, marketFinalized: false,
+    custody, exchange: wrongSubaccount, identity, nowMs: fixture().market.settlement.nowMs + 50_000, now: () => fixture().market.settlement.nowMs + 50_000, marketFinalized: false,
   });
   assert.equal(mismatched.reason, "LOOKUP_FAILED");
   assert.equal(mismatched.lookupResult, "IDENTITY_MISMATCH");
   const { clearMemoryRecoveryProgress } = await import("./recoveryProgress");
   clearMemoryRecoveryProgress();
   const restarted = await recoverStrikePostgresDispatch({
-    custody, exchange: timeoutExchange, identity, nowMs: fixture().market.settlement.nowMs + 50_000, marketFinalized: false,
+    custody, exchange: timeoutExchange, identity, nowMs: fixture().market.settlement.nowMs + 50_000, now: () => fixture().market.settlement.nowMs + 50_000, marketFinalized: false,
   });
   assert.equal(restarted.lookupSkipped, true);
   assert.equal(restarted.ordersSubmitted, 0);
   const found = new FixtureExchange(fixture().costs.fees);
   found.orders = [{ orderId: "ord-live", request: { clientOrderId: "v13p-live-unknown", market: ticker, side: "YES", action: "BUY", contracts: 1, limitMicros: 500000, timeInForce: "IOC", reduceOnly: false }, filledHundredths: "50", terminal: false }];
-  const matched = await recoverStrikePostgresDispatch({ custody, exchange: found, identity, nowMs: fixture().market.settlement.nowMs + 110_000, marketFinalized: false });
+  const matched = await recoverStrikePostgresDispatch({ custody, exchange: found, identity, nowMs: fixture().market.settlement.nowMs + 110_000, now: () => fixture().market.settlement.nowMs + 110_000, marketFinalized: false });
   assert.equal(["RECOVERED", "RECONCILIATION_REQUIRED"].includes(matched.reason), true);
   assert.equal(matched.ordersSubmitted, 0);
   assert.equal(found.posts.length, 0);
@@ -771,13 +781,13 @@ test("lookup timeout, discovered fill, live reservation and wrong identity stay 
   await pool.query("UPDATE v13_production_account SET reserved_micros=500 WHERE id='strike-account'");
   const reserved = await recoverStrikePostgresDispatch({
     custody: new PostgresStrikeCustody(pool, "strike-account", scope.policyHash), exchange: new FixtureExchange(fixture().costs.fees),
-    identity, nowMs: fixture().market.settlement.nowMs, marketFinalized: true,
+    identity, nowMs: fixture().market.settlement.nowMs, now: () => fixture().market.settlement.nowMs, marketFinalized: true,
   });
   assert.equal(reserved.reason, "ACK_UNKNOWN");
   await pool.query("UPDATE v13_production_account SET reserved_micros=0 WHERE id='strike-account'");
   const openMarket = await recoverStrikePostgresDispatch({
     custody: new PostgresStrikeCustody(pool, "strike-account", scope.policyHash), exchange: new FixtureExchange(fixture().costs.fees),
-    identity, nowMs: fixture().market.settlement.nowMs + 20_000, marketFinalized: false,
+    identity, nowMs: fixture().market.settlement.nowMs + 20_000, now: () => fixture().market.settlement.nowMs + 20_000, marketFinalized: false,
   });
   assert.equal(openMarket.reason, "ACK_UNKNOWN");
   const preview = await previewAckAbsentRecovery(pool, {
@@ -801,3 +811,648 @@ test("lookup timeout, discovered fill, live reservation and wrong identity stay 
 });
 
 
+
+let economicSchemaInstalled = false;
+
+/** Reuses the canonical financial fixture and immutable production receipt
+ * migrations. Only missing ancillary tables are modeled in this disposable
+ * cluster; no verifier, trigger, financial event or receipt is bypassed. */
+async function seedEconomicDischarge(recordReceipt = true) {
+  await seed();
+  if (!economicSchemaInstalled) {
+    await pool.query(`CREATE SCHEMA IF NOT EXISTS auth;
+      CREATE TABLE IF NOT EXISTS auth.users(id uuid PRIMARY KEY);
+      DO $$ BEGIN
+        IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='anon') THEN CREATE ROLE anon NOLOGIN; END IF;
+        IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
+      END $$;
+      ALTER TABLE public.v13_production_account ADD COLUMN IF NOT EXISTS owner_control_epoch bigint NOT NULL DEFAULT 0;
+      CREATE TABLE IF NOT EXISTS private.kalshi_account_worker_lease (
+        execution_account_id text PRIMARY KEY,owner_user_id uuid,state text,arm_requested boolean,
+        fencing_token bigint,heartbeat_at timestamptz,account_kill boolean DEFAULT false,released_at timestamptz);
+      CREATE TABLE IF NOT EXISTS private.strata_emergency_exit_reservations (
+        execution_account_id text NOT NULL,client_order_id text,state text NOT NULL);
+      ALTER TABLE private.strata_emergency_exit_reservations
+        ADD COLUMN IF NOT EXISTS reservation_id uuid,
+        ADD COLUMN IF NOT EXISTS owner_user_id uuid,
+        ADD COLUMN IF NOT EXISTS trading_authorized boolean NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS order_digest text,
+        ADD COLUMN IF NOT EXISTS market_ticker text,
+        ADD COLUMN IF NOT EXISTS reducing_side text,
+        ADD COLUMN IF NOT EXISTS quantity_hundredths bigint,
+        ADD COLUMN IF NOT EXISTS order_request_json text,
+        ADD COLUMN IF NOT EXISTS worker_holder_id text,
+        ADD COLUMN IF NOT EXISTS worker_fencing_token bigint;
+      CREATE TABLE IF NOT EXISTS private.strata_protective_exit_local_no_send (
+        reservation_id uuid PRIMARY KEY,client_order_id text,worker_fencing_token bigint,
+        quantity_hundredths bigint,limit_micros bigint);
+      CREATE UNIQUE INDEX IF NOT EXISTS strike_fixture_exit_reservation_id
+        ON private.strata_emergency_exit_reservations(reservation_id)`);
+    for (const migration of [
+      "20261126004500_economic_settlement_receipt.sql",
+      "20261126113609_economic_exit_obligation_discharge.sql",
+    ]) await pool.query(readFileSync(resolve(process.cwd(), "../../supabase/migrations", migration), "utf8"));
+    economicSchemaInstalled = true;
+  }
+  await pool.query("TRUNCATE public.v13_production_account,private.kalshi_account_worker_lease,private.strata_emergency_exit_reservations CASCADE");
+  const f = economicDischargeFixture();
+  f.nowMs = fixture().market.settlement.nowMs;
+  f.snapshot.observedAtMs = f.nowMs;
+  const a = f.account, b = f.booking;
+  await pool.query("INSERT INTO auth.users(id) VALUES($1) ON CONFLICT DO NOTHING", [a.owner_user_id]);
+  await pool.query(`INSERT INTO public.v13_production_account(id,owner_user_id,policy_id,subaccount,exchange_index,
+    key_fingerprint,revision,cash_micros,reserved_micros,initial_cash_micros,commissioning_digest,minimum_exit_micros,
+    fee_artifact_digest,cash_precision_verified,commissioned,kill_switch,execution_enabled)
+    VALUES($1,$2,'strike-policy',1,2,$3,$4,$5,$6,$7,$8,400000,$8,true,true,false,true)`,
+  [a.id,a.owner_user_id,a.key_fingerprint,a.revision,a.cash_micros,a.reserved_micros,a.initial_cash_micros,"c".repeat(64)]);
+  await pool.query(`INSERT INTO forward_test_evaluations(id,evaluated_at,market_ticker,btc_price,target,
+    signed_buffer,absolute_buffer,velocity,feed_freshness,fresh_cross,crossing_consumed,crossing_key,signal,
+    direction,qualifying_trigger,reason,entry_offer,position_was_open,previous_side,up_offer,down_offer,
+    btc_provider_age_ms,btc_receive_age_ms,market_age_ms)
+    VALUES('economic-fixture-entry',now(),'KXBTC15M-SYNTHETIC',0,0,0,0,0,'current',false,false,
+    'economic-fixture-entry','PASS','NONE',false,'legacy',0,false,'NONE',0,0,0,0,0)`);
+  for (const i of f.history.rows) await pool.query(`INSERT INTO public.v13_production_intent
+    (id,account_id,evaluation_id,crossing_key,parent_id,kind,market,side,state,request,decision,policy_hash,
+     fee_fingerprint,capability_digest,client_order_id,exchange_order_id,reserved_micros,exit_fee_micros,
+     filled_hundredths,terminal,dispatch_at,created_at)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
+  [i.id,a.id,i.kind==="ENTRY"?"economic-fixture-entry":null,i.kind==="ENTRY"?"economic-fixture-entry":null,
+    i.parent_id,i.kind,i.market,i.side,i.state,i.request,i.decision,i.policy_hash,i.fee_fingerprint,i.capability_digest,
+    i.client_order_id,i.exchange_order_id,i.reserved_micros,i.exit_fee_micros,i.filled_hundredths,i.terminal,i.dispatch_at,i.created_at]);
+  for (const p of f.history.positions) await pool.query(`INSERT INTO public.v13_production_position
+    (id,account_id,market,side,quantity_hundredths,basis_micros,realized_pnl_micros) VALUES($1,$2,$3,$4,$5,$6,$7)`,
+  [p.id,a.id,p.market,p.side,p.quantity_hundredths,p.basis_micros,p.realized_pnl_micros]);
+  for (const e of f.history.events) await pool.query(`INSERT INTO public.v13_production_event
+    (account_id,event_id,intent_id,kind,digest,payload,cash_delta_micros,pnl_micros,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+  [a.id,e.event_id,e.intent_id,e.kind,e.digest,e.payload,e.cash_delta_micros,e.pnl_micros,e.occurred_at]);
+  const marker = f.history.markers[0]!;
+  await pool.query(`INSERT INTO private.strata_emergency_exit_reservations
+    (reservation_id,owner_user_id,execution_account_id,client_order_id,state,trading_authorized,order_digest)
+    VALUES($1,$2,$3,$4,'UNKNOWN',false,$5)`,
+  [marker.reservation_id,a.owner_user_id,a.id,marker.client_order_id,marker.order_digest]);
+  await pool.query(`INSERT INTO private.kalshi_account_worker_lease
+    (execution_account_id,owner_user_id,state,arm_requested,fencing_token,heartbeat_at)
+    VALUES($1,$2,'owned',false,61,clock_timestamp()-interval '1 hour')`, [a.id,a.owner_user_id]);
+  await pool.query(`INSERT INTO private.strata_economic_settlement_receipt
+    (request_id,owner_user_id,execution_account_id,entry_intent_id,exit_intent_id,reservation_id,settlement_event_id,
+    settlement_digest,scope_digest,release_sha,prior_revision,posted_revision,control_epoch,worker_fencing_token,payload,payload_digest)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,0,61,$13,$14)`,
+  [b.request_id,b.owner_user_id,b.execution_account_id,b.entry_intent_id,b.exit_intent_id,b.reservation_id,b.settlement_event_id,
+    b.settlement_digest,"a".repeat(64),"b".repeat(40),b.prior_revision,b.posted_revision,b.payload,b.payload_digest]);
+  if (recordReceipt) {
+    const result = await commitEconomicDischarge(proveEconomicDischarge(f), {
+      ownerId:a.owner_user_id,requestId:randomUUID(),scopeDigest:"c".repeat(64),releaseSha:"d".repeat(40),
+      controlEpoch:"0",workerFence:"61",
+    }, {
+      db:pool,now:()=>f.nowMs,
+      verifyLocked:async tx=>{await tx.query("SELECT * FROM private.kalshi_account_worker_lease WHERE execution_account_id=$1 FOR UPDATE",[a.id]);},
+    });
+    assert.equal(result.ok,true,JSON.stringify(result));
+    assert.equal((await pool.query("SELECT private.strata_has_economic_exit_discharge($1,$2) AS valid",
+      [a.id,f.history.rows.find(row=>row.kind==="EXIT")!.client_order_id])).rows[0].valid,true);
+    // Synthetic owner authorization for the next independent simulated cycle.
+    // Historical intent, receipt, marker, accounting and worker fence stay intact.
+    await pool.query("UPDATE public.v13_production_account SET execution_enabled=true,kill_switch=false WHERE id=$1",[a.id]);
+  }
+  const custody = new PostgresStrikeCustody(pool,a.id,scope.policyHash);
+  const exchange = new FixtureExchange(fixture().costs.fees,f.snapshot.identity);
+  exchange.now=f.nowMs;exchange.cash=BigInt(f.snapshot.cashMicros);
+  exchange.orders=structuredClone(f.snapshot.orders);exchange.fills=structuredClone(f.snapshot.fills);
+  exchange.settlements=structuredClone(f.snapshot.settlements);exchange.positions=structuredClone(f.snapshot.positions);
+  const historical = async () => (await pool.query(`SELECT
+    (SELECT jsonb_agg(to_jsonb(i)||jsonb_build_object('rowVersion',i.xmin::text) ORDER BY i.id)
+      FROM public.v13_production_intent i WHERE i.account_id=$1 AND i.id=ANY($2::text[])) AS intents,
+    (SELECT jsonb_agg(to_jsonb(d)||jsonb_build_object('rowVersion',d.xmin::text))
+      FROM private.strata_economic_exit_discharge d WHERE d.execution_account_id=$1) AS receipts,
+    (SELECT jsonb_agg(to_jsonb(m)||jsonb_build_object('rowVersion',m.xmin::text))
+      FROM private.strata_emergency_exit_reservations m WHERE m.execution_account_id=$1) AS markers`,
+    [a.id,f.history.rows.map(row=>row.id)])).rows;
+  return {f,custody,exchange,historical};
+}
+
+type ProductionClockOptions = {
+  eligible?: boolean;
+  discharged?: boolean;
+  accountReadDelayMs?: number;
+  clockFault?: "future_evaluation" | "received_before_observation";
+};
+type ProductionClockCapture = {
+  original: Snapshot;
+  sources: Snapshot;
+  implementationHash: string;
+  observedMs: number | null;
+  receivedMs: number | null;
+  evaluatedMs: number | null;
+};
+
+/** Real production observation assembly and real ledger queries on the fenced
+ * disposable DB. Only public HTTP, BRTI and the venue are synthetic; no signer,
+ * credentials, live endpoint or production financial state is involved. */
+async function productionClockFixture(t: TestContext, options: ProductionClockOptions = {}) {
+  const economic = options.discharged ? await seedEconomicDischarge() : null;
+  if (!economic) await seed();
+  stopStrikeWorker();
+  resetStrikeLiveBrtiBuffer();
+  let wall = closeMs - 90_000;
+  const sourceMs = wall;
+  const captures: ProductionClockCapture[] = [];
+  let active: ProductionClockCapture | null = null;
+  let unresolvedReads = 0;
+  const account = {
+    accountId: economic?.f.account.id ?? "strike-account", ownerId: "11111111-1111-4111-8111-111111111111", policyHash: scope.policyHash,
+  };
+  const exchange = economic?.exchange ?? new FixtureExchange(fixture().costs.fees);
+  const custody = economic?.custody ?? new PostgresStrikeCustody(pool, account.accountId, account.policyHash);
+  t.mock.method(Date, "now", () => wall);
+  for (let i = 120; i >= 0; i--) {
+    const sourceAtMs = sourceMs - i * 1_000;
+    assert.equal(ingestStrikeLiveBrti({
+      source: "EXISTING_BRTI_PUBLISHER", indexId: "BRTI", channel: "cfbenchmarks_value",
+      priceUsd: options.eligible ? 100100 : 100000, sourceAtMs, receivedAtMs: sourceAtMs + 2,
+      tradingAuthority: false, credentialsStored: false,
+    }, sourceAtMs + 2).ok, true);
+  }
+  let publicReads = 0;
+  let publicMarketOpen = true;
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const requested = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    assert.equal(init?.method, "GET", "the production observation host must use public GETs only");
+    await Promise.resolve();
+    wall += 10;
+    publicReads++;
+    const root = "https://external-api.kalshi.com/trade-api/v2";
+    if (requested === root + "/markets?series_ticker=KXBTC15M&status=open&limit=5") {
+      return new Response(JSON.stringify({ markets: publicMarketOpen ? [{
+        ticker, status: "active", open_time: new Date(openMs).toISOString(),
+        close_time: new Date(closeMs).toISOString(), floor_strike: "100000.00",
+      }] : [] }), { status: 200 });
+    }
+    if (requested === root + "/markets/" + ticker + "/orderbook") {
+      return new Response(JSON.stringify({ orderbook_fp: {
+        yes_dollars: [[options.eligible ? (options.discharged ? "0.1900" : "0.5900") : "0.4900", "20.00"]],
+        no_dollars: [[options.eligible ? (options.discharged ? "0.8000" : "0.4000") : "0.4900", "20.00"]],
+      } }), { status: 200 });
+    }
+    throw new Error("unexpected public URL in isolated production-host test: " + requested);
+  });
+
+  const readAccount = custody.ledger.readAccount.bind(custody.ledger);
+  t.mock.method(custody.ledger, "readAccount", async () => {
+    if (active && active.observedMs === null) active.observedMs = wall;
+    const row = await readAccount();
+    wall += options.accountReadDelayMs ?? 10;
+    return row;
+  });
+  const held = custody.held.bind(custody);
+  t.mock.method(custody, "held", async () => {
+    const row = await held();
+    wall += 10;
+    return row;
+  });
+  const unresolved = custody.unresolved.bind(custody);
+  t.mock.method(custody, "unresolved", async () => {
+    const row = await unresolved();
+    unresolvedReads++;
+    wall += 10;
+    if (active && unresolvedReads === 1) {
+      if (options.clockFault === "received_before_observation") wall = active.observedMs! - 5;
+      active.receivedMs = wall;
+    }
+    if (active && unresolvedReads === 2) {
+      if (options.clockFault === "future_evaluation") wall = active.observedMs! - 1;
+      if (options.clockFault === "received_before_observation") wall = active.observedMs! + 50;
+      active.evaluatedMs = wall;
+    }
+    return row;
+  });
+
+  const submit = exchange.submit.bind(exchange);
+  t.mock.method(exchange, "submit", async (request: Request, finalCheck: () => Promise<void>) => {
+    await Promise.resolve();
+    wall += 20;
+    exchange.now = wall;
+    return submit(request, finalCheck);
+  });
+  const readSnapshot = exchange.snapshot.bind(exchange);
+  t.mock.method(exchange, "snapshot", async () => {
+    const observedAtMs = wall;
+    await Promise.resolve();
+    wall += 25;
+    const snapshot = await readSnapshot();
+    return { ...snapshot, observedAtMs };
+  });
+
+  const production = createProductionStrikeHost(process.env, async () => ({ exchange, identity: exchange.venueIdentity }));
+  const host: StrikeWorkerHost = {
+    ...production,
+    // Scheduling is fixed to the seeded owner; the observation and custody
+    // implementations are the actual production paths, not a hand-built snapshot.
+    accounts: async () => [account],
+    custody: () => custody,
+    now: () => wall,
+    observe: async (owner, startedAt) => {
+      const observation = await production.observe(owner, startedAt);
+      assert.equal(observation.ok, true);
+      if (observation.ok && observation.marketFinal) return observation;
+      if (!observation.ok || !observation.snapshot) throw new Error("production fixture observation unavailable");
+      active = {
+        original: observation.snapshot, sources: structuredClone(observation.snapshot),
+        implementationHash: observation.implementationHash, observedMs: null, receivedMs: null, evaluatedMs: null,
+      };
+      captures.push(active);
+      unresolvedReads = 0;
+      // The await and elapsed time reproduce the deployed T0/T1 seam. Original
+      // source timestamps stay at capture time; only the evaluation clock moves.
+      await Promise.resolve();
+      wall += 40;
+      return observation;
+    },
+  };
+  startStrikeWorker("strike-worker");
+  t.after(() => { stopStrikeWorker(); resetStrikeLiveBrtiBuffer(); });
+  const history = async () => (await pool.query(
+    "SELECT reason_code,outcome,facts FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1 ORDER BY observed_at,id",
+    [account.accountId],
+  )).rows;
+  const financial = async () => (await pool.query(`SELECT cash_micros::text,reserved_micros::text,
+    revision::text,reconciled_at,evidence_digest,blocked_reason FROM v13_production_account WHERE id=$1`,
+  [account.accountId])).rows;
+  return { host, custody, exchange, captures, history, financial, sourceMs, economic, account,
+    publicReads: () => publicReads, setClock: (at: number) => { wall=at;exchange.now=at; },
+    closePublicMarket: () => { publicMarketOpen=false; } };
+}
+
+function expectedProductionClockSnapshot(capture: ProductionClockCapture) {
+  assert.notEqual(capture.observedMs, null);
+  assert.notEqual(capture.receivedMs, null);
+  assert.notEqual(capture.evaluatedMs, null);
+  const expected = structuredClone(capture.sources);
+  expected.risk.observedMs = capture.observedMs!;
+  expected.risk.receivedMs = capture.receivedMs!;
+  expected.market.settlement.nowMs = capture.evaluatedMs!;
+  return expected;
+}
+
+test("actual production STRIKE host preserves provenance across asynchronous risk reads", async t => {
+  await t.test("fresh neutral evidence reaches quantitative valuation after different source and risk clocks", async t => {
+    const x = await productionClockFixture(t);
+    const before = await x.financial();
+    const result = await runStrikeWorkerCycle(x.host);
+    assert.equal(result.reason, "NO_NET_EDGE_OR_SIZE");
+    assert.equal(result.ordersSubmitted, 0);
+    assert.equal(x.exchange.posts.length, 0);
+    assert.equal(x.publicReads(), 2);
+    const capture = x.captures[0]!;
+    assert.ok(capture.observedMs! > capture.sources.market.settlement.nowMs);
+    assert.ok(capture.receivedMs! > capture.observedMs!);
+    assert.ok(capture.evaluatedMs! > capture.receivedMs!);
+    const previousClockContract=expectedProductionClockSnapshot(capture);
+    previousClockContract.market.settlement.nowMs=capture.sources.market.settlement.nowMs;
+    assert.throws(()=>evaluate(previousClockContract,capture.implementationHash),/risk_unverified/,
+      "the pinned worker clock contract must reproduce the production failure on these same observations");
+    assert.deepEqual(capture.original, capture.sources, "worker must not mutate the production observation's source clocks");
+    const row = (await x.history()).find(row => row.reason_code === "no_net_edge_or_size")!;
+    assert.ok(row);
+    assert.equal(typeof row.facts.yesProbability, "number");
+    assert.equal(row.facts.remainingMs, closeMs - capture.evaluatedMs!);
+    assert.deepEqual(await x.financial(), before, "valuation cannot manufacture financial reconciliation or cash changes");
+  });
+
+  await t.test("fresh eligible production evidence reaches one native reservation and one fake-venue dispatch", async t => {
+    const x = await productionClockFixture(t, { eligible: true });
+    const first = await runStrikeWorkerCycle(x.host);
+    assert.equal(first.reason, "RECONCILED");
+    assert.equal(first.ordersSubmitted, 1);
+    assert.equal(x.exchange.posts.length, 1);
+    const capture = x.captures[0]!;
+    const expected = evaluate(expectedProductionClockSnapshot(capture), capture.implementationHash);
+    assert.ok(expected.intent);
+    const stored = (await pool.query(
+      "SELECT decision,request,terminal FROM v13_production_intent WHERE account_id='strike-account' AND kind='ENTRY'",
+    )).rows;
+    assert.equal(stored.length, 1);
+    assert.deepEqual(stored[0].decision.intent, expected.intent,
+      "persisted decision digest must bind the untouched book/BRTI/fee/assumption times and the actual risk-read/evaluation clocks");
+    assert.equal(stored[0].request.clientOrderId, x.exchange.posts[0]!.clientOrderId);
+    assert.deepEqual(capture.original, capture.sources);
+    const second = await runStrikeWorkerCycle(x.host);
+    assert.equal(second.ordersSubmitted, 0);
+    assert.equal(x.exchange.posts.length, 1, "a subsequent held-position evaluation must not duplicate the entry");
+    assert.equal((await pool.query(
+      "SELECT count(*)::int AS n FROM v13_production_intent WHERE account_id='strike-account' AND kind='ENTRY'",
+    )).rows[0].n, 1);
+  });
+
+  for (const fault of ["future_evaluation", "received_before_observation"] as const) {
+    await t.test("clock anomaly stays blocked with original diagnostics: " + fault, async t => {
+      const x = await productionClockFixture(t, { eligible: true, clockFault: fault });
+      const before = await x.financial();
+      const result = await runStrikeWorkerCycle(x.host);
+      assert.equal(result.reason, "RISK_UNVERIFIED");
+      assert.equal(result.ordersSubmitted, 0);
+      assert.equal(x.exchange.posts.length, 0);
+      const capture = x.captures[0]!;
+      const row = (await x.history()).find(row => row.reason_code === "risk_unverified")!;
+      assert.ok(row);
+      assert.equal(row.facts.refusalStage, "RISK");
+      assert.equal(row.facts.refusalReason, fault === "future_evaluation"
+        ? "RISK_OBSERVED_AFTER_EVALUATION" : "RISK_RECEIVED_BEFORE_OBSERVATION");
+      assert.equal(row.facts.riskObservedAtMs, capture.observedMs);
+      assert.equal(row.facts.riskReceivedAtMs, capture.receivedMs);
+      assert.equal(row.facts.riskEvaluationAtMs, capture.evaluatedMs);
+      assert.equal(row.facts.riskReadDurationMs, capture.receivedMs! - capture.observedMs!);
+      assert.deepEqual(await x.financial(), before);
+    });
+  }
+
+  await t.test("slow risk reads do not renew an old executable book or create a dispatch", async t => {
+    const x = await productionClockFixture(t, { eligible: true, accountReadDelayMs: 1_200 });
+    const before = await x.financial();
+    const result = await runStrikeWorkerCycle(x.host);
+    assert.equal(result.reason, "BOOK_INVALID", "the earlier book-freshness gate must remain effective");
+    assert.equal(result.ordersSubmitted, 0);
+    assert.equal(x.exchange.posts.length, 0);
+    const capture = x.captures[0]!;
+    assert.ok(capture.evaluatedMs! - capture.sources.market.frames[0]!.receivedAtMs > 1_000);
+    assert.deepEqual(capture.original, capture.sources);
+    assert.deepEqual(await x.financial(), before);
+  });
+
+  await t.test("the unchanged frozen core rejects stale, future, and malformed risk plus expired fees", async t => {
+    const x = await productionClockFixture(t, { eligible: true });
+    const observed = await x.host.observe({
+      accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111", policyHash: scope.policyHash,
+    }, x.host.now());
+    assert.ok(observed.ok && observed.snapshot);
+    if (!observed.ok || !observed.snapshot) throw new Error("missing scoped production observation");
+    const original = observed.snapshot;
+    const now = original.market.settlement.nowMs;
+    const cases = [
+      { observedMs: now - 1_001, receivedMs: now, diagnostic: "RISK_OBSERVATION_STALE" },
+      { observedMs: now + 1, receivedMs: now + 1, diagnostic: "RISK_OBSERVED_AFTER_EVALUATION" },
+      { observedMs: now, receivedMs: now - 1, diagnostic: "RISK_RECEIVED_BEFORE_OBSERVATION" },
+      { observedMs: Number.NaN, receivedMs: now, diagnostic: "RISK_OBSERVED_TIME_INVALID" },
+      { observedMs: now, receivedMs: Number.POSITIVE_INFINITY, diagnostic: "RISK_RECEIVED_TIME_INVALID" },
+    ];
+    for (const row of cases) {
+      const candidate = structuredClone(original);
+      candidate.risk.observedMs = row.observedMs;
+      candidate.risk.receivedMs = row.receivedMs;
+      assert.throws(() => evaluate(candidate, observed.implementationHash), /risk_unverified/);
+      assert.equal(strikeRiskClockRefusalFacts(candidate).refusalReason, row.diagnostic);
+    }
+    const expired = structuredClone(original);
+    const { termsDigest: _previous, ...feeBody } = expired.costs.fees;
+    const staleFee = { ...feeBody, verifiedAtMs: now - 5_000, validUntilMs: now - 1 };
+    expired.costs.fees = { ...staleFee, termsDigest: feeTermsDigest(staleFee) };
+    assert.throws(() => evaluate(expired, observed.implementationHash), /fee_scope_clock_precision_or_digest_unverified/);
+    assert.equal(x.exchange.posts.length, 0);
+    assert.deepEqual(x.captures[0]!.original, x.captures[0]!.sources);
+  });
+});
+
+
+test("recovery samples its reconciliation clock after the signed snapshot read", async t => {
+  await seed();
+  const snapshot=fixture(),exchange=new FixtureExchange(snapshot.costs.fees);
+  const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+  await custody.claimFence("clock-recovery-worker");
+  const prepared=await custody.prepare(scope,evaluate(snapshot,implementation).intent!,snapshot.costs.fees,null,snapshot.market.settlement.nowMs);
+  assert.equal(await custody.markDispatched(prepared.id,snapshot.market.settlement.nowMs),true);
+  await exchange.submit(prepared.request,async()=>undefined);
+  let wall=exchange.now,observedAtMs=0;
+  const beforeLookup=wall,read=exchange.snapshot.bind(exchange);
+  t.mock.method(exchange,"snapshot",async()=>{
+    await Promise.resolve();wall+=17;
+    observedAtMs=wall;
+    const result=await read();
+    await Promise.resolve();wall+=23;
+    return {...result,observedAtMs};
+  });
+  const restarted=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+  const recovered=await recoverStrikePostgresDispatch({
+    custody:restarted,exchange,identity,nowMs:beforeLookup,now:()=>wall,
+  });
+  assert.ok(observedAtMs>beforeLookup&&wall>observedAtMs);
+  assert.equal(recovered.reason,"RECOVERED");
+  assert.equal(recovered.ordersSubmitted,0);
+  assert.equal(exchange.posts.length,1);
+  assert.equal((await restarted.intent(prepared.id))?.terminal,true);
+  assert.equal(new Date((await restarted.ledger.readAccount()).reconciled_at!).getTime(),observedAtMs,
+    "ledger preserves the signed read timestamp rather than replacing it with completion time");
+});
+
+async function economicRuntimeFixture(recordReceipt=true) {
+  const x=await seedEconomicDischarge(recordReceipt),snapshot=fixture();
+  const account=await x.custody.ledger.readAccount();
+  snapshot.risk.cash=account.cash_micros;snapshot.risk.equity=account.cash_micros;snapshot.risk.reserved=account.reserved_micros;
+  // A $0.20 synthetic ask fits the unchanged 1% concentration cap on the
+  // canonical $31.4775 fixture account. Its financial evidence stays exact.
+  snapshot.market.frames[0]!.frame.msg.yes_dollars_fp=[["0.1900","20"]];
+  snapshot.market.frames[0]!.frame.msg.no_dollars_fp=[["0.8000","20"]];
+  assert.ok(evaluate(snapshot,implementation).intent,"the canonical fixture must present a genuinely size-eligible simulated quote");
+  const now=()=>x.exchange.now;
+  await x.custody.claimFence("economic-strike-worker");
+  const economicEvidence=await x.custody.captureEconomicEvidence(x.exchange,x.f.snapshot.identity,x.f.account.owner_user_id,now);
+  const cycle=()=>runStrikePostgresCycle({
+    snapshot,implementationHash:implementation,custody:x.custody,exchange:x.exchange,identity:x.f.snapshot.identity,
+    fees:snapshot.costs.fees,nowMs:now(),now,economicEvidence,
+  });
+  return {...x,snapshot,economicEvidence,now,cycle};
+}
+
+test("STRIKE honors canonical economic discharge only with current signed evidence", async t=>{
+  const previous=process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+  process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED="true";
+  t.after(()=>{if(previous===undefined)delete process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;else process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED=previous;});
+
+  await t.test("valid immutable proof permits one new dispatch while preserving original UNKNOWN transport",async()=>{
+    const x=await economicRuntimeFixture(),before=await x.historical();
+    assert.ok(x.economicEvidence);
+    assert.equal(await x.custody.unresolved(),undefined);
+    const result=await x.cycle();
+    assert.equal(result.reason,"RECONCILED");
+    assert.equal(result.submitted,true);
+    assert.equal(x.exchange.posts.length,1);
+    assert.equal((await x.custody.intent(result.intentId!))?.terminal,true);
+    assert.deepEqual(await x.historical(),before);
+    const restarted=new PostgresStrikeCustody(pool,x.f.account.id,scope.policyHash);
+    assert.equal(await restarted.unresolved(),undefined);
+    assert.equal(x.exchange.posts.length,1);
+  });
+
+  await t.test("missing receipt and disabled rollout preserve the legacy unresolved gate",async()=>{
+    const absent=await economicRuntimeFixture(false);
+    assert.equal(absent.economicEvidence,undefined);
+    assert.equal((await absent.custody.unresolved())?.id,absent.f.exitId);
+    await assert.rejects(absent.cycle,/strike_unresolved_intent/);
+    assert.equal(absent.exchange.posts.length,0);
+    const x=await economicRuntimeFixture(),before=await x.historical();
+    process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED="false";
+    try {
+      assert.equal((await x.custody.unresolved())?.id,x.f.exitId);
+      await assert.rejects(x.cycle,/strike_unresolved_intent/);
+      assert.equal(x.exchange.posts.length,0);
+      assert.deepEqual(await x.historical(),before);
+    } finally {process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED="true";}
+  });
+
+  await t.test("a changed legacy exit invalidates the canonical receipt before any new reservation",async()=>{
+    const x=await economicRuntimeFixture();
+    await pool.query("UPDATE public.v13_production_intent SET exchange_order_id='late-provider-order' WHERE id=$1",[x.f.exitId]);
+    const before=await x.historical();
+    assert.equal((await x.custody.unresolved())?.id,x.f.exitId);
+    await assert.rejects(x.cycle,/economic_discharge_financial_contradiction/);
+    assert.equal(x.exchange.posts.length,0);
+    assert.deepEqual(await x.historical(),before);
+  });
+
+  for(const fault of ["stale","future","wrong_key","missing_settlement","late_exit_order","reopened_position"] as const) {
+    await t.test("signed evidence refusal is durable and submits nothing: "+fault,async()=>{
+      const x=await economicRuntimeFixture(),before=await x.historical();
+      const evidence=x.economicEvidence!;
+      assert.ok(evidence);
+      if(fault==="stale")evidence.snapshot.observedAtMs=x.now()-5_001;
+      if(fault==="future")evidence.snapshot.observedAtMs=x.now()+1;
+      if(fault==="wrong_key")evidence.snapshot.identity.keyFingerprint="e".repeat(64);
+      if(fault==="missing_settlement")evidence.snapshot.settlements=[];
+      if(fault==="late_exit_order")evidence.snapshot.orders.push({
+        orderId:"late-original-exit",request:x.f.history.requests.find(request=>request.action==="SELL")!,
+        terminal:true,filledHundredths:"0",
+      });
+      if(fault==="reopened_position")evidence.snapshot.positions.push({
+        market:x.f.snapshot.settlements[0]!.market,side:"NO",quantityHundredths:"100",
+      });
+      await assert.rejects(x.cycle,/economic_discharge_(?:runtime_evidence_unverified|late_order_or_fill_requires_review)/);
+      assert.equal(x.exchange.posts.length,0);
+      assert.deepEqual(await x.historical(),before);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_intent WHERE account_id=$1",[x.f.account.id])).rows[0].n,2);
+    });
+  }
+
+  await t.test("actual host keeps accepted-fill recovery reachable before validating a prior discharge",async t=>{
+    const x=await productionClockFixture(t,{eligible:true,discharged:true});
+    const before=await x.economic!.historical();
+    x.exchange.acceptThenTimeout=true;
+    const read=x.exchange.snapshot.bind(x.exchange);
+    let firstPostLookup=true;
+    t.mock.method(x.exchange,"snapshot",async()=>{
+      if(x.exchange.posts.length&&firstPostLookup){firstPostLookup=false;throw new Error("simulated_lookup_failure_after_acceptance");}
+      return read();
+    });
+    await assert.rejects(()=>runStrikeWorkerCycle(x.host),/simulated_lookup_failure_after_acceptance/);
+    assert.equal(x.exchange.posts.length,1);
+    assert.ok(await x.custody.unresolved());
+    // The venue has a new fill/cash delta which is not yet in the local ledger.
+    // Capturing historical-discharge proof must not block this recovery branch.
+    const recovered=await runStrikeWorkerCycle(x.host);
+    assert.equal(recovered.reason,"RECOVERED");
+    assert.equal(recovered.ordersSubmitted,0);
+    assert.equal(x.exchange.posts.length,1);
+    assert.equal(await x.custody.unresolved(),undefined);
+    assert.ok(await x.custody.held());
+    assert.deepEqual(await x.economic!.historical(),before);
+  });
+
+  await t.test("actual host reaches rollover settlement with new unbooked cash and a prior discharge",async t=>{
+    const x=await productionClockFixture(t,{eligible:true,discharged:true});
+    const before=await x.economic!.historical();
+    const first=await runStrikeWorkerCycle(x.host);
+    assert.equal(first.reason,"RECONCILED");
+    const held=await x.custody.held();
+    assert.ok(held);
+    assert.equal(held.side,"YES");
+    const payout=BigInt(held.quantity_hundredths)*10_000n;
+    x.setClock(closeMs+100);
+    x.exchange.settlements.push({
+      id:"strike-rollover-settlement",market:held.market,side:held.side,result:held.side,
+      quantityHundredths:held.quantity_hundredths,payoutMicros:String(payout),feeMicros:"0",occurredAtMs:closeMs,
+    });
+    x.exchange.cash+=payout;x.exchange.positions=[];
+    x.closePublicMarket();
+    const settled=await runStrikeWorkerCycle(x.host);
+    assert.equal(settled.reason,"SETTLED");
+    assert.equal(settled.ordersSubmitted,0);
+    assert.equal(x.exchange.posts.length,1);
+    assert.equal(await x.custody.held(),undefined);
+    assert.equal((await x.custody.ledger.readAccount()).cash_micros,String(x.exchange.cash));
+    assert.deepEqual(await x.economic!.historical(),before);
+  });
+
+  await t.test("an expired final signed proof releases only an authentic unsent ENTRY and survives restart",async t=>{
+    const x=await productionClockFixture(t,{eligible:true,discharged:true});
+    const before=await x.economic!.historical(),beforeAccount=await x.custody.ledger.readAccount();
+    const submit=x.exchange.submit.bind(x.exchange);
+    t.mock.method(x.exchange,"submit",async(request:Request,finalCheck:()=>Promise<void>)=>{
+      // Time passes before the adapter's final callback; no send occurred.
+      x.setClock(x.host.now()+5_001);
+      return submit(request,finalCheck);
+    });
+    const result=await runStrikeWorkerCycle(x.host);
+    assert.equal(result.ordersSubmitted,0);assert.equal(x.exchange.posts.length,0);
+    assert.match(result.reason,/economic_discharge_(?:runtime_evidence_unverified|final_wire_evidence_expired)/);
+    const blocked=(await pool.query(`SELECT id,client_order_id,state,terminal,reserved_micros::text
+      FROM public.v13_production_intent WHERE account_id=$1 AND kind='ENTRY' AND id<>$2`,
+    [x.account.accountId,x.economic!.f.history.rows.find(row=>row.kind==="ENTRY")!.id])).rows;
+    assert.equal(blocked.length,1);assert.equal(blocked[0].state,"BLOCKED");assert.equal(blocked[0].terminal,true);
+    assert.equal(blocked[0].reserved_micros,"0");assert.equal(blocked[0].client_order_id,"v13p-"+blocked[0].id);
+    const afterAccount=await x.custody.ledger.readAccount();
+    assert.equal(afterAccount.cash_micros,beforeAccount.cash_micros);
+    assert.equal(afterAccount.reserved_micros,beforeAccount.reserved_micros);
+    const history=await readNeverPostedReleaseHistory(pool,x.account.accountId,false,{expiredExitOwnerId:x.account.ownerId});
+    assert.equal(history.neverPosted.length,1);assert.equal(history.neverPosted[0]!.intentId,blocked[0].id);
+    assert.equal(history.expectedRequests.some(request=>request.clientOrderId===blocked[0].client_order_id),false);
+    const restarted=new PostgresStrikeCustody(pool,x.account.accountId,scope.policyHash);
+    assert.equal(await restarted.unresolved(),undefined);
+    assert.deepEqual(await x.economic!.historical(),before);
+  });
+
+  await t.test("an authentic unsent EXIT remains readable after restart and conflicting POST evidence is refused",async t=>{
+    const x=await productionClockFixture(t,{eligible:true,discharged:true});
+    const before=await x.economic!.historical();
+    assert.equal((await runStrikeWorkerCycle(x.host)).reason,"RECONCILED");
+    const held=await x.custody.held();assert.ok(held);
+    const observation=await x.host.observe(x.account,x.host.now());
+    assert.ok(observation.ok&&observation.snapshot);
+    if(!observation.ok||!observation.snapshot)throw Error("production observation missing");
+    const economicEvidence=await x.custody.captureEconomicEvidence(x.exchange,x.exchange.venueIdentity,x.account.ownerId,x.host.now);
+    assert.ok(economicEvidence);
+    const original=evaluate(expectedProductionClockSnapshot(x.captures[0]!),x.captures[0]!.implementationHash).intent!;
+    const at=x.host.now();
+    const exit={...original,action:"SELL" as const,side:held.side,priceMicros:190_000,
+      centicontracts:Number(held.quantity_hundredths),decisionAtMs:at,expiresAtMs:at+1,
+      decisionDigest:digest({entry:original.decisionDigest,action:"SELL",at})};
+    const prepared=await x.custody.prepare(observation.snapshot.scope,exit,observation.fees,held.id,at,economicEvidence,x.host.now);
+    assert.equal(await x.custody.markDispatched(prepared.id,x.host.now()),true);
+    const refused=await x.custody.dispatchPrepared({
+      id:prepared.id,exchange:x.exchange,economicEvidence,now:x.host.now,
+      revalidate:()=>{throw Error("strike_simulated_final_quote_expired");},
+    });
+    assert.equal(refused.submitted,false);assert.equal(x.exchange.posts.length,1);
+    const restarted=new PostgresStrikeCustody(pool,x.account.accountId,scope.policyHash);
+    assert.equal(await restarted.unresolved(),undefined);
+    const history=await readNeverPostedReleaseHistory(pool,x.account.accountId,false,{expiredExitOwnerId:x.account.ownerId});
+    assert.equal(history.neverPosted.length,1);assert.equal(history.neverPosted[0]!.intentId,prepared.id);
+    assert.equal(history.expectedRequests.some(request=>request.clientOrderId===prepared.request.clientOrderId),false);
+    const signed=await x.exchange.snapshot();await restarted.reconcile(signed,x.host.now());
+    assert.equal((await restarted.intent(prepared.id))?.state,"BLOCKED");
+    assert.deepEqual(await x.economic!.historical(),before);
+    const conflict={id:prepared.id,outcome:"synthetic_conflicting_post"};
+    await pool.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
+      VALUES($1,$2,'POST_ATTEMPT',$3,$4)`,[randomUUID(),x.account.accountId,conflict,digest(conflict)]);
+    await assert.rejects(()=>readNeverPostedReleaseHistory(pool,x.account.accountId,false,{expiredExitOwnerId:x.account.ownerId}),
+      /release_strike_exit_no_send_evidence_invalid_or_contradictory/);
+    assert.equal(x.exchange.posts.length,1);
+  });
+
+  await t.test("a real unresolved ENTRY is never exempted by a legacy EXIT receipt",async()=>{
+    const x=await economicRuntimeFixture(),before=await x.historical();
+    const prepared=await x.custody.prepare(scope,evaluate(x.snapshot,implementation).intent!,x.snapshot.costs.fees,null,
+      x.now(),x.economicEvidence,x.now);
+    assert.equal((await x.custody.unresolved())?.id,prepared.id);
+    await assert.rejects(x.cycle,/strike_unresolved_intent/);
+    assert.equal(x.exchange.posts.length,0);
+    assert.equal((await x.custody.intent(prepared.id))?.state,"PREPARED");
+    assert.deepEqual(await x.historical(),before);
+  });
+});
