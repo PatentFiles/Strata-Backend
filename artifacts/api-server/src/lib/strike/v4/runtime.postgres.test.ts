@@ -1123,7 +1123,7 @@ test("actual production STRIKE host preserves provenance across asynchronous ris
     assert.throws(()=>evaluate(previousClockContract,capture.implementationHash),/risk_unverified/,
       "the pinned worker clock contract must reproduce the production failure on these same observations");
     assert.deepEqual(capture.original, capture.sources, "worker must not mutate the production observation's source clocks");
-    const row = (await x.history()).find(row => row.reason_code === "no_net_edge_or_size")!;
+    const row = (await x.history()).find(row => row.reason_code === "win_probability_below_target")!;
     assert.ok(row);
     assert.equal(typeof row.facts.yesProbability, "number");
     assert.equal(row.facts.remainingMs, closeMs - capture.evaluatedMs!);
