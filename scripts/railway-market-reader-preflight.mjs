@@ -33,7 +33,8 @@ export function marketReaderPreflight(env,build){
  assert.equal(env.STRATA_MARKET_READER_DECLARED_SCOPE,'read');
  assert.equal(env.STRATA_MARKET_READER_DECLARED_ENDPOINT,'POST /trade-api/v2/api_keys');
  const sub=env.STRATA_MARKET_READER_DECLARED_SUBACCOUNT;
- assert.match(sub??'',/^(0|[1-9][0-9]?)$/);
+ // Registration is limited to a bound, numbered subaccount (never primary).
+ assert.match(sub??'',/^[1-9][0-9]?$/);
  assert(Number(sub)<=63);
  // Presence is the only assertion. No getters/values are read and this
  // result does not qualify the credential, custody, account, or grant.

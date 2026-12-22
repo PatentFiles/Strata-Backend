@@ -4,9 +4,9 @@ import {hostedConfigAllowed,startHostedReader} from './hostedReaderMain';
 const env={STRATA_HOSTED_MARKET_READER_MODE:'private-market-reader-hosted-v1',
  STRATA_READER_PRIVATE_SERVICE:'isolated-reader',LIVE_EXECUTION_ENABLED:'false',
  V13_PRODUCTION_EXECUTION_ENABLED:'false',FORWARD_TEST_PRODUCTION_WORKER_ENABLED:'false'};
-const role='strata_private_market_reader_fixture';
+const role='strata_private_market_reader_runtime_v1';
 const narrow={me:role,authenticated:role,rolsuper:false,rolbypassrls:false,rolcreaterole:false,
- rolcreatedb:false,no_memberships:true,does_not_own_tables:true,protected_tables:3};
+ rolcreatedb:false,no_memberships:true,does_not_own_tables:true,protected_tables:3,no_direct_grant_access:true,no_account_write:true,no_credential_access:true,approved_gates:5};
 function ports(row=narrow){
   return {releaseSha:'b'.repeat(40),expectedDbRole:role,providerIssuerBinding:'a'.repeat(64),
     supabaseUrl:'https://isolated-fixture.invalid',jwks:async()=>{throw Error('not called')},
@@ -29,7 +29,7 @@ test('powerful/shared/nonexact database role refused before proof or credential 
     return Reflect.get(target,key,receiver)
   }});
   for(const changes of [{rolsuper:true},{rolbypassrls:true},{no_memberships:false},{protected_tables:2},
-    {authenticated:'other-role'},{does_not_own_tables:false}]){
+    {authenticated:'other-role'},{does_not_own_tables:false},{no_direct_grant_access:false},{no_account_write:false},{approved_gates:3},{approved_gates:4},{no_credential_access:false}]){
     const p=ports({...narrow,...changes});let calls=0;p.verifyBoundProvisionerPreflight=async()=>{calls++;return true};
     deepEqual(await startHostedReader(protectedEnv,p as any),{ok:false,reason:'market_reader_restricted_db_role_required'});
     equal(calls,0);

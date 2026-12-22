@@ -33,3 +33,17 @@ test('wrong scope, missing/alternate endpoint, invalid subaccount or execution c
    const x=env();x[k]=v;assert.throws(()=>check(x,b));
  }
 });
+
+test('declared enrollment uses the same non-primary subaccount bounds as native issuer gates',()=>{
+ for(const sub of ['1','63']){
+   const x=env();x.STRATA_MARKET_READER_DECLARED_SUBACCOUNT=sub;
+   const r=check(x,b);
+   assert.equal(r.configurationConsistent,true);
+   assert.equal(r.providerAuthorizationVerified,false);
+   assert.equal(r.executionAuthority,'NONE');
+ }
+ for(const sub of ['0','64']){
+   const x=env();x.STRATA_MARKET_READER_DECLARED_SUBACCOUNT=sub;
+   assert.throws(()=>check(x,b));
+ }
+});
