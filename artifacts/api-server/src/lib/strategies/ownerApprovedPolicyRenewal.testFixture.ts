@@ -5,8 +5,8 @@ import {computeV13LiveMoneyPolicyHash} from '../v13LiveMoneyRisk';
 import {digest} from '../v13-production/types';
 
 /** Synthetic owner approval; never imports account IDs or financial data. */
-export function ownerPolicyApprovalFixture(){
- const owner=randomUUID(),account='approval-test-'+randomUUID();
+export function ownerPolicyApprovalFixture(owner=randomUUID(),account='approval-test-'+randomUUID()){
+
  const oldModel=randomUUID(),newModel=randomUUID();
  const previous:Record<string,unknown>={
   id:randomUUID(),version:1,supersedes_policy_id:null,state:'REVOKED',execution_account_id:account,
