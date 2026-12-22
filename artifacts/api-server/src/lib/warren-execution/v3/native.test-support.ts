@@ -88,18 +88,19 @@ export async function fixture(options:{keyFingerprint?:string}={}){
  const transport:NativeTransport={async execute(request,lastCheck){
   const i=(await pool.query('SELECT request,client_order_id FROM public.v13_production_intent WHERE id=$1',[request.intentId])).rows[0];
   if(beforeWire)await beforeWire();
-  lastCheck();
-  if(request.operation==='SUBMIT'){
-   posts.push(request.intentId);plans.set(i.client_order_id,i.request);
-   const orderId=randomUUID();
-   snapshot.orders.push({orderId,clientOrderId:i.client_order_id,planDigest:i.request.planDigest,
-    terminal:false,filledHundredths:0,fills:[]});partition();
-   if(throwPost)throw Error('SYNTHETIC_ACK_LOST');
-   return {orderId};
-  }
-  cancels.push(request.orderId!);
-  if(throwCancel)throw Error('SYNTHETIC_CANCEL_ACK_LOST');
-  return {};
+  return lastCheck(async()=>{
+   if(request.operation==='SUBMIT'){
+    posts.push(request.intentId);plans.set(i.client_order_id,i.request);
+    const orderId=randomUUID();
+    snapshot.orders.push({orderId,clientOrderId:i.client_order_id,planDigest:i.request.planDigest,
+     terminal:false,filledHundredths:0,fills:[]});partition();
+    if(throwPost)throw Error('SYNTHETIC_ACK_LOST');
+    return {orderId};
+   }
+   cancels.push(request.orderId!);
+   if(throwCancel)throw Error('SYNTHETIC_CANCEL_ACK_LOST');
+   return {};
+  });
  }};
  const reader={async read(){
   const result=clone({...snapshot,observedAtMs:at,sourceDigest:digest({...snapshot,at})});

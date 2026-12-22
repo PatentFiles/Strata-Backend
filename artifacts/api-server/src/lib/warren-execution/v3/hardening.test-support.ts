@@ -8,7 +8,7 @@ import {fixture,pool,clone} from './native.test-support';
 import {WarrenV3NativeExecution} from './native';
 import {canonical,digest} from '../../warren-value/v3/spec';
 import {OwnerSignedV3Transport} from './signedTransport';
-import type {NativeAdmission} from './contracts';
+import type {NativeAdmission,NativeWireGate} from './contracts';
 
 async function wireEnvironment(fn:()=>Promise<void>){
  const values={NODE_ENV:'production',LIVE_EXECUTION_ENABLED:'true',V13_PRODUCTION_EXECUTION_ENABLED:'true',
@@ -35,7 +35,11 @@ export function registerHardeningTests(){
    assert.notEqual((await f.account()).reserved_micros,'0');await f.conservation();
   });
  });
- test('a native PostgreSQL connection loss immediately before the wire prevents POST',async()=>{
+ for(const mode of ['delayed','immediate','replaced'] as const)test(
+  mode==='delayed'?'a native PostgreSQL connection loss immediately before the wire prevents POST':
+  mode==='immediate'?'a termination acknowledgment without a driver wait prevents POST':
+  'a replaced transaction on the same live connection prevents POST',async()=>{
+  let injected=false;
   const f=await fixture();let finalTx:PoolClient|undefined;
   const auth:NativeAdmission={fees:f.auth.fees.bind(f.auth),async lock(tx,a,purpose,plan,at){
    const proof=await f.auth.lock(tx,a,purpose,plan,at);if(purpose==='SUBMIT')finalTx=tx;return proof;
@@ -43,12 +47,44 @@ export function registerHardeningTests(){
   const engine=new WarrenV3NativeExecution(f.ledger,f.scope,auth,f.reader,f.transport,()=>f.at);
   await engine.prepare(f.plan());const c=await engine.claimSubmit();
   f.beforeWire=async()=>{
+   if(mode==='replaced'){
+    await finalTx!.query('ROLLBACK; BEGIN; SELECT pg_current_xact_id()');injected=true;return;
+   }
    const result=await finalTx!.query('SELECT pg_backend_pid() AS pid');
-   await pool.query('SELECT pg_terminate_backend($1)',[result.rows[0].pid]);
-   await new Promise(resolve=>setTimeout(resolve,10));
+   injected=(await pool.query('SELECT pg_terminate_backend($1) AS terminated',[result.rows[0].pid])).rows[0]?.terminated===true;
+   if(mode==='delayed')await new Promise(resolve=>setTimeout(resolve,10));
   };
-  assert.equal((await engine.execute(c.command!)).status,'UNKNOWN');assert.equal(f.posts.length,0);
+  const outcome=await engine.execute(c.command!);
+  assert.equal(injected,true);assert.equal(outcome.status,'UNKNOWN');assert.equal(f.posts.length,0);
+  assert.notEqual((await f.account()).reserved_micros,'0');
+  await assert.rejects(engine.execute(c.command!),/capability_missing_or_spent/);
   await f.conservation();
+ });
+ test('a replaced transaction cannot invoke DELETE or spend the cancellation twice',async()=>{
+  const f=await fixture();await f.send();f.advance();await f.engine.reconcile();
+  const cancel=await f.engine.tick(false,null);assert.ok(cancel.command);
+  let replaced=false;
+  f.beforeWire=async()=>{
+   await f.ledger.currentTransaction()!.query('ROLLBACK; BEGIN; SELECT pg_current_xact_id()');replaced=true;
+  };
+  const outcome=await f.engine.execute(cancel.command);
+  assert.equal(replaced,true);assert.equal(outcome.status,'UNKNOWN');assert.equal(f.cancels.length,0);
+  await assert.rejects(f.engine.execute(cancel.command),/capability_missing_or_spent/);
+  assert.notEqual((await f.account()).reserved_micros,'0');await f.conservation();
+ });
+ test('the original freshness clock is checked after the last database round trip',async()=>{
+  const f=await fixture();let probed=false;
+  const transport={execute:async(request:import('./contracts').WireRequest,gate:NativeWireGate)=>
+   f.transport.execute(request,async send=>{
+    const pending=gate(send);
+    // Advance during the probe, after the call and before its result is processed.
+    f.advance(1001);probed=true;
+    return pending;
+   })};
+  const engine=new WarrenV3NativeExecution(f.ledger,f.scope,f.auth,f.reader,transport,()=>f.at);
+  await engine.prepare(f.plan());const c=await engine.claimSubmit();
+  assert.equal((await engine.execute(c.command!)).status,'UNKNOWN');
+  assert.equal(probed,true);assert.equal(f.posts.length,0);await f.conservation();
  });
  test('account changes while the provider read is in flight invalidate the snapshot',async()=>{
   const f=await fixture();await f.send();
@@ -103,12 +139,12 @@ export function registerHardeningTests(){
     [f.scope.accountId,method==='POST'?body!.client_order_id:url.pathname.split('/').at(-1)])).rows[0];
    const reply=await f.transport.execute({operation:method==='POST'?'SUBMIT':'CANCEL',intentId:row.id,
     market:method==='POST'?String(body!.ticker):url.searchParams.get('market_ticker')!,
-    orderId:method==='POST'?null:url.pathname.split('/').at(-1)!,body:body??{}},()=>{});
+    orderId:method==='POST'?null:url.pathname.split('/').at(-1)!,body:body??{}},async send=>send());
    return new Response(method==='POST'?JSON.stringify({order_id:reply.orderId,client_order_id:body!.client_order_id}):'{}',
     {status:method==='POST'?201:200,headers:{'Content-Type':'application/json'}});
   };
   const signed=new OwnerSignedV3Transport(f.scope,material,mock,()=>f.at);
-  await assert.rejects(signed.execute({operation:'SUBMIT',intentId:'fake',market:f.plan().market,orderId:null,body:{}},()=>{}),
+  await assert.rejects(signed.execute({operation:'SUBMIT',intentId:'fake',market:f.plan().market,orderId:null,body:{}},async send=>send()),
    /opaque_wire_fence_required/);
   const engine=new WarrenV3NativeExecution(f.ledger,f.scope,f.auth,f.reader,signed,()=>f.at);
   await wireEnvironment(async()=>{
@@ -149,7 +185,7 @@ export function registerHardeningTests(){
    let calls=0;
    const signed=new OwnerSignedV3Transport(mode==='foreign-owner'?g.scope:f.scope,material,
     async()=>{calls++;return new Response('{}',{status:500});},()=>f.at);
-   const transport={execute:async(request:import('./contracts').WireRequest,lastCheck:()=>void)=>
+   const transport={execute:async(request:import('./contracts').WireRequest,lastCheck:NativeWireGate)=>
     signed.execute(mode==='changed-body'?{...request,body:{...request.body,count:'2.00'}}:request,lastCheck)};
    const engine=new WarrenV3NativeExecution(f.ledger,f.scope,f.auth,f.reader,transport,()=>f.at);
    await engine.prepare(f.plan());const c=await engine.claimSubmit();
