@@ -1,3 +1,4 @@
+import {inspectionBudget,type CommittedInspection} from "./strata/committedRecrossInspection";
 import {matchesClassTerms,type ClassExecutionCeiling} from "./v13ClassIocTerms";
 import {prepareVerifiedEntryFeeRepricing,validEntryFeePriceGrid} from "./entryCashFeeRepricing";
 import {digest} from "./v13-production/types";
@@ -75,8 +76,26 @@ export function directChampionCeiling(signal:V13ExecutionSignal,offer:number):nu
  const cap=signal==="SCOUT"?champion.scoutMaxOffer:signal==="CONFIRM"?champion.confirmMaxOffer:null;
  return cap!==null&&Number.isFinite(cap)&&Number.isFinite(offer)&&offer>0&&offer<=cap?offer:null;
 }
-export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V13ExecutionDirection;referenceOffer:number;
- maxStakeCents:number;bestAskDollars:string|null;askLevels:V13DepthLevel[];fee:V13VerifiedFeeEvidence;budgetCents:number;retainQualifiedReference?:boolean;holdPolicyHash?:string;sealQualifiedCeiling?:boolean;executionCeiling?:ClassExecutionCeiling}):
+type CashInput={signal:V13ExecutionSignal;direction:V13ExecutionDirection;referenceOffer:number;
+ maxStakeCents:number;bestAskDollars:string|null;askLevels:V13DepthLevel[];fee:V13VerifiedFeeEvidence;budgetCents:number;retainQualifiedReference?:boolean;holdPolicyHash?:string;sealQualifiedCeiling?:boolean;executionCeiling?:ClassExecutionCeiling};
+export function planCashBoundEntry(input:CashInput) {
+ return planWithSealedLimit(input,1500);
+}
+
+// A separate non-executing entry point can inspect the same calculation.
+// It never returns a plan, order, or permission to the public planner.
+export function inspectRecrossCash(w:CommittedInspection,input:CashInput) {
+ const limit=inspectionBudget(w,input.executionCeiling);
+ if(!input.sealQualifiedCeiling||input.maxStakeCents!==limit||input.budgetCents!==limit||
+    input.fee.cashRisk?.artifactDigest!==w.fee||input.holdPolicyHash!==w.policy)
+   throw Error('recross_inspection_budget');
+ const result=planWithSealedLimit(input,limit);
+ if(!result.ok||result.cashRisk.budgetCents!==limit||result.cashRisk.plannedAllInCents>limit||
+    result.cashRisk.reservedExitFeeCents!==0)throw Error("recross_inspection_plan");
+ return {executionAuthority:false as const,proof:result.cashRisk,fee:result.feeEvidence};
+}
+
+function planWithSealedLimit(input:CashInput, sealedLimitCents:number):
  {ok:true;plan:V13IocEntryPlan;cashRisk:V13EntryCashProof;feeEvidence:V13VerifiedFeeEvidence}|{ok:false;reason:string}{
  const {fee,budgetCents,holdPolicyHash,executionCeiling:c}=input;
  if(c!==undefined&&(!input.sealQualifiedCeiling||!matchesClassTerms(c,input.signal,input.referenceOffer)||
@@ -102,7 +121,7 @@ export function planCashBoundEntry(input:{signal:V13ExecutionSignal;direction:V1
  if(input.sealQualifiedCeiling===true){
   const ceiling=c===undefined?directChampionCeiling(input.signal,input.referenceOffer):c.executionCeilingMicros/1e6;
   if(ceiling===null||!direct||!reprice||!input.retainQualifiedReference||!holdPolicyHash||holdPolicyHash!==fee.cashRisk!.policyHash||
-     !Number.isSafeInteger(input.maxStakeCents)||input.maxStakeCents!==1500||budgetCents>1500||
+     !Number.isSafeInteger(input.maxStakeCents)||input.maxStakeCents!==sealedLimitCents||budgetCents>sealedLimitCents||
      !Number.isFinite(ceiling)||ceiling<=0||ceiling>=1||!Array.isArray(input.askLevels)||
      !input.askLevels.length||input.askLevels.length>1000)
     return {ok:false,reason:'direct_ceiling_scope_unproven'};
