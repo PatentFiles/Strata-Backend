@@ -1,3 +1,4 @@
+import {checkInspectionTransaction,inspectionBudget,type CommittedInspection} from "../strata/committedRecrossInspection";
 import {matchesClassTerms,type ClassExecutionCeiling} from "../v13ClassIocTerms";
 import type {PoolClient} from "@workspace/db";
 import {decisionBrtiStatus,isCurrentDecisionBrti,type DecisionBrtiEvent} from "../brtiDecisionEvents";
@@ -85,7 +86,31 @@ export class NativeTerminalZero {
   }
   // Always invoked inside the executor's account lock. The same original IOC
   // must be present in BOTH complete signed snapshots and the final fresh read.
-  async assertLocked(tx:PoolClient,a:Account,source:DirectEvaluation,policy:string,now:number,
+  assertLocked(tx:PoolClient,a:Account,source:DirectEvaluation,policy:string,now:number,
+    claimed?:{id:string;reserved:string;state:"PREPARED"|"DISPATCHED";snapshot?:Snapshot},
+    ceiling?:ClassExecutionCeiling) {
+    return this.#assertBound(1500,tx,a,source,policy,now,claimed,ceiling);
+  }
+
+  // This is an audit of an inert row in disposable PostgreSQL. The real
+  // assertLocked entry point always supplies its original fixed limit.
+  async inspectCommittedClaim(w:CommittedInspection,tx:PoolClient,a:Account,source:DirectEvaluation,policy:string,now:number,
+    claimed?:{id:string;reserved:string;state:"PREPARED"|"DISPATCHED";snapshot?:Snapshot},
+    ceiling?:ClassExecutionCeiling) {
+    const limit=inspectionBudget(w,ceiling);
+    await checkInspectionTransaction(w,tx);
+    requireProof(w.policy===policy&&w.credential===a.key_fingerprint&&w.holder===source.worker_pin?.holderId&&
+      w.cash===a.cash_micros&&w.evidence===a.evidence_digest&&w.reconciledAt===a.reconciled_at?.getTime()&&
+      w.fence===source.worker_pin?.fencingToken&&source.account_id===w.account&&source.owner_user_id===w.owner&&
+      (w.stage==="PREPARE"?claimed===undefined:w.stage==="CLAIM"?claimed?.state==="PREPARED":
+        claimed?.state==="DISPATCHED"&&!!claimed.snapshot),"recross_inspection_claim_scope");
+    const lockedAt=Date.now();
+    requireProof(lockedAt>=now,"recross_inspection_time");
+    await this.#assertBound(limit,tx,a,source,policy,lockedAt,claimed,ceiling);
+    return {executionAuthority:false as const,stage:w.stage};
+  }
+
+  async #assertBound(limitCents:number,tx:PoolClient,a:Account,source:DirectEvaluation,policy:string,now:number,
     claimed?:{id:string;reserved:string;state:"PREPARED"|"DISPATCHED";snapshot?:Snapshot},
     ceiling?:ClassExecutionCeiling) {
     this.assertClock(source,now);
@@ -154,7 +179,7 @@ export class NativeTerminalZero {
         AND direct_source_id=$3 AND state=$4 AND crossing_key=$5 AND NOT terminal AND filled_hundredths=0
         AND reserved_micros=$6 AND policy_hash=$7 AND exchange_order_id IS NULL AND NOT cancel_attempted`,
         [claimed.id,a.id,source.id,claimed.state,source.crossing_key,claimed.reserved,policy]);
-      requireProof(result.rowCount===1&&BigInt(claimed.reserved)>0n&&BigInt(claimed.reserved)<=15000000n&&
+      requireProof(result.rowCount===1&&BigInt(claimed.reserved)>0n&&BigInt(claimed.reserved)<=BigInt(limitCents)*10000n&&
         (claimed.state==="PREPARED"||claimed.snapshot),"native_recross_claim_changed");
     }
     for(const s of [b.snapshot,c.snapshot,...(claimed?.snapshot?[claimed.snapshot]:[])]){

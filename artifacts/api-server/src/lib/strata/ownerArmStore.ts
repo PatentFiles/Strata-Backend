@@ -1,4 +1,5 @@
 import {pool} from '@workspace/db';
+import {checkFlexShadowClaim,flexShadowRequested,readFlexShadowStart,rejectUnapprovedFlex} from './flexShadow';
 import {requireDirectRunForStart,readDirectRun,requiresDirectRun} from './directControlledRun';
 import {assertOwnerArmFence, type ArmQuery, type OwnerArmFence} from './ownerArmContext';
 
@@ -218,11 +219,13 @@ export async function beginPreparedStart(owner: string, requestId: string, sha: 
         AND r.final_fee_digest=a.fee_artifact_digest AND r.final_key_fingerprint=a.key_fingerprint
         AND EXISTS(SELECT 1 FROM public.strata_configured_stake st WHERE st.execution_account_id=a.id AND st.configured_stake_cents=r.final_stake_cents)
         AND a.execution_enabled=true AND a.kill_switch=false AND a.blocked_reason IS NULL
-      RETURNING r.control_epoch::text AS epoch`, [requestId,owner,a.rows[0].id,sha]);
+      RETURNING r.control_epoch::text AS epoch,to_jsonb(p)->>'entry_limit_source' AS policy_source`, [requestId,owner,a.rows[0].id,sha]);
     requireArm(r.rows.length === 1, 'owner_arm_not_current_or_start_already_requested');
+    rejectUnapprovedFlex(r.rows[0].policy_source);
     await requireDirectRunForStart(tx,{ownerId:owner,accountId:String(a.rows[0].id),releaseSha:sha},
       requestId,String(r.rows[0].epoch));
-    return {ownerId:owner,accountId:String(a.rows[0].id),requestId,epoch:String(r.rows[0].epoch),sha,phase:'STARTING'};
+    const fence:OwnerArmFence={ownerId:owner,accountId:String(a.rows[0].id),requestId,epoch:String(r.rows[0].epoch),sha,phase:'STARTING'};
+    return flexShadowRequested()?{...fence,flexShadow:await readFlexShadowStart(tx,fence)}:fence;
   });
 }
 
@@ -236,13 +239,17 @@ export async function finishPreparedStart(fence:OwnerArmFence,db:ArmDatabase=poo
     reason='worker_start_recorded',updated_at=clock_timestamp()
     WHERE request_id=$1::uuid AND owner_user_id=$2::uuid AND state='STARTING' RETURNING request_id`,
     [fence.requestId,fence.ownerId]);
-  if(process.env.STRATA_DIRECT_OWNER_RUN_SHA===undefined){await update(db);return;}
+  const shadow=flexShadowRequested()||'flexShadow' in fence;
+  if(!shadow&&process.env.STRATA_DIRECT_OWNER_RUN_SHA===undefined){await update(db);return;}
   await armTransaction(db,async tx=>{
     const scope={ownerId:fence.ownerId,accountId:fence.accountId,releaseSha:fence.sha};
-    if(!await requiresDirectRun(tx,scope)){await update(tx);return;}
+    const direct=await requiresDirectRun(tx,scope);
+    if(!shadow&&!direct){await update(tx);return;}
     requireArm(fence.phase==='STARTING','owner_start_scope_changed');
     await assertOwnerArmFence(tx,fence.ownerId);
+    if(shadow)await checkFlexShadowClaim(tx,fence);
     requireArm((await update(tx)).rows.length===1,'owner_start_interrupted');
+    if(!direct)return;
     const grant=await readDirectRun(tx,scope);
     requireArm(grant&&grant.authorityExpiresAtMs===null&&grant.runId===fence.requestId&&
       grant.controlEpoch===fence.epoch,'direct_owner_run_claim_unverified');
