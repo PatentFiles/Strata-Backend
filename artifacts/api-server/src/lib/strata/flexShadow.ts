@@ -120,7 +120,11 @@ async function read(tx: ArmQuery, stage: Stage, scope: Scope, stake?: Stake) {
     (session && authenticatedArmSession(scope.ownerId).digest !== session.digest)
   )
     throw Error(authorityError);
-  return { pin: row.pin, id: 'direct-flex-shadow:' + row.request, holder: row.holder, token: row.token };
+  const pin =
+    typeof __STRATA_OFFLINE_OWNER_CHAIN__ !== 'undefined' && __STRATA_OFFLINE_OWNER_CHAIN__
+      ? await checkInertOwnerChain(tx, stage, scope, row.request, row.pin)
+      : row.pin;
+  return { pin, id: 'direct-flex-shadow:' + row.request, holder: row.holder, token: row.token };
 }
 
 export async function readFlexShadowStart(tx: ArmQuery, f: OwnerArmFence) {
@@ -178,13 +182,114 @@ export async function readFlexShadowEntry(
   stake: Stake,
   pin?: unknown,
 ) {
-  const r = await read(
-    tx,
-    stage,
-    { accountId, ownerId, sha: process.env.RAILWAY_GIT_COMMIT_SHA ?? '' },
-    stake,
-  );
+  const r = await read(tx, stage, { accountId, ownerId, sha: process.env.RAILWAY_GIT_COMMIT_SHA ?? '' }, stake);
   if (stage === 'FINAL' && pin !== r.pin) throw Error(authorityError);
   await witness(tx, accountId, r);
   return r.pin;
+}
+
+declare const __STRATA_OFFLINE_OWNER_CHAIN__: boolean;
+// Test build only. Capture the revision the server actually saved before the
+// serializable SAVE transaction commits. No change to approval or policy.
+export async function captureInertOwnerSave(
+  tx: ArmQuery,
+  owner: string,
+  account: string,
+  cents: number,
+  previous: number | null,
+) {
+  if (typeof __STRATA_OFFLINE_OWNER_CHAIN__ === 'undefined' || !__STRATA_OFFLINE_OWNER_CHAIN__)
+    throw Error('owner_chain_off');
+  const sha = process.env.STRATA_TEST_FLEX_SHADOW_SHA ?? '';
+  requireDisposable(sha);
+  const current = authenticatedArmSession(owner);
+  if (!Number.isSafeInteger(previous) || previous === null || previous < 1) throw Error(authorityError);
+  const r = await tx.query(
+    `INSERT INTO owner_fixture.saved(account,owner,cents,revision,sid,save_xid,epoch,sha,policy,fee,
+   signer,financial,slot,lease_token,nonce,valid_before)
+ SELECT a.id,a.owner_user_id,s.configured_stake_cents,s.revision,$5,pg_current_xact_id(),
+   a.owner_control_epoch,$6,p.policy_hash,a.fee_artifact_digest,a.key_fingerprint,w.financial_account_id,
+   c.slot,w.fencing_token,gen_random_uuid(),least(c.valid_before,to_timestamp($7/1000.0))
+ FROM public.v13_production_account a
+ JOIN public.strata_configured_stake s ON s.execution_account_id=a.id
+ JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id
+ JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
+ JOIN owner_fixture.custody c ON c.owner=a.owner_user_id AND c.account=a.id AND c.sha=$6
+ WHERE current_user=session_user AND session_user='v13_test' AND current_database() ~ '^v13_disposable_[0-9]+$'
+   AND inet_server_addr()='127.0.0.1'::inet AND inet_client_addr()='127.0.0.1'::inet
+   AND a.id=$1 AND a.owner_user_id=$2 AND s.configured_stake_cents=$3 AND s.revision=$4::bigint+1
+   AND s.xmin=pg_current_xact_id()::xid AND a.subaccount=1 AND a.exchange_index=2
+   AND NOT a.kill_switch AND a.blocked_reason IS NULL AND a.commissioned AND p.state='APPROVED'
+   AND s.configured_stake_cents<=least(p.max_entry_stake_cents,p.max_entry_all_in_cents)
+   AND w.state='released' AND NOT w.arm_requested AND NOT w.account_kill AND w.credential_fingerprint=a.key_fingerprint
+   AND NOT c.revoked AND c.valid_before>clock_timestamp() AND a.reserved_micros=0
+   AND a.cash_micros>=s.configured_stake_cents::bigint*10000 AND EXISTS(
+      SELECT 1 FROM public.v13_production_observation v WHERE v.account_id=a.id
+      AND v.xmin=s.xmin AND v.kind='OWNER_STAKE_RELEASE_INVALIDATED')
+ FOR SHARE OF w,c RETURNING nonce`,
+    [account, owner, cents, previous, current.digest, sha, current.expires],
+  );
+  if (r.rows.length !== 1 || authenticatedArmSession(owner).digest !== current.digest) throw Error(authorityError);
+}
+
+// The original future-policy projection remains mandatory. Only the separate
+// immutable SAVE row describes what was actually committed. Never authorize a send.
+async function checkInertOwnerChain(tx: ArmQuery, stage: Stage, scope: Scope, request: string, pin: string) {
+  const r = await tx.query(
+    `SELECT x.nonce::text,x.revision::text,x.save_xid::text,u.receipt::text,
+   x.cents,x.sid,x.slot::text,x.lease_token::text,x.policy,x.signer,x.financial::text,
+   c.valid_before, u.start_before
+ FROM owner_fixture.saved x
+ JOIN owner_fixture.custody c ON c.slot=x.slot AND c.account=x.account AND c.owner=x.owner AND c.sha=x.sha
+ JOIN owner_fixture.review u ON u.nonce=x.nonce AND u.request=$1 AND u.sid=x.sid
+ JOIN public.strata_configured_stake s ON s.execution_account_id=x.account AND s.configured_stake_cents=x.cents
+   AND s.revision=x.revision AND s.xmin=x.save_xid::xid
+ JOIN private.strata_champion_flex_active_run_v3 g ON g.request_id=u.request AND g.receipt_id=u.receipt
+ JOIN private.strata_champion_flex_transition_v3 t ON t.nonce=x.nonce AND t.nonce=g.saved_receipt_id
+ JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=x.account AND w.owner_user_id=x.owner
+ WHERE x.owner=$2 AND x.account=$3 AND x.sha=$4 AND x.sid=t.owner_session_digest AND x.sid=g.owner_session_digest
+   AND x.slot=g.custody_id AND g.control_epoch=x.epoch+1 AND g.stake_cents=x.cents
+   AND t.prior_stake_revision=x.revision AND t.prior_policy_hash=x.policy AND x.fee=g.fee_digest
+   AND x.signer=w.credential_fingerprint AND x.financial=w.financial_account_id
+   AND u.save_xid=x.save_xid AND u.issue_xid<>x.save_xid AND u.issue_xid<>pg_current_xact_id()
+   AND u.revision=x.revision AND u.cents=x.cents AND u.slot=x.slot
+   AND NOT c.revoked AND NOT x.execution_authority AND NOT u.execution_authority
+   AND NOT g.execution_authority AND g.revoked_at IS NULL
+   AND (($5::text='START' AND w.fencing_token=x.lease_token AND w.state='released' AND NOT w.arm_requested)
+     OR ($5<>'START' AND w.fencing_token=x.lease_token+1 AND w.state='owned' AND w.arm_requested
+       AND w.heartbeat_at BETWEEN clock_timestamp()-interval '5 seconds' AND clock_timestamp()))
+ FOR SHARE OF x,c,u`,
+    [request, scope.ownerId, scope.accountId, scope.sha, stage],
+  );
+  const x = r.rows[0];
+  const now = (await tx.query('SELECT clock_timestamp() AS checked')).rows[0]?.checked;
+  if (
+    !x ||
+    r.rows.length !== 1 ||
+    !(now instanceof Date) ||
+    !(x.valid_before instanceof Date) ||
+    x.valid_before <= now ||
+    (stage !== 'PREPARE' &&
+      stage !== 'FINAL' &&
+      (!(x.start_before instanceof Date) ||
+        x.start_before <= now ||
+        x.sid !== authenticatedArmSession(scope.ownerId).digest))
+  )
+    throw Error('committed_save_or_lease_changed');
+  return hash(
+    JSON.stringify([
+      pin,
+      x.nonce,
+      x.revision,
+      x.save_xid,
+      x.receipt,
+      x.cents,
+      x.sid,
+      x.slot,
+      x.lease_token,
+      x.policy,
+      x.signer,
+      x.financial,
+    ]),
+  );
 }

@@ -96,6 +96,16 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test",
   ...(recovery ? {V13_RECOVERY_DISPOSABLE_URL:url} : {}),
   ...(restore ? {V13_RESTORE_DISPOSABLE_URL:url} : {}),
   ...(renewal ? {V13_RENEWAL_DISPOSABLE_URL:url} : {}) };
+const ownerChain=process.argv[2]==='src/lib/strata/flexShadow.postgres.test.ts'&&process.argv[3]!==undefined;
+if(ownerChain){
+ if(process.argv.length!==4||!['--owner-chain-2001','--owner-chain-2503','--owner-chain-limited-2001','--owner-chain-lost-2503','--owner-chain-expired-2001'].includes(process.argv[3]))throw Error('isolated_owner_chain_arguments');
+ env.STRATA_TEST_EXPIRED_RECEIPT=String(process.argv[3]==='--owner-chain-expired-2001');
+ env.STRATA_TEST_LOST_CONFIRM=String(process.argv[3]==='--owner-chain-lost-2503');
+ env.STRATA_TEST_LIMITED_BUDGET=String(process.argv[3].includes("limited-"));
+ env.STRATA_TEST_OWNER_CHAIN_CENTS=process.argv[3].slice(-4);
+ env.STRATA_OFFLINE_ORDERS_DISABLED='true';
+ env.LIVE_EXECUTION_ENABLED=env.V13_PRODUCTION_EXECUTION_ENABLED=env.FORWARD_TEST_PRODUCTION_WORKER_ENABLED='false';
+}
 const committedRecross=process.argv[2]==='src/lib/strata/flexRecrossShadow.postgres.test.ts';
 if(committedRecross){
   if(process.argv.length!==3)throw Error('isolated_recross_arguments');
@@ -349,6 +359,7 @@ try {
     } else if(warrenIsolation)run(process.execPath,['scripts/bundle-warren-runtime-tests.mjs',testFile,join(root,'acceptance.cjs')]);
     else run(process.platform === "win32" ? "pnpm.cmd" : "pnpm",
       ["exec", "esbuild", testFile, "--bundle", "--platform=node", "--format=cjs",
+    ...(ownerChain?["--define:__STRATA_OFFLINE_OWNER_CHAIN__=true"]:[]),
     ...(committedRecross?["--define:__STRATA_DISPOSABLE_COMMITTED_RECROSS__=true"]:[]),
     ...(managedRelease?["--define:__STRATA_BUILD__="+JSON.stringify({revision:(schedulerOnly?"1":"2").repeat(40),tree:(schedulerOnly?"a":"b").repeat(40),dirty:false,provenance:"git-at-build"})]:[]),
     ...(generationFixture?["--define:__STRATA_BUILD__="+JSON.stringify({revision:"2".repeat(40),tree:"3".repeat(40),dirty:false})]:[]),
