@@ -3,6 +3,7 @@ import { disarmWorkerLease, type PersonalSessionControl } from "../../strata/per
 import { strikeExecutionAuthorized } from "./activation";
 import { STRIKE_WARREN_BOT } from "../../strategies/warrenStrikeIdentity";
 import {approvedStrikeStakeMicros,stakeFloorReached} from "./stakeBudget";
+import { unresolvedEconomicExposureSQL } from "../../strata/economicExitDischargeScope";
 
 type Started = { ownerId: string; accountId: string; stoppingEntries: boolean };
 
@@ -27,7 +28,7 @@ async function selectedStrike(pool: Pool, owner: string, account: string) {
       p.max_entry_stake_cents, p.max_entry_all_in_cents
     FROM public.v13_production_account a
     JOIN public.v13_live_money_policy p ON p.id=a.policy_id
-      AND p.execution_account_id=a.id AND p.state='APPROVED'
+      AND p.state='APPROVED'
     LEFT JOIN private.strata_owner_bot_selection s
       ON s.execution_account_id=a.id AND s.owner_user_id=a.owner_user_id
     WHERE a.id=$1 AND a.owner_user_id=$2::uuid LIMIT 2`, [account, owner])).rows;
@@ -157,7 +158,8 @@ export async function stopStrikeWhenStakeExhausted(pool: Pool,owner: string,acco
         (SELECT EXISTS(SELECT 1 FROM public.v13_production_position pos
           WHERE pos.account_id=a.id AND pos.quantity_hundredths>0)) AS held_position,
         (SELECT EXISTS(SELECT 1 FROM public.v13_production_intent i
-          WHERE i.account_id=a.id AND i.terminal IS NOT TRUE)) AS unresolved_intent
+          WHERE i.account_id=a.id AND i.terminal IS NOT TRUE
+          ${unresolvedEconomicExposureSQL("i.account_id","i.client_order_id","i.kind")})) AS unresolved_intent
     FROM public.v13_production_account a
     JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.state='APPROVED'
     JOIN private.strata_owner_bot_selection s ON s.execution_account_id=a.id

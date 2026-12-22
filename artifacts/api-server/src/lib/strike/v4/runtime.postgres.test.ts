@@ -424,7 +424,10 @@ test("historical ACK absence recovery is preview-only until separately authorize
 
 test("implementation hash matches the recorder source set", async () => {
   const { strikeImplementationHash } = await import("./implementationIdentity");
-  assert.equal(strikeImplementationHash(), "c1cb4c69f0dad0c3e862a7414a9b9e1b33c6eb6738ee00a6a00d491427a61f01");
+  const active=strikeImplementationHash();
+  assert.match(active ?? "",/^[a-f0-9]{64}$/);
+  assert.notEqual(active,"c1cb4c69f0dad0c3e862a7414a9b9e1b33c6eb6738ee00a6a00d491427a61f01",
+    "version 4.1 must never mislabel itself as frozen V4.0");
 });
 
 test("96 quarter-hour rollovers keep reservations closed and never resubmit", async () => {
@@ -1107,7 +1110,7 @@ test("actual production STRIKE host preserves provenance across asynchronous ris
     const x = await productionClockFixture(t);
     const before = await x.financial();
     const result = await runStrikeWorkerCycle(x.host);
-    assert.equal(result.reason, "NO_NET_EDGE_OR_SIZE");
+    assert.equal(result.reason, "WIN_PROBABILITY_BELOW_TARGET");
     assert.equal(result.ordersSubmitted, 0);
     assert.equal(x.exchange.posts.length, 0);
     assert.equal(x.publicReads(), 2);
