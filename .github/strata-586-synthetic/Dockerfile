@@ -12,7 +12,7 @@ USER node
 COPY --chown=node:node . /q/
 RUN sha256sum --check SHA256SUMS && bash acquire.sh
 FROM inputs AS fixture
-RUN --network=none node guard.mjs fixture && gcc -std=c11 -O2 -Wall -Wextra -Werror -static -o native-denial native-denial.c
+RUN --network=none node guard.mjs fixture && gcc -std=c11 -O2 -Wall -Wextra -Werror -static -o native-denial native-denial.c && gcc -std=c11 -O2 -Wall -Wextra -Werror -static -o unix-preflight unix-preflight.c
 RUN --network=none node guard.mjs fixture && cd /q/source && pnpm install --offline --frozen-lockfile --ignore-scripts --store-dir=/q/store
 ENTRYPOINT ["/bin/bash","/q/host-only.sh"]
 FROM fixture AS unsupported_default

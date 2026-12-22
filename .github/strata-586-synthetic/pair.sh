@@ -9,6 +9,9 @@ for t in src/direct-review/market-reader/readerHostIntegration.postgres.test.ts 
    kind=reader
    if [[ "$t" == src/lib/strata/flexShadow.postgres.test.ts ]]; then kind=flex; fi
    node ../../../pair-failure.mjs "$kind" < "$log" || true
+   if [[ "$kind" == reader ]]; then
+     node ../../../reader-assertion.mjs < "$log" || true
+   fi
    exit 44
  }
  grep -q '"fixtureRelease":"2c7929fc256515415dd68e06ffc694a7b1e2a764","tree":"f46e336e09aca5835bd961e2cb3dfe82ac34e2d8"' "$log"

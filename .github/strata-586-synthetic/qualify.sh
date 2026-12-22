@@ -10,6 +10,8 @@ postgres --version | grep ' 17\.'
 function fixture {
   env -i HOME=/home/node PATH="$PATH" TZ=UTC PGTZ=UTC LANG=C NODE_ENV=test STRATA_OFFLINE_ORDERS_DISABLED=true LIVE_EXECUTION_ENABLED=false V13_PRODUCTION_EXECUTION_ENABLED=false FORWARD_TEST_PRODUCTION_WORKER_ENABLED=false bash "$@"
 }
+echo 'STRATA_STEP unix'
+fixture -c 'timeout 8 node unix-preflight.mjs'
 echo 'STRATA_STEP build'
 fixture build-status.sh
 echo 'STRATA_STEP identity'

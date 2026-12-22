@@ -24,6 +24,8 @@ assert.match(s,/^Seccomp:\s+2$/m);
 NODE
 echo 'STRATA_STEP native'
 ./native-denial
+echo 'STRATA_STEP unix'
+./unix-preflight
 echo 'STRATA_STEP components'
 # This is the only call to the fixtures. The original release refusal is required.
 bash qualify.sh

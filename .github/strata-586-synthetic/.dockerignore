@@ -24,3 +24,6 @@
 !identity-negative.mjs
 !host-only.sh
 !native-denial.c
+!unix-preflight.c
+!unix-preflight.mjs
+!reader-assertion.mjs
