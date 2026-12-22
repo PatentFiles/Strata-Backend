@@ -163,3 +163,16 @@ test('preflight retries session-pool exhaustion and still fails closed on TLS er
  assert.match(launch,/launchFailureReason/);
  assert.doesNotMatch(preflight,/DATABASE_URL\}/);
 });
+
+
+import {checkOwnerActivationReadbackSchema} from './owner-activation-readback-preflight.mjs';
+test('Warren deployment refuses a missing or invalid activation index and progress schema',async()=>{
+ const ready={activation_lookup_index:true,arm_progress_column:true,arm_progress_trigger:true};
+ assert.deepEqual(await checkOwnerActivationReadbackSchema({query:async()=>({rows:[ready]})}),ready);
+ for(const field of Object.keys(ready))
+  await assert.rejects(checkOwnerActivationReadbackSchema({query:async()=>({rows:[{...ready,[field]:false}]})}),
+   /owner_activation_readback_schema_unverified/);
+ await assert.rejects(checkOwnerActivationReadbackSchema({query:async()=>({rows:[]})}),/owner_activation_readback_schema_unverified/);
+ const preflight=readFileSync(new URL('railway-preflight.mjs',import.meta.url),'utf8');
+ assert.match(preflight,/STRATA_EXECUTION_RUNTIME_ROLE==='WARREN'[\s\S]*checkOwnerActivationReadbackSchema\(client\)/);
+});

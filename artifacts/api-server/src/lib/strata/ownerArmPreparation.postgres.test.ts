@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {pool} from '@workspace/db';
-import {ARM_PREPARATION_MS,beginOwnerArm,finishOwnerArm,beginPreparedStart,readOwnerArmOutcome,armTransaction,blockOwnerArm,safeArmReason} from './ownerArmStore';
+import {ARM_PREPARATION_MS,ownerArmProgress,beginOwnerArm,finishOwnerArm,beginPreparedStart,readOwnerArmOutcome,armTransaction,blockOwnerArm,safeArmReason} from './ownerArmStore';
 import {withOwnerArmFence,assertOwnerArmFence,cancelOwnerArmInTransaction,ownerArmFence,withoutOwnerArmFence} from './ownerArmContext';
 import {runOwnerArmStages,parseOwnerArmBody} from './ownerArmPreparation';
 import {OWNER_ARM_CONFIRM} from './ownerArmScope';
@@ -40,8 +40,45 @@ test('native owner preparation: two tenants, cancellation, duplicate requests, o
   }
   const migration=readFileSync('../../supabase/migrations/20261125205247_owner_arm_preparation.sql','utf8');
   await db.query(migration);
+  await db.query(`CREATE TABLE public.v13_production_observation(id text PRIMARY KEY,account_id text,
+   kind text,payload jsonb,observed_at timestamptz DEFAULT clock_timestamp())`);
+  const progressMigration=readFileSync('../../supabase/migrations/20261222002555_owner_activation_readback_progress.sql','utf8');
+  await db.query(progressMigration);
+  // Reproduce an interrupted prebuild only inside the fenced local fixture.
+  // Both the quoted regclass lookup and REINDEX identifier must be rewritten
+  // to arm_public; the ordinary public schema is not part of this fixture.
+  assert.match(String((await pool.query('SELECT current_database() AS name')).rows[0]!.name),/^v13_disposable_[0-9]+$/);
+  await db.query(`UPDATE pg_index SET indisvalid=false WHERE indexrelid=
+   'public.strata_owner_activation_readback_lookup_v1'::regclass`);
+  await db.query(progressMigration);
+  const repairedIndex=(await db.query(`SELECT i.indisvalid,i.indisready,n.nspname
+   FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE i.indexrelid='public.strata_owner_activation_readback_lookup_v1'::regclass`)).rows[0]!;
+  assert.deepEqual(repairedIndex,{indisvalid:true,indisready:true,nspname:'arm_public'});
+  assert.equal((await pool.query("SELECT to_regclass('public.strata_owner_activation_readback_lookup_v1') IS NULL AS untouched")).rows[0]!.untouched,true);
   const input={owner:ownerA,account:'account-a',requestId:randomUUID(),scopeDigest:digest,sha,expectedEpoch:'0'};
   const fence=await beginOwnerArm(input,db);assert.ok(fence);
+  const accepted=await readOwnerArmOutcome(ownerA,input.requestId,db);assert.ok(accepted.ok);
+  assert.equal(accepted.progress.stages.length,1);
+  await ownerArmProgress(fence,'reconciling',db);
+  const progressing=await readOwnerArmOutcome(ownerA,input.requestId,db);assert.ok(progressing.ok);
+  assert.equal(progressing.progress.startedAt,accepted.progress.startedAt);
+  assert.equal(progressing.progress.stages.length,2);
+  assert.equal(progressing.stage,'reconciling');
+  await assert.rejects(ownerArmProgress({...fence,ownerId:ownerB},'qualifying',db),/interrupted/);
+  assert.deepEqual((await readOwnerArmOutcome(ownerA,input.requestId,db)),progressing,
+   'cross-owner progress does not rewrite the durable receipt');
+  const blocker=await db.connect();
+  try{
+   await blocker.query('BEGIN');
+   await blocker.query('SELECT request_id FROM private.strata_owner_arm_attempt WHERE request_id=$1::uuid FOR UPDATE',[input.requestId]);
+   const waitingSince=Date.now();
+   await assert.rejects(ownerArmProgress(fence,'qualifying',db),{code:'55P03'},
+    'progress metadata must retain the database lock timeout');
+   assert.ok(Date.now()-waitingSince<6000,'metadata lock contention cannot become a minutes-long spinner');
+  }finally{await blocker.query('ROLLBACK');blocker.release();}
+  assert.deepEqual((await readOwnerArmOutcome(ownerA,input.requestId,db)),progressing,
+   'a timed-out metadata transaction preserves the original stage');
   const timeWindow=await db.query(`SELECT extract(epoch FROM (expires_at-created_at))*1000 AS duration_ms
     FROM private.strata_owner_arm_attempt WHERE request_id=$1::uuid`,[input.requestId]);
   assert.ok(Math.abs(Number(timeWindow.rows[0]?.duration_ms)-ARM_PREPARATION_MS)<1500,
@@ -67,6 +104,8 @@ test('native owner preparation: two tenants, cancellation, duplicate requests, o
   await withOwnerArmFence(start,()=>armTransaction(db,tx=>assertOwnerArmFence(tx,ownerA)));
   await assert.rejects(beginPreparedStart(ownerA,input.requestId,sha,db),/not_current/,'START receipt consumed once');
   await armTransaction(db,tx=>cancelOwnerArmInTransaction(tx,ownerA));
+  await assert.rejects(ownerArmProgress(fence,'qualifying',db),/interrupted/,
+   'a delayed diagnostic update cannot advance a cancelled preparation');
   await assert.rejects(withOwnerArmFence(start,()=>armTransaction(db,tx=>assertOwnerArmFence(tx,ownerA))),/interrupted/);
   assert.equal((await db.query('SELECT owner_control_epoch FROM public.v13_production_account WHERE id=$1',['account-b'])).rows[0].owner_control_epoch,'0');
   const interrupted=await readOwnerArmOutcome(ownerA,input.requestId,db);assert.ok(interrupted.ok&&interrupted.state==='INTERRUPTED');

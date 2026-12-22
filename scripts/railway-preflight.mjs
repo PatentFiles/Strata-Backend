@@ -1,4 +1,5 @@
 import {checkReplacement} from './railway-replacement-guard.mjs';
+import {checkOwnerActivationReadbackSchema} from './owner-activation-readback-preflight.mjs';
 import assert from 'node:assert/strict';
 import {admitRoute,routingEnabled} from './railway-api-routing.mjs';
 import {connectReadinessClient,sanitizedReadinessFailure} from './railway-preflight-connect.mjs';
@@ -33,6 +34,10 @@ try{
  // Reuse the existing native privilege proofs without granting privileges.
  await client.query('ROLLBACK');
  const checks={...role.rows[0]};
+ if(process.env.STRATA_EXECUTION_RUNTIME_ROLE==='WARREN'){
+  stage='owner_activation_readback_schema';
+  Object.assign(checks,await checkOwnerActivationReadbackSchema(client));
+ }
  for(const file of ['direct-native','direct-run','champion-v2']){
   stage=file;
   if(file==='direct-native')await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');

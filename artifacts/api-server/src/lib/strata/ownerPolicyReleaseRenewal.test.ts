@@ -1,4 +1,5 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {randomUUID} from 'node:crypto';
+import test from 'node:test';import assert from 'node:assert/strict';import {createHash,randomUUID} from 'node:crypto';
+import {OWNER_SELF_REVIEW_CONFIRM} from './ownerSelfReviewMode';
 import {ownerPolicyApprovalFixture} from '../strategies/ownerApprovedPolicyRenewal.testFixture';
 import {digest} from '../v13-production/types';
 import {withOwnerArmFence} from './ownerArmContext';
@@ -74,4 +75,36 @@ for(const [name,change] of [
  const f=fixture();change(f);let ran=false;
  await assert.rejects(withOwnerArmFence(f.fence,()=>withApprovedPolicyReleaseRenewal(f.scope,async()=>{ran=true;},f.db)));
  assert.equal(ran,false);assert.ok(f.calls.includes('ROLLBACK'));assert.equal(f.calls.includes('COMMIT'),false);
+});
+
+
+test('risk-SAVE renewal preserves separate immutable approval and review qualification bindings',()=>{
+ const f=fixture(),qid=randomUUID(),at=Date.now()-60000;
+ const activation={...f.row.activation,qualificationId:qid,approvalQualificationId:f.row.qualification_id};
+ const qualification={qualification_id:qid,owner_user_id:f.scope.ownerId,execution_account_id:f.scope.accountId,
+  release_commit_sha:f.scope.releaseSha,evidence_digest:'7'.repeat(64),observed_at:new Date(at-1000),expires_at:new Date(at+60000)};
+ const review={release_id:activation.reviewId,owner_user_id:f.scope.ownerId,execution_account_id:f.scope.accountId,
+  release_commit_sha:f.scope.releaseSha,policy_hash:activation.policyHash,qualification_id:qid,review_authority:'OWNER_SELF_V1',
+  owner_authorizer_id:f.scope.ownerId,independent_reviewer_id:null,state:'approved',revoked_at:null,created_at:new Date(at),
+  confirmation:OWNER_SELF_REVIEW_CONFIRM,review_note:'Exact immutable owner-only signed qualification and reviewed release consent. '.repeat(3),
+  review_url:'https://github.com/PatentFiles/Strata-Backend/commit/'+f.scope.releaseSha,evidence_digest:''};
+ review.evidence_digest=createHash('sha256').update(JSON.stringify({actor:f.scope.ownerId,owner:f.scope.ownerId,sha:f.scope.releaseSha,
+  qid,account:f.scope.accountId,policy:activation.policyHash,qualification:qualification.evidence_digest,
+  note:review.review_note,url:review.review_url,scope:OWNER_SELF_REVIEW_CONFIRM})).digest('hex');
+ const row={...f.row,activation,activation_digest:digest(activation),legacy_qualification_binding_verified:true,
+  review_proof:review,review_qualification_proof:qualification};
+ assert.equal(validateRiskSaveInvalidation(row,f.scope).approvalId,f.row.approval_id);
+ for(const patch of [{legacy_qualification_binding_verified:false},{legacy_qualification_binding_verified:undefined},
+  {review_proof:null},{review_qualification_proof:null},{review_proof:{...review,evidence_digest:'0'.repeat(64)}}])
+  assert.throws(()=>validateRiskSaveInvalidation({...row,...patch},f.scope),/authority_unverified/,
+   'an explicit approvalQualificationId is not an independently verified dual-proof binding');
+ const wrong={...activation,approvalQualificationId:randomUUID()};
+ assert.throws(()=>validateRiskSaveInvalidation({...row,activation:wrong,activation_digest:digest(wrong)},f.scope),/authority_unverified/,
+  'an explicit wrong approval binding cannot fall back to legacy evidence');
+ const legacy={...f.row.activation,qualificationId:qid};
+ const historical={...row,activation:legacy,activation_digest:digest(legacy)};
+ assert.throws(()=>validateRiskSaveInvalidation({...historical,legacy_qualification_binding_verified:undefined},f.scope),/authority_unverified/);
+ assert.throws(()=>validateRiskSaveInvalidation({...historical,legacy_qualification_binding_verified:'true'},f.scope),/authority_unverified/);
+ assert.equal(validateRiskSaveInvalidation(historical,f.scope).approvalId,f.row.approval_id,
+  'legacy mismatches require the database-proved exact immutable qualification and signed owner-review chain');
 });

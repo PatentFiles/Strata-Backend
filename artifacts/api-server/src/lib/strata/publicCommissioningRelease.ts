@@ -134,7 +134,9 @@ export function canRestoreRecordedActivationForArm(
  return fence?.phase==="PREPARING"&&fence.ownerId===exact.ownerId&&
   fence.accountId===exact.accountId&&fence.sha===exact.sha&&matches===1;
 }
-async function finishRelease(owner:string,sha:string,scope:Current){
+type ReleaseProgress=(stage:string)=>Promise<void>;
+async function finishRelease(owner:string,sha:string,scope:Current,progress?:ReleaseProgress){
+ await progress?.('release_scope');
  const a=scope.a,account=a.accountId,policyHash=a.policyHash;
  const exact={expectedSha:sha,accountId:account,policyHash};
  let standing=await standingExecutionStatus(owner);
@@ -147,18 +149,17 @@ async function finishRelease(owner:string,sha:string,scope:Current){
   if(!standing.grantExists&&canRestoreRecordedActivationForArm(fence,armScope,1)&&standing.reviewId&&standing.reviewQualificationId){
    // Require the exact immutable activation, current approval and its original
    // owner review. Only a released worker can use this no-prior-grant branch.
-   const receipts=await pool.query(`SELECT o.id FROM public.v13_production_observation o
-     JOIN private.strata_owner_sha_approvals a ON a.approval_id::text=o.payload->>'approvalId'
-       AND a.owner_user_id=$1::uuid AND a.execution_account_id=$2 AND a.release_commit_sha=$3
-       AND a.qualification_id::text=$6 AND a.revoked_at IS NULL
-     JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=o.account_id
-       AND w.owner_user_id=$1::uuid AND w.state='released' AND w.account_kill=false AND w.arm_requested=false
-     WHERE o.account_id=$2 AND o.kind='OWNER_SELF_ACCOUNT_ACTIVATED'
-       AND o.payload->>'ownerId'=$1::text AND o.payload->>'accountId'=$2 AND o.payload->>'sha'=$3
-       AND o.payload->>'policyHash'=$4 AND o.payload->>'reviewId'=$5 AND o.payload->>'qualificationId'=$6
-     LIMIT 2`,[owner,account,sha,policyHash,standing.reviewId,standing.reviewQualificationId]);
-   restoreRecordedActivation=canRestoreRecordedActivationForArm(fence,armScope,receipts.rows.length);
+   const receipt=await ownerSelfActivationOutcome(owner,sha);
+   if(receipt.outcome==='UNKNOWN'&&receipt.reason!=='activation_receipt_missing')
+    return no('public_release_activation_readback_unverified');
+   // The review and immutable approval retain separate qualification bindings.
+   // Reuse the same verified readback as final activation instead of comparing
+   // the review's fresh qualification to the older approval's qualification.
+   const matching=receipt.outcome==='RECORDED'&&receipt.accountId===account&&receipt.leaseReleased&&
+    receipt.reviewId===standing.reviewId&&receipt.reviewQualificationId===standing.reviewQualificationId;
+   restoreRecordedActivation=canRestoreRecordedActivationForArm(fence,armScope,matching?1:0);
   }
+  await progress?.('release_qualification');
   if(standing.grantExists||restoreRecordedActivation){
    // The separate public owner confirmation already binds this exact build,
    // account, policy and cash. Reuse current authority through the existing
@@ -168,6 +169,7 @@ async function finishRelease(owner:string,sha:string,scope:Current){
    if(!restore.available||!('accountId' in restore)||restore.accountId!==account||restore.policyHash!==policyHash)return no(restore.reason);
    const q=await qualifyProtectiveRelease(owner);
    if(!q.ok||!('qualificationId' in q))return no(q.reason);
+   await progress?.('release_authorization');
    const restored=await authorizeOwnerShaRelease(owner,{restoreExistingApproval:true,expectedSha:sha,
     expectedAccountId:account,expectedPolicyId:restore.policyId,expectedPolicyHash:policyHash,
     qualificationId:q.qualificationId,confirmation:OWNER_SHA_RELEASE_CONFIRM});
@@ -192,12 +194,15 @@ async function finishRelease(owner:string,sha:string,scope:Current){
    if(!r.ok||!("reviewId" in r)||!UUID.test(String(r.reviewId)))return no(r.reason);
    rid=String(r.reviewId);
   }
+  await progress?.('release_authorization');
   const activation=await activateOwnerSelfAccount(owner,{...exact,qualificationId:qid,reviewId:rid,confirmation:OWNER_SELF_ACTIVATION_CONFIRM});
   if(!activation.ok)return no(activation.reason);
   }
  }else if(!a.executionEnabled)return no("public_release_execution_state_inconsistent");
+ await progress?.('activation_readback');
  const active=await ownerSelfActivationOutcome(owner,sha);
  if(active.outcome!=="RECORDED"||!active.eligibilityCurrent||active.accountId!==account)return no("public_release_activation_readback_unverified");
+ await progress?.('release_grant');
  standing=await standingExecutionStatus(owner);
  if(!standing.ok||standing.accountId!==account||standing.policyHash!==policyHash||standing.ownerId!==owner||
   standing.sha!==sha||standing.grantRevoked||standing.reviewAuthority!=="OWNER_SELF_V1"||standing.ownerAuthorizerId!==owner)
@@ -207,6 +212,7 @@ async function finishRelease(owner:string,sha:string,scope:Current){
   const grant=await enrollContinuousGrant(owner,{...exact,confirmation:CONTINUOUS_OWNER_CONFIRM});
   if(!grant.ok)return no(grant.reason);
  }
+ await progress?.('release_final_validation');
  const status=await reportOwnedActivation(pool,owner),fee=await readOwnedRuntimeFeeEvidence(pool,owner);
  const admission=await qualifyPublicIndependentLiveScope(pool,{ownerId:owner,accountId:account,releaseSha:sha});
  if(!status.readyForLive||status.accountId!==account||!fee.ok||fee.feeArtifactDigest!==scope.p.fee_artifact_digest||
@@ -216,7 +222,7 @@ async function finishRelease(owner:string,sha:string,scope:Current){
  if(stopped.rows.length!==1)return no("public_release_worker_not_disarmed");
  return {...no("public_owner_ready_for_explicit_start"),ok:true as const,readyToTrade:true as const};
 }
-export async function publicReleaseAction(owner:string,raw:unknown){
+export async function publicReleaseAction(owner:string,raw:unknown,progress?:ReleaseProgress){
  const consent=parsePublicReleaseConsent(owner,raw),sha=deployedGitSha();
  if(!consent)return no("public_release_exact_owner_consent_required");
  if(!publicSelfServiceReleaseQualified(sha))return no("public_self_service_release_not_qualified");
@@ -245,6 +251,6 @@ export async function publicReleaseAction(owner:string,raw:unknown){
   if(verified.review.feeMode!=="existing"&&!isDurableFeeVersion(next.p.fee_policy_version))return no("public_release_durable_model_not_recorded");
   if(verified.review.feeMode==="existing"&&next.a.policyHash!==verified.scope.a.policyHash)return no("public_release_policy_changed");
   if(riskColumns.some(k=>String(next.p[k])!==String(verified.scope.p[k])))return no("public_release_risk_settings_changed");
-  return await finishRelease(owner,sha,next);
+  return await finishRelease(owner,sha,next,progress);
  }catch{return no("public_release_outcome_unconfirmed_refresh_records");}
 }
