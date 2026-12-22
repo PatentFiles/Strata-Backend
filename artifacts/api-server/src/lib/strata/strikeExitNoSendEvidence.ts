@@ -1,7 +1,9 @@
 import { canonical, digest, requireProof } from "../v13-production/types";
 import { requestQuantityHundredths } from "../v13-production/requestQuantity";
 import { PARAMETER_HASH, STRIKE } from "../strike/v4/spec";
+import { PARAMETER_HASH as V40_PARAMETER_HASH, STRIKE as V40 } from "../strike/v4_0/spec";
 import { productionRequest } from "../strike/v4/wire";
+import { productionRequest as historicalProductionRequest } from "../strike/v4_0/wire";
 import type { LifecycleScope, OrderIntent } from "../strike/v4/lifecycle";
 
 type Row = Record<string, unknown>;
@@ -24,11 +26,13 @@ export function validateStrikeExitNoSend(i: Row, rows: Row[], observations: Row[
   const r = json(i.request), d = json(i.decision);
   requireProof(object(r) && object(d) && object(d.scope) && object(d.intent), fail);
   const scope = d.scope, intent = d.intent;
+  const knownVersion = (d.version === STRIKE.version && d.parameterHash === PARAMETER_HASH) ||
+    (d.version === V40.version && d.parameterHash === V40_PARAMETER_HASH);
   requireProof(i.account_id === account && i.kind === "EXIT" && i.state === "BLOCKED" &&
     i.terminal === true && i.exchange_order_id === null && i.cancel_attempted === false &&
     ["filled_hundredths", "reserved_micros", "exit_fee_micros"].every(key => String(i[key]) === "0") &&
     i.dispatch_at !== null && Number.isSafeInteger(at(i.dispatch_at)) &&
-    d.strategyId === STRIKE.id && d.version === STRIKE.version && d.parameterHash === PARAMETER_HASH &&
+    d.strategyId === STRIKE.id && knownVersion &&
     scope.accountBinding === digest({ accountId: account, ownerId: owner }) &&
     scope.policyHash === i.policy_hash && /^[a-f0-9]{64}$/.test(String(i.policy_hash)) &&
     /^[a-f0-9]{64}$/.test(String(i.fee_fingerprint)) &&
@@ -47,7 +51,7 @@ export function validateStrikeExitNoSend(i: Row, rows: Row[], observations: Row[
     Number.isSafeInteger(intent.decisionAtMs) && Number.isSafeInteger(intent.expiresAtMs) &&
     Number.isSafeInteger(intent.closeMs) && Number(intent.decisionAtMs) <= at(i.dispatch_at) &&
     Number(intent.expiresAtMs) > Number(intent.decisionAtMs) && Number(intent.closeMs) > Number(intent.decisionAtMs) &&
-    canonical(productionRequest(scope as LifecycleScope, intent as OrderIntent)) === canonical(r) &&
+    canonical((d.version===V40.version?historicalProductionRequest:productionRequest)(scope as LifecycleScope, intent as OrderIntent)) === canonical(r) &&
     i.capability_digest === digest({ id: i.id, request: r, decision: d, policyHash: i.policy_hash, fee: i.fee_fingerprint }), fail);
   requireProof(!markers.some(marker => marker.client_order_id === i.client_order_id) &&
     !receipts.some(receipt => receipt.client_order_id === i.client_order_id), fail);
@@ -74,7 +78,7 @@ export function validateStrikeExitNoSend(i: Row, rows: Row[], observations: Row[
     Number.isSafeInteger(at(observation.observed_at)) &&
     object(payload) && digest(payload) === observation.digest && payload.id === i.id &&
     payload.protocol === "STRIKE_FINAL_CHECK_V1" && payload.strategyId === STRIKE.id &&
-    payload.version === STRIKE.version && payload.parameterHash === PARAMETER_HASH &&
+    payload.version === d.version && payload.parameterHash === d.parameterHash &&
     payload.ownerId === owner && payload.accountId === account && payload.clientOrderId === i.client_order_id &&
     payload.requestDigest === digest(r) && payload.capabilityDigest === i.capability_digest &&
     typeof payload.reason === "string" && /^[a-zA-Z0-9_]{1,160}$/.test(payload.reason), fail);

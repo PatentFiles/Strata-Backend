@@ -2,6 +2,8 @@ import type { Pool } from "@workspace/db";
 import { disarmWorkerLease, type PersonalSessionControl } from "../../strata/personalExecutionSupervisor";
 import { strikeExecutionAuthorized } from "./activation";
 import { STRIKE_WARREN_BOT } from "../../strategies/warrenStrikeIdentity";
+import {approvedStrikeStakeMicros,stakeFloorReached} from "./stakeBudget";
+import { unresolvedEconomicExposureSQL } from "../../strata/economicExitDischargeScope";
 
 type Started = { ownerId: string; accountId: string; stoppingEntries: boolean };
 
@@ -21,8 +23,12 @@ function key(owner: string, account: string) {
 }
 
 async function selectedStrike(pool: Pool, owner: string, account: string) {
-  const rows = (await pool.query(`SELECT s.bot_id, a.execution_enabled, a.kill_switch, a.blocked_reason
+  const rows = (await pool.query(`SELECT s.bot_id, a.execution_enabled, a.kill_switch, a.blocked_reason,
+      a.cash_micros::text, a.reserved_micros::text,
+      p.max_entry_stake_cents, p.max_entry_all_in_cents
     FROM public.v13_production_account a
+    JOIN public.v13_live_money_policy p ON p.id=a.policy_id
+      AND p.state='APPROVED'
     LEFT JOIN private.strata_owner_bot_selection s
       ON s.execution_account_id=a.id AND s.owner_user_id=a.owner_user_id
     WHERE a.id=$1 AND a.owner_user_id=$2::uuid LIMIT 2`, [account, owner])).rows;
@@ -66,6 +72,13 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
       if (!row) return { ok: false, reason: "strike_account_scope_unverified", workerStarted: false };
       if (row.bot_id !== STRIKE_WARREN_BOT) return { ok: false, reason: "strike_selection_required", workerStarted: false };
       if (!strikeExecutionAuthorized(env)) return { ok: false, reason: "STRIKE_LIVE_DISABLED", workerStarted: false };
+      try {
+        const stake = approvedStrikeStakeMicros(row.max_entry_stake_cents,row.max_entry_all_in_cents);
+        if (BigInt(String(row.cash_micros))-BigInt(String(row.reserved_micros))<BigInt(stake))
+          return {ok:false,reason:"STRIKE_STAKE_EXHAUSTED_CHANGE_STAKE_OR_FUND",workerStarted:false};
+      } catch {
+        return {ok:false,reason:"STRIKE_STAKE_BUDGET_UNVERIFIED",workerStarted:false};
+      }
       if (row.kill_switch === true || row.execution_enabled !== true || row.blocked_reason) {
         return { ok: false, reason: "strike_account_not_ready", workerStarted: false };
       }
@@ -131,4 +144,39 @@ export async function recoverStartedStrikeSessions(pool: Pool, env: NodeJS.Proce
   }
   if (rows.length) await ensureLoop(pool, env);
   return { resumed: rows.length };
+}
+
+/** Trusted worker-only account floor. No portfolio write or new order occurs.
+ * A prior full signed reconciliation and pending-order recovery remain the
+ * authority for cash; STOP is always conservative if the snapshot changes. */
+export async function stopStrikeWhenStakeExhausted(pool: Pool,owner: string,account: string): Promise<boolean> {
+  const keyId=key(owner,account);
+  const scheduled=started.get(keyId);
+  if(!scheduled)return false;
+  const rows=(await pool.query(`SELECT a.cash_micros::text,a.reserved_micros::text,
+        p.max_entry_stake_cents,p.max_entry_all_in_cents,
+        (SELECT EXISTS(SELECT 1 FROM public.v13_production_position pos
+          WHERE pos.account_id=a.id AND pos.quantity_hundredths>0)) AS held_position,
+        (SELECT EXISTS(SELECT 1 FROM public.v13_production_intent i
+          WHERE i.account_id=a.id AND i.terminal IS NOT TRUE
+          ${unresolvedEconomicExposureSQL("i.account_id","i.client_order_id","i.kind")})) AS unresolved_intent
+    FROM public.v13_production_account a
+    JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.state='APPROVED'
+    JOIN private.strata_owner_bot_selection s ON s.execution_account_id=a.id
+      AND s.owner_user_id=a.owner_user_id AND s.bot_id=$3
+    JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id
+      AND w.owner_user_id=a.owner_user_id AND w.state='owned' AND w.arm_requested=true
+      AND w.account_kill=false
+    WHERE a.id=$1 AND a.owner_user_id=$2::uuid AND a.kill_switch=false
+    LIMIT 2`,[account,owner,STRIKE_WARREN_BOT])).rows;
+  if(rows.length!==1)return false;
+  const row=rows[0];
+  const stake=approvedStrikeStakeMicros(row.max_entry_stake_cents,row.max_entry_all_in_cents);
+  if(!stakeFloorReached({cashMicros:String(row.cash_micros),reservedMicros:String(row.reserved_micros),
+     approvedStakeMicros:stake,heldPosition:row.held_position===true,unresolvedIntent:row.unresolved_intent===true}))return false;
+  // Block new entries immediately; DISARM/STOP uses existing transactional
+  // lease release and will retain exposure management if a race opens risk.
+  scheduled.stoppingEntries=true;
+  const stopped=await createStrikeOwnerSession(pool).stop({userId:owner,accountId:account,action:'STOP'});
+  return stopped.workerStopped===true&&stopped.managingExposure!==true;
 }

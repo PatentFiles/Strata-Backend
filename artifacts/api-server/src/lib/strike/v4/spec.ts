@@ -7,7 +7,7 @@ import { IMPLEMENTATION_SHA256 } from "../../warren-value/v3/implementation";
 export const STRIKE = Object.freeze({
   schema: "STRIKE_CONFIG_V4",
   id: "strike-quantitative-v4",
-  version: "4.0.0",
+  version: "4.1.0",
   mathSource: IMPLEMENTATION_SHA256,
   series: "KXBTC15M",
   roundingDigits: 2,
@@ -29,9 +29,12 @@ export const STRIKE = Object.freeze({
   exitBufferMicros: 5_000,
   uncertaintyFloorPpm: 30_000,
   volatilityStressPpm: 250_000,
-  kellyDivisor: 4,
-  concentrationPpm: 10_000,
-  correlatedPpm: 50_000,
+  // V4.1: the saved, owner-approved fee-inclusive stake is the order budget.
+  // Winning probability is a research target, not an assured win frequency.
+  sizingMode: "FIXED_STAKE_BUDGET",
+  targetWinProbabilityPpm: 670_000,
+  uncertaintyHaircutPpm: 250_000,
+  maxContractsPerOrder: 10_000,
   takerRatePpm: 70_000,
   // quadratic, multiplier 1, no maker surcharge. Other fee classes refused.
   makerRatePpm: 0,

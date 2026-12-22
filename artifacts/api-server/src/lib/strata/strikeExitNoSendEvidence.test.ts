@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { digest } from "../v13-production/types";
 import { PARAMETER_HASH, STRIKE } from "../strike/v4/spec";
 import { productionRequest } from "../strike/v4/wire";
+import { productionRequest as legacyProductionRequest } from "../strike/v4_0/wire";
+import { STRIKE as V40, PARAMETER_HASH as V40_HASH } from "../strike/v4_0/spec";
 import type { LifecycleScope, OrderIntent } from "../strike/v4/lifecycle";
 import { isStrikeExitNoSendCandidate, validateStrikeExitNoSend } from "./strikeExitNoSendEvidence";
 
@@ -90,6 +92,31 @@ test("STRIKE no-send validates the exact producer format without mutating histor
   assert.equal(check(f), f.observation);
   assert.deepEqual(f, before);
 });
+test("archived V4.0 proven-not-posted exits keep their original client and parameter identities", () => {
+  const f=fixture();
+  const parentIntent=f.parentDecision.intent as OrderIntent;
+  const parentRequest=legacyProductionRequest(f.scope as LifecycleScope,parentIntent);
+  Object.assign(f.parentRequest,parentRequest);
+  f.parent.id=parentRequest.clientOrderId.slice(5);
+  f.parent.client_order_id=parentRequest.clientOrderId;
+  f.parentDecision.version=V40.version;
+  f.parentDecision.parameterHash=V40_HASH;
+  f.parent.capability_digest=digest({id:f.parent.id,request:f.parentRequest,decision:f.parentDecision,
+    policyHash:f.parent.policy_hash,fee:f.parent.fee_fingerprint});
+  const oldRequest=legacyProductionRequest(f.scope as LifecycleScope,f.intent as OrderIntent);
+  Object.assign(f.request,oldRequest);
+  f.i.id=oldRequest.clientOrderId.slice(5);
+  f.i.client_order_id=oldRequest.clientOrderId;
+  f.i.parent_id=f.parent.id;
+  f.decision.version=V40.version;
+  f.decision.parameterHash=V40_HASH;
+  (f.decision.source as Row).parameterHash=V40_HASH;
+  bindReceipt(f);
+  f.payload.version=V40.version;
+  f.payload.parameterHash=V40_HASH;
+  f.observation.digest=digest(f.payload);
+  assert.equal(check(f),f.observation);
+});
 test("STRIKE no-send accepts JSON database representations and independent database clock skew", () => {
   const f = fixture();
   f.i.request = JSON.stringify(f.request);
@@ -157,7 +184,7 @@ for (const [key, value] of payloadCases) test("STRIKE no-send refuses digest-con
 
 const semanticCases: Array<[string, (f: Fixture) => void]> = [
   ["different strategy", f => { f.decision.strategyId = "legacy-delayed-cross"; }],
-  ["different strategy version", f => { f.decision.version = "4.1.0"; }],
+  ["different strategy version", f => { f.decision.version = "4.0.0"; }],
   ["different parameter hash", f => { f.decision.parameterHash = "c".repeat(64); }],
   ["foreign owner in account binding", f => { f.scope.accountBinding = digest({ accountId: f.account, ownerId: "foreign" }); }],
   ["foreign account in account binding", f => { f.scope.accountBinding = digest({ accountId: "foreign", ownerId: f.owner }); }],

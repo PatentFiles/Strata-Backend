@@ -35,13 +35,15 @@ export function evaluate(x: Snapshot, implementationHash: string) {
   const exit = risk.held ? manage(m, costs, risk.held) : null;
   // Incremental same-side exposure is a new qualification, not an automatic add.
   // Recorded market risk must already include the open position.
-  const scale = risk.held && exit?.reason === "HOLD" && !risk.stop && dollars(risk.marketRisk) > 0n &&
-    m.remainingMs > S.minRemainingMs ? entries(m, costs, risk, funds, risk.held.side).best : null;
-  const candidate = risk.held ? scale : [yes.best, no.best].filter(c => c !== null)
+  // Fixed stake: no second BUY while a position is held. The remaining
+  // cash budget is never allowed to expand account/market exposure.
+  const candidate = risk.held ? null : [yes.best, no.best].filter(c => c !== null)
     .sort((a, b) => b.expectedNetMicros - a.expectedNetMicros)[0] ?? null;
-  const reason = risk.held ? (scale ? `${scale.side}_SCALE` : exit!.reason) : risk.stop ? "STOP" :
+  const reason = risk.held ? exit!.reason : risk.stop ? "STOP" :
     m.remainingMs <= S.minRemainingMs ? "CLOSE_GUARD" : !funds.limit ? "NO_BUDGET" :
-    candidate ? `${candidate.side}_IOC` : "NO_NET_EDGE_OR_SIZE";
+    candidate ? `${candidate.side}_IOC` :
+    yes.rejection === "WIN_PROBABILITY_BELOW_TARGET" && no.rejection === "WIN_PROBABILITY_BELOW_TARGET"
+      ? "WIN_PROBABILITY_BELOW_TARGET" : "NO_NET_EDGE_OR_SIZE";
   const buy = !risk.stop && m.remainingMs > S.minRemainingMs ? candidate : null;
   const identity = { strategyId: S.id, version: S.version, parameterHash: PARAMETER_HASH, implementationHash };
   const decisionDigest = digest({ ...identity, snapshot: x });
