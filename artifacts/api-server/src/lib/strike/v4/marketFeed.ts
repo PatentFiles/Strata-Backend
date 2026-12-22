@@ -1,5 +1,6 @@
 import { digest, STRIKE } from "./spec";
 import type { MarketInput } from "./market";
+import { beginPublicKalshiRead, emitReadRateLimitDiagnostic } from "../../readOnlyRateLimit";
 
 const KALSHI = "https://external-api.kalshi.com/trade-api/v2";
 const TICKER = /^KXBTC15M-\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])(?:00|15|30|45)(?:-(?:00|15|30|45))?$/;
@@ -203,15 +204,27 @@ export function strikePublicMarketFetchDiagnostics(): PublicMarketFetchDiagnosti
 }
 
 function retryableHttp(status: number) {
-  return status === 429 || status >= 500;
+  // A 429 pauses this unsigned origin, including ARM metadata. Retrying after
+  // 150ms would consume more of the same provider budget while ARM is held.
+  return status >= 500;
 }
 
-async function getPublicJson(fetchImpl: typeof fetch, url: string) {
-  const response = await fetchImpl(url, {
+async function getPublicJson(fetchImpl: typeof fetch, path: string) {
+  const attempt = beginPublicKalshiRead(fetchImpl, path);
+  if (attempt.blocked) {
+    emitReadRateLimitDiagnostic(attempt.blocked);
+    throw Error("public_market_read_cooldown");
+  }
+  const response = await fetchImpl(KALSHI + path, {
     method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
     headers: { accept: "application/json" },
   });
-  return { response, json: response.ok ? await response.json() : null };
+  if (response.status === 429) {
+    emitReadRateLimitDiagnostic(attempt.limited(response.headers.get("retry-after")));
+  }
+  const json = response.ok ? await response.json() : null;
+  if (response.ok) attempt.success();
+  return { response, json };
 }
 
 export async function fetchPublicMarket(
@@ -225,7 +238,7 @@ export async function fetchPublicMarket(
   for (let attempt = 1; attempt <= attempts; attempt++) {
     publicMarketFetchDiagnostics.attempts++;
     try {
-      const marketRead = await getPublicJson(fetchImpl, `${KALSHI}/markets?series_ticker=KXBTC15M&status=open&limit=5`);
+      const marketRead = await getPublicJson(fetchImpl, "/markets?series_ticker=KXBTC15M&status=open&limit=5");
       publicMarketFetchDiagnostics.lastMarketHttpStatus = marketRead.response.status;
       if (!marketRead.response.ok) {
         lastReason = "MARKET_UNAVAILABLE";
@@ -248,7 +261,7 @@ export async function fetchPublicMarket(
             publicMarketFetchDiagnostics.failures++;
             return { ok: false as const, reason: "MARKET_CLOCK" };
           }
-          const bookRead = await getPublicJson(fetchImpl, `${KALSHI}/markets/${encodeURIComponent(row.ticker)}/orderbook`);
+          const bookRead = await getPublicJson(fetchImpl, `/markets/${encodeURIComponent(row.ticker)}/orderbook`);
           publicMarketFetchDiagnostics.lastBookHttpStatus = bookRead.response.status;
           if (!bookRead.response.ok) {
             lastReason = "BOOK_UNAVAILABLE";
@@ -267,7 +280,10 @@ export async function fetchPublicMarket(
       }
     } catch (error) {
       lastReason = "MARKET_UNAVAILABLE";
-      publicMarketFetchDiagnostics.lastError = error instanceof Error ? error.name : "MARKET_FETCH_ERROR";
+      const cooldown = error instanceof Error && error.message === "public_market_read_cooldown";
+      publicMarketFetchDiagnostics.lastError = cooldown ? "PUBLIC_READ_COOLDOWN"
+        : error instanceof Error ? error.name : "MARKET_FETCH_ERROR";
+      if (cooldown) break;
     }
     if (attempt < attempts && retryDelayMs > 0) await new Promise(resolve => setTimeout(resolve, retryDelayMs));
   }
