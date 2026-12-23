@@ -4,7 +4,7 @@ import express from 'express';
 import {lstat,chmod,unlink} from 'node:fs/promises';
 import {dirname} from 'node:path';
 import {composeReaderBroker} from './composeReaderBroker.mjs';
-import {kalshiFixedReader} from './fixedKalshiReader.mjs';
+import {kalshiFixedReader,observedBookGap} from './fixedKalshiReader.mjs';
 const SOCKET_PATH='wss://api.elections.kalshi.com/trade-api/ws/v2';
 const ID=/^[a-f0-9]{64}$/;
 const TICKER=/^KXBTC15M-[A-Z0-9]{5,90}-[0-9]{2}$/;
@@ -56,6 +56,47 @@ export async function startPrivateReaderService(options){
      return currentPair(req,res,next);
    });
  }
+ // A separate private AAL2 request, never an automatic reconnect. A
+ // successful response requires a new, independently admitted one-use grant,
+ // signed inventory, its own socket, and complete fresh observations.
+ if(typeof options.recoverGap==='function'&&options.bindCurrentPair!==undefined){
+   const path='/reader/recover-current-pair';
+   app.post(path,(_req,res,next)=>{
+     res.setHeader('Cache-Control','private, no-store');
+     // A slow AAL2 verification cannot restart the 1,500ms observation clock.
+     res.locals.recoveryUntil=performance.now()+options.timeLimitMs;
+     res.locals.recoveryTimer=AbortSignal.timeout(options.timeLimitMs);
+     next();
+   },options.authMiddleware,async(req,res)=>{
+     const peer=new AbortController();
+     const closed=()=>peer.abort();
+     res.once('close',closed);
+     try{
+       if(req.url!==path||req.method!=='POST'||req.socket.remoteFamily||req.socket.remoteAddress||
+          req.socket.localAddress||!currentPair||req.headers['transfer-encoding']||
+          (req.headers['content-length']??'0')!=='0'||req.headersDistinct.authorization?.length!==1){
+         json(res,403,{ok:false});return;
+       }
+       const signal=AbortSignal.any([peer.signal,res.locals.recoveryTimer]);
+       const until=res.locals.recoveryUntil;
+       if(signal.aborted||!Number.isFinite(until)||performance.now()>=until){
+         if(!res.destroyed)json(res,403,{ok:false});return;
+       }
+       const subject=res.locals.strata?.subject;
+       const grant=await options.recoverGap(subject,signal);
+       if(!grant||grant.scope.ownerId!==subject||res.destroyed||signal.aborted||
+          performance.now()>=until){if(!res.destroyed)json(res,403,{ok:false});return}
+       const reply=await grant.withConnection(()=>broker.openForVerifiedReader(
+           grant.reference,grant,grant.scope.ticker,signal));
+       if(!reply?.paired||reply.observationsVerified!==true||signal.aborted||performance.now()>=until){
+         if(!res.destroyed)json(res,403,{ok:false});return;
+       }
+       json(res,200,{ok:true,paired:true,observationsVerified:true,executionAuthority:'NONE'});
+     }catch{
+       if(!res.headersSent&&!res.destroyed)json(res,403,{ok:false});
+     }finally{res.removeListener('close',closed)}
+   });
+ }
  app.post('/reader/verify-pair',options.authMiddleware,async(req,res)=>{
   const peer=new AbortController();
   const disconnected=()=>peer.abort();
@@ -74,7 +115,11 @@ export async function startPrivateReaderService(options){
      json(res,403,{ok:false});return;
    }
    signal.throwIfAborted();
-   const reply=await grant.withConnection(()=>broker.openForVerifiedReader(params.id,grant,params.ticker,signal));
+   const reply=await grant.withConnection(()=>broker.openForVerifiedReader(params.id,grant,params.ticker,signal))
+     .catch(async e=>{
+       if(observedBookGap(e)&&!signal.aborted)await grant.noteBookGap?.();
+       throw e;
+     });
    if(!reply){json(res,403,{ok:false});return}
    // Do not return frame payload/auth/credentials/transport details to consumer.
    json(res,200,{ok:true,paired:reply?.paired===true,observationsVerified:reply?.observationsVerified===true});

@@ -1,3 +1,4 @@
+import { gapLocators } from '../readerGapRecovery';
 import { Socket } from 'node:net';
 
 const locationApi = process.cwd();
@@ -57,7 +58,8 @@ test('private Unix owner action: exact reconciled session, one current grant and
   const apiRoot = process.cwd();
   const releaseSha = verifiedFixtureRelease();
   const scenario = process.env.FIXTURE_PAIR_CASE;
-  assert.ok(scenario && ['approved', 'revoked', 'restart'].includes(scenario));
+  assert.ok(scenario && ['approved', 'revoked', 'restart', 'gap', 'gap-inventory', 'gap-revoked', 'gap-restart', 'gap-ack', 'gap-repeat', 'gap-late', 'gap-terminal', 'gap-inflight', 'gap-preapproved', 'gap-stale', 'gap-malformed', 'gap-regressed', 'gap-clock', 'gap-foreign', 'gap-predecessor', 'gap-wrong'].includes(scenario));
+  const recovery = scenario.startsWith('gap');
   const root = process.env.SCRATCH;
   assert.ok(root && root === (await realpath(root)));
   for (const path of [root, join(root, 'pg')]) {
@@ -234,6 +236,7 @@ test('private Unix owner action: exact reconciled session, one current grant and
     assert.equal(init?.method, 'GET');
     assert.equal(init?.redirect, 'error');
     signature(new Headers(init.headers), 'GET', api);
+    if (scenario==='gap-inventory' && reads===3) return reply(String(url), { api_keys: [] });
     return reply(String(url), {
       api_keys: [{ key_type: 'rsa', api_key_id: venueId, subaccount, scopes: ['read'] }],
     });
@@ -249,6 +252,9 @@ test('private Unix owner action: exact reconciled session, one current grant and
       events.dispatchEvent(new Event('open'));
       emit({ type: 'subscribed', id: 1, msg: { channel: 'market_lifecycle_v2', sid: 11 } });
       emit({ type: 'subscribed', id: 2, msg: { channel: 'orderbook_delta', sid: 12 } });
+      if (pairs===2 && scenario==='gap-ack') return;
+      if (pairs===2 && scenario==='gap-inflight')
+        void q('UPDATE private.strata_reader_recovery_review_v1 SET revoked_at=clock_timestamp()');
       const at = Date.now();
       emit({
         type: 'market_lifecycle_v2',
@@ -258,7 +264,7 @@ test('private Unix owner action: exact reconciled session, one current grant and
         msg: {
           market_ticker: ticker,
           exchange_index: 2,
-          event_type: 'activated',
+          event_type: scenario==='gap-terminal' ? 'deactivated' : 'activated',
           open_ts: openMs / 1000,
           close_ts: closeMs / 1000,
           floor_strike: 25000,
@@ -280,15 +286,16 @@ test('private Unix owner action: exact reconciled session, one current grant and
       emit({
         type: 'orderbook_delta',
         sid: 12,
-        seq: 11,
+        seq: scenario==='gap-regressed' ? 9 : recovery && (pairs===1 || scenario==='gap-repeat') ? 12 : 11,
         sending_ts_ms: at - 2,
         msg: {
           market_ticker: ticker,
-          clock: 2,
-          ts_ms: at - 2,
+          clock: scenario==='gap-clock' ? 0 : 2,
+          ...(scenario==='gap-foreign' ? {exchange_index:3} : {}),
+          ts_ms: at - (scenario==='gap-stale'?5001:2),
           side: 'no',
           price_dollars: '0.4800',
-          delta_fp: '1.00',
+          delta_fp: scenario==='gap-malformed'?'1.005':'1.00',
         },
       });
     });
@@ -312,6 +319,7 @@ test('private Unix owner action: exact reconciled session, one current grant and
         ...(pair
           ? {
               STRATA_READER_VERIFIED_PAIR_ENABLED: 'true',
+              ...(recovery ? {STRATA_READER_GAP_RECOVERY_ENABLED: 'true'} : {}),
               RAILWAY_VOLUME_MOUNT_PATH: dir,
               RAILWAY_GIT_COMMIT_SHA: buildSha,
             }
@@ -368,6 +376,15 @@ test('private Unix owner action: exact reconciled session, one current grant and
       await q(file(reader + name + '.review-only.sql'));
     await q(file(reader + 'fixtures/readerScopeRls.disposable.sql'));
     await q(file(reader + 'restrictedHostEvidence.review-only.sql'));
+    if(recovery) {
+      await assert.rejects(start(releaseSha));
+      await q(file(reader + 'readerGapRecovery.review-only.sql'));
+      await assert.rejects(pool.query('SELECT * FROM private.strata_reader_recovery_event_v1'),{code:'42501'});
+      await assert.rejects(pool.query('INSERT INTO private.strata_reader_recovery_event_v1 DEFAULT VALUES'),{code:'42501'});
+      await assert.rejects(pool.query('INSERT INTO private.strata_reader_recovery_review_v1 DEFAULT VALUES'),{code:'42501'});
+      await assert.rejects(pool.query('SELECT * FROM private.strata_reader_recovery_review_v1'),{code:'42501'});
+      await assert.rejects(pool.query('SELECT * FROM private.strata_reader_recovery_claim_v1'),{code:'42501'});
+    }
     assert.equal(await verifyNarrowConnection(pool, role), true);
     const { reviewedHostBodies } = await import(
       pathToFileURL(resolve(apiRoot, 'scripts/reader-host-pins.mjs')).href
@@ -431,12 +448,12 @@ test('private Unix owner action: exact reconciled session, one current grant and
     const check = (p = plan, e = authEnv) => providerBound(pool, p, e, AbortSignal.timeout(1500));
     assert.equal(await check(), true);
     service = await mount(false);
-    const invoke = (token = auth, body = '', suffix = '') =>
+    const invoke = (token = auth, body = '', suffix = '', operation = 'verify') =>
       new Promise<{ status: number; body: unknown }>((ok, bad) => {
         const req = request(
           {
             socketPath,
-            path: '/reader/verify-current-pair' + suffix,
+            path: '/reader/'+operation+'-current-pair' + suffix,
             method: 'POST',
             agent: false,
             headers: {
@@ -465,6 +482,8 @@ test('private Unix owner action: exact reconciled session, one current grant and
       });
     const refused = { status: 403, body: { ok: false } };
     assert.deepEqual(await invoke(), { status: 404, body: { ok: false } });
+    const recover = (token=auth, body='', suffix='') => invoke(token,body,suffix,'recover');
+    assert.equal((await recover()).status,404);
     const [status, stage] = await call('stage');
     assert.equal(status, 200);
     assert.ok(typeof stage.publicFingerprint === 'string' && /^[a-f0-9]{64}$/.test(stage.publicFingerprint));
@@ -588,6 +607,110 @@ test('private Unix owner action: exact reconciled session, one current grant and
       );
       return;
     }
+    if (recovery) {
+      assert.deepEqual(await recover(),refused);
+      if (scenario==='gap-preapproved')await q('BEGIN');
+      assert.deepEqual(await invoke(),refused);
+      assert.deepEqual([posts,reads,pairs,closed],[1,2,1,1]);
+      const spent = async () => (await q('SELECT consumed_at::text AS t FROM private.strata_reader_probe_grants_v1 WHERE reference=$1',[ref])).rows[0].t;
+      const original = await spent();
+      assert.ok(original);
+      assert.deepEqual(await invoke(),refused);
+      assert.deepEqual(await recover(),refused); // no review yet
+      assert.deepEqual([posts,reads,pairs,closed],[1,2,1,1]);
+      const claims = async () => (await q('SELECT count(*)::int AS n FROM private.strata_reader_recovery_claim_v1')).rows[0].n;
+      assert.equal(await claims(),0);
+      const row = (await pool.query(
+        'SELECT revision FROM private.read_reader_reconciliation_guard_v1($1,$2,$3,$4,$5,$6,$7)',
+        [ref,owner,sessionDigest,releaseSha,ticker,issuerBinding,expires])).rows[0];
+      const receipt=hash(randomUUID());
+      const event=(await q(`SELECT event_id,observed_at>spent_at AS after,pg_xact_status(event_xid) AS old
+        FROM private.strata_reader_recovery_event_v1 WHERE request_ref=$1`,[ref])).rows;
+      const marked=!['gap-clock','gap-stale','gap-terminal','gap-foreign','gap-regressed','gap-malformed'].includes(scenario);
+      assert.equal(event.length,marked?1:0);
+      const eventId:string=event[0]?.event_id ?? randomUUID();
+      const approve=(id=eventId,reviewedAt:Date|null=null)=>q(`INSERT INTO private.strata_reader_recovery_review_v1
+        (event_id,request_ref,target_digest,registration_revision,grant_digest,spent_at,reviewed_at,expires_at,purpose,orders_disabled)
+        VALUES($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,clock_timestamp()+
+          CASE WHEN $8::boolean THEN interval '10 milliseconds' ELSE interval '35 seconds' END,
+          'KALSHI_MARKET_READER_GAP_RECOVERY',true)`,
+        [id,ref,target,scenario==='gap-wrong'?hash(randomUUID()):row.revision,receipt,original,reviewedAt,scenario==='gap-late']);
+      if(scenario==='gap-preapproved'){
+        await assert.rejects(approve(),{code:'P0001'});
+        await q('ROLLBACK');
+      }
+      await assert.rejects(approve(randomUUID()),{code:'P0001'});
+      await assert.rejects(approve(eventId,new Date(Date.now()-1)),{code:'P0001'});
+      await assert.rejects(approve(eventId,new Date(Date.now()+1)),{code:'P0001'});
+      if(marked){
+        assert.deepEqual(event[0],{event_id:eventId,after:true,old:'committed'});
+        await assert.rejects(q('UPDATE private.strata_reader_recovery_event_v1 SET observed_at=clock_timestamp()'));
+        await assert.rejects(q('DELETE FROM private.strata_reader_recovery_event_v1'));
+        const repeated=await pool.query(`SELECT * FROM private.reader_gap_recovery_guard_v1(
+          $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,NULL)`,
+          [ref,owner,sessionDigest,releaseSha,ticker,issuerBinding,expires,fingerprint,row.revision,target]);
+        assert.equal(repeated.rowCount,0);
+      }
+      if(!marked || scenario==='gap-wrong')await assert.rejects(approve(),{code:'P0001'});
+      else if(scenario!=='gap-preapproved'){
+        await approve();
+        await assert.rejects(approve(),{code:'23505'});
+        await assert.rejects(q('UPDATE private.strata_reader_recovery_review_v1 SET grant_digest=$1',[hash(randomUUID())]));
+        await assert.rejects(q('DELETE FROM private.strata_reader_recovery_review_v1'));
+        assert.deepEqual((await q(`SELECT r.reviewed_at>e.observed_at AS later,
+          r.review_xid<>e.event_xid AS distinct_tx, pg_xact_status(r.review_xid) AS status
+          FROM private.strata_reader_recovery_review_v1 r JOIN private.strata_reader_recovery_event_v1 e
+          USING (request_ref,event_id)`)).rows,[{later:true,distinct_tx:true,status:'committed'}]);
+      }
+      if(scenario==='gap-restart'){await service.close(); service=await mount();}
+      if(scenario==='gap-late')await new Promise(resolve=>setTimeout(resolve,25));
+      if(scenario==='gap-revoked')await q('UPDATE private.strata_reader_recovery_review_v1 SET revoked_at=clock_timestamp()');
+      if(scenario==='gap-predecessor')await q('UPDATE private.strata_reader_probe_grants_v1 SET revoked_at=clock_timestamp()');
+      assert.equal((await recover('')).status,401);
+      assert.equal((await recover(await access(owner,session,'aal1'))).status,401);
+      assert.deepEqual(await recover(other),refused);
+      assert.deepEqual(await recover(wrongSession),refused);
+      assert.deepEqual(await recover(auth,'{}'),refused);
+      assert.deepEqual(await recover(auth,'','?ticker=untrusted'),refused);
+      assert.equal(await claims(),0);
+      assert.deepEqual([posts,reads,pairs,closed],[1,2,1,1]);
+      const t0=performance.now();
+      const results=await Promise.all([recover(),recover()]);
+      const elapsedMs=+(performance.now()-t0).toFixed(3);
+      const statuses=results.map(r=>r.status).sort();
+      const success=scenario==='gap';
+      const claim=['gap','gap-repeat','gap-ack','gap-inventory','gap-inflight'].includes(scenario);
+      const newPair=claim && scenario!=='gap-inventory';
+      const claimCount=await claims();
+      console.log('RECOVERY_OBSERVED', JSON.stringify({scenario,statuses,elapsedMs,posts,reads,pairs,closed,claimCount}));
+      assert.deepEqual(statuses,success?[200,403]:[403,403]);
+      if(success) {
+        assert.deepEqual(results.find(r=>r.status===200)?.body,
+          {ok:true,paired:true,observationsVerified:true,executionAuthority:'NONE'});
+        assert.ok(elapsedMs<1500);
+      }
+      assert.equal(claimCount,claim?1:0);
+      if(claim){
+        const inspect=(id:string,token:string|null)=>pool.query(`SELECT * FROM private.reader_gap_recovery_guard_v1(
+          $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          [ref,owner,sessionDigest,releaseSha,ticker,issuerBinding,expires,fingerprint,row.revision,target,id,token]);
+        assert.equal((await inspect(eventId,null)).rowCount,0);
+        assert.equal((await inspect(randomUUID(),receipt)).rowCount,0);
+        assert.equal((await inspect(eventId,hash(randomUUID()))).rowCount,0);
+        assert.equal((await claims()),1);
+      }
+      assert.deepEqual(await recover(),refused);
+      assert.deepEqual(await invoke(),refused);
+      assert.equal(original,await spent());
+      assert.deepEqual([posts,reads,pairs,closed],[1,claim?3:2,newPair?2:1,newPair?2:1]);
+      assert.equal((await q('SELECT count(*)::int n FROM public.v13_production_intent')).rows[0].n,0);
+      assert.equal((await q(`SELECT count(*)::int n FROM public.v13_production_account WHERE
+         execution_enabled OR NOT kill_switch OR commissioned OR reserved_micros<>0 OR cash_micros<>0 OR revision<>0`)).rows[0].n,0);
+      console.log('RECOVERY_CONFIRMED',JSON.stringify({scenario,originalGrantUnchanged:true,claims:claimCount,
+        retries:0,orders:0,executionAuthority:'NONE'}));
+      return;
+    }
+    assert.equal((await recover()).status,404);
     assert.equal(scenario, 'approved');
     const at = performance.now();
     const [one, two] = await Promise.all([invoke(), invoke()]);
@@ -674,4 +797,22 @@ test('private Unix owner action: exact reconciled session, one current grant and
     process.chdir(apiRoot);
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('ambiguous recovery locators reject both choices through the longer deadline',()=>{
+  const gaps=gapLocators(), now=Date.now();
+  const first={id:'id-a',ticker,revision:'v',fingerprint:'k',target:'t',
+    eventId:'event',until:now+2000,sessionUntil:now+3000};
+  const second={...first,id:'id-b',until:now+2500};
+  gaps.remember('login',first);
+  assert.equal(gaps.get('login'),first);
+  gaps.remember('login',second);
+  assert.equal(gaps.get('login'),undefined);
+  assert.equal(gaps.take('login',first),false);
+  assert.equal(gaps.take('login',second),false);
+  gaps.remember('login',first);
+  assert.equal(gaps.get('login'),undefined);
+  gaps.clear();
+  gaps.remember('login',second);
+  assert.equal(gaps.get('login'),undefined);
 });

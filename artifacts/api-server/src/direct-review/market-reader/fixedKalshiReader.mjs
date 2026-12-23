@@ -1,9 +1,11 @@
 import { readMarketStatus } from './marketStatus.mjs';
-import { RawStreamObserver } from './rawStreamObserver.mjs';
+import { RawStreamObserver, rejectedBookGap } from './rawStreamObserver.mjs';
 const HOST='api.elections.kalshi.com', HTTP='https://'+HOST, WSS='wss://'+HOST;
 const INV='/trade-api/v2/api_keys', SOCKET='/trade-api/ws/v2';
 const LIFE='market_lifecycle_v2', BOOK='orderbook_delta';
 const H=['KALSHI-ACCESS-KEY','KALSHI-ACCESS-TIMESTAMP','KALSHI-ACCESS-SIGNATURE'];
+const bookGaps=new WeakSet();
+export const observedBookGap=reason=>bookGaps.has(reason);
 const bad=why=>new Error('kalshi_reader_'+why);
 function headers(o,origin,path){
  if(!o||o.method!=='GET'||o.origin!==origin||o.path!==path||!o.headers||
@@ -76,7 +78,12 @@ export function kalshiFixedReader({httpsFetch=fetch,socketFactory,clock=Date.now
       const record=(frame,receivedAtMs)=>{
         const relevant=frame.msg?.market_ticker===target.ticker||
           frame.msg?.event_ticker===target.ticker.replace(/-[0-9]{2}$/,'');
-        if(!observer.onFrame(epoch,frame,receivedAtMs,canRead)){finish('raw_observer_refused');return false}
+        if(!observer.onFrame(epoch,frame,receivedAtMs,canRead)){
+          // Only a strictly forward hole in our subscribed, previously
+          // snapshotted stream is eligible. Preserve the original rejection.
+          const gap=snapshot&&!retired.has(marketKey)&&!terminal&&rejectedBookGap(frame);
+          finish('raw_observer_refused',gap);return false;
+        }
         if(started&&relevant&&frame.sid===ls){finish('status_changed');return false}
         return true;
       };
@@ -107,10 +114,10 @@ export function kalshiFixedReader({httpsFetch=fetch,socketFactory,clock=Date.now
         for(const queued of startup){if(!record(queued.frame,queued.receivedAtMs))return;}
         startup.length=0;corroborate();
       };
-      const finish=(reason)=>{
+      const finish=(reason,gap=false)=>{
         if(done)return;done=true;clearTimeout(scheduled);stop.abort();clearTimeout(timer);op.signal?.removeEventListener('abort',cancel);
         try{socket.close(1000,'reader_finished')}catch{}
-        if(reason){reject(bad(reason));return}
+        if(reason){const e=bad(reason);if(gap)bookGaps.add(e);reject(e);return}
         resolve(Object.freeze({exactTicker:op.ticker,bothAcks:ls>0&&bs>0,observedRelevantLifecycle:life,
           observedBookSnapshot:snapshot,observedContiguousDelta:delta,observedDeactivation:terminal,observationQualified:qualified}));
       };

@@ -9,6 +9,7 @@ type OwnerPorts=ReturnType<typeof bindReaderOwnerAuthorization>;
 type ServiceOptions=OwnerPorts & Readonly<{
  mode:'private-reader-orders-disabled';socketPath:string;timeLimitMs:number;
  resolveExactTarget:(ticker:string,exchangeIndex:number)=>ExactTarget|null;
+ recoverGap?:NonNullable<ReturnType<ReturnType<typeof import('./hostAuthority').hostAuthority>['bind']>['recoverGap']>;
  bindCurrentPair?:()=>import('express').RequestHandler;
  stageApprovedOwner?:ReturnType<typeof import('./hostAuthority').hostAuthority>['stageApprovedOwner'];
  approveProviderEnrollment?:(request:Readonly<{ownerId:string;reference:string;ticker:string}>,signal:AbortSignal)=>Promise<unknown>;

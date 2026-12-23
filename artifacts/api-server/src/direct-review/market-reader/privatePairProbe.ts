@@ -40,7 +40,7 @@ const budget = 1500; // Host's existing outer limit, including local client over
 const digest = (v: string) => createHash('sha256').update(v).digest('hex');
 const unavailable = () => Error('private_reader_unavailable');
 
-function socketIdentity(root: string) {
+export function socketIdentity(root: string) {
   const uid = process.getuid?.();
   const dir = lstatSync(root, { bigint: true });
   const socket = lstatSync(join(root, 'reader.sock'), { bigint: true });
