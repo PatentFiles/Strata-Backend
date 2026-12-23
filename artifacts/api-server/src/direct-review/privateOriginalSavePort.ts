@@ -1,3 +1,4 @@
+import { savedTermsIsolation } from "./savedTermsManagedCatalog";
 // Private original-SAVE port only. No runtime registration, fallback or grant.
 // This port requires a separate restricted submitter and a reviewed release
 // witness that neither the submitter nor the sealer is allowed to populate.
@@ -21,7 +22,7 @@ const guard=`SELECT pg_backend_pid() AS pid,pg_current_xact_id()::text AS xid,
   session_user=current_user AND u.rolname=session_user AND u.rolcanlogin AND NOT w.rolcanlogin
   AND NOT (u.rolsuper OR u.rolcreaterole OR u.rolcreatedb OR u.rolinherit OR u.rolbypassrls OR u.rolreplication
     OR w.rolsuper OR w.rolcreaterole OR w.rolcreatedb OR w.rolinherit OR w.rolbypassrls OR w.rolreplication)
-  AND NOT EXISTS(SELECT FROM pg_auth_members WHERE member IN (u.oid,w.oid) OR roleid IN (u.oid,w.oid))
+  AND ${savedTermsIsolation('capture')}
   AND current_setting('transaction_isolation')='serializable'
   AND current_setting('transaction_read_only')='off' AND current_setting('row_security')='on'
   AND current_setting('session_replication_role')='origin' AND current_setting('search_path')='pg_catalog'
@@ -41,10 +42,6 @@ const guard=`SELECT pg_backend_pid() AS pid,pg_current_xact_id()::text AS xid,
       AND NOT has_table_privilege(u.oid,c.oid,'DELETE,TRUNCATE,TRIGGER'))
   AND NOT EXISTS (SELECT FROM pg_namespace n WHERE n.nspname !~ '^pg_' AND
     (has_schema_privilege(u.oid,n.oid,'CREATE') OR has_schema_privilege(w.oid,n.oid,'CREATE')))
-  AND NOT EXISTS (SELECT FROM pg_proc f JOIN pg_namespace ns ON ns.oid=f.pronamespace
-    WHERE ns.nspname !~ '^pg_' AND ns.nspname<>'information_schema' AND p.oid<>f.oid
-    AND (f.proowner IN (u.oid,w.oid) OR (has_schema_privilege(u.oid,ns.oid,'USAGE')
-      AND has_function_privilege(u.oid,f.oid,'EXECUTE'))))
   AS verified FROM pg_roles u CROSS JOIN pg_roles w CROSS JOIN pg_proc p
  WHERE u.rolname='strata_saved_terms_submit_v1' AND w.rolname='strata_saved_terms_writer_v1'
   AND p.oid=to_regprocedure('strata_saved_terms_capture.capture(text,uuid,integer,bigint,text,text,text,text,text,text,text,text,text,text,bigint,jsonb,uuid,jsonb)')`;
