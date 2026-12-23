@@ -1,0 +1,204 @@
+import {Client} from 'pg';
+import {randomUUID as uuid,createHash,generateKeyPairSync} from 'node:crypto';
+import assert from 'node:assert/strict';
+import {readFileSync,writeFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {reviewStoppedRenewal} from './renew-reconcile.review';
+import {fork} from 'node:child_process';
+import {once} from 'node:events';
+import {fileURLToPath} from 'node:url';
+const unix=process.env.HOME!;
+assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED,'true');
+assert.ok(unix.startsWith('/private/tmp/')&&process.cwd()===unix);
+const h=(s:string)=>createHash('sha256').update(s).digest('hex');
+const text=(s:string)=>readFileSync('docs/qualification/'+s+'.sql','utf8');
+const client=async(user:string)=>{const c=new Client({host:unix,database:'postgres',user,port:48659});
+ await c.connect();
+ assert.equal((await c.query("SELECT inet_server_addr() IS NULL AND inet_client_addr() IS NULL AND current_setting('listen_addresses')='' AND current_setting('cluster_name')='isolated_scoped_renewal' AND current_setting('server_version_num')::int/10000=17 AS ok")).rows[0].ok,true);
+ return c;
+};
+const root=await client('supabase_admin');
+await root.query("CREATE ROLE postgres LOGIN NOSUPERUSER NOBYPASSRLS CREATEROLE; ALTER DATABASE postgres OWNER TO postgres;");
+const c=await client('postgres'),race=await client('postgres');
+const owner=uuid(),provider=uuid(),finance=uuid(),vault=uuid(),old=uuid(),next=uuid();
+const account='strata-account-'+h('strata:v13:'+provider+':1:2').slice(0,24);
+const boot=text('owner-maintenance.fixture');
+await c.query(boot.slice(boot.indexOf('CREATE ROLE strata_api_runtime'),boot.indexOf('GRANT USAGE ON SCHEMA private TO strata_api_runtime')));
+const workerPath=fileURLToPath(new URL('./collector.mjs',import.meta.url));
+const worker=fork(workerPath,[],{stdio:['ignore','ignore','inherit','ipc']});
+async function recv(){
+ return await new Promise<any>((resolve,reject)=>{
+  const timeout=setTimeout(()=>{worker.kill();reject(Error('collector_unavailable'))},5000);
+  worker.once('message',m=>{clearTimeout(timeout);resolve(m)});
+ });
+}
+async function ask(m:any){const r=recv();worker.send(m);return await r}
+const {fp}=await recv();
+const vf=h('isolated verification');
+let mode='flat',observations=0;
+const d={deploymentId:uuid(),diagnosticSha:'1'.repeat(40),observedAtMs:Date.now()-300000,
+ balanceResponseDigest:h('balance'),keyMetadataDigest:h('identifiers'),receiptDigest:''};
+d.receiptDigest=h(JSON.stringify({kind:'DIRECT_SCOPE_REVIEW_ONLY_V1',executionAuthority:'NONE',accountId:account,
+ subaccount:1,exchangeIndex:2,executionFingerprint:fp,verificationFingerprint:vf,observedAtMs:d.observedAtMs,
+ ok:true,balanceResponseDigest:d.balanceResponseDigest,keyMetadataDigest:d.keyMetadataDigest}));
+const sql=text('direct-rounding-custody').replace(/\{"deploymentId":"[^']+?\}/,JSON.stringify(d));
+// Only the disposable copy has the synthetic historical commitment, as in managedCustody.fixture.ts.
+writeFileSync('docs/qualification/direct-rounding-custody.sql',sql);
+await c.query(`DROP TABLE private.strata_runtime_auth_user_v1;
+ CREATE SCHEMA auth;
+ CREATE TABLE auth.users(id uuid PRIMARY KEY,email text,email_confirmed_at timestamptz,banned_until timestamptz);
+ CREATE VIEW private.strata_runtime_auth_user_v1 WITH(security_barrier=true) AS
+ SELECT id,email,email_confirmed_at,banned_until FROM auth.users;`);
+const maint=text('owner-maintenance');
+const view=maint.slice(maint.indexOf('CREATE VIEW private.strata_maintenance_flat_v1'),maint.indexOf('REVOKE ALL ON private.strata_maintenance_flat_v1'));
+await c.query(view);
+await c.query(sql.slice(sql.indexOf('CREATE TABLE private.strata_direct_review_custody_v1'),sql.indexOf('ALTER TABLE private.strata_direct_review_custody_v1')));
+await c.query(`ALTER TABLE private.kalshi_account_worker_lease ADD released_at timestamptz DEFAULT now();
+ ALTER TABLE public.v13_live_money_policy ADD entry_limit_source text DEFAULT 'DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1';
+ CREATE TABLE private.strata_class_review_v2(account_id text,owner_id uuid,policy_id text,policy_hash text,decision text);
+ CREATE TABLE private.strata_class_revocation_v2(policy_id text);
+ CREATE VIEW private.strata_current_class_v2 AS SELECT policy_id,decision FROM private.strata_class_review_v2 c WHERE NOT EXISTS(SELECT FROM private.strata_class_revocation_v2 r WHERE r.policy_id=c.policy_id);
+ CREATE TABLE private.strata_direct_rounding_authority(account_id text,state text,revoked_at timestamptz,run_binding jsonb);
+ CREATE TABLE public.v13_production_observation(id text,account_id text,kind text,payload jsonb,digest text);
+ CREATE UNIQUE INDEX live_slot ON private.strata_direct_review_custody_v1(account_id) WHERE revoked_at IS NULL;
+ CREATE FUNCTION private.protect_direct_review_provenance_v1() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+ GRANT USAGE ON SCHEMA private TO maintenance_fixture; GRANT SELECT ON private.kalshi_account_worker_lease,
+ private.kalshi_connection_credentials, private.provider_connections,private.strata_economic_exit_discharge,
+ private.strata_emergency_exit_reservations,private.strata_protective_exit_local_no_send,
+ private.strata_economic_exit_discharge_cancel,private.strata_economic_settlement_cancel,private.strata_economic_settlement_receipt,
+ public.financial_accounts,public.v13_live_money_policy,public.v13_production_account,public.v13_production_event,
+ public.v13_production_intent,public.v13_production_observation,public.v13_production_position TO maintenance_fixture`);
+await c.query(text('renewal-inbox.review'));
+const reader=await client('maintenance_fixture');
+await c.query('GRANT SELECT ON private.renewal_challenge_v1 TO maintenance_fixture; GRANT INSERT ON private.renewal_observation_v1 TO maintenance_fixture;');
+await c.query('INSERT INTO auth.users(id,email_confirmed_at,banned_until) VALUES($1,now(),NULL)',[owner]);
+await c.query("INSERT INTO public.financial_accounts VALUES($1,$2,'kalshi')",[finance,owner]);
+await c.query('INSERT INTO private.provider_connections VALUES($1,$2,$3)',[provider,finance,vault]);
+await c.query(`INSERT INTO private.kalshi_connection_credentials VALUES
+ (gen_random_uuid(),$1,$2,$3,$4,'restricted_execution',NULL,now(),'credential_verified',$5),
+ (gen_random_uuid(),$1,$2,$3,$6,'verification',NULL,now(),'credential_verified',gen_random_uuid())`,[owner,finance,provider,fp,vault,vf]);
+await c.query(`INSERT INTO public.v13_production_account(id,owner_user_id,kalshi_connection_id,key_fingerprint,policy_id,owner_held_policy)
+ VALUES($1,$2,$3,$4,'policy',$5),('untouched',gen_random_uuid(),gen_random_uuid(),'no','another',NULL)`,[account,owner,finance,fp,{name:'HOLD_TO_SETTLEMENT_V1',ownerId:owner,accountId:account,policyId:'policy',policyHash:h('policy')}]);
+await c.query(`INSERT INTO public.v13_live_money_policy(id,execution_account_id,state,created_by,approved_by,policy_hash,fee_policy_version) VALUES('policy',$1,'APPROVED',$2,$2,$3,'unchanged')`,[account,owner,h('policy')]);
+await c.query("INSERT INTO private.strata_class_review_v2 VALUES($1,$2,'policy',$3,$4)",[account,owner,h('policy'),h('historical')]);
+await c.query("INSERT INTO private.strata_direct_rounding_authority VALUES($1,'APPROVED',NULL,$2)",[account,{epoch:'9'}]);
+await c.query('INSERT INTO public.strata_configured_stake(execution_account_id) VALUES($1)',[account]);
+await c.query('INSERT INTO private.kalshi_account_worker_lease(execution_account_id,owner_user_id,financial_account_id,provider_connection_id,vault_secret_id,credential_fingerprint) VALUES($1,$2,$3,$4,$5,$6)',[account,owner,finance,provider,vault,fp]);
+const until=new Date(Date.now()+60000).toISOString(),expired=new Date(Date.now()-60000).toISOString();
+const generated=execFileSync(process.execPath,['artifacts/api-server/scripts/direct-review-plan.mjs','binding','2'.repeat(40),h('old'),old,until],{encoding:'utf8'});
+const oldBinding=JSON.parse(generated.match(/\$binding\$(.*?)\$binding\$/)![1]!);
+const install=generated.match(/strata-owner-plan:[a-f0-9]{64}/)![0];
+await c.query("COMMENT ON FUNCTION private.protect_direct_review_provenance_v1() IS '"+install+"'");
+const previous=(await c.query(`INSERT INTO private.strata_direct_review_custody_v1 VALUES($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()-interval '2 minutes',$9,NULL) RETURNING encode(sha256(convert_to(service_binding::text,'UTF8')),'hex') AS hash`,[old,oldBinding,account,owner,finance,provider,fp,vf,expired])).rows[0].hash;
+const p={old,next,until,expired,previous,source:h('review'),revision:__STRATA_RENEWAL_BUILD__.revision};
+const select=async(conn:Client,id=account)=>conn.query("SELECT set_config('strata.direct_review_account',$1,false)",[id]);
+await select(c);
+const results:string[]=[];
+const refuse=async(name:string,fn:()=>Promise<unknown>,re:RegExp)=>{await assert.rejects(fn,re);results.push(name)};
+const snapshot=async()=>(await c.query(`SELECT
+  (SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM public.v13_production_account a) accounts,
+  (SELECT jsonb_agg(to_jsonb(w)) FROM private.kalshi_account_worker_lease w) leases,
+  (SELECT jsonb_agg(to_jsonb(s)) FROM private.strata_direct_review_custody_v1 s) slots,
+  (SELECT jsonb_agg(to_jsonb(a)) FROM private.strata_direct_rounding_authority a) decisions,
+  (SELECT jsonb_agg(to_jsonb(a)) FROM private.strata_class_review_v2 a) terms,
+  (SELECT jsonb_agg(to_jsonb(a)) FROM public.v13_live_money_policy a) policy`)).rows[0];
+const before=await snapshot();
+const b=__STRATA_RENEWAL_BUILD__;
+const observerBundle=h(readFileSync(workerPath));
+const pinBuilder=async()=>({revision:b.revision,tree:b.tree,login:'maintenance_fixture',source:p.source,issuerBundle:h('synthetic-issuer'),observerBundle,
+ host:'disposable.invalid',spki:(await ask({cmd:'next'})).spki});
+const plan=async(pin:any,conn=c)=>{
+ const r=await reviewStoppedRenewal(conn,p,pin);assert.equal(r.kind,'PREVIEW');
+ await conn.query("SELECT set_config('strata.reviewed_renewal_digest',$1,false)",[r.digest]);return r.digest;
+};
+const issue=async()=>{
+ const pin=await pinBuilder(),digest=await plan(pin);
+ const rec=await reviewStoppedRenewal(c,p,pin,'challenge');assert.equal(rec.kind,'CHALLENGE');
+ return {pin,plan:digest,nonce:rec.nonce};
+};
+const consume=(r:any,conn=c)=>reviewStoppedRenewal(conn,p,r.pin,'consume',r.nonce);
+const readback=(r:any,conn=c)=>reviewStoppedRenewal(conn,p,r.pin,'readback',r.nonce);
+const trial=async()=>{const t=await issue();assert.equal((await ask(t)).status,'OBSERVATION_ONLY');return t};
+const initial=await pinBuilder();
+await refuse('restricted-no-managed',()=>reviewStoppedRenewal(reader,p,initial),/unverified_channel/);
+await refuse('no-operator-authorization',()=>reviewStoppedRenewal(c,p,initial,'challenge'),/explicit_operator/);
+await refuse('no-claim-reader',()=>reader.query('SELECT * FROM private.renewal_claim_v1'),/permission denied/);
+await refuse('no-redemption-reader',()=>reader.query('INSERT INTO private.renewal_consumed_v1 DEFAULT VALUES'),/permission denied/);
+await refuse('no-account-writes-reader',()=>reader.query('UPDATE public.v13_production_account SET revision=revision'),/permission denied/);
+await refuse('no-issuer-write-reader',()=>reader.query('UPDATE private.strata_direct_review_custody_v1 SET revoked_at=now()'),/permission denied/);
+await refuse('wrong-tree',()=>reviewStoppedRenewal(c,p,{...initial,tree:'f'.repeat(40)}),/build_unverified/);
+await refuse('wrong-revision',()=>reviewStoppedRenewal(c,p,{...initial,revision:'e'.repeat(40)}),/build_unverified/);
+await refuse('wrong-issuer-source',()=>reviewStoppedRenewal(c,p,{...initial,source:h('incorrect')}),/issuer_release_mismatch/);
+for(const [label,patch,expected] of [['wrong-observer-bundle',{observerBundle:h('different')},'observer_bundle_changed'],['wrong-observer-key',{spki:initial.spki},'observer_pin_refused']]){
+ const t=await issue();assert.equal((await ask({...t,pin:{...t.pin,...patch}})).refused,expected);results.push(label);
+}
+for(const [name,change] of [['account-history',{mode:'incomplete'}],['cash-mismatch',{mode:'mismatch'}],['open-position',{mode:'open'}],['wrong-plan',{plan:h('different')}],['wrong-nonce',{nonce:uuid()}]]){
+ const t=await issue();assert.equal((await ask({...t,...change})).refused,'observation_unconfirmed_no_retry');results.push(name);
+ await assert.rejects(()=>consume(t),/signed_flatness_required/);
+}
+const forgery=await issue();
+await reader.query(`INSERT INTO private.renewal_observation_v1 VALUES($1, floor(extract(epoch FROM clock_timestamp())*1000),$2,$3,$4)`,
+ [forgery.nonce,h('fake'),h('fake'),'0'.repeat(128)]);
+await refuse('authenticated-login-alone-insufficient',()=>consume(forgery),/signed_flatness_required/);
+assert.deepEqual(await snapshot(),before);
+const stale=await trial();
+await c.query('UPDATE private.kalshi_account_worker_lease SET fencing_token=fencing_token+1');
+await refuse('scope-drift',()=>consume(stale),/explicit_operator/);
+await c.query('UPDATE private.kalshi_account_worker_lease SET fencing_token=fencing_token-1');
+const revoked=await trial();await c.query("INSERT INTO private.strata_class_revocation_v2 VALUES('policy')");
+await refuse('revocation',()=>consume(revoked),/predecessor_not_eligible/);
+await c.query("DELETE FROM private.strata_class_revocation_v2");
+const ban=await trial();await c.query("UPDATE auth.users SET banned_until=now()+interval '1 minute'");
+await refuse('auth-view-ban',()=>consume(ban),/predecessor_not_eligible/);
+await c.query("UPDATE auth.users SET banned_until=NULL");
+await refuse('no-issuer-read-reader',()=>reader.query('SELECT * FROM private.strata_direct_review_custody_v1'),/permission denied/);
+const expiredProof=await trial();
+await new Promise(r=>setTimeout(r,5005));
+await refuse('5s-deadline',()=>consume(expiredProof),/signed_flatness_required/);
+const rollback=await trial();
+await c.query("ALTER TABLE private.strata_direct_review_custody_v1 ADD CONSTRAINT refuse_new CHECK (id='"+old+"')");
+await refuse('binder-failure-rollback',()=>consume(rollback),/renewal_transaction_refused/);
+await c.query("ALTER TABLE private.strata_direct_review_custody_v1 DROP CONSTRAINT refuse_new");
+await refuse('burned-on-abort',()=>consume(rollback),/already_claimed_or_expired/);
+await refuse('rollback-not-confirmed',()=>readback(rollback),/outcome_not_proven/);
+assert.deepEqual(await snapshot(),before);
+const parallel=await trial();
+await select(race);await race.query("SELECT set_config('strata.reviewed_renewal_digest',$1,false)",[parallel.plan]);
+const lock=await client('postgres');
+await lock.query('BEGIN; LOCK TABLE public.v13_production_position IN ROW EXCLUSIVE MODE');
+const claims=await Promise.allSettled([consume(parallel,c),consume(parallel,race)]);
+assert.deepEqual(claims.map(x=>x.reason.message).sort(),['already_claimed_or_expired','renewal_transaction_refused']);
+await lock.query('ROLLBACK');await lock.end();
+results.push('parallel-one-claim-one-locked-refusal');
+assert.deepEqual(await snapshot(),before);
+const start=Date.now(),good=await trial();
+assert.equal((await ask(good)).refused,'observer_spent');results.push('observer-one-shot');
+await refuse('tampered-issuer-bundle',()=>consume({...good,pin:{...good.pin,issuerBundle:h('replacement')}}),/explicit_operator/);
+await refuse('immutable-response',()=>c.query("DELETE FROM private.renewal_observation_v1 WHERE nonce=$1",[good.nonce]),/immutable_renewal/);
+const wrapped={getTransactionStatus:()=>c.getTransactionStatus(),query:async(q:string,a?:any[])=>{
+ const reply=await c.query(q,a);
+ if(q.includes('DO $verify$')){await c.end();throw Error('simulated lost reply')}
+ return reply;
+}};
+await refuse('lost-commit-ack',()=>consume(good,wrapped),/renewal_commit_unconfirmed/);
+const end=Date.now();
+await race.query("SELECT set_config('strata.reviewed_renewal_digest',$1,false)",[good.plan]);
+assert.equal((await readback(good,race)).kind,'CONFIRMED_STOPPED');results.push('different-operator-session-exact-readback');
+await refuse('wrong-ack-nonce',()=>readback({...good,nonce:uuid()},race),/outcome_not_proven/);
+await refuse('no-replay-after-commit',()=>consume(good,race),/predecessor_not_eligible/);
+const after=(await race.query(`SELECT
+  (SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM public.v13_production_account a) accounts,
+  (SELECT jsonb_agg(to_jsonb(w)) FROM private.kalshi_account_worker_lease w) leases,
+  (SELECT jsonb_agg(to_jsonb(s)) FROM private.strata_direct_review_custody_v1 s) slots,
+  (SELECT jsonb_agg(to_jsonb(a)) FROM private.strata_direct_rounding_authority a) decisions,
+  (SELECT jsonb_agg(to_jsonb(a)) FROM private.strata_class_review_v2 a) terms,
+  (SELECT jsonb_agg(to_jsonb(a)) FROM public.v13_live_money_policy a) policy`)).rows[0];
+assert.equal(after.slots.length,2);
+assert.deepEqual(after.slots.find((s:any)=>s.id===old).revoked_at,after.slots.find((s:any)=>s.id===next).configured_at);
+assert.deepEqual(after.accounts,before.accounts.map((a:any)=>a.id===account?{...a,revision:a.revision+1,owner_control_epoch:a.owner_control_epoch+1,execution_enabled:false,kill_switch:true}:a));
+for(const k of ['terms','decisions','policy','leases'])assert.deepEqual(after[k],before[k]);
+assert.equal((await race.query('SELECT count(*)::int AS n FROM private.renewal_consumed_v1')).rows[0].n,1);
+results.push('exact-one-atomic-receipt','exact-scoped-delta','preserved-consent-and-lease');
+worker.send({cmd:'stop'});await once(worker,'exit');
+for(const conn of [reader,root,race])await conn.end();
+console.log(JSON.stringify({checks:results.length,passed:results,successMs:end-start,orders:0,tcp:false,executionAuthority:'NONE',source:'isolated-synthetic',build:b,observerBundle}));
