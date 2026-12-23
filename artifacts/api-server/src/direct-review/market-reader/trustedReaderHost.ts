@@ -1,7 +1,9 @@
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { X509Certificate } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { bindPrivatePairProbe } from './privatePairProbe';
+import { reconciledPairScope } from './reconciledPairScope';
 import type { PoolConfig } from 'pg';
 import { Pool } from 'pg';
 import { remoteJwks } from '../../lib/strata/supabaseAuth';
@@ -170,15 +172,22 @@ export async function startVerifiedHost(
   keys: import('jose').JWTVerifyGetKey,
 ) {
   const path = plan.root;
-  const host = hostAuthority({ ...plan, pool });
+  const pins = { ...plan, pool };
+  const pending = env.STRATA_READER_VERIFIED_PAIR_ENABLED === 'true' ? reconciledPairScope(pins) : null;
+  const host = hostAuthority(pins, pending?.remember);
   const secret = (k: string) => Buffer.from(value(env, k, hex), 'hex');
-  return startHostedReader(env, {
+  const service = await startHostedReader(env, {
     releaseSha: plan.releaseSha,
     providerIssuerBinding: plan.issuerBinding,
     supabaseUrl: plan.supabaseUrl,
     pool,
     host,
     ...host,
+    // Socket identity is pinned only after listen + chmod. No owner action
+    // is triggered by startup, metadata reconciliation or registration.
+    bindCurrentPair: pending
+      ? () => bindPrivatePairProbe(env, { ...plan, root: resolve(path) }, keys, pending.resolve)
+      : undefined,
     expectedDbRole: role,
     jwks: keys,
     socketPath: join(path, 'reader.sock'),
@@ -191,6 +200,11 @@ export async function startVerifiedHost(
         ? providerBound(pool, plan, env, signal)
         : Promise.resolve(false),
   });
+  if (!service.ok || !pending) return service;
+  return { ...service, close: () => {
+    pending.close();
+    return service.close();
+  } } as const;
 }
 
 export async function mountPrivateReader(env: NodeJS.ProcessEnv, build: Identity, gates: Gates) {
