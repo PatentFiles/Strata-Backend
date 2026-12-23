@@ -1,0 +1,40 @@
+name: Warren V5 mathematical candidate
+
+on:
+  pull_request:
+    paths:
+      - "artifacts/api-server/src/lib/strike/v5/**"
+      - "research/warren-v5/**"
+      - ".github/workflows/warren-v5-candidate.yml"
+  push:
+    branches: [main]
+    paths:
+      - "artifacts/api-server/src/lib/strike/v5/**"
+      - "research/warren-v5/**"
+      - ".github/workflows/warren-v5-candidate.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-math:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+      - name: Install pinned dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Run candidate safety, calibration and arithmetic tests
+        run: node research/warren-v5/run.mjs test
+      - name: Typecheck only V5 and imported pure fee arithmetic
+        run: |
+          pnpm --filter @workspace/api-server exec tsc --noEmit --strict --esModuleInterop --target ES2022 \
+            --module CommonJS --moduleResolution Node --types node --skipLibCheck \
+            src/lib/strike/v5/opportunity.test.ts
