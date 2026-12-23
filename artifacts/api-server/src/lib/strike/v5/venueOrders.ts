@@ -65,8 +65,11 @@ export function cancelV5OrderPath(x: {
 }) {
   if (!TICKER.test(x.market) || !ORDER_ID.test(x.orderId) ||
     x.subaccount !== 1 || x.exchangeIndex !== 2) throw new Error("v5_cancel_scope_invalid");
+  // Kalshi recommends auto-routing cancellation by market ticker. A pinned
+  // exchange_index on the wrong shard can return 404 while the order rests.
+  // The account binding remains fixed to the owner-validated subaccount 1.
   return PREFIX + "/portfolio/events/orders/" + encodeURIComponent(x.orderId) +
-    "?market_ticker=" + encodeURIComponent(x.market) + "&subaccount=1&exchange_index=2";
+    "?market_ticker=" + encodeURIComponent(x.market) + "&subaccount=1";
 }
 
 /** Credentials stay exclusively on the server. Caller must atomically claim

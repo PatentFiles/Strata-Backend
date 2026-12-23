@@ -136,7 +136,8 @@ test("NO-side passive buy emits ASK at complement YES price",()=>{
 });
 test("cancel path identifies exact v2 market, account, shard and exchange order",()=>{
   const path=cancelV5OrderPath({market:MARKET,orderId,subaccount:1,exchangeIndex:2});
-  assert.equal(path,"/trade-api/v2/portfolio/events/orders/exch-001?market_ticker="+MARKET+"&subaccount=1&exchange_index=2");
+  assert.equal(path,"/trade-api/v2/portfolio/events/orders/exch-001?market_ticker="+MARKET+"&subaccount=1");
+  assert.equal(path.includes("exchange_index"),false);
   assert.throws(()=>cancelV5OrderPath({market:MARKET,orderId:"../bad",subaccount:1,exchangeIndex:2}),/cancel_scope_invalid/);
 });
 test("signed cancel callback runs before a single DELETE; response is not terminal evidence",async()=>{
