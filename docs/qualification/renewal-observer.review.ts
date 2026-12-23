@@ -38,3 +38,24 @@ export function createRestrictedCollector(){
   }catch{throw Error('observation_unconfirmed_no_retry')}
  }};
 }
+
+import {waitForChallenge} from './renewal-delivery.review';
+export {waitForChallenge};
+
+// The restricted host must authenticate its existing session and ephemeral
+// public key out of band. No caller can supply a challenge nonce or a result.
+export function restrictedHandoff(){
+ const collector=createRestrictedCollector();
+ let used=false;
+ return Object.freeze({spki:collector.spki, async observe(db:Link,input:Pin,approvedPlan:string){
+   must(!used,'observer_spent');used=true;
+   const pin=Object.freeze({...input});
+   must(pin.spki===collector.spki&&digest(approvedPlan),'observer_pin_refused');
+   await channel(db,pin,true);
+   const ready=await db.query<{ok:boolean}>(`SELECT current_setting('row_security')='on'
+     AND EXISTS(SELECT FROM (${loginSql}) r WHERE r.oid=session_user::regrole::oid) AS ok`,[pin.login]);
+   must(ready.rowCount===1&&ready.rows[0]?.ok===true,'observer_login_unverified');
+   const nonce=await waitForChallenge(db,pin,approvedPlan);
+   return collector.publish(db,pin,approvedPlan,nonce);
+ }});
+}
