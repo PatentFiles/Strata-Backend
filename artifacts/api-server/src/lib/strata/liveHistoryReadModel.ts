@@ -300,7 +300,7 @@ WITH accounts AS MATERIALIZED (
 ), filtered AS NOT MATERIALIZED (
  -- Let PostgreSQL push page limits and narrow aggregate projections through
  -- the UNION. Spooling the entire cohort for every refresh spills to disk.
- SELECT row_id,observed_at,status,reason_code,record_type,submitted_orders,fill_count,net_pnl,fees,decision_stage,decision_key
+ SELECT row_id,observed_at,status,reason_code,record_type,submitted_orders,fill_count,net_pnl,fees,decision_stage,decision_key,strategy_version
  FROM candidates
  WHERE ($15::text IS NULL OR record_type=$15)
  AND ($6::text IS NULL OR status=$6) AND ($7::text IS NULL OR direction=$7)
@@ -319,6 +319,10 @@ WITH accounts AS MATERIALIZED (
  -- describe an existing observation and are never new evaluation attempts.
  WHERE (record_type='LIVE_DECISION' AND decision_stage='OBSERVATION' AND status='PASS'
    AND reason_code IN ('champion_ask_in_range_observed','champion_ask_return_unmeasured')) IS NOT TRUE
+ -- V5 DATA records real market measurements every two seconds, not order
+ -- evaluation attempts or qualified execution. Keep them in the paginated
+ -- audit history and CSV, but NEVER inflate funded-bot win/PASS/error KPIs.
+ AND (record_type='LIVE_DECISION' AND strategy_version='5.0.0-data') IS NOT TRUE
  GROUP BY record_type,status,decision_stage,reason_code
 ), page_keys AS MATERIALIZED (
  SELECT row_id,observed_at,decision_key FROM (

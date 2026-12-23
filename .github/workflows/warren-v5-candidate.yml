@@ -11,6 +11,7 @@ on:
       - "artifacts/api-server/src/lib/strategies/ownerBotCatalog.ts"
       - "artifacts/api-server/src/lib/strategies/warrenStrikeIdentity.ts"
       - "artifacts/api-server/src/lib/strata/botRuntimeRouting*"
+      - "artifacts/api-server/src/lib/strata/liveHistoryReadModel*"
       - "artifacts/api-server/src/lib/strata/ownedRuntimeScope.ts"
       - "artifacts/api-server/src/lib/strata/ownerArmBotBinding.ts"
       - "artifacts/api-server/src/lib/strata/sharedPersonalTradingControls.ts"
@@ -28,6 +29,7 @@ on:
       - "artifacts/api-server/src/lib/strategies/ownerBotCatalog.ts"
       - "artifacts/api-server/src/lib/strategies/warrenStrikeIdentity.ts"
       - "artifacts/api-server/src/lib/strata/botRuntimeRouting*"
+      - "artifacts/api-server/src/lib/strata/liveHistoryReadModel*"
       - "artifacts/api-server/src/lib/strata/ownedRuntimeScope.ts"
       - "artifacts/api-server/src/lib/strata/ownerArmBotBinding.ts"
       - "artifacts/api-server/src/lib/strata/sharedPersonalTradingControls.ts"
@@ -103,3 +105,4 @@ jobs:
         run: |
           node scripts/run-v13-disposable-postgres.mjs src/lib/strike/v5/postgresCustody.postgres.test.ts
           node scripts/run-v13-disposable-postgres.mjs src/lib/strike/v5/dataOnlyOwnerSession.postgres.test.ts
+          node scripts/run-v13-disposable-postgres.mjs --live-decision-history
