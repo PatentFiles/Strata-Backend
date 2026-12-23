@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createBotRuntimeRouter} from './botRuntimeRouting';
-import {ownedRuntimeBot,CHAMPION_RUNTIME_BOT as C,WARREN_RUNTIME_BOT as W,STRIKE_RUNTIME_BOT as S} from './ownedRuntimeScope';
+import {ownedRuntimeBot,CHAMPION_RUNTIME_BOT as C,WARREN_RUNTIME_BOT as W,STRIKE_RUNTIME_BOT as S,V5_DATA_RUNTIME_BOT as D} from './ownedRuntimeScope';
 import type {PersonalSessionControl} from './personalExecutionSupervisor';
 const owner='10000000-0000-4000-8000-000000000001',other='20000000-0000-4000-8000-000000000002',account='account-a';
 const input={userId:owner,accountId:account,action:'START' as const};
@@ -78,4 +78,24 @@ test('owner STOP barrier waits for every engine even when one control fails',asy
  const router=createBotRuntimeRouter(db([{id:account,bot_id:S,position_bots:[]}]),c.api,w.api,s.api),stop=router.stopOwner(owner);
  assert.equal((await router.start(input)).reason,'bot_runtime_owner_stopping');release();assert.equal((await stop).workerStopped,false);
  assert.equal((await router.start(input)).ok,true);
+});
+
+test('independent V5 original-live-data selection routes only to data collector',async()=>{
+ const c=engine(),w=engine(),s=engine(),d=engine();
+ const router=createBotRuntimeRouter(db([{id:account,bot_id:D,position_bots:[]}]),
+   c.api,w.api,s.api,d.api);
+ assert.equal((await router.start(input)).ok,true);
+ assert.deepEqual(d.calls,['start']);
+ assert.equal(c.calls.length+w.calls.length+s.calls.length,0);
+ assert.equal(router.isScheduled(owner,account),true);
+ assert.equal((await router.stop({userId:owner,accountId:account,action:'STOP'})).workerStopped,true);
+ assert.deepEqual(d.calls,['start','STOP']);
+ assert.equal(c.calls.length+w.calls.length+s.calls.length,0);
+});
+test('missing DATA engine fails closed, never trades through V4',async()=>{
+ const c=engine(),w=engine(),s=engine();
+ const router=createBotRuntimeRouter(db([{id:account,bot_id:D,position_bots:[]}]),c.api,w.api,s.api);
+ const result=await router.start(input);
+ assert.equal(result.ok,false);
+ assert.equal(c.calls.length+w.calls.length+s.calls.length,0);
 });

@@ -4,6 +4,7 @@ import { pool } from "@workspace/db";
 import {createBotRuntimeRouter} from './botRuntimeRouting';
 import {CHAMPION_RUNTIME_BOT,WARREN_RUNTIME_BOT} from './ownedRuntimeScope';
 import {createStrikeOwnerSession} from '../strike/v4/ownerSession';
+import {createV5DataOnlyOwnerSession} from '../strike/v5/dataOnlyOwnerSession';
 import {closedRuntime as closedStrikeRuntime} from './warrenRuntimeBoundary';
 import {createProductionPersonalSession as createFrozenWarrenSession} from '../warren-runtime/v1/strata/personalExecutionSupervisor';
 import {selectDirectPrecisionSizing} from "./directPrecisionRollout";
@@ -73,10 +74,11 @@ const warrenSession=(runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRun
  boundedHistoryReads:process.env.STRATA_WARREN_BOUNDED_HISTORY_READS_ENABLED==='true',
 });
 const strikeSession=(runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStrikeRuntime():createStrikeOwnerSession(pool);
+const v5DataSession=(runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStrikeRuntime():createV5DataOnlyOwnerSession(pool);
 export const personalTradingSession = createBotRuntimeRouter(pool,
  (runtimeRole==='WARREN'||runtimeRole==='ROUTER')?closedRuntime():championSession,
  (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRuntime():warrenSession,
- strikeSession);
+ strikeSession,v5DataSession);
 export const personalTradingControls = createDatabaseUserScopePort(pool, {
   session: personalTradingSession,
 });

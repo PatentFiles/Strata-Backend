@@ -7,6 +7,15 @@ on:
       - "research/warren-v5/**"
       - "supabase/migrations/*warren_v5*"
       - "artifacts/api-server/src/lib/v13-production/types.ts"
+      - "artifacts/api-server/src/lib/strike/v4/strikeLiveDecision*"
+      - "artifacts/api-server/src/lib/strategies/ownerBotCatalog.ts"
+      - "artifacts/api-server/src/lib/strategies/warrenStrikeIdentity.ts"
+      - "artifacts/api-server/src/lib/strata/botRuntimeRouting*"
+      - "artifacts/api-server/src/lib/strata/ownedRuntimeScope.ts"
+      - "artifacts/api-server/src/lib/strata/ownerArmBotBinding.ts"
+      - "artifacts/api-server/src/lib/strata/sharedPersonalTradingControls.ts"
+      - "artifacts/api-server/src/index.ts"
+      - "artifacts/api-server/src/routes/userExecutionRouter.ts"
       - ".github/workflows/warren-v5-candidate.yml"
   push:
     branches: [main]
@@ -15,6 +24,15 @@ on:
       - "research/warren-v5/**"
       - "supabase/migrations/*warren_v5*"
       - "artifacts/api-server/src/lib/v13-production/types.ts"
+      - "artifacts/api-server/src/lib/strike/v4/strikeLiveDecision*"
+      - "artifacts/api-server/src/lib/strategies/ownerBotCatalog.ts"
+      - "artifacts/api-server/src/lib/strategies/warrenStrikeIdentity.ts"
+      - "artifacts/api-server/src/lib/strata/botRuntimeRouting*"
+      - "artifacts/api-server/src/lib/strata/ownedRuntimeScope.ts"
+      - "artifacts/api-server/src/lib/strata/ownerArmBotBinding.ts"
+      - "artifacts/api-server/src/lib/strata/sharedPersonalTradingControls.ts"
+      - "artifacts/api-server/src/index.ts"
+      - "artifacts/api-server/src/routes/userExecutionRouter.ts"
       - ".github/workflows/warren-v5-candidate.yml"
 
 permissions:
@@ -37,11 +55,10 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Run candidate safety, calibration and arithmetic tests
         run: node research/warren-v5/run.mjs test
-      - name: Typecheck only V5 and imported pure fee arithmetic
+      - name: Typecheck pinned workspace contracts and complete API
         run: |
-          pnpm --filter @workspace/api-server exec tsc --noEmit --strict --esModuleInterop --target ES2022 \
-            --module CommonJS --moduleResolution Node --types node --skipLibCheck \
-            src/lib/strike/v5/opportunity.test.ts src/lib/strike/v5/orderLifecycle.test.ts src/lib/strike/v5/requestBridge.test.ts src/lib/strike/v5/venueFillHistory.test.ts src/lib/strike/v5/qualification.test.ts
+          pnpm run typecheck:libs
+          pnpm --filter @workspace/api-server run typecheck
 
   native-v5-ledger:
     name: V5 shared cash ledger and custody
@@ -83,4 +100,6 @@ jobs:
             src/lib/strike/v5/postgresCustody.ts src/lib/strike/v5/qualification.test.ts src/lib/strike/v5/postgresCustody.postgres.test.ts
       - name: V5 shared ledger reservations, STOP cancellation and terminal settlement
         working-directory: artifacts/api-server
-        run: node scripts/run-v13-disposable-postgres.mjs src/lib/strike/v5/postgresCustody.postgres.test.ts
+        run: |
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strike/v5/postgresCustody.postgres.test.ts
+          node scripts/run-v13-disposable-postgres.mjs src/lib/strike/v5/dataOnlyOwnerSession.postgres.test.ts

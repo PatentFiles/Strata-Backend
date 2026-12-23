@@ -129,3 +129,17 @@ Outstanding before any real-money V5 START:
 5. Do NOT apply this migration or activate V5 production orders before exact-SHA native schema preflight, account-owner readiness, bounded risk and owner START, rollback plan, and authentic market evidence.
 
 Status: isolated infrastructure implementation, NOT a funded live trading release.
+
+## Owner ARM / START for real-market V5 data gathering
+
+The funded V5 strategy is not qualified. It still requires original settled-market probability calibration, verified maker fill/adverse-selection economics, release authorization, and a separately qualified signed production transport. Its order POST/DELETE remains disabled.
+
+A separate owner-selectable **Warren V5 Data Collection (No Orders)** identity, strike-quantitative-v5-data, fills the data-collection gap. It creates no paper trades, mock orders, funded trades or balance/position ledger entries.
+
+After coordinated backend/frontend rollout, STOP/DISARM the existing bot and reconcile open positions. Then explicitly select Warren V5 Data Collection (No Orders), accept the no-order description, and SAVE. Complete existing AAL2 ARM and explicitly START. Only this DATA worker then claims the original owner lease and begins a public Kalshi/BRTI observation loop. Dashboard displays original observations, distinct markets, and latest source diagnostic. STOP/DISARM ends data collection. To return to trading, stop and choose the live-qualified V4 bot, SAVE, ARM and START again.
+
+The data-only worker reads real 1Hz BRTI and real public YES/NO book, captures quote depth, timestamps and the V4 baseline model estimate (uncalibrated). It records original facts in the existing owner-authenticated live decision log, with probabilityCalibrated=false and ordersSubmitted=0. It does not simulate fills, infer win rates, or access exchange credentials. The data-only session uses durable owner START/STOP/lease heartbeat and recovers only truly STARTed, flat and current-release sessions. The owner-only GET endpoints are /api/strata/me/bots/warren-v5/readiness and /api/strata/me/bots/warren-v5/data-status.
+
+The fixed-horizon independent observed-market count comes from the existing live-decision source and includes both valid PASS/BLOCKED V4.1 observations and data-only V5 observations. Observations are not official settlement results; full probability qualification needs chronologically separated, externally verified outcomes, measured fill/slippage economics and risk-adjusted net returns. The last checked record contained only 20 independent V4.1 markets at the prespecified two-minute horizon; 17 prior official settlements matched but none showed conservative positive expected edge. No 85% sustained profitable win rate has been established.
+
+This DATA-mode release does not apply the previous V5 funded migration, modify existing financial data, or enable V5 live trade execution. V4.1 and C52/C53 remain unchanged except owner-explicit selection of a separate no-order data mode.

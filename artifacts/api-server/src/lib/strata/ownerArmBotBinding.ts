@@ -1,4 +1,4 @@
-import {STRIKE_WARREN_BOT} from "../strategies/warrenStrikeIdentity";
+import {STRIKE_WARREN_BOT,WARREN_V5_DATA_BOT_ID} from "../strategies/warrenStrikeIdentity";
 
 /** Pure, read-only projection of the exact approved bot identity that ARM
  * reviews. No database connection or policy mutation is reachable here. */
@@ -15,16 +15,16 @@ const requireBinding=(ok:unknown,reason:string):void=>{
  * Neither changed financial terms nor another owner's bot can be substituted. */
 export function ownerArmBotBinding(bot:Catalog){
   requireBinding(bot.ok,'owner_arm_bot_selection_unverified');
-  const releaseOnly=bot.releaseOnlyReauthorization===true&&bot.currentBotId===STRIKE_WARREN_BOT;
+  const releaseOnly=bot.releaseOnlyReauthorization===true&&(bot.currentBotId===STRIKE_WARREN_BOT||bot.currentBotId===WARREN_V5_DATA_BOT_ID);
   // An explicitly owner-approved risk SAVE can leave the exact same Warren
   // selection bound to its superseded financial-policy hash. Reuse that
   // existing approval only after the catalog proves the immutable amendment;
   // ARM must independently reverify it inside the fenced write transaction.
-  const approvedPolicyChange=bot.savedPolicyReauthorization===true&&bot.currentBotId===STRIKE_WARREN_BOT;
+  const approvedPolicyChange=bot.savedPolicyReauthorization===true&&(bot.currentBotId===STRIKE_WARREN_BOT||bot.currentBotId===WARREN_V5_DATA_BOT_ID);
   requireBinding((bot.currentPolicyVerified===true||releaseOnly||approvedPolicyChange)&&!!bot.currentBotId,
     'owner_arm_bot_selection_unverified');
   const spec=bot.bots?.find(x=>x.id===bot.currentBotId);
-  requireBinding(spec&&typeof spec.parameterHash==='string'&&spec.status==='LIVE_QUALIFIED',
+  requireBinding(spec&&typeof spec.parameterHash==='string'&&(spec.status==='LIVE_QUALIFIED'||(bot.currentBotId===WARREN_V5_DATA_BOT_ID&&spec.status==='DATA_COLLECTION_ONLY')),
     'owner_arm_bot_release_not_qualified');
   const revision=Number(bot.selectionRevision)+(releaseOnly||approvedPolicyChange?1:0);
   requireBinding(Number.isSafeInteger(revision)&&revision>=0,'owner_arm_bot_selection_unverified');
