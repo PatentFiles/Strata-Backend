@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import {diagnoseHistoricalExitRollout} from "./historicalExitRolloutDiagnosis";
 
 const OWNER="11111111-1111-4111-8111-111111111111";
-type Fixture={accounts?:number;unresolved?:number;canonical_exits?:number;open_positions?:number};
+type Fixture={accounts?:number;unresolved?:number;canonical_exits?:number;open_positions?:number;undischarged_exit_markers?:number};
 function db(f:Fixture={}) {
  const calls:{sql:string;args:unknown[]}[]=[];
- const input={accounts:1,unresolved:3,canonical_exits:3,open_positions:0,...f};
+ const input={accounts:1,unresolved:3,canonical_exits:3,open_positions:0,undischarged_exit_markers:0,...f};
  return {
   calls,
   async query(sql:string,args:unknown[]=[]){
@@ -20,6 +20,8 @@ function db(f:Fixture={}) {
    assert.match(sql,/a\.execution_enabled=false/);
    assert.match(sql,/a\.kill_switch=true/);
    assert.match(sql,/a\.reserved_micros=0/);
+   assert.match(sql,/a\.blocked_reason IS NULL/);
+   assert.match(sql,/strata_emergency_exit_reservations/);
    assert.doesNotMatch(sql,/\b(UPDATE|INSERT|DELETE|TRUNCATE|ALTER|GRANT|DROP)\b/i);
    return {rows:[input]};
   },
@@ -55,4 +57,10 @@ test("foreign account, uncommissioned, held cash, open position, malformed count
   else assert.equal(result,null);
  }
  assert.equal(await diagnoseHistoricalExitRollout(db(),"not-a-uuid",false),null);
+});
+
+test("unresolved protective EXIT marker keeps account under review despite canonical intent receipts",async()=>{
+ const diagnosis=await diagnoseHistoricalExitRollout(db({undischarged_exit_markers:1}),OWNER,false);
+ assert.equal(diagnosis?.reason,"commissioning_cash_history_needs_account_review");
+ assert.equal(diagnosis?.tradingAuthorized,false);
 });

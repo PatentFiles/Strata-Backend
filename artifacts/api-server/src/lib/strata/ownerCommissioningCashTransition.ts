@@ -178,7 +178,11 @@ export async function refreshOwnerCommissioningCash(owner:string){
    // Distinguish an OFF rollout from a genuinely missing exchange fill.
    // This is an owner-scoped, bounded READ only. It neither deactivates a
    // safety check nor treats an UNKNOWN order as canceled.
-   if(proof.ok&&!evidence){
+   if((proof.ok&&!evidence)||(!proof.ok&&[
+     "account_must_be_killed_or_stopped_and_flat_for_diagnostic",
+     "personal_exchange_history_unreconciled",
+     "authenticated_exchange_history_incomplete",
+   ].includes(proof.reason))){
     try{
      const diagnosis=await diagnoseHistoricalExitRollout(pool,owner);
      if(diagnosis)return refused(diagnosis.reason);
