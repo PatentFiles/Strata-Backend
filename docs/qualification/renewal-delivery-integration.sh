@@ -65,21 +65,76 @@ globalThis.__iso_signed=async (id:string,options:any)=>{
  finally{process.env.NODE_ENV='test'}
 };
 `+
- child.slice(child.indexOf("process.on('message'")).replaceAll('createRestrictedCollector','restrictedHandoff').replace('process.send!(await observer.publish(delivery,rc,m.pin,m.plan,m.nonce))',
- "assert.equal('nonce' in m,false);const answer=await observer.observe(delivery,rc,m.pin,m.plan);process.send!({...answer,calls,errors})");
+ `
+import {prepareRestrictedHandoff} from './renewal-observer.review';
+let ready:any;
+let connected:Client|undefined;
+process.on('message',async(m:any)=>{
+ try{
+  if(m.cmd==='stop'){
+   if(connected)await connected.end();
+   await rc.end();process.disconnect();return;
+  }
+  if(m.cmd==='prepare'){
+   assert.equal(connected,undefined);
+   const db=new Client({host:process.cwd(),port:48659,database:'postgres',user:'strata_renewal_delivery_v1'});
+   await db.connect();
+   connected=db;
+   const scope=m.scope;
+   await assert.rejects(prepareRestrictedHandoff(db,rc,{...scope,spki:'bad'}),/server_key_required/);
+   await assert.rejects(prepareRestrictedHandoff(rc,rc,scope),/separate_sessions_required/);
+   await assert.rejects(prepareRestrictedHandoff(rc,db,scope),/unverified_channel/);
+   await assert.rejects(prepareRestrictedHandoff(db,rc,{...scope,proofOid:scope.proofOid+1000}),/unverified_channel/);
+   ready=await prepareRestrictedHandoff(db,rc,scope);
+   assert.deepEqual(Object.keys(ready).sort(),['observe','spki']);
+   assert.equal(calls,0);
+   process.send!({spki:ready.spki,calls});
+   return;
+  }
+  assert.deepEqual(Object.keys(m).sort(),['cmd','plan']);
+  assert.equal(m.cmd,'wait');
+  const answer=await ready.observe(m.plan);
+  await assert.rejects(ready.observe(m.plan),/observer_spent/);
+  process.send!({...answer,calls,errors});
+ }catch{process.send!({refused:'host-check-failed'})}
+});
+process.send!({fp});
+`;
 const parent=outer.slice(0,outer.indexOf('const initial=await pinBuilder();')).replace('await c.query(text(\'renewal-inbox.review\'));',
   ()=>'await c.query(`'+localQuotaSetup+'`);\nawait c.query(text(\'renewal-inbox.review\'));')+
  `
 import {waitForObservation,finishReviewedHandoff} from './renew-reconcile.review';
-const pin=await pinBuilder();
+import {previewConnectedHandoff} from './renew-reconcile.review';
+const scope={revision:b.revision,tree:b.tree,login:'strata_renewal_delivery_v1',loginOid,proofLogin:'maintenance_fixture',
+ proofOid,source:p.source,issuerBundle:h('synthetic-issuer'),observerBundle,host:'disposable.invalid'};
+const booted=await ask({cmd:'prepare',scope});
+assert.equal(booted.calls,0);
+const pin={...scope,spki:booted.spki};
+results.push('separate-warm-sessions','reject-key-injection','reject-swapped-or-shared-clients','reject-proof-oid');
+await refuse('wrong-operator',()=>previewConnectedHandoff(reader,p,pin),/unverified_channel/);
+await refuse('wrong-delivery-oid',()=>previewConnectedHandoff(c,p,{...pin,loginOid:loginOid+1000}),/observer_login_unverified/);
+await refuse('wrong-proof-oid',()=>previewConnectedHandoff(c,p,{...pin,proofOid:proofOid+1000}),/observer_login_unverified/);
+await c.query('ALTER ROLE strata_renewal_delivery_v1 NOLOGIN');
+await refuse('disabled-after-connect',()=>previewConnectedHandoff(c,p,pin),/observer_login_unverified/);
+await c.query('ALTER ROLE strata_renewal_delivery_v1 LOGIN');
+await c.query('GRANT SELECT(id) ON public.v13_production_account TO strata_renewal_delivery_v1');
+await refuse('extra-grant-after-connect',()=>previewConnectedHandoff(c,p,pin),/observer_login_unverified/);
+await c.query('REVOKE SELECT(id) ON public.v13_production_account FROM strata_renewal_delivery_v1');
+const preview=await previewConnectedHandoff(c,p,pin);
+assert.equal(preview.kind,'PREVIEW');
+assert.deepEqual(await snapshot(),before);
+assert.equal(c.getTransactionStatus(),'I');
+assert.equal((await c.query('SELECT count(*)::int n FROM private.renewal_challenge_v1')).rows[0].n,0);
+results.push('preview-no-writes-or-grants');
 await refuse('no-prior-review',()=>reviewStoppedRenewal(c,p,pin,'challenge'),/explicit_operator_approval_required/);
 const digest=await plan(pin);
+assert.equal(preview.digest,digest);
 await race.query('BEGIN');
 await race.query('SELECT pg_advisory_xact_lock(72521347)');
 await refuse('busy-operator',()=>reviewStoppedRenewal(c,p,pin,'challenge'),/concurrent_renewal/);
 await race.query('ROLLBACK');
 await refuse('observer-cannot-wait-as-managed',()=>waitForObservation(reader,pin,digest,uuid()),/unverified_channel/);
-const pending=ask({cmd:'wait',pin,plan:digest});
+const pending=ask({cmd:'wait',plan:digest});
 const start=performance.now();
 const rec=await reviewStoppedRenewal(c,p,pin,'challenge');
 assert.equal(rec.kind,'CHALLENGE');

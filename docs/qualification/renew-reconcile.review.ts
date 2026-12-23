@@ -259,3 +259,24 @@ export async function finishReviewedHandoff(db:Client,proposal:Plan,input:Pin,pl
    result.consentIssued===false&&result.ordersSubmitted===false,'renewal_commit_unconfirmed_read_back_before_retry');
  return {kind:'READBACK_REQUIRED',authority:'NONE'} as const;
 }
+
+/**
+ * Operator-only preview on the already authenticated managed connection.
+ * Check both catalog identities before requesting independent plan approval.
+ * This cannot issue, consume or acknowledge a challenge. The existing
+ * transaction revalidates the roles again at challenge and consumption.
+ */
+export async function previewConnectedHandoff(client:Client,proposal:Plan,input:Pin){
+ const pin=Object.freeze({...input}),plan=Object.freeze({...proposal});
+ await channel(client,pin,false);
+ try{
+   await guard(client);
+   const bound=await client.query(loginSql(2),[pin.login,ids(pin)]);
+   requireTrue(bound.rowCount===1,'observer_login_unverified');
+   await client.query('ROLLBACK');
+ }catch(error){
+   if(client.getTransactionStatus()==='T'||client.getTransactionStatus()==='E')await client.query('ROLLBACK');
+   throw error;
+ }
+ return reviewStoppedRenewal(client,plan,pin,'preview');
+}

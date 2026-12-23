@@ -29,7 +29,7 @@ for(const target of [observer,operator]){
  assert.ok(bytes.includes('strata_renewal_delivery_v1')&&!bytes.includes('CREATE ROLE')&&!bytes.includes('ALTER ROLE'));
 }
 const {reviewStoppedRenewal}=await import(pathToFileURL(resolve(base,operator)));
-const {createRestrictedCollector}=await import(pathToFileURL(resolve(base,observer)));
+const {createRestrictedCollector,connectRestrictedHandoff}=await import(pathToFileURL(resolve(base,observer)));
 const noConnection={getTransactionStatus:()=>'I',connection:{stream:{}},query(){calls++;throw Error('forbidden')}};
 const collector=createRestrictedCollector();
 const pin={revision:m.revision,tree:m.tree,source:m.source,issuerBundle:m.issuerBundle,observerBundle:m.observerBundle,
@@ -41,5 +41,10 @@ for(const key of ['revision','tree'])
 await assert.rejects(reviewStoppedRenewal(noConnection,{},pin),/direct_verified_tls_required/);
 await assert.rejects(collector.publish(noConnection,{...noConnection},pin,'0'.repeat(64),'bad'),/direct_verified_tls_required/);
 await assert.rejects(collector.publish(noConnection,{...noConnection},pin,'0'.repeat(64),'bad'),/observer_spent/);
+const {spki:unused,...scope}=pin;
+await assert.rejects(connectRestrictedHandoff(noConnection,pin),/server_key_required/);
+await assert.rejects(connectRestrictedHandoff(noConnection,scope),/restricted_host_unavailable/);
+assert.ok(!get(operator).toString().includes('STRATA_RENEWAL_DELIVERY_PASSWORD'));
+assert.ok(get(observer).toString().includes('STRATA_RENEWAL_DELIVERY_PASSWORD'));
 assert.equal(calls,0);
-console.log(JSON.stringify({integrity:8,refusals:8,activated:false,calls}));
+console.log(JSON.stringify({integrity:10,refusals:10,activated:false,calls}));
