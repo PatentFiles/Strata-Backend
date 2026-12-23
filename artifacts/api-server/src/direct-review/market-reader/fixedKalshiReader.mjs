@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readMarketStatus } from './marketStatus.mjs';
 import { RawStreamObserver, rejectedBookGap } from './rawStreamObserver.mjs';
 const HOST='api.elections.kalshi.com', HTTP='https://'+HOST, WSS='wss://'+HOST;
@@ -17,7 +18,31 @@ export function kalshiFixedReader({httpsFetch=fetch,socketFactory,clock=Date.now
  // Market-wide finality and contradictory observations must outlive one
  // connection. Retire only at the trusted close of the exact instrument.
  const retired=new Map();
+ // A private recovery request may observe exactly one native pair. Keep its
+ // completed book in this reader only, never in a broker reply or on the wire.
+ const recovery=new AsyncLocalStorage();
  return Object.freeze({
+  async verifyRecoveredPair(broker,grant,signal,until){
+    if(recovery.getStore()||typeof resolveExactTarget!=='function'||signal.aborted||
+       !Number.isFinite(until)||performance.now()>=until)return false;
+    const {ticker,exchangeIndex}=grant.scope;
+    const slot={closed:false,seen:false,conflict:false,check:null};
+    try{
+      // The broker consumes the one-use admission and awaits grant.current()
+      // again after the socket closes. Never spend another claim or start a
+      // second provider operation for the final, synchronous depth check.
+      const reply=await recovery.run(slot,()=>grant.withConnection(()=>
+        broker.openForVerifiedReader(grant.reference,grant,ticker,signal)));
+      slot.closed=true;
+      if(reply?.paired!==true||reply.observationsVerified!==true||slot.conflict||
+         !slot.check||signal.aborted||performance.now()>=until)return false;
+      return slot.check(resolveExactTarget(ticker,exchangeIndex))===true&&
+        !signal.aborted&&performance.now()<until;
+    }finally{
+      slot.closed=true;
+      slot.check=null;
+    }
+  },
   async keyInventory(op){
     const h=headers(op,HTTP,INV);
     const timer=AbortSignal.timeout(timeoutMs),signal=op.signal?AbortSignal.any([timer,op.signal]):timer;
@@ -38,6 +63,11 @@ export function kalshiFixedReader({httpsFetch=fetch,socketFactory,clock=Date.now
     }finally{void reader.cancel().catch(()=>{})}
   },
   async pairedFeed(op){
+    const slot=recovery.getStore();
+    if(slot){
+      if(slot.closed||slot.seen){slot.conflict=true;throw bad('ambiguous_recovery')}
+      slot.seen=true;
+    }
     const h=headers(op,WSS,SOCKET);
     if(typeof op.ticker!=='string'||!/^KXBTC15M-[A-Z0-9]{5,90}-[0-9]{2}$/.test(op.ticker)||
        !Array.isArray(op.channels)||op.channels.length!==2||op.channels[0]!==LIFE||op.channels[1]!==BOOK)throw bad('channels');
@@ -125,11 +155,25 @@ export function kalshiFixedReader({httpsFetch=fetch,socketFactory,clock=Date.now
         if(!observer||done||op.signal?.aborted||retired.has(marketKey)||(started&&!verified)){finish(null);return;}
         const proof=await observer.observe(()=>null,op.signal);
         if(done)return;
-        const depth=observer.readCompletedDepth(proof,{ticker:target.ticker,side:target.side,
+        const readDepth=()=>observer.readCompletedDepth(proof,{ticker:target.ticker,side:target.side,
           limitTicks:target.limitTicks,contracts:target.contracts,nowMs:clock()});
+        const depth=readDepth();
         const sourceOk=started?verified&&proof.source==='REST_STATUS_STREAM_BOOK':proof.source==='STREAM';
         qualified=!combined.aborted&&!retired.has(marketKey)&&sourceOk&&proof.ready===true&&proof.meta?.strike===target.strike&&
           !terminal&&depth?.enough===true&&depth.executionAuthority==='NONE';
+        if(qualified&&slot&&!slot.closed){
+          slot.check=current=>{
+            if(!current||!Object.isFrozen(current)||!Object.isFrozen(proof)||
+               proof.executionAuthority!=='NONE'||retired.has(marketKey)||
+               !['ticker','exchangeIndex','openMs','closeMs','strike','side','limitTicks','contracts']
+                .every(k=>current[k]===target[k]))return false;
+            // Re-read the original observer-owned group at the current clock.
+            // A ready boolean cannot substitute for this exact report.
+            const latest=readDepth();
+            return latest?.enough===true&&latest.executionAuthority==='NONE'&&
+              latest.sourceAtMs===depth.sourceAtMs&&latest.bookSequence===depth.bookSequence;
+          };
+        }
         finish(null);
       };
       const cancel=()=>finish('cancelled'), timer=setTimeout(()=>{void extend().catch(()=>finish('observer_failure'));},timeoutMs);

@@ -86,9 +86,9 @@ export async function startPrivateReaderService(options){
        const grant=await options.recoverGap(subject,signal);
        if(!grant||grant.scope.ownerId!==subject||res.destroyed||signal.aborted||
           performance.now()>=until){if(!res.destroyed)json(res,403,{ok:false});return}
-       const reply=await grant.withConnection(()=>broker.openForVerifiedReader(
-           grant.reference,grant,grant.scope.ticker,signal));
-       if(!reply?.paired||reply.observationsVerified!==true||signal.aborted||performance.now()>=until){
+       const verified=await transport.verifyRecoveredPair(broker,grant,signal,until);
+       if(!verified||res.destroyed||options.brokerConfig.isOwnerScopeCurrent(grant.scope)!==true||
+          signal.aborted||performance.now()>=until){
          if(!res.destroyed)json(res,403,{ok:false});return;
        }
        json(res,200,{ok:true,paired:true,observationsVerified:true,executionAuthority:'NONE'});
