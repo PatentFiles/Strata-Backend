@@ -9,6 +9,7 @@ import { REVIEWED_RELEASE } from "./lib/strata/reviewedRelease";
 import { isV13DevelopmentStaged } from "./lib/v13DevelopmentStaging";
 import { startKalshiBrtiShadowFeed } from "./lib/kalshiBrtiShadowStream";
 import { recoverStartedStrikeSessions } from "./lib/strike/v4/ownerSession";
+import { recoverV5DataOnlySessions } from "./lib/strike/v5/dataOnlyOwnerSession";
 import { startStrikeLiveBrtiSampler } from "./lib/strike/v4/liveBrtiBuffer";
 import { startStrikeReadOnlyProbe } from "./lib/strike/v4/strikeReadOnlyProbe";
 import { startTriangulatedMarketObserver } from "./lib/strataResearchMarketObserver";
@@ -78,6 +79,10 @@ const server=app.listen(port, "0.0.0.0", (err) => {
       logger.error({ errorType: error instanceof Error ? error.name : "UnknownError" },
         "STRIKE owner-session recovery failed; stopped accounts stay stopped");
     });
+    void recoverV5DataOnlySessions(pool).catch((error: unknown) => {
+      logger.error({ errorType: error instanceof Error ? error.name : "UnknownError" },
+        "V5 DATA owner-start recovery failed; no unapproved sessions started");
+    });
     return;
   }
   startFeeArtifactMonitor();
@@ -134,6 +139,10 @@ const server=app.listen(port, "0.0.0.0", (err) => {
     void recoverStartedStrikeSessions(pool).catch((error: unknown) => {
       logger.error({ errorType: error instanceof Error ? error.name : "UnknownError" },
         "STRIKE owner-session recovery failed; stopped accounts stay stopped");
+    });
+    void recoverV5DataOnlySessions(pool).catch((error: unknown) => {
+      logger.error({ errorType: error instanceof Error ? error.name : "UnknownError" },
+        "V5 DATA owner-start recovery failed; no unapproved sessions started");
     });
   }
   // Research-only market-data sockets: default OFF; no trade/order authority.

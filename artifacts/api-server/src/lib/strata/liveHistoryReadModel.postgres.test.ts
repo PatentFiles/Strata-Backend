@@ -519,3 +519,33 @@ test('price-return telemetry remains inspectable without creating evaluations, p
  assert.deepEqual(after.summary,before.summary);
  assert.deepEqual(after.reasons,before.reasons);
 });
+
+test('V5 original market DATA remains auditable but never inflates trading performance',async()=>{
+ const range={from:new Date(now-60000).toISOString(),
+   to:new Date(now).toISOString(),limit:"100"};
+ const before=await readLiveHistory(owner,range);
+ const baseline=normalizeLiveDecision({...base,observedAtMs:now-6000,
+   reasonCode:"live_observation_only",market:"KXBTC15M-26DEC231215-15"})!;
+ const original={...baseline,strategy_version:"5.0.0-data",
+   strategy_parameter_hash:"4d65e5e370fc4b1cb003d13c9c0965736b2588c9868f9da702da862186078029",
+   facts:{botId:"strike-quantitative-v5-data",yesProbability:0.62,
+     strategyVersion:"5.0.0-data",remainingMs:120000,
+     executableYesPriceMicros:510000,executableNoPriceMicros:510000,
+     v5GenuineSource:true,ordersSubmitted:0,actualFillObserved:false}};
+ assert.equal(await writeLiveDecisionBatch(pool,[original]),1);
+ const after=await readLiveHistory(owner,range);
+ const found=after.rows.find(r=>r.row_id==="decision:"+original.id);
+ assert.ok(found);
+ assert.equal(found?.record_type,"LIVE_DECISION");
+ assert.equal(found?.strategy_version,"5.0.0-data");
+ assert.equal(found?.net_pnl_micros,null);
+ assert.equal(found?.submitted_orders,0);
+ assert.deepEqual(after.summary,before.summary,
+   "original DATA must not create trading evaluations, passes, fills, wins or P&L");
+ assert.deepEqual(after.reasons,before.reasons,
+   "frequent V5 DATA collection must not take over trade refusal statistics");
+ const exported=await readLiveHistoryExportBatch(owner,{
+   ...range,strategy:"5.0.0-data",recordType:"LIVE_DECISION"});
+ assert.equal(exported.rows.length,1);
+ assert.equal(exported.rows[0]?.row_id,"decision:"+original.id);
+});

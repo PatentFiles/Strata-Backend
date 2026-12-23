@@ -12,7 +12,7 @@ export type V5OriginalObservation = Readonly<{
   originalId:string; market:string; observedMs:number; closeMs:number;
   horizonSeconds:number; probabilityPpm:number; uncertaintyPpm:number;
   yesAskMicros:number; noAskMicros:number;
-  source:"OWNER_V4_1_IMMUTABLE_LIVE_DECISION";
+  source:"OWNER_V4_1_IMMUTABLE_LIVE_DECISION"|"OWNER_V5_DATA_ONLY_ORIGINAL";
   provenanceDigest:string; original:OriginalLiveDecision;
 }>;
 const TICKER=/^KXBTC15M-\d{2}(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{6}(?:-(00|15|30|45))?$/;
@@ -40,7 +40,7 @@ export function selectOriginalV5Observations(
     toleranceMs<0||toleranceMs>10_000)throw Error("v5_observation_horizon_invalid");
   const picked=new Map<string,V5OriginalObservation>();
   for(const row of records) {
-    if(!UUID.test(row.id)||row.strategy_version!=="4.1.0"||
+    if(!UUID.test(row.id)||!["4.1.0","5.0.0-data"].includes(row.strategy_version)||
       row.stage!=="OBSERVATION"||!["PASS","BLOCKED"].includes(row.outcome)||
       !TICKER.test(row.market_ticker))continue;
     const observedMs=time(row.observed_at),recordedMs=time(row.recorded_at);
@@ -48,7 +48,7 @@ export function selectOriginalV5Observations(
       recordedMs-observedMs>30_000||!row.facts||
       typeof row.facts!=="object"||Array.isArray(row.facts)||
       row.facts.marketTicker!==row.market_ticker||
-      row.facts.strategyVersion!=="4.1.0")continue;
+      row.facts.strategyVersion!==row.strategy_version)continue;
     const p=numericFact(row.facts,"yesProbability");
     const u=numericFact(row.facts,"modelUncertainty");
     const remaining=numericFact(row.facts,"remainingMs");
@@ -71,7 +71,7 @@ export function selectOriginalV5Observations(
       probabilityPpm:Math.round(p*1_000_000),
       uncertaintyPpm:Math.round(u*1_000_000),
       yesAskMicros:yes,noAskMicros:no,
-      source:"OWNER_V4_1_IMMUTABLE_LIVE_DECISION",
+      source:row.strategy_version==="4.1.0"?"OWNER_V4_1_IMMUTABLE_LIVE_DECISION":"OWNER_V5_DATA_ONLY_ORIGINAL",
       provenanceDigest:digest(original),original,
     };
     const prior=picked.get(row.market_ticker);
@@ -98,7 +98,7 @@ export async function readOriginalV5Observations(pool:Pick<Pool,"query">,
     "stage,outcome,reason_code,facts FROM private.strata_live_decision_log_v1 "+
     "WHERE execution_account_id=$1 AND owner_user_id=$2::uuid "+
     "AND observed_at >= $3 AND observed_at < $4 "+
-    "AND strategy_version='4.1.0' AND stage='OBSERVATION' "+
+    "AND strategy_version IN ('4.1.0','5.0.0-data') AND stage='OBSERVATION' "+
     "AND outcome IN ('PASS','BLOCKED') AND facts ? 'yesProbability' "+
     "ORDER BY observed_at,id LIMIT $5";
   const {rows}=await pool.query<OriginalLiveDecision>(sql,
@@ -127,11 +127,12 @@ export async function appendOriginalV5Observations(pool:Pool,
     "VALUES($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) "+
     "ON CONFLICT (execution_account_id,market_ticker,score_horizon_seconds) DO NOTHING";
   for(const row of samples) {
-    if(row.source!=="OWNER_V4_1_IMMUTABLE_LIVE_DECISION"||
+    if(!["OWNER_V4_1_IMMUTABLE_LIVE_DECISION","OWNER_V5_DATA_ONLY_ORIGINAL"].includes(row.source)||
       !TICKER.test(row.market)||!UUID.test(row.originalId)||
       !/^[a-f0-9]{64}$/.test(row.provenanceDigest)||
       row.provenanceDigest!==digest(row.original)||
-      row.original.market_ticker!==row.market||row.original.id!==row.originalId)
+      row.original.market_ticker!==row.market||row.original.id!==row.originalId||
+      (row.original.strategy_version==="5.0.0-data")!==(row.source==="OWNER_V5_DATA_ONLY_ORIGINAL"))
       throw Error("v5_source_original_evidence_changed");
     const source=selectOriginalV5Observations([row.original],
       row.horizonSeconds*1000,5_000)[0];

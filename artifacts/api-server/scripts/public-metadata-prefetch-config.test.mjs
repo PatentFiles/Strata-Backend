@@ -22,10 +22,15 @@ const bundled=await build({entryPoints:[entry],bundle:true,write:false,platform:
   plugins:[{name:"offline-construction-dependencies",setup(b){
     b.onResolve({filter:/warren-runtime\/v1\/strata\/personalExecutionSupervisor$/},()=>({path:'warren-supervisor',namespace:'offline'}));
     b.onResolve({filter:/strike\/v4\/ownerSession$/},()=>({path:'strike-session',namespace:'offline'}));
+    // DATA collector is an independently tested, NO-ORDER owner session.
+    // This configuration test stubs both Warren session factories, not the
+    // policy/parser that it is testing; no worker source is imported here.
+    b.onResolve({filter:/strike\/v5\/dataOnlyOwnerSession$/},()=>({path:'v5-data-session',namespace:'offline'}));
     b.onResolve({filter:/^(?:@workspace\/db|\.\/personalExecutionSupervisor|\.\/userScopeDatabase)$/},args=>({path:args.path,namespace:"offline"}));
     b.onLoad({filter:/.*/,namespace:"offline"},args=>({loader:"js",contents:
       args.path==="@workspace/db" ? `export const pool=Object.freeze({offlinePool:true});` :
       args.path==="strike-session" ? `export function createStrikeOwnerSession(){return Object.freeze({session:true,strike:true});}` :
+      args.path==="v5-data-session" ? `export function createV5DataOnlyOwnerSession(){return Object.freeze({session:true,noOrders:true,v5DataOnly:true});}` :
       (args.path==="./personalExecutionSupervisor"||args.path==="warren-supervisor") ? `
         export function createProductionPersonalSession(pool,options={}) {
           globalThis.calls.push({kind:"supervisor",pool,options});

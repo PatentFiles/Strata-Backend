@@ -2,8 +2,8 @@ import {hasRecordedOwnerPolicyApproval} from './ownerApprovedPolicyRenewal';
 import {randomUUID} from 'node:crypto';
 import {WARREN_BOT,WARREN_BOT_HASH} from './warrenBotIdentity';
 export {WARREN_BOT,WARREN_BOT_HASH} from './warrenBotIdentity';
-import {LEGACY_WARREN_BOT,STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH,warrenCatalogFingerprint} from './warrenStrikeIdentity';
-export {LEGACY_WARREN_BOT,STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH} from './warrenStrikeIdentity';
+import {LEGACY_WARREN_BOT,STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH,WARREN_V5_DATA_BOT_ID,WARREN_V5_DATA_PARAMETER_HASH,warrenCatalogFingerprint} from './warrenStrikeIdentity';
+export {LEGACY_WARREN_BOT,STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH,WARREN_V5_DATA_BOT_ID,WARREN_V5_DATA_PARAMETER_HASH} from './warrenStrikeIdentity';
 
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET} from '@workspace/v13-strategy';
 import {WARREN_BUFFETT_SPEC} from './warrenBuffett';
@@ -23,12 +23,12 @@ export function qualifiedWarrenRelease(sha=deployedGitSha(),env=process.env):boo
  return env.NODE_ENV==='production'&&env.STRATA_WARREN_BUFFETT_LIVE_ENABLED==='true'&&
   SHA.test(sha)&&env.STRATA_WARREN_BUFFETT_LIVE_SHA===sha&&env.RAILWAY_GIT_COMMIT_SHA===sha;
 }
-export async function readRuntimeBotChoice(db:Q,owner:string,account:string,policyHash:string,sha:string):Promise<typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT>{
+export async function readRuntimeBotChoice(db:Q,owner:string,account:string,policyHash:string,sha:string):Promise<typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID>{
  if(!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
  const r=await db.query(`SELECT bot_id,bot_fingerprint,policy_hash,release_sha FROM private.strata_owner_bot_selection WHERE owner_user_id=$1::uuid AND execution_account_id=$2 LIMIT 2`,[owner,account]);
  return verifiedBotChoice(r.rows,owner,policyHash,sha);
 }
-export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,policyHash:string,sha:string):typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT{
+export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,policyHash:string,sha:string):typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID{
  if(!Array.isArray(rows)||!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
  if(!rows.length)return CHAMPION_BOT; // Historical owners remain on the immutable original champion.
  if(rows.length!==1)throw Error('bot_runtime_selection_ambiguous');
@@ -36,8 +36,8 @@ export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,pol
  if(!hash||s.bot_fingerprint!==hash||s.policy_hash!==policyHash||s.release_sha!==sha)throw Error('bot_runtime_selection_stale');
  // Saved legacy identity stays readable for attribution, frozen-engine tests and
  // rollback. Owner ARM/START still refuse it and never fall back to STRIKE.
- if(s.bot_id!==CHAMPION_BOT&&s.bot_id!==STRIKE_WARREN_BOT&&s.bot_id!==LEGACY_WARREN_BOT)throw Error('bot_runtime_selection_unrecognized');
- return s.bot_id as typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT;
+ if(s.bot_id!==CHAMPION_BOT&&s.bot_id!==STRIKE_WARREN_BOT&&s.bot_id!==LEGACY_WARREN_BOT&&s.bot_id!==WARREN_V5_DATA_BOT_ID)throw Error('bot_runtime_selection_unrecognized');
+ return s.bot_id as typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID;
 }
 export async function assertOwnedBotAtOrder(db:Q,owner:string,account:string,policyHash:string,sha:string,bot:string):Promise<void>{
  const live=await readRuntimeBotChoice(db,owner,account,policyHash,sha);
@@ -143,7 +143,8 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
    String(a.reserved_micros)!=='0'?'owner_bot_cash_reserved':!flat?'owner_bot_unresolved_exposure':
    !fresh?'owner_bot_cash_reconciliation_stale':'owner_bot_change_not_ready',
   bots:[{id:CHAMPION_BOT,name:'C52/C53',parameterHash:V13_CHAMPION_PARAMETER_HASH,status:'LIVE_QUALIFIED',description:'Brady original: immutable C52/C53.'},
-  {id:STRIKE_WARREN_BOT,name:'Warren Buffett',parameterHash:STRIKE_WARREN_BOT_HASH,status:'LIVE_QUALIFIED',description:'STRIKE V4 quantitative algorithm. Independent of C52/C53 crossing, delayed confirmation and 52/53-cent ceilings.'}]};
+  {id:STRIKE_WARREN_BOT,name:'Warren Buffett',parameterHash:STRIKE_WARREN_BOT_HASH,status:'LIVE_QUALIFIED',description:'STRIKE V4 quantitative algorithm. Independent of C52/C53 crossing, delayed confirmation and 52/53-cent ceilings.'},
+  {id:WARREN_V5_DATA_BOT_ID,name:'Warren V5 Data Collection (No Orders)',parameterHash:WARREN_V5_DATA_PARAMETER_HASH,status:'DATA_COLLECTION_ONLY',description:'Records original live Kalshi and BRTI observations. No private key, order submission or financial writes. Funded V5 requires a separate future release.'}]};
 }
 
 export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
@@ -155,7 +156,7 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
   Object.keys(b).sort().join(',')!=='botId,confirmation,expectedPolicyHash,expectedRevision,expectedSha,requestId')
   return error('bot_exact_owner_selection_consent_required');
  if(bot===LEGACY_WARREN_BOT||bot===WARREN_BOT)return error('warren_legacy_not_selectable');
- if(bot!==CHAMPION_BOT&&bot!==STRIKE_WARREN_BOT)return error('bot_exact_owner_selection_consent_required');
+ if(bot!==CHAMPION_BOT&&bot!==STRIKE_WARREN_BOT&&bot!==WARREN_V5_DATA_BOT_ID)return error('bot_exact_owner_selection_consent_required');
  let tx:Awaited<ReturnType<Db['connect']>>|null=null,committed=false,commitAttempted=false;
  try{
   tx=await db.connect();await tx.query('BEGIN ISOLATION LEVEL SERIALIZABLE');

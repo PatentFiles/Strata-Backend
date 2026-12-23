@@ -1,5 +1,5 @@
 import type {PersonalSessionControl} from './personalExecutionSupervisor';
-import {ownedRuntimeBot,CHAMPION_RUNTIME_BOT,STRIKE_RUNTIME_BOT,WARREN_RUNTIME_BOT,type RuntimeBotId,type RuntimeScopeDb} from './ownedRuntimeScope';
+import {ownedRuntimeBot,CHAMPION_RUNTIME_BOT,STRIKE_RUNTIME_BOT,WARREN_RUNTIME_BOT,V5_DATA_RUNTIME_BOT,type RuntimeBotId,type RuntimeScopeDb} from './ownedRuntimeScope';
 type Start=Parameters<PersonalSessionControl['start']>[0];
 type Pending={owner:string;cancelled:boolean;engine?:PersonalSessionControl};
 const refused=(reason:string)=>({ok:false,reason,workerStarted:false});
@@ -8,11 +8,12 @@ const refused=(reason:string)=>({ok:false,reason,workerStarted:false});
 const unavailableStrike:PersonalSessionControl={isScheduled:()=>false,start:async()=>({ok:false,reason:'strike_engine_unavailable',workerStarted:false}),
  stop:async()=>({workerStopped:true,managingExposure:false}),stopOwner:async()=>({workerStopped:true,managingExposure:false}),
  quiesce:async()=>({stopped:true,managingExposure:false})};
-export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessionControl,warren:PersonalSessionControl,strike:PersonalSessionControl=unavailableStrike):PersonalSessionControl{
- const engines=[champion,warren,strike] as const,pending=new Map<string,Pending>();
+export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessionControl,warren:PersonalSessionControl,
+ strike:PersonalSessionControl=unavailableStrike,v5Data:PersonalSessionControl=unavailableStrike):PersonalSessionControl{
+ const engines=[champion,warren,strike,v5Data] as const,pending=new Map<string,Pending>();
  let closing=false;const ownerStops=new Map<string,number>();
  const active=(owner:string,account:string)=>engines.filter(e=>e.isScheduled(owner,account));
- const select=(bot:RuntimeBotId)=>bot===STRIKE_RUNTIME_BOT?strike:bot===CHAMPION_RUNTIME_BOT?champion:null;
+ const select=(bot:RuntimeBotId)=>bot===STRIKE_RUNTIME_BOT?strike:bot===V5_DATA_RUNTIME_BOT?v5Data:bot===CHAMPION_RUNTIME_BOT?champion:null;
  return {
   isScheduled:(owner,account)=>active(owner,account).length>0,
   async start(input:Start){
