@@ -12,6 +12,9 @@ on:
       - 'artifacts/api-server/src/lib/strata/capitalCreditDiagnostic*'
       - 'artifacts/api-server/src/lib/kalshiAccountClient.ts'
       - 'artifacts/api-server/src/lib/strata/ownerCommissioningFinancialChecks*'
+      - 'artifacts/api-server/src/lib/strata/historicalExitRolloutDiagnosis*'
+      - 'artifacts/api-server/src/lib/strata/ownerCommissioningCashTransition.ts'
+      - 'artifacts/api-server/src/lib/strata/dischargedExposureProjection.postgres.test.ts'
       - 'artifacts/api-server/src/lib/strata/ownerDurableStakePolicy*'
       - 'artifacts/api-server/src/lib/strata/ownerStakePolicyAmendment*'
       - 'artifacts/api-server/src/lib/strata/cashTransferPolicy*'
@@ -91,8 +94,8 @@ jobs:
       - name: Owner financial evidence continuation and signed proof safety
         working-directory: artifacts/api-server
         run: |
-          pnpm exec esbuild src/lib/strata/ownerCommissioningFinancialChecks.test.ts src/lib/strata/ownerSignedExchangeReleaseProof.test.ts --bundle --platform=node --format=cjs --outdir=dist/onboarding-financial --out-extension:.js=.cjs --external:pg-native --external:pdfjs-dist --external:pino --external:pino-pretty
-          node --test dist/onboarding-financial/ownerCommissioningFinancialChecks.test.cjs dist/onboarding-financial/ownerSignedExchangeReleaseProof.test.cjs
+          pnpm exec esbuild src/lib/strata/ownerCommissioningFinancialChecks.test.ts src/lib/strata/ownerSignedExchangeReleaseProof.test.ts src/lib/strata/historicalExitRolloutDiagnosis.test.ts --bundle --platform=node --format=cjs --outdir=dist/onboarding-financial --out-extension:.js=.cjs --external:pg-native --external:pdfjs-dist --external:pino --external:pino-pretty
+          node --test dist/onboarding-financial/ownerCommissioningFinancialChecks.test.cjs dist/onboarding-financial/ownerSignedExchangeReleaseProof.test.cjs dist/onboarding-financial/historicalExitRolloutDiagnosis.test.cjs
       - name: Two new customers, native owner admission and cross-tenant refusal
         working-directory: artifacts/api-server
         run: |
