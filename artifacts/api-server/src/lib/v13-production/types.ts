@@ -25,8 +25,11 @@ export const cents = (micros: bigint): number => {
 export type Identity = { subaccount: number; exchangeIndex: number; keyFingerprint: string };
 export type Request = {
   market: string; side: "YES" | "NO"; action: "BUY" | "SELL";
-  limitMicros: number; timeInForce: "IOC";
+  // V5 GTC is an independently reviewed, owner-scoped production intent.
+  // Legacy order transports still explicitly require IOC and cannot send GTC.
+  limitMicros: number; timeInForce: "IOC" | "GTC";
   reduceOnly: boolean; clientOrderId: string;
+  postOnly?: true; expirationTimeMs?: number;
 } & ({contracts:number;quantityVersion?:never;quantityHundredths?:never}|
  {action:"SELL";reduceOnly:true;contracts?:never;quantityVersion:"EXIT_HUNDREDTHS_V1";quantityHundredths:string});
 export type EntryPrepareMarketContext=Readonly<{

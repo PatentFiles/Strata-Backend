@@ -81,7 +81,12 @@ try {
       entryPoints: ['src/lib/strike/v5/venueFillHistory.test.ts'],
       bundle: true, platform: 'node', format: 'cjs', outfile: fillDest,
       logLevel: 'warning' });
-    const test = spawnSync(process.execPath, ['--test', dest, makerDest, bridgeDest, fillDest, join(home, 'recordedHistory.test.mjs')],
+    const releaseDest = join(temporary, 'qualification.test.cjs');
+    buildSync({absWorkingDir:api,
+      entryPoints:['src/lib/strike/v5/qualification.test.ts'],
+      bundle:true,platform:'node',format:'cjs',outfile:releaseDest,
+      logLevel:'warning'});
+    const test = spawnSync(process.execPath, ['--test', dest, makerDest, bridgeDest, fillDest, releaseDest, join(home, 'recordedHistory.test.mjs')],
       { stdio: 'inherit', cwd: api });
     process.exitCode = test.status ?? 1;
   } else if (cmd === 'validate-history-csv' && args.length === 2) {

@@ -23,8 +23,10 @@ const connection='33333333-3333-4333-8333-333333333333',provider='44444444-4444-
 const account='unknown-recovery-synthetic';
 const material={keyId:'synthetic-only',privateKey:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}).toString()};
 const fingerprint=dedicatedSignerFingerprint(material.keyId,material.privateKey)!;
-const request:Request={market:'KXBTC15M-SYNTHETIC',side:'NO',action:'BUY',contracts:3,limitMicros:430000,
- timeInForce:'IOC',reduceOnly:false,clientOrderId:'synthetic-client'};
+// Keep the frozen V1 regression fixture statically IOC even as current V13
+// gains a separately versioned V5 GTC request variant.
+const request={market:'KXBTC15M-SYNTHETIC',side:'NO',action:'BUY',contracts:3,limitMicros:430000,
+ timeInForce:'IOC',reduceOnly:false,clientOrderId:'synthetic-client'} satisfies Request;
 const initial={ownerId:owner,targetIntentId:target,confirmation:OWNER_UNKNOWN_ACCOUNTING_CONFIRMATION};
 const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(r=>{resolve=r;});return {promise,resolve};};
 const delay=(ms:number)=>new Promise(r=>setTimeout(r,ms));
