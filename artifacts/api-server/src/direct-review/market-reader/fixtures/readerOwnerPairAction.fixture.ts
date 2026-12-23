@@ -42,7 +42,7 @@ const provisionId = 'synthetic-provision-demo',
 const reply = (url: string, body: object, status = 200) =>
   Object.defineProperty(Response.json(body, { status }), 'url', { value: url });
 
-test('private Unix owner action: exact reconciled session, one current grant and a single verified subscription pair', async () => {
+test('private Unix owner action: exact reconciled session, one current grant and a single verified subscription pair', async (context) => {
   assert.equal(process.env.NODE_ENV, 'test');
   assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED, 'true');
   for (const key of [
@@ -58,8 +58,15 @@ test('private Unix owner action: exact reconciled session, one current grant and
   const apiRoot = process.cwd();
   const releaseSha = verifiedFixtureRelease();
   const scenario = process.env.FIXTURE_PAIR_CASE;
-  assert.ok(scenario && ['approved', 'revoked', 'restart', 'gap', 'gap-inventory', 'gap-revoked', 'gap-restart', 'gap-ack', 'gap-repeat', 'gap-late', 'gap-terminal', 'gap-inflight', 'gap-preapproved', 'gap-stale', 'gap-malformed', 'gap-regressed', 'gap-clock', 'gap-foreign', 'gap-predecessor', 'gap-wrong'].includes(scenario));
+  assert.ok(scenario && ['approved', 'revoked', 'restart', 'gap', 'gap-inventory', 'gap-revoked', 'gap-restart', 'gap-ack', 'gap-repeat', 'gap-late', 'gap-terminal', 'gap-inflight', 'gap-preapproved', 'gap-stale', 'gap-malformed', 'gap-regressed', 'gap-clock', 'gap-foreign', 'gap-predecessor', 'gap-wrong', 'gap-expired-after-close'].includes(scenario));
   const recovery = scenario.startsWith('gap');
+  // Advance only the fixture wall clock after the recovered book is complete.
+  // Keep real elapsed time, all stream deadlines and database clocks intact.
+  let ageAfterClose = 0;
+  if (scenario === 'gap-expired-after-close') {
+    const wallClock = Date.now;
+    context.mock.method(Date, 'now', () => wallClock() + ageAfterClose);
+  }
   const root = process.env.SCRATCH;
   assert.ok(root && root === (await realpath(root)));
   for (const path of [root, join(root, 'pg')]) {
@@ -303,6 +310,7 @@ test('private Unix owner action: exact reconciled session, one current grant and
       send: (s: string) => subscriptions.push(JSON.parse(s)),
       close: () => {
         closed++;
+        if (closed === 2 && scenario === 'gap-expired-after-close') ageAfterClose = 5001;
       },
     }) as unknown as WebSocket;
   };
@@ -679,8 +687,9 @@ test('private Unix owner action: exact reconciled session, one current grant and
       const elapsedMs=+(performance.now()-t0).toFixed(3);
       const statuses=results.map(r=>r.status).sort();
       const success=scenario==='gap';
-      const claim=['gap','gap-repeat','gap-ack','gap-inventory','gap-inflight'].includes(scenario);
+      const claim=['gap','gap-repeat','gap-ack','gap-inventory','gap-inflight','gap-expired-after-close'].includes(scenario);
       const newPair=claim && scenario!=='gap-inventory';
+      if (scenario === 'gap-expired-after-close') assert.equal(ageAfterClose, 5001);
       const claimCount=await claims();
       console.log('RECOVERY_OBSERVED', JSON.stringify({scenario,statuses,elapsedMs,posts,reads,pairs,closed,claimCount}));
       assert.deepEqual(statuses,success?[200,403]:[403,403]);
