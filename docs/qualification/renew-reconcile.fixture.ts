@@ -70,7 +70,29 @@ await c.query(`ALTER TABLE private.kalshi_account_worker_lease ADD released_at t
  public.v13_production_intent,public.v13_production_observation,public.v13_production_position TO maintenance_fixture`);
 await c.query(text('renewal-inbox.review'));
 const reader=await client('maintenance_fixture');
-await c.query('GRANT SELECT ON private.renewal_challenge_v1 TO maintenance_fixture; GRANT INSERT ON private.renewal_observation_v1 TO maintenance_fixture;');
+// Only the local cluster under this fixture's Unix socket accepts this synthetic login.
+await c.query(`CREATE SCHEMA vault;
+ CREATE VIEW vault.decrypted_secrets AS SELECT NULL::text AS unavailable WHERE false;
+ CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql SECURITY INVOKER AS 'SELECT NULL::uuid';`);
+const roleSql=text('renewal-delivery-role.review');
+// The disposable stubs initially inherit PostgreSQL's PUBLIC EXECUTE default.
+// Prove the installer rolls back on that drift before matching the live ACL.
+await assert.rejects(c.query(roleSql),/delivery_scope_unverified/);
+await c.query('ROLLBACK');
+assert.equal((await c.query("SELECT to_regrole('strata_renewal_delivery_v1') r")).rows[0].r,null);
+await c.query('REVOKE EXECUTE ON FUNCTION private.strata_has_economic_exit_discharge(text,text) FROM PUBLIC; GRANT EXECUTE ON FUNCTION private.strata_has_economic_exit_discharge(text,text) TO maintenance_fixture');
+if((await c.query("SELECT to_regprocedure('private.strata_reserve_member_read_token(integer)') fn")).rows[0].fn)
+ await c.query('REVOKE EXECUTE ON FUNCTION private.strata_reserve_member_read_token(integer) FROM PUBLIC; GRANT EXECUTE ON FUNCTION private.strata_reserve_member_read_token(integer) TO maintenance_fixture');
+await c.query(roleSql);
+const role=await c.query(`SELECT oid,rolcanlogin,rolconnlimit FROM pg_roles WHERE rolname='strata_renewal_delivery_v1'`);
+assert.equal(role.rowCount,1);assert.equal(role.rows[0].rolcanlogin,false);assert.equal(role.rows[0].rolconnlimit,1);
+await assert.rejects(client('strata_renewal_delivery_v1'),/not permitted to log in/);
+await assert.rejects(c.query(roleSql),/fresh_managed_delivery_identity_required/);
+await c.query('ROLLBACK');
+assert.equal((await c.query("SELECT current_setting('cluster_name')='isolated_scoped_renewal' AND inet_server_addr() IS NULL AND current_setting('listen_addresses')='' ok")).rows[0].ok,true);
+await c.query("ALTER ROLE strata_renewal_delivery_v1 LOGIN");
+const proofOid=(await reader.query('SELECT session_user::regrole::oid oid')).rows[0].oid;
+const loginOid=role.rows[0].oid;
 await c.query('INSERT INTO auth.users(id,email_confirmed_at,banned_until) VALUES($1,now(),NULL)',[owner]);
 await c.query("INSERT INTO public.financial_accounts VALUES($1,$2,'kalshi')",[finance,owner]);
 await c.query('INSERT INTO private.provider_connections VALUES($1,$2,$3)',[provider,finance,vault]);
@@ -93,7 +115,7 @@ const previous=(await c.query(`INSERT INTO private.strata_direct_review_custody_
 const p={old,next,until,expired,previous,source:h('review'),revision:__STRATA_RENEWAL_BUILD__.revision};
 const select=async(conn:Client,id=account)=>conn.query("SELECT set_config('strata.direct_review_account',$1,false)",[id]);
 await select(c);
-const results:string[]=[];
+const results:string[]=['unexpected-public-execute-rollback','reserved-login-disabled','duplicate-install-refused'];
 const refuse=async(name:string,fn:()=>Promise<unknown>,re:RegExp)=>{await assert.rejects(fn,re);results.push(name)};
 const snapshot=async()=>(await c.query(`SELECT
   (SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM public.v13_production_account a) accounts,
@@ -105,7 +127,7 @@ const snapshot=async()=>(await c.query(`SELECT
 const before=await snapshot();
 const b=__STRATA_RENEWAL_BUILD__;
 const observerBundle=h(readFileSync(workerPath));
-const pinBuilder=async()=>({revision:b.revision,tree:b.tree,login:'maintenance_fixture',source:p.source,issuerBundle:h('synthetic-issuer'),observerBundle,
+const pinBuilder=async()=>({revision:b.revision,tree:b.tree,login:'strata_renewal_delivery_v1',loginOid,proofLogin:'maintenance_fixture',proofOid,source:p.source,issuerBundle:h('synthetic-issuer'),observerBundle,
  host:'disposable.invalid',spki:(await ask({cmd:'next'})).spki});
 const plan=async(pin:any,conn=c)=>{
  const r=await reviewStoppedRenewal(conn,p,pin);assert.equal(r.kind,'PREVIEW');
@@ -120,6 +142,62 @@ const consume=(r:any,conn=c)=>reviewStoppedRenewal(conn,p,r.pin,'consume',r.nonc
 const readback=(r:any,conn=c)=>reviewStoppedRenewal(conn,p,r.pin,'readback',r.nonce);
 const trial=async()=>{const t=await issue();assert.equal((await ask(t)).status,'OBSERVATION_ONLY');return t};
 const initial=await pinBuilder();
+const {verifyPair}=await import('./renewal-wire.review');
+await refuse('same-session',()=>verifyPair(reader,reader,initial),/separate_sessions_required/);
+const dl=await client(initial.login);
+await refuse('wrong-observer-artifact',()=>verifyPair(reader,dl,initial),/observer_bundle_changed/);
+await refuse('operator-as-proof',()=>verifyPair(dl,c,initial),/observer_bundle_changed/);
+await refuse('delivery-as-operator',()=>reviewStoppedRenewal(dl,p,initial),/unverified_channel/);
+await refuse('no-challenge-on-proof',()=>reader.query('SELECT * FROM private.renewal_challenge_v1'),/permission denied/);
+await refuse('no-publish-on-proof',()=>reader.query('INSERT INTO private.renewal_observation_v1 DEFAULT VALUES'),/permission denied/);
+for(const [label,statement] of [
+ ['delivery-no-credentials','SELECT * FROM private.kalshi_connection_credentials'],
+ ['delivery-no-vault','SELECT * FROM vault.decrypted_secrets'],
+ ['delivery-no-auth','SELECT auth.uid()'],
+ ['delivery-no-account','SELECT * FROM public.v13_production_account'],
+ ['delivery-no-lease','UPDATE private.kalshi_account_worker_lease SET fencing_token=fencing_token'],
+ ['delivery-no-claim','SELECT * FROM private.renewal_claim_v1'],
+ ['delivery-no-consume','INSERT INTO private.renewal_consumed_v1 DEFAULT VALUES'],
+ ['delivery-no-custody','SELECT * FROM private.strata_direct_review_custody_v1'],
+ ['delivery-no-runtime','SET ROLE strata_api_runtime']
+])await refuse(label,()=>dl.query(statement),/permission denied/);
+await dl.end();
+assert.equal((await ask({cmd:'swapped',pin:initial})).refused,'unverified_channel');
+results.push('swapped-authorities');
+await refuse('same-role',()=>reviewStoppedRenewal(c,p,{...initial,proofLogin:initial.login}),/build_unverified/);
+await refuse('same-oid',()=>reviewStoppedRenewal(c,p,{...initial,proofOid:loginOid}),/build_unverified/);
+await refuse('lost-source-oid',()=>reviewStoppedRenewal(c,p,{...initial,proofOid:undefined}),/build_unverified/);
+for(const [label,patch] of [['changed-proof-oid',{proofOid:1}],['changed-delivery-oid',{loginOid:1}],['wrong-proof-host',{proofLogin:'postgres'}]] as const){
+ const altered={...initial,...patch};
+ await plan(altered);
+ await refuse(label,()=>reviewStoppedRenewal(c,p,altered,'challenge'),/observer_login_unverified/);
+}
+await plan(initial);
+for(const [label,grant,revoke] of [
+ ['auth-namespace','GRANT USAGE ON SCHEMA auth TO strata_renewal_delivery_v1','REVOKE USAGE ON SCHEMA auth FROM strata_renewal_delivery_v1'],
+ ['inactive-delivery','ALTER ROLE strata_renewal_delivery_v1 NOLOGIN','ALTER ROLE strata_renewal_delivery_v1 LOGIN'],
+ ['changed-connection-budget','ALTER ROLE strata_renewal_delivery_v1 CONNECTION LIMIT 2','ALTER ROLE strata_renewal_delivery_v1 CONNECTION LIMIT 1'],
+ ['runtime-membership','GRANT strata_api_runtime TO strata_renewal_delivery_v1','REVOKE strata_api_runtime FROM strata_renewal_delivery_v1'],
+ ['column-grant','GRANT SELECT(id) ON public.v13_production_account TO strata_renewal_delivery_v1','REVOKE SELECT(id) ON public.v13_production_account FROM strata_renewal_delivery_v1'],
+ ['third-party-column','GRANT SELECT(nonce) ON private.renewal_claim_v1 TO anon','REVOKE SELECT(nonce) ON private.renewal_claim_v1 FROM anon'],
+ ['incomplete-retention',
+  'DROP TRIGGER retain ON private.renewal_consumed_v1; CREATE TRIGGER retain BEFORE UPDATE ON private.renewal_consumed_v1 FOR EACH STATEMENT EXECUTE FUNCTION private.renewal_immutable_v1()',
+  'DROP TRIGGER retain ON private.renewal_consumed_v1; CREATE TRIGGER retain BEFORE UPDATE OR DELETE OR TRUNCATE ON private.renewal_consumed_v1 FOR EACH STATEMENT EXECUTE FUNCTION private.renewal_immutable_v1()'],
+ ['changed-trigger-function',
+  "CREATE OR REPLACE FUNCTION private.renewal_immutable_v1() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$ BEGIN RAISE EXCEPTION 'changed_fixture'; END $$",
+  "CREATE OR REPLACE FUNCTION private.renewal_immutable_v1() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$ BEGIN RAISE EXCEPTION 'immutable_renewal'; END $$"],
+ ['extra-role','GRANT SELECT ON private.renewal_challenge_v1 TO maintenance_fixture','REVOKE SELECT ON private.renewal_challenge_v1 FROM maintenance_fixture'],
+ ['scope-broadened','CREATE POLICY unexpected ON private.renewal_challenge_v1 USING(true)','DROP POLICY unexpected ON private.renewal_challenge_v1']
+]){
+ await c.query(grant);
+ await refuse(label,()=>reviewStoppedRenewal(c,p,initial,'challenge'),/observer_login_unverified/);
+ await c.query(revoke);
+}
+await c.query("RESET strata.reviewed_renewal_digest");
+const changedGrant=await trial();
+await c.query('REVOKE INSERT ON private.renewal_observation_v1 FROM strata_renewal_delivery_v1');
+await refuse('revocation-before-claim',()=>consume(changedGrant),/signed_flatness_required/);
+await c.query('GRANT INSERT ON private.renewal_observation_v1 TO strata_renewal_delivery_v1');
 await refuse('restricted-no-managed',()=>reviewStoppedRenewal(reader,p,initial),/unverified_channel/);
 await refuse('no-operator-authorization',()=>reviewStoppedRenewal(c,p,initial,'challenge'),/explicit_operator/);
 await refuse('no-claim-reader',()=>reader.query('SELECT * FROM private.renewal_claim_v1'),/permission denied/);
@@ -137,8 +215,10 @@ for(const [name,change] of [['account-history',{mode:'incomplete'}],['cash-misma
  await assert.rejects(()=>consume(t),/signed_flatness_required/);
 }
 const forgery=await issue();
-await reader.query(`INSERT INTO private.renewal_observation_v1 VALUES($1, floor(extract(epoch FROM clock_timestamp())*1000),$2,$3,$4)`,
+const compromised=await client(initial.login);
+await compromised.query(`INSERT INTO private.renewal_observation_v1 VALUES($1, floor(extract(epoch FROM clock_timestamp())*1000),$2,$3,$4)`,
  [forgery.nonce,h('fake'),h('fake'),'0'.repeat(128)]);
+await compromised.end();
 await refuse('authenticated-login-alone-insufficient',()=>consume(forgery),/signed_flatness_required/);
 assert.deepEqual(await snapshot(),before);
 const stale=await trial();

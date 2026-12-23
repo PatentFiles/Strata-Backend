@@ -16,17 +16,31 @@ The ordinary application and approval service do not import them. No account can
   row, ambient runtime login or a log message. The human-selected, exact technical
   renewal digest and correct account scope are separate from exchange evidence.
   No owner decision is created or modified.
-* Two separate authenticated PostgreSQL sessions on the same primary work
-  without mixed credentials. The restricted login must already be entitled
-  to use the server's existing signed-proof reader. No schema or identity from
-  the retired deployment maintenance protocol is activated. The four new private
-  relations are append-only, RLS-enabled and owned by the controlled installer.
-  The schema supplies no new reader grants. After approval, the only additional
-  rights to assess are SELECT on private.renewal_challenge_v1 and INSERT on
-  private.renewal_observation_v1 for the single reviewed restricted login.
-  The session user, OID, time, exact public key, signed bytes and plan all bind.
-  Do not grant any access to claim or consumed receipts to this login. Neither
-  existing private approval-service role gets new rights.
+* Version 2 requires three separately authenticated direct connections to the
+  same primary. The trusted host retains its existing proof and quota session.
+  A dedicated delivery session can read only its five-second challenge and
+  insert only a matching observation. The managed operator alone redeems it.
+  Never share the existing application login with the delivery session.
+  The proof host gains no inbox permissions. Both names and role OIDs, the
+  verified host, exact build, key and scope bind the approval digest. Old plans
+  are incompatible. No execution or approval-service roles gain privileges.
+* After protected review, the managed installer can reserve the disabled
+  transport identity with renewal-delivery-role.review.sql on an empty inbox.
+  Validate the role profile and journal the OID. Existing roles, changed RLS,
+  extra grants and unexpected membership cause a rollback. The role is created
+  with NOLOGIN, a null password and connection limit one. Only the disposable
+  fixture permits a local test login. The production custodian must separately
+  configure sealed delivery credentials for the proof host and validate actual
+  direct TLS sessions before activation. Never supply credentials in a plan,
+  logs, Git or the approval service. Leave the role disabled on any failure.
+  Keep all handoff records, including after a lost reply. The bundled profile
+  is SELECT-only and rechecks the role when issuing, publishing and consuming.
+* The host passes the delivery connection first and proof connection second to
+  restrictedHandoff().observe(delivery,proof,pin,approvedPlan), using the same
+  handoff instance whose public key was verified out of band. Pin fields login
+  and loginOid identify delivery. proofLogin and proofOid identify the already
+  approved signed reader. The operator uses its own third connection. It never
+  receives a provider credential or a connection for either host identity.
 * Separate direct authenticated managed operator only. Match backend and issuer
   Git revision, tree, provider, private bundle and source digests to independently
   checked build records. The candidate has no fixed past production release pin.
@@ -80,6 +94,7 @@ run these commands from the repository root.
     bash docs/qualification/renewal-quota.sh /absolute/node /absolute/pg17/bin
     bash docs/qualification/renew-reconcile.sh /absolute/node /absolute/pg17/bin
     bash docs/qualification/renewal-integration.sh /absolute/node /absolute/pg17/bin
+    bash docs/qualification/renewal-delivery-integration.sh /absolute/node /absolute/pg17/bin
 
 The quota fixture uses synthetic signing material and a local response
 transport. It checks the original balance and member budget reservations on
@@ -94,8 +109,8 @@ monotonic process elapsed time and the database clock.
 A passing fixture proves neither real account
 coverage nor end-to-end production timing.
 
-Before any activation, verify the restricted observer's live session under
-host-verified direct TLS and its original quota access. Verify the independent
+Before activation, verify both host sessions under direct TLS with hostname
+checks, signed-reader quota access and delivery isolation. Verify the independent
 operator session, the exact scoped plan approval, and the authenticated
 delivery of the one-use observer public key. The existing Wallets diagnostic
 has no challenge binding. It cannot substitute for this observation. The

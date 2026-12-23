@@ -3,7 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 type Client={getTransactionStatus():string|null;query<T=Record<string,unknown>>(sql:string,params?:unknown[]):Promise<{rowCount:number|null;rows:T[]}>};
-import {authenticated,channel,loginSql,type Pin,type Observation,type Challenge} from './renewal-wire.review';
+import {authenticated,channel,loginSql,ids,type Pin,type Observation,type Challenge} from './renewal-wire.review';
 import {readNeverPostedReleaseHistory} from '../../artifacts/api-server/src/lib/strata/neverPostedReleaseHistory';
 
 declare const __STRATA_SCOPED_RENEWAL_REVIEW__:boolean;
@@ -124,7 +124,7 @@ async function guard(client:Client,write=false){
 
 const linked=`SELECT c.*,o.observed_ms,o.history,o.snapshot,o.sig FROM private.renewal_challenge_v1 c
  JOIN private.renewal_observation_v1 o USING(nonce)
- JOIN (${loginSql}) r ON r.oid=c.login_id
+ JOIN (${loginSql(9)}) r ON r.oid=c.login_id
  WHERE c.nonce=$2 AND c.plan=$3 AND c.pin=$4 AND c.account=$5 AND c.owner_id=$6
  AND c.fingerprint=$7 AND c.cash=$8 AND o.observed_ms>=c.created_ms
  AND floor(extract(epoch FROM clock_timestamp())*1000)-c.created_ms BETWEEN 0 AND 5000
@@ -174,12 +174,12 @@ export async function reviewStoppedRenewal(client:Client,proposal:Plan,input:Pin
      WHERE plan=$1 OR spki=$2) ok`,[digest,pin.spki])).rows[0]?.ok,'challenge_already_issued');
     const row=await client.query<{nonce:string}>(`INSERT INTO private.renewal_challenge_v1
       (account,owner_id,login_name,login_id,spki,pin,plan,fingerprint,cash)
-      SELECT $2,$3,$1,r.oid,$4,$5,$6,$7,$8 FROM (${loginSql}) r RETURNING nonce`,
-      [pin.login,before.account,before.owner,pin.spki,pins,digest,before.fingerprint,before.cash]);
+      SELECT $2,$3,$1,r.oid,$4,$5,$6,$7,$8 FROM (${loginSql(9)}) r RETURNING nonce`,
+      [pin.login,before.account,before.owner,pin.spki,pins,digest,before.fingerprint,before.cash,ids(pin)]);
     requireTrue(row.rowCount===1,'observer_login_unverified');
     await client.query('COMMIT');return {kind:'CHALLENGE',nonce:row.rows[0]!.nonce,digest} as const;
    }
-   const args=[pin.login,nonce,digest,pins,before.account,before.owner,before.fingerprint,before.cash];
+   const args=[pin.login,nonce,digest,pins,before.account,before.owner,before.fingerprint,before.cash,ids(pin)];
    const signed=async()=>{
     const r=await client.query<Challenge&Observation>(linked,args);
     const x=r.rows[0];requireTrue(r.rowCount===1&&!!x&&authenticated(pin,x,x),'signed_flatness_required');

@@ -17,7 +17,7 @@ cleanup(){
 }
 trap cleanup EXIT
 mkdir -p "$scratch/docs/qualification" "$scratch/artifacts/api-server/scripts"
-cp docs/qualification/renewal-inbox.review.sql docs/qualification/direct-review-bind.sql docs/qualification/direct-review-install.sql docs/qualification/direct-review-renew.sql "$scratch/docs/qualification/"
+cp docs/qualification/renewal-delivery-role.review.sql docs/qualification/renewal-inbox.review.sql docs/qualification/direct-review-bind.sql docs/qualification/direct-review-install.sql docs/qualification/direct-review-renew.sql "$scratch/docs/qualification/"
 cp docs/qualification/direct-rounding-review-audit.sql docs/qualification/direct-rounding-custody.sql docs/qualification/owner-maintenance.fixture.sql docs/qualification/owner-maintenance.sql "$scratch/docs/qualification/"
 cp artifacts/api-server/scripts/direct-review-plan.mjs "$scratch/artifacts/api-server/scripts/"
 ln -s "$root/artifacts/api-server/node_modules" "$scratch/node_modules"
@@ -64,8 +64,8 @@ globalThis.__iso_signed=async (id:string,options:any)=>{
  finally{process.env.NODE_ENV='test'}
 };
 `+
- child.slice(child.indexOf("process.on('message'")).replace('process.send!(await observer.publish(rc,m.pin,m.plan,m.nonce))',
- "const answer=await observer.publish(rc,m.pin,m.plan,m.nonce);process.send!({...answer,calls,errors})");
+ child.slice(child.indexOf("process.on('message'")).replace('process.send!(await observer.publish(delivery,rc,m.pin,m.plan,m.nonce))',
+ "const answer=await observer.publish(delivery,rc,m.pin,m.plan,m.nonce);process.send!({...answer,calls,errors})");
 const parent=outer.slice(0,outer.indexOf('const initial=await pinBuilder();')).replace('await c.query(text(\'renewal-inbox.review\'));',
   ()=>'await c.query(`'+localQuotaSetup+'`);\nawait c.query(text(\'renewal-inbox.review\'));')+
  `
@@ -110,7 +110,7 @@ const {isolatedDatabase}=await import('./docs/qualification/renewal-isolation.mj
 for(const [entry,source,stem] of [['renew-reconcile',parent,'check'],['renewal-observer',inner,'collector']])
 await es.build({stdin:{contents:source,loader:'ts',sourcefile:entry+'.isolated.ts',resolveDir:dir},bundle:true,format:'esm',platform:'node',
  target:'node24',external:['pg','pg-native'],banner:{js:'import {createRequire as req} from "node:module";const require=req(import.meta.url);globalThis.fetch=()=>{throw Error("no external transport")};globalThis.WebSocket=undefined;'},
- define:{__STRATA_SCOPED_RENEWAL_REVIEW__:'true',__STRATA_DISPOSABLE_PG17__:'true',__STRATA_RENEWAL_BUILD__:release},outfile:path.join(scratch,'docs/qualification/'+stem+'.mjs'),
+ define:{__STRATA_DELIVERY_PROFILE__:require('./docs/qualification/renewal-delivery-profile.cjs').deliveryProfile(),__STRATA_SCOPED_RENEWAL_REVIEW__:'true',__STRATA_DISPOSABLE_PG17__:'true',__STRATA_RENEWAL_BUILD__:release},outfile:path.join(scratch,'docs/qualification/'+stem+'.mjs'),
  plugins:[isolatedDatabase(process.cwd(),stem==='collector'),{name:'synthetic-material-only',setup(build){
    build.onResolve({filter:/ownerSignedExchangeReleaseProof$/},args=>args.importer.endsWith('/renewal-observer.review.ts')?{path:'exchange',namespace:'synthetic'}:undefined);
    build.onLoad({filter:/.*/,namespace:'synthetic'},()=>({contents:'export const inspectOwnerSignedExchangeReleaseProof=(...args)=>globalThis.__iso_signed(...args)',loader:'ts'}));
