@@ -19,6 +19,7 @@ type Target={
 };
 export type ReaderPorts={
   host?:ReturnType<typeof hostAuthority>;
+  bindCurrentPair?:()=>import('express').RequestHandler;
   releaseSha:string;
   expectedDbRole:string;
   providerIssuerBinding:string;
@@ -128,6 +129,9 @@ export async function startHostedReader(env:NodeJS.ProcessEnv,ports?:ReaderPorts
       typeof ports.readIndependentlyReviewedAssociation!=='function'||
       typeof ports.isPrivateOwnerScopeCurrent!=='function'||typeof ports.resolveTrustedExactTarget!=='function')
     return {ok:false,reason:absent} as const;
+  const pairEnabled=env.STRATA_READER_VERIFIED_PAIR_ENABLED==='true';
+  if(pairEnabled&&(!ports.host||typeof ports.bindCurrentPair!=='function'))
+    return {ok:false,reason:absent} as const;
   try{
     if(!await verifyNarrowConnection(ports.pool,ports.expectedDbRole))
       return {ok:false,reason:'market_reader_restricted_db_role_required'} as const;
@@ -143,6 +147,7 @@ export async function startHostedReader(env:NodeJS.ProcessEnv,ports?:ReaderPorts
     const owner=ports.host?ports.host.bind(verified):verified;
     const service=await startPrivateReaderService({mode:'private-reader-orders-disabled',socketPath:ports.socketPath,
       timeLimitMs:1500,...owner,
+      bindCurrentPair:pairEnabled?ports.bindCurrentPair:undefined,
       stageApprovedOwner:ports.host?.stageApprovedOwner,
       approveProviderEnrollment:ports.authorizeProviderOwnerIntent,
       resolveExactTarget:ports.resolveTrustedExactTarget,
