@@ -40,6 +40,22 @@ export async function startPrivateReaderService(options){
  const broker=await composeReaderBroker({...options.brokerConfig,fixedProviderTransport:transport});
  if(!broker)return null;
  const app=express();app.disable('x-powered-by');
+ // Opt-in private action. The bound probe verifies the owner's live AAL2
+ // session and refuses body data. Its one internal request uses the original
+ // verify-pair handler, including independent authentication and admission.
+ let currentPair;
+ if(options.bindCurrentPair!==undefined){
+   const path='/reader/verify-current-pair';
+   app.post(path,(req,res,next)=>{
+     if(req.url!==path||req.method!=='POST'||req.socket.remoteFamily||
+        req.socket.remoteAddress||req.socket.localAddress||!currentPair||
+        req.headers['transfer-encoding']||(req.headers['content-length']??'0')!=='0'||
+        req.headersDistinct.authorization?.length!==1){
+       json(res,403,{ok:false});return;
+     }
+     return currentPair(req,res,next);
+   });
+ }
  app.post('/reader/verify-pair',options.authMiddleware,async(req,res)=>{
   const peer=new AbortController();
   const disconnected=()=>peer.abort();
@@ -88,6 +104,7 @@ export async function startPrivateReaderService(options){
        const result=await broker.reconcileReadOnly(params.id,grant,signal);
        signal.throwIfAborted();
        if(result.status!=='VERIFIED')throw no();
+       grant.rememberForPair?.();
        json(res,200,{ok:true,registrationVerified:true,executionAuthority:'NONE'});
      }catch{
        if(!res.headersSent&&!res.destroyed)json(res,409,{ok:false});
@@ -165,7 +182,14 @@ export async function startPrivateReaderService(options){
  app.use((_req,res)=>json(res,404,{ok:false}));
  const server=createServer({maxHeaderSize:4096,requestTimeout:options.timeLimitMs,headersTimeout:options.timeLimitMs},app);
  await new Promise((ok,bad)=>server.once('error',bad).listen(options.socketPath,ok));
- try{await chmod(options.socketPath,0o600)}catch(e){await new Promise(ok=>server.close(ok));throw e}
+ try{
+   await chmod(options.socketPath,0o600);
+   if(options.bindCurrentPair!==undefined){
+     if(server.address()!==options.socketPath)throw no();
+     currentPair=options.bindCurrentPair();
+     if(typeof currentPair!=='function')throw no();
+   }
+ }catch(e){await new Promise(ok=>server.close(ok));throw e}
  return Object.freeze({broker,close:()=>new Promise((ok,bad)=>{
    server.close(error=>error?bad(error):unlink(options.socketPath).then(ok,e=>e.code==='ENOENT'?ok():bad(e)));
  })});

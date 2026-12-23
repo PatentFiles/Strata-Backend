@@ -88,7 +88,10 @@ const requestOf = (v: Record<string, unknown>): Request | null =>
 
 // This scope belongs to one verified request. Never index authority by ticker or
 // account alone. Non-HTTP tasks and expired request contexts cannot use it.
-export function hostAuthority(pins: Pins) {
+export function hostAuthority(
+  pins: Pins,
+  remember?: ReturnType<typeof import('./reconciledPairScope').reconciledPairScope>['remember'],
+) {
   const { pool, releaseSha, issuerBinding, subaccount, issuerReviewDigest } = pins;
   if (
     !/^[a-f0-9]{40}$/.test(releaseSha) ||
@@ -246,6 +249,10 @@ export function hostAuthority(pins: Pins) {
         return Object.freeze({
           ...grant,
           current: async () => (await grant.current()) && (await unchanged(snap, 'reconcile')),
+          rememberForPair: () => {
+            if (live(snap))
+              remember?.(snap.scope.sessionDigest, id, t, grant.revision, snap.until);
+          },
         });
       },
       async resolveCurrentOwnerGrant(o, id, t, signal) {
