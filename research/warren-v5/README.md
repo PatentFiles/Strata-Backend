@@ -36,6 +36,7 @@ From the backend repository root after \`pnpm install --frozen-lockfile\`:
     node research/warren-v5/run.mjs inspect C:/path/to/recorded-original-evidence
     node research/warren-v5/run.mjs calibrate C:/path/to/recorded-original-evidence NEW-CALIBRATION.json
     node research/warren-v5/run.mjs evaluate V5-OBSERVATION.json
+    node research/warren-v5/run.mjs validate-history-csv PATH-TO-ORIGINAL-LIVE-HISTORY.csv NEW-RESULTS.json
 
 The existing \`research/strike-v4/qualification.mjs\` parser supplies only independently settled markets with a recorded, prior-to-close model estimate. Missing BRTI probabilities, missing market records and missing settlement results are **not reconstructed**. The source directory is never overwritten; calibration writes the new artifact with exclusive-create semantics.
 
@@ -49,3 +50,17 @@ The existing \`research/strike-v4/qualification.mjs\` parser supplies only indep
 6. Report confirmed live fill and net P&L separately from hypothetical scenario/opportunity metrics. No simulated book depth or assumed wins in the production dashboard.
 
 **Not currently possible to verify:** an 85%+ realized win rate, the ability to trade all 96 windows profitably, guaranteed returns, a completed live venue adapter or profitable maker execution. Never silently lower risk checks to manufacture frequency.
+
+## Real export validation (December 22, 2026)
+
+A 11,374-row user live-history CSV was evaluated using the **predeclared 120-second-before-close horizon**, 5-second admissible timestamp tolerance, and official, public finalized Kalshi market results. Both PASS and BLOCKED valid core probability observations were included to avoid cherry-picking high-confidence outcomes. No local source data was modified or published in this repository.
+
+- 17 independently matched finalized markets (not 11,374 independent trials).
+- 16 of 17 correct highest-probability directions (94.1% observed), raw Brier score 0.03810.
+- Only 10 markets had positive unadjusted modeled gross price difference before fees.
+- **Zero** markets had positive modeled edge after the recorded uncertainty allowance, even before fees, slippage or actual fill costs.
+- No executed V5 orders, matched live fill evidence, credible 85% future-win guarantee, or profitable strategy qualification.
+
+This sample is insufficient for the 400-market initial calibration gate and must never be used to activate a real-money V5 strategy. Adjacent markets are serially dependent; a 16/17 directional count does not establish profitable trade expectancy.
+
+The recorded-history CLI uses the authentic CSV facts at a fixed horizon, fetches exact official outcome by market ticker, verifies the contract's close time, and exclusively creates a new JSON result. That result is **recorded-market analysis**, not a paper trading session. Historical Kalshi settlements do not reconstruct unrecorded order-book depth or actual queue position.
