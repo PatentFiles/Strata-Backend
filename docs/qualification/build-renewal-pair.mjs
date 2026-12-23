@@ -59,7 +59,7 @@ const compile=async (name,roleBinding)=>{
  check(!observer||!inputs.includes(base+'renew-reconcile.review.ts'));
  const allowed=new Set([
   '<define:__STRATA_RENEWAL_BUILD__>',
-  base+'renew-reconcile.review.ts',base+'renewal-wire.review.ts',
+  base+'renew-reconcile.review.ts',base+'renewal-wire.review.ts',base+'renewal-delivery.review.ts',
   ...['index','parameters','release'].map(f=>'lib/v13-strategy/src/'+f+'.ts'),
   ...['v13-production/types','v13-production/requestQuantity','v13-production/reconciliationObservation','v13-production/prepareReadTiming',
       'strata/retainedZeroFillOrderEvidence','strata/economicRecoveryReadBatch','strata/economicExitDischargeScope',

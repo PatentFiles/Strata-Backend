@@ -166,6 +166,12 @@ export async function reviewStoppedRenewal(client:Client,proposal:Plan,input:Pin
    if(action==='preview'){await client.query('ROLLBACK');return {kind:'PREVIEW',digest} as const;}
    await approved();
    if(action==='challenge'){
+    // A lost challenge acknowledgement cannot create another challenge for
+    // the same reviewed plan or boot. Each fresh attempt needs its own pin.
+    requireTrue((await client.query('SELECT pg_try_advisory_xact_lock(72521347) ok')).rows[0]?.ok,
+     'concurrent_renewal');
+    requireTrue((await client.query(`SELECT NOT EXISTS(SELECT FROM private.renewal_challenge_v1
+     WHERE plan=$1 OR spki=$2) ok`,[digest,pin.spki])).rows[0]?.ok,'challenge_already_issued');
     const row=await client.query<{nonce:string}>(`INSERT INTO private.renewal_challenge_v1
       (account,owner_id,login_name,login_id,spki,pin,plan,fingerprint,cash)
       SELECT $2,$3,$1,r.oid,$4,$5,$6,$7,$8 FROM (${loginSql}) r RETURNING nonce`,
@@ -232,7 +238,24 @@ export async function reviewStoppedRenewal(client:Client,proposal:Plan,input:Pin
    if(client.getTransactionStatus()==='T'||client.getTransactionStatus()==='E')await client.query('ROLLBACK');
    // Return only a safe fixed category, never a database exception, credential or receipt detail.
    const message=error instanceof Error?error.message:'';
-   if(/^(outcome_not_proven|observer_login_unverified|signed_flatness_required|already_claimed_or_expired|managed_operator_required|renewal_predecessor_not_eligible|explicit_operator_approval_required|independent_signed_flatness_required|concurrent_renewal|stale_scoped_renewal|signed_history_drift|signed_scope_expired|unexpected_reconciliation_delta)$/.test(message))throw Error(message);
+   if(/^(outcome_not_proven|observer_login_unverified|signed_flatness_required|already_claimed_or_expired|managed_operator_required|renewal_predecessor_not_eligible|explicit_operator_approval_required|independent_signed_flatness_required|challenge_already_issued|concurrent_renewal|stale_scoped_renewal|signed_history_drift|signed_scope_expired|unexpected_reconciliation_delta)$/.test(message))throw Error(message);
    throw Error('renewal_transaction_refused');
  }
+}
+
+import {waitForObservation} from './renewal-delivery.review';
+export {waitForObservation};
+
+// Accept only an already-issued challenge in the authenticated operator's
+// separately approved scope. Never set an approval, return financial fields,
+// or retry an uncertain commit. Persist the challenge reference securely
+// before this call. A different session must confirm the durable result.
+export async function finishReviewedHandoff(db:Client,proposal:Plan,input:Pin,plan:string,nonce:string){
+ const pin=Object.freeze({...input}),p=Object.freeze({...proposal});
+ requireTrue(/^[a-f0-9]{64}$/.test(plan)&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(nonce),'invalid_review_action');
+ await waitForObservation(db,pin,plan,nonce);
+ const result=await reviewStoppedRenewal(db,p,pin,'consume',nonce);
+ requireTrue(result.kind==='RENEWED_STOPPED'&&result.digest===plan&&result.executionEnabled===false&&
+   result.consentIssued===false&&result.ordersSubmitted===false,'renewal_commit_unconfirmed_read_back_before_retry');
+ return {kind:'READBACK_REQUIRED',authority:'NONE'} as const;
 }
