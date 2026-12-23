@@ -1,3 +1,4 @@
+import {isolatedHostRoles} from './pg17RoleIsolation';
 import { recoveryCatalog } from './readerGapRecovery';
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { X509Certificate } from 'node:crypto';
@@ -94,7 +95,7 @@ export async function checkHostCatalog(pool: Pool, gates: Gates) {
     AND f.proconfig @> ARRAY['search_path=pg_catalog']
     AND NOT EXISTS (SELECT FROM unnest(f.proconfig) x WHERE x NOT IN ('search_path=pg_catalog','row_security=on'))
     AND NOT (r.rolcanlogin OR r.rolinherit OR r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
-    AND NOT EXISTS(SELECT FROM pg_auth_members m WHERE m.member=r.oid OR m.roleid=r.oid)
+    AND ${isolatedHostRoles}
     AND NOT EXISTS(SELECT FROM aclexplode(coalesce(f.proacl,acldefault('f',r.oid))) a
         WHERE a.grantee NOT IN (r.oid,current_user::regrole::oid))
     AND current_setting('row_security')='on' AND current_setting('session_replication_role')='origin'

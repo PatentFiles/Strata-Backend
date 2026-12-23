@@ -11,6 +11,7 @@ if(process.argv.length!==(privateBuild?3:2))throw Error("unknown_direct_build_ta
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const paths = ["artifacts/api-server/src/direct-review","artifacts/api-server/src/lib/buildProvenance.ts",
   "artifacts/api-server/src/direct-review/flexOwnerConnection.ts",
+  "artifacts/api-server/src/direct-review/market-reader/pg17RoleIsolation.ts",
   "artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts","artifacts/api-server/src/lib/strata/supabaseAuth.ts",
   "artifacts/api-server/scripts/build-direct-review.mjs","scripts/build-metadata.mjs","scripts/railway-review-launch.mjs",
   "artifacts/api-server/package.json","pnpm-lock.yaml","docs/qualification/direct-rounding-custody.sql",

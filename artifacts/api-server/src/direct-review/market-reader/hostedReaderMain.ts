@@ -1,3 +1,4 @@
+import {isolatedReaderRoles} from './pg17RoleIsolation';
 /**
  * Entry point for a separate, digest-pinned private reader process only.
  * Do not import from ordinary HTTP, Railway shared worker, or release scripts.
@@ -61,7 +62,6 @@ export async function verifyNarrowConnection(pool:Pool,expected:string) {
       JOIN pg_catalog.pg_roles d ON d.oid=f.proowner AND d.rolname=e.definer
       WHERE NOT (d.rolcanlogin OR d.rolsuper OR d.rolbypassrls OR d.rolreplication
                  OR d.rolinherit OR d.rolcreatedb OR d.rolcreaterole)
-        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member=d.oid OR m.roleid=d.oid)
         AND pg_catalog.has_schema_privilege(d.oid,'private','USAGE')
         AND pg_catalog.has_function_privilege(f.oid,'EXECUTE')
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(f.proacl,pg_catalog.acldefault('f',d.oid))) acl
@@ -92,7 +92,7 @@ export async function verifyNarrowConnection(pool:Pool,expected:string) {
              AND pg_catalog.pg_get_expr(p.polqual,p.polrelid) NOT IN ('true','false')
              AND (s.cmd='r' OR pg_catalog.pg_get_expr(p.polwithcheck,p.polrelid)='false')
          )) AS scoped_policies,
-      NOT EXISTS(SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid OR m.roleid=r.oid) AS no_memberships,
+      (r.rolname='strata_private_market_reader_runtime_v1' AND ${isolatedReaderRoles}) AS isolated_roles,
       NOT EXISTS(SELECT 1 FROM pg_class c WHERE c.relowner=r.oid AND c.relname IN
         ('strata_reader_enrollment_grants_v1','strata_reader_probe_grants_v1','strata_reader_provider_one_post_v1'))
         AS does_not_own_tables,
@@ -114,7 +114,7 @@ export async function verifyNarrowConnection(pool:Pool,expected:string) {
   return rows.length===1&&r.me===expected&&r.authenticated===expected&&r.rolsuper===false&&
     r.rolbypassrls===false&&r.rolcreaterole===false&&r.rolcreatedb===false&&
     r.rolinherit===false&&r.rolreplication===false&&r.private_usage===true&&r.scoped_policies===10&&
-    r.no_memberships===true&&r.does_not_own_tables===true&&r.protected_tables===3&&
+    r.isolated_roles===true&&r.does_not_own_tables===true&&r.protected_tables===3&&
     r.no_direct_grant_access===true&&r.no_direct_source_access===true&&r.approved_gates===5;
 }
 
