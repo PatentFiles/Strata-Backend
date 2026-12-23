@@ -89,3 +89,11 @@ Official V2 API references:
 6. Run native disposable PostgreSQL two-owner multi-process, partial-fill/cancel/restart and financial conservation regressions, exact release CI, deployment provenance, final account readback and deliberate user START.
 
 These modules have NO production worker import or exchange order authority and make no changes to live funds, settings, account states, credentials or trading strategies. Merging them independently is safe foundation work, NOT proof that the V5 bot is ready for live funds.
+
+### Authentic V2 fill history and archive guard
+
+The new venueFillHistory.ts and its tests decode authenticated Kalshi portfolio/fills pages with exact six-decimal prices, two-decimal quantities, venue fee_cost, canonical outcome_side/book_side, exchange shard and subaccount, immutable fill ID/digest, and complete cursor traversal. GET requests are RSA-PSS signed on the URL pathname only; each page requires a fresh caller-scoped final read check.
+
+The venue adapter reads historical/cutoff first. If the order predates or is too close to the live trade-fill cutoff, it refuses to claim that the live fills endpoint is complete. This avoids silently discarding an old fill after Kalshi archives records; full historical/fills plus balance/position settlement integration remains necessary before production financial authority. Neither a completed fill cursor nor an order receipt authorizes releasing reserved cash or changing account balances.
+
+Reference: https://docs.kalshi.com/api-reference/portfolio/get-fills and https://docs.kalshi.com/getting_started/historical_data

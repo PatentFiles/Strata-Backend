@@ -37,4 +37,4 @@ jobs:
         run: |
           pnpm --filter @workspace/api-server exec tsc --noEmit --strict --esModuleInterop --target ES2022 \
             --module CommonJS --moduleResolution Node --types node --skipLibCheck \
-            src/lib/strike/v5/opportunity.test.ts src/lib/strike/v5/orderLifecycle.test.ts src/lib/strike/v5/requestBridge.test.ts
+            src/lib/strike/v5/opportunity.test.ts src/lib/strike/v5/orderLifecycle.test.ts src/lib/strike/v5/requestBridge.test.ts src/lib/strike/v5/venueFillHistory.test.ts

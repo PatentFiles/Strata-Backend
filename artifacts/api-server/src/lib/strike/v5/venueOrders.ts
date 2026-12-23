@@ -1,4 +1,6 @@
 import { constants, createPrivateKey, createSign } from "node:crypto";
+import { collectKalshiV5Fills, type KalshiFillPage } from "./venueFillHistory";
+import type { V5OrderRecord } from "./orderLifecycle";
 
 const PREFIX = "/trade-api/v2";
 const BASE = "https://external-api.kalshi.com";
@@ -144,6 +146,38 @@ export class WarrenV5Venue {
     const response = await this.request("DELETE",path,finalCheck);
     if (!response.ok) throw new Error("v5_cancel_outcome_unknown");
     return { attempted: true, finality: "UNVERIFIED_GET_REQUIRED" as const };
+  }
+  /** Exhaustive signed per-order fill scan. This does NOT certify the account
+   * balance, holdings or financial ledger; never release funds from this read. */
+  async getFills(order: V5OrderRecord, finalCheck: () => Promise<void>) {
+    if (!order.exchangeOrderId) throw new Error("v5_fill_order_not_acknowledged");
+    cancelV5OrderPath({market:order.market,orderId:order.exchangeOrderId,
+      subaccount:1,exchangeIndex:2});
+    // A complete cursor from the live fills endpoint is incomplete if older
+    // fills were archived. Kalshi exposes a distinct trades_created cutoff.
+    // Fail closed near or before that boundary until a historical-fill scan
+    // has been added and reconciled with this live cursor history.
+    const cutoffResponse = await this.request("GET", PREFIX + "/historical/cutoff",
+      async()=>{await finalCheck();});
+    if (!cutoffResponse.ok) throw new Error("v5_fill_cutoff_unavailable");
+    const cutoff = await cutoffResponse.json() as { trades_created_ts?: unknown };
+    const cutoffMs = typeof cutoff?.trades_created_ts === "string" ?
+      Date.parse(cutoff.trades_created_ts) : Number.NaN;
+    if (!Number.isSafeInteger(cutoffMs) || cutoffMs < 1_000_000_000_000 ||
+      order.createdMs <= cutoffMs + 3_600_000)
+      throw new Error("v5_fill_archive_boundary_unverified");
+    return collectKalshiV5Fills(order,async cursor => {
+      const path = PREFIX + "/portfolio/fills?" +
+        "order_id=" + encodeURIComponent(order.exchangeOrderId!) +
+        "&ticker=" + encodeURIComponent(order.market) + "&subaccount=1&limit=1000" +
+        (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
+      // Fresh single-use wrapper for every signed page, with caller fence
+      // rechecked before each network request (not only before page one).
+      const response = await this.request("GET",path,async()=>{await finalCheck();});
+      if (!response.ok) throw new Error("v5_fill_history_get_unverified");
+      const result = await response.json() as KalshiFillPage;
+      return result;
+    });
   }
   async getOrder(x: { market: string; orderId: string; subaccount: 1; exchangeIndex: 2 },
     finalCheck: () => Promise<void>) {
