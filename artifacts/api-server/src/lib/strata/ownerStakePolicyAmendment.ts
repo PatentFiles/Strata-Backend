@@ -47,10 +47,20 @@ export function fixedStakeExposureFilter(selection?: StrictPresetSelection): str
     : "";
 }
 
+// Server-only dependency of the unmounted private SAVE action. No browser
+// input or environment switch can select this port.
+export type OriginalSaveCapture = Readonly<{
+  before(tx: Tx): Promise<void>;
+  append(tx: Tx,policy: string,hash: string|null|undefined,revision: number|null,
+         auditId: string,auditDigest: string,audit: Record<string,unknown>): Promise<void>;
+  current(): void;
+}>;
+
 export async function amendOwnedStakePolicy(
   db: Database, ownerId: string, accountId: string, stakeCents: number, expectedRevision: number | null,
   policyConfirmation?: string,
   presetSelection?: StrictPresetSelection,
+  original?: OriginalSaveCapture,
 ): Promise<StakeAmendmentResult> {
   const fraction=cashAllocationPercentFromPresetId(presetSelection?.presetId);
   if (!Number.isSafeInteger(stakeCents) ||
@@ -65,10 +75,13 @@ export async function amendOwnedStakePolicy(
     const collectSavedTerms = typeof __STRATA_OFFLINE_SAVE_PROOF__ !== "undefined" && __STRATA_OFFLINE_SAVE_PROOF__ === true
       ? beginOwnerSavedTerms(ownerId, accountId, stakeCents, expectedRevision, presetSelection)
       : null;
+    if (original && (collectSavedTerms || policyConfirmation !== OWNER_STAKE_POLICY_CONFIRM))
+      return reject("stake_capture_scope_mismatch");
     tx = await db.connect();
     await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
     await tx.query("SET LOCAL lock_timeout='1500ms'");
     await tx.query("SET LOCAL statement_timeout='12000ms'");
+    if (original) await original.before(tx);
     const accountRows = await tx.query(`SELECT * FROM public.v13_production_account
       WHERE id=$1 AND owner_user_id=$2::uuid AND subaccount=1 AND exchange_index=2 FOR UPDATE`, [accountId,ownerId]);
     if (accountRows.rows.length !== 1) return reject("execution_account_missing");
@@ -111,6 +124,7 @@ export async function amendOwnedStakePolicy(
           if (policy.maxEntryStakeCents<stakeCents ||
               policy.maxEntryAllInCents<stakeCents)
             return reject("saved_stake_exceeds_approved_policy");
+          if (original) return reject("original_save_already_committed");
           await tx.query("COMMIT");
           committed=true;
           return {ok:true,policyId:policy.id,policyVersion:policy.version,
@@ -429,6 +443,11 @@ export async function amendOwnedStakePolicy(
     if (collectSavedTerms) {
       await collectSavedTerms(tx, next.id, next.policyHash, int(saved.rows[0]?.revision),
         invalidationId, invalidationDigest, JSON.stringify(releaseAudit), policyConfirmation === OWNER_STAKE_POLICY_CONFIRM);
+    }
+    if (original) {
+      await original.append(tx,next.id,next.policyHash,int(saved.rows[0]?.revision),
+        invalidationId,invalidationDigest,releaseAudit);
+      original.current();
     }
     await tx.query("COMMIT");
     committed=true;
