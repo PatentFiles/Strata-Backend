@@ -8,6 +8,7 @@ import {getScopedKalshiJson} from "../kalshiAccountClient";
 import {collectCommissioningCashEvidence,OWNER_SIGNED_PROOF_ACCOUNT_SQL,OWNER_SIGNED_INITIAL_CASH_ACCOUNT_SQL,type MatchingCommissioningEvidence} from "./ownerSignedExchangeReleaseProof";
 import {persistVerifiedOwnedCashMicros,RECORD_OWNED_CASH_CONFIRMATION} from "./personalCashReconciliation";
 import {readNeverPostedReleaseHistory} from "./neverPostedReleaseHistory";
+import {diagnoseHistoricalExitRollout} from "./historicalExitRolloutDiagnosis";
 import {registeredReceipt,proveRegisteredOpeningEvidence,type RegisteredReceipt} from "./registeredOpeningCapitalProof";
 import {readCapitalTransfers} from "./capitalCreditTransfers";
 import {loadCapitalTransferSigner} from "./capitalCreditTransferSigner";
@@ -35,6 +36,9 @@ const CASH_REFUSALS=new Set([
  "release_never_posted_financial_event_conflict","release_never_posted_evidence_invalid_or_contradictory",
  "release_never_posted_exit_evidence_invalid_or_contradictory","release_local_exit_no_send_evidence_invalid_or_contradictory",
  "economic_discharge_batch_read_unverified",
+ "commissioning_cash_verified_exit_discharge_rollout_disabled",
+ "commissioning_cash_verified_exit_still_requires_signed_history",
+ "commissioning_cash_history_needs_account_review",
 ]);
 function cashFailure(error:unknown,fallback:string):string{
  return error instanceof Error&&CASH_REFUSALS.has(error.message)?error.message:fallback;
@@ -170,7 +174,22 @@ export async function refreshOwnerCommissioningCash(owner:string){
  const deadline=performance.now()+15000;
  try{
   const {proof,evidence}=await collectCommissioningCashEvidence(owner);
-  if(!proof.ok||!evidence)return refused(proof.ok?"commissioning_cash_signed_history_or_matching_balance_unverified":proof.reason);
+  if(!proof.ok||!evidence){
+   // Distinguish an OFF rollout from a genuinely missing exchange fill.
+   // This is an owner-scoped, bounded READ only. It neither deactivates a
+   // safety check nor treats an UNKNOWN order as canceled.
+   if((proof.ok&&!evidence)||(!proof.ok&&[
+     "account_must_be_killed_or_stopped_and_flat_for_diagnostic",
+     "personal_exchange_history_unreconciled",
+     "authenticated_exchange_history_incomplete",
+   ].includes(proof.reason))){
+    try{
+     const diagnosis=await diagnoseHistoricalExitRollout(pool,owner);
+     if(diagnosis)return refused(diagnosis.reason);
+    }catch{/* Keep the original conservative, non-sensitive refusal. */}
+   }
+   return refused(proof.ok?"commissioning_cash_signed_history_or_matching_balance_unverified":proof.reason);
+  }
   let initial:InitialProof|null=null;
   if(evidence.initialFundingCandidate){
    const receipt=await receiptFor(pool,owner,evidence,false);
