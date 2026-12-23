@@ -97,3 +97,7 @@ The new venueFillHistory.ts and its tests decode authenticated Kalshi portfolio/
 The venue adapter reads historical/cutoff first. If the order predates or is too close to the live trade-fill cutoff, it refuses to claim that the live fills endpoint is complete. This avoids silently discarding an old fill after Kalshi archives records; full historical/fills plus balance/position settlement integration remains necessary before production financial authority. Neither a completed fill cursor nor an order receipt authorizes releasing reserved cash or changing account balances.
 
 Reference: https://docs.kalshi.com/api-reference/portfolio/get-fills and https://docs.kalshi.com/getting_started/historical_data
+
+### Explicit disabled-live transport admission
+
+Although the V5 venue adapter contains a signed order writer for future integration, this candidate has no release authority. POST/DELETE methods now refuse unless invoked inside Node's isolated test context with an injected non-network fetch; a production process cannot issue live V5 orders through this module. The regression suite verifies that even supplying realistic RSA credentials and a final-check callback results in zero production HTTP writes. Full live execution requires a distinct, explicitly qualified and versioned implementation of account-ledger reservations, owner-scoped persistent dispatch/cancel claims, complete balance/fill/settlement reconciliation, and owner START consent.

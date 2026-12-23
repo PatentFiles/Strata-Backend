@@ -115,6 +115,13 @@ export class WarrenV5Venue {
   }
   private async request(method: "POST"|"DELETE"|"GET", path: string,
     finalCheck: () => Promise<void>, body?: Record<string, unknown> | (() => Record<string, unknown>)) {
+    // V5 has NO certified live execution authority. Never allow POST/DELETE
+    // from any production process or through the real HTTP transport merely
+    // because a caller supplied a callback. Sign/send writes only in an
+    // isolated node:test process using an injected, non-network fixture.
+    if (method !== "GET" && (process.env.NODE_TEST_CONTEXT !== "child-v8" ||
+      process.env.NODE_ENV === "production" || this.fetchImpl === fetch))
+      throw new Error("v5_live_execution_not_qualified");
     if (typeof finalCheck !== "function" || this.#spentChecks.has(finalCheck))
       throw new Error("v5_final_fence_missing_or_already_used");
     // Mark BEFORE awaiting the remote authority. Even a throw cannot reuse it.

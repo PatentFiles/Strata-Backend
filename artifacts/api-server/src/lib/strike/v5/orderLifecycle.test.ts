@@ -230,3 +230,22 @@ test("one signed request callback cannot be reused to issue a second cancellatio
     /v5_final_fence_missing_or_already_used/);
   assert.equal(sent,1);
 });
+
+test("V5 production order transport refuses real-money POST or DELETE even with injected credentials",async()=>{
+  const {privateKey}=generateKeyPairSync("rsa",{modulusLength:2048,
+    publicKeyEncoding:{type:"spki",format:"pem"},privateKeyEncoding:{type:"pkcs8",format:"pem"}});
+  let calls=0;
+  const venue=new WarrenV5Venue({keyId:"TEST",privateKeyPem:privateKey,subaccount:1,exchangeIndex:2},
+    async()=>{calls++;return new Response(null,{status:201})},()=>NOW);
+  const original=process.env.NODE_ENV;
+  process.env.NODE_ENV="production";
+  try {
+    await assert.rejects(()=>venue.submit(request(),async()=>{}),/v5_live_execution_not_qualified/);
+    await assert.rejects(()=>venue.cancel({market:MARKET,orderId,subaccount:1,exchangeIndex:2},
+      async()=>{}),/v5_live_execution_not_qualified/);
+  } finally {
+    if (original === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV=original;
+  }
+  assert.equal(calls,0);
+});
