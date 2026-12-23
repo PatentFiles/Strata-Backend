@@ -1,0 +1,104 @@
+# Private stopped renewal handoff for review
+
+This overlay is unmounted. It has no activation command, HTTP handler, production
+credential reader, automatic installer or permission issuer. The offline compiler emits separate operator and collector modules.
+The ordinary application and approval service do not import them. No account can trade from a handoff, challenge or consumed receipt.
+
+## Proposed path
+
+* Existing restricted server only, separate from the operator and the private
+  approval service. The private approval service must never receive a worker DSN,
+  Vault access or an operator DSN. The restricted server already authorized for the
+  signed proof must authenticate as itself to the same database. Use one ephemeral
+  Ed25519 key generated and retained in that server process for a single attempt.
+  Independently verify that process and public SPKI with the deployment operator
+  before approval. Do not infer trust from a caller's key, HTTP header, database
+  row, ambient runtime login or a log message. The human-selected, exact technical
+  renewal digest and correct account scope are separate from exchange evidence.
+  No owner decision is created or modified.
+* Two separate authenticated PostgreSQL sessions on the same primary work
+  without mixed credentials. The restricted login must already be entitled
+  to use the server's existing signed-proof reader. No schema or identity from
+  the retired deployment maintenance protocol is activated. The four new private
+  relations are append-only, RLS-enabled and owned by the controlled installer.
+  The schema supplies no new reader grants. After approval, the only additional
+  rights to assess are SELECT on private.renewal_challenge_v1 and INSERT on
+  private.renewal_observation_v1 for the single reviewed restricted login.
+  The session user, OID, time, exact public key, signed bytes and plan all bind.
+  Do not grant any access to claim or consumed receipts to this login. Neither
+  existing private approval-service role gets new rights.
+* Separate direct authenticated managed operator only. Match backend and issuer
+  Git revision, tree, provider, private bundle and source digests to independently
+  checked build records. The candidate has no fixed past production release pin.
+  Bind the operator's preview digest to these expected pins including the protected
+  observer SPKI and its exact executable bytes. The GUC is a scope comparison,
+  never evidence of an approver's identity. The operator must independently
+  authorize the exact digest through a controlled channel. Only after that step
+  issue a new server-generated nonce and signal that challenge to the prestarted
+  restricted process. The operator uses its own existing managed login throughout.
+* Production server code calls inspectOwnerSignedExchangeReleaseProof on that
+  restricted session with captureMaintenanceFlat. The fixture substitutes the
+  generated credential material and exchange reader in the disposable test build
+  only. All original eligibility, cash precision, matching full history, stable
+  final scope, one event, and signed read outcomes must pass. Unsupported or
+  missing data stops the flow. The observer publishes only a bound signed proof,
+  never raw balances or an exchange response in application logs.
+* The operator checks scope again and burns the exact request claim, including
+  on later rollback. It then verifies the signature and identity again under
+  locks, verifies the current history commitment, applies only the exact stopped
+  correction and runs the full existing renewal SQL inside that same transaction
+  as the unique consumed record. The last statement before COMMIT checks the
+  original five-second database clock. No lock spans the provider read. A
+  response loss requires authoritative readback of the exact linked old/new
+  slots, original nonce, scope digest, receipt and account projection. Never
+  auto-retry. A missing readback is unresolved, not proof of rollback.
+* A successful technical renewal leaves execution disabled and the account kill
+  switch set with the released, non-killed lease intact. No automatic re-enable.
+  A later ordinary authenticated owner action is required. In particular, a
+  saved-stake handler requiring both flags false cannot run in this held state.
+  Reconcile that precondition through a separately reviewed owner path before
+  any rollout that requires SAVE. No ARM or START clearance follows from this test.
+
+## Reproduce the checks
+
+Use the exact clean review checkout with locked dependencies, Node 24,
+PostgreSQL 17 and a Mac with sandbox-exec. The compiler reads the clean
+Git commit and tree, compares both manifests, checks the owner bundle bytes
+and binds the operator to the observer bundle and the existing plan files.
+It does not deploy either role. Do not reuse the generated pair on a different
+commit, even when the file contents match.
+
+Use a private temporary directory and deny external IP traffic. Clear ambient
+credentials. Set NODE_ENV=test, STRATA_OFFLINE_ORDERS_DISABLED=true and
+LIVE_EXECUTION_ENABLED, V13_PRODUCTION_EXECUTION_ENABLED and
+FORWARD_TEST_PRODUCTION_WORKER_ENABLED to false. In a clean build directory
+run these commands from the repository root.
+
+    (cd artifacts/api-server && node build.mjs && node scripts/build-direct-review.mjs --private-owner)
+    node docs/qualification/build-renewal-pair.mjs
+    node docs/qualification/renewal-pair.test.mjs
+    bash docs/qualification/renewal-quota.sh /absolute/node /absolute/pg17/bin
+    bash docs/qualification/renew-reconcile.sh /absolute/node /absolute/pg17/bin
+    bash docs/qualification/renewal-integration.sh /absolute/node /absolute/pg17/bin
+
+The quota fixture uses synthetic signing material and a local response
+transport. It checks the original balance and member budget reservations on
+the same PostgreSQL session as the observer. Only those two importers
+receive the scoped query adapter. All other ambient pool use fails.
+The PG reconciliation fixture substitutes the exchange read and tests the
+binding, claim, scope, rollback, single consumption and acknowledgement loss
+against a disposable database. The integration fixture joins the two tests,
+including the signed GET path with synthetic key material and mock responses,
+then checks the committed result from a separate session. It records both
+monotonic process elapsed time and the database clock.
+A passing fixture proves neither real account
+coverage nor end-to-end production timing.
+
+Before any activation, verify the restricted observer's live session under
+host-verified direct TLS and its original quota access. Verify the independent
+operator session, the exact scoped plan approval, and the authenticated
+delivery of the one-use observer public key. The existing Wallets diagnostic
+has no challenge binding. It cannot substitute for this observation. The
+database inbox and runtime grants require separate review and are never
+installed by these build commands. Do not use the disposable flag, a test
+identity or a human-supplied account result as live evidence.
