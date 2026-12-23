@@ -5,6 +5,9 @@ import { BUILD_PROVENANCE } from '../lib/buildProvenance';
 import { digest } from '../lib/v13-production/types';
 import { CLASS_IOC_V2, CLASS_SET, CLASS_HASH } from '../lib/v13ClassIocTerms';
 import { V13_CHAMPION_PARAMETER_SET, V13_CHAMPION_PARAMETER_HASH, V13_ENTRY_POLICY_VERSION } from '@workspace/v13-strategy';
+import { makeCashAllInAllocationPreset } from '../lib/strata/sharedPresets';
+import { resolveStrictPresetStake } from '../lib/strata/strictPresetStake';
+import { V13_MAX_ENTRY_STAKE_CENTS, V13_MIN_ENTRY_STAKE_CENTS } from '../lib/v13LiveMoneyRisk';
 import { approvedFromRow } from '../lib/strata/approvedPolicyRow';
 import { computeV13LiveMoneyPolicyHash } from '../lib/v13MoneyPolicyCodec';
 import { authenticatedArmSession } from '../lib/strata/supabaseAuth';
@@ -23,7 +26,9 @@ const date=(t:unknown)=>t instanceof Date?t.getTime():NaN;
 const sha=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const variant='DIRECT_CHAMPION_FLEX_ALL_IN_V1';
 const hold='HOLD_TO_SETTLEMENT_V1';
-const contract='PREVIEW_ONLY_HELD_CHAMPION_V3';
+const legacyContract='PREVIEW_ONLY_HELD_CHAMPION_V3';
+const cashContract='PREVIEW_ONLY_HELD_CHAMPION_CASH_V4';
+const cashPreset=makeCashAllInAllocationPreset(100);
 const preset='strata-fixed-15-no-loss-cap-v1';
 const key=/^[0-9a-f]{40}$/;
 const positive=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>0;
@@ -158,11 +163,34 @@ function diagnosticForTestOnly(trusted?:Diagnostic):Diagnostic {
 type HeldChallenge=Readonly<{nonce:string;previewDigest:string;issuedAtMs:number;validBeforeMs:number}>;
 const initial=new WeakSet<HeldChallenge>();
 
+// Read the exact Wallets setMyStake payload. Account selection comes only from
+// the authenticated server context and is checked again against owner in SQL.
+// The generic SAVE confirmation cannot seal a held decision or change a policy.
+export async function previewHeldWalletStake(snapshot:ReadOnlySnapshot,trust:Trust,owner:string,
+  ownedAccountId:string,body:unknown,fixtureDiagnostic?:Diagnostic){
+ if(!body||typeof body!=='object'||Object.getPrototypeOf(body)!==Object.prototype||
+    Object.keys(body).sort().join(',')!=='configuredStakeCents,policyConfirmation,presetSelection,revision')
+   return reject();
+ const {configuredStakeCents,policyConfirmation,presetSelection,revision}=body as Data;
+ if(policyConfirmation!=='I_APPROVE_MY_OWN_STAKE_RISK_POLICY_REVISION'||
+    !presetSelection||typeof presetSelection!=='object'||Object.getPrototypeOf(presetSelection)!==Object.prototype||
+    Object.keys(presetSelection).sort().join(',')!=='capitalBudgetCents,presetId,presetRevision')return reject();
+ const {capitalBudgetCents,presetId,presetRevision}=presetSelection as Data;
+ const result=await evaluate(snapshot,trust,owner,{
+   accountId:ownedAccountId,expectedRevision:revision,stakeCents:configuredStakeCents,
+   capitalBudgetCents,presetId,presetRevision,
+ },fixtureDiagnostic);
+ if(fixtureDiagnostic)initial.add(result.preview);
+ return result.preview;
+}
+
 // Only body is supplied by the client. The host must pin the separate API
 // and owner manifests and supply a restricted, read-only, authenticated port.
 export async function previewHeldTerms(
   snapshot:ReadOnlySnapshot, trust:Trust, owner:string, body:unknown, fixtureDiagnostic?:Diagnostic,
 ){
+ if(!body||typeof body!=='object'||Object.keys(body).sort().join(',')!=='accountId,expectedRevision,stakeCents')
+   return reject();
  const result=await evaluate(snapshot,trust,owner,body,fixtureDiagnostic);
  if(fixtureDiagnostic)initial.add(result.preview);
  return result.preview;
@@ -191,12 +219,19 @@ async function evaluate(snapshot:ReadOnlySnapshot,trust:Trust,owner:string,body:
      return reject();
  };
  current();
- if(!isUser(owner)||!body||typeof body!=='object'||Object.getPrototypeOf(body)!==Object.prototype||
-    Object.keys(body).sort().join(',')!=='accountId,expectedRevision,stakeCents')return reject();
- const {accountId,expectedRevision,stakeCents}=body as Data;
+ if(!isUser(owner)||!body||typeof body!=='object'||Object.getPrototypeOf(body)!==Object.prototype)return reject();
+ // Only the explicit 100% cash-all-in selection opts in. Never reinterpret
+ // a fixed-budget request or its original, independently reviewed digest.
+ const fields=Object.keys(body).sort().join(',');
+ const adjustable=fields==='accountId,capitalBudgetCents,expectedRevision,presetId,presetRevision,stakeCents';
+ if(!adjustable&&fields!=='accountId,expectedRevision,stakeCents')return reject();
+ const {accountId,expectedRevision,stakeCents,capitalBudgetCents,presetId,presetRevision}=body as Data;
  if(!isAccount(accountId)||!positive(expectedRevision)||Number(expectedRevision)>2147483645||
-    typeof stakeCents!=='number'||!Number.isSafeInteger(stakeCents)||stakeCents<500||stakeCents>4500||
-    stakeCents===1500)return reject();
+    typeof stakeCents!=='number'||!Number.isSafeInteger(stakeCents)||stakeCents<V13_MIN_ENTRY_STAKE_CENTS||
+    (adjustable ? (stakeCents>V13_MAX_ENTRY_STAKE_CENTS||capitalBudgetCents!==stakeCents||
+       presetId!==cashPreset.id||presetRevision!==cashPreset.revision) :
+       (stakeCents>4500||stakeCents===1500)))return reject();
+ const contract=adjustable?cashContract:legacyContract;
  const result=await snapshot.query(inspect(!!original),[accountId,owner,trust.revision,HISTORICAL_SOURCE_KIND,
    HISTORICAL_MODEL_CONFIRM,HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,expectedRevision,preset,trust.custody]);
  current();
@@ -261,8 +296,21 @@ async function evaluate(snapshot:ReadOnlySnapshot,trust:Trust,owner:string,body:
    modelConsent:'BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1',
  };
  if((oldFee&&p.maxFeeEvidenceAgeMs!==5000)||digest(r)!==digest(expected))return reject();
- const proposed=Object.freeze({variant,stakeCents,allInCents:stakeCents,capitalCents:4500,
-   maxDailyLossCents:p.maxDailyLossCents,maxTotalLossCents:p.maxTotalLossCents,
+ // Only the fixed no-history-cutoff predecessor above is eligible. The
+ // shared preset has the same loss semantics. Its nominal loss columns track
+ // the selected budget. Never inherit its longer quote or fee deadlines.
+ const selected=adjustable?resolveStrictPresetStake(cashPreset,{
+   presetId:cashPreset.id,presetRevision:cashPreset.revision,capitalBudgetCents:stakeCents,
+ },Number(BigInt(a.cash)/10_000n),stakeCents):undefined;
+ if(selected&&!selected.ok)return reject();
+ const limits=selected?.limits;
+ if(limits&&[limits.capitalLimitCents,limits.maxEntryStakeCents,limits.maxEntryAllInCents,
+    limits.maxDailyLossCents,limits.maxTotalLossCents].some(n=>n!==stakeCents))return reject();
+ const proposed=Object.freeze({variant,stakeCents,allInCents:stakeCents,capitalCents:limits?.capitalLimitCents??4500,
+   maxDailyLossCents:limits?.maxDailyLossCents??p.maxDailyLossCents,
+   maxTotalLossCents:limits?.maxTotalLossCents??p.maxTotalLossCents,
+   ...(adjustable?{presetId:cashPreset.id,presetRevision:cashPreset.revision,allocationPercent:100,
+     budgetIncludesFees:true,lossHistoryCutoff:false}:{}),
    priorRiskPreset:preset,preserveExistingLossSemantics:true,hold,maxOpenPositions:1,
    fullDepth:true,entry:'IOC',feeSource:HISTORICAL_BASELINE_SHA256,sourceKind:HISTORICAL_SOURCE_KIND,
    historicalSourceAuthenticityVerified:false,marketFeeCheckRequired:true,
@@ -270,7 +318,8 @@ async function evaluate(snapshot:ReadOnlySnapshot,trust:Trust,owner:string,body:
    strategy:CLASS_SET,parameters:CLASS_HASH,scoutMicros:520000,confirmMicros:530000,
    qualification:expected.observedOffer,sizing:expected.sizing,recross:expected.native,
    policyVersion:p.version+1,stakeRevision:Number(expectedRevision)+1});
- const required='REVIEW_HELD_CHAMPION_STAKE_AND_REBIND_DURABLE_FEES_V3';
+ const required=adjustable?'REVIEW_HELD_CHAMPION_CASH_ALL_IN_AND_REBIND_DURABLE_FEES_V4':
+   'REVIEW_HELD_CHAMPION_STAKE_AND_REBIND_DURABLE_FEES_V3';
  const nonce=original?.nonce??randomUUID(), issuedAtMs=original?.issuedAtMs??now;
  if(issuedAtMs>now||issuedAtMs<observed||now>=until||!Number.isSafeInteger(issuedAtMs))return reject();
  const previewDigest=digest({contract,required,nonce,proposed,session:session.digest,owner,accountId,

@@ -13,6 +13,10 @@ type Trust=Parameters<typeof previewHeldTerms>[1];
 type Amount={stakeCents:number;expectedRevision:number;accountId:string};
 const staged="private.strata_champion_flex_staged_receipt_v3";
 const action='STAGE_HELD_TERMS_REVIEW_ONLY_V3';
+const cashAction='STAGE_HELD_CASH_REVIEW_ONLY_V4';
+const cashFields=(stakeCents:number)=>({
+ presetId:'strata-cash-all-in-allocation-100pct-v1',presetRevision:1,capitalBudgetCents:stakeCents,
+});
 const fail=(code:string):never=>{throw new Error(code)};
 const eligible=async(c:Client)=>{
  const e=process.env;
@@ -30,9 +34,13 @@ const eligible=async(c:Client)=>{
  if(rows.length!==1)fail('isolated_only');
 };
 const stage=async(c:Client,owner:string,original:Preview,body:Record<string,unknown>,trust:Trust,diag:Diagnostic)=>{
- const keys='accountId,action,expectedRevision,nonce,previewDigest,stakeCents';
+ const cash=original.contract==='PREVIEW_ONLY_HELD_CHAMPION_CASH_V4';
+ const keys=cash?'accountId,action,capitalBudgetCents,expectedRevision,nonce,presetId,presetRevision,previewDigest,stakeCents':
+   'accountId,action,expectedRevision,nonce,previewDigest,stakeCents';
  if(!body||Object.getPrototypeOf(body)!==Object.prototype||Object.keys(body).sort().join(',')!==keys||
-    body.action!==action||body.nonce!==original.nonce||body.previewDigest!==original.previewDigest||
+    body.action!==(cash?cashAction:action)||
+    (cash&&(body.capitalBudgetCents!==body.stakeCents||body.presetRevision!==1||
+       body.presetId!=='strata-cash-all-in-allocation-100pct-v1'))||body.nonce!==original.nonce||body.previewDigest!==original.previewDigest||
     body.expectedRevision!==original.previousRevision||body.stakeCents!==original.proposed.stakeCents||
     body.accountId!=='strata-account-'+'1'.repeat(24)||owner!=='11111111-1111-4111-8111-111111111111')
    return fail('review_changed');
@@ -76,7 +84,7 @@ const stage=async(c:Client,owner:string,original:Preview,body:Record<string,unkn
       JOIN private.strata_durable_owner_fee_state ds ON ds.model_id=m.model_id
       WHERE m.owner_user_id=$1 AND m.execution_account_id=$2 ORDER BY m.model_id FOR SHARE OF m,ds`,[owner,accountId]);
    const validate=()=>recheckHeldFixture({query:(q,p)=>c.query(q,p)},trust,owner,
-      {accountId,expectedRevision,stakeCents},diag,original);
+      {accountId,expectedRevision,stakeCents,...(cash?cashFields(original.proposed.stakeCents):{})},diag,original);
    const r=await validate();
    active();
    const values=[original.nonce,owner,accountId,trust.revision,r.priorPolicy,r.priorHash,stakeCents,
@@ -128,6 +136,7 @@ export async function exerciseBinding(x:Context){
  await assert.rejects(()=>api.query('SELECT * FROM '+staged),(e:any)=>e.code==='42501');
  pass('ordinary_api_has_no_inert_stage_access');
  const request=(p:Preview)=>({accountId:input.accountId,action,expectedRevision:p.previousRevision,
+   ...(p.contract==='PREVIEW_ONLY_HELD_CHAMPION_CASH_V4'?{...cashFields(p.proposed.stakeCents),action:cashAction}:{}),
    stakeCents:p.proposed.stakeCents,previewDigest:p.previewDigest,nonce:p.nonce});
  const attempt=async(p=original,c=a,override:Record<string,unknown>={},subject=owner,sid=session,
    fault:'none'|'after-insert'|'after-commit'='none',pins=trust)=>{
@@ -153,6 +162,31 @@ export async function exerciseBinding(x:Context){
     assert(job);return await job;
   }finally{res.emit('close');if(fault!=='none')assert(observed,'expected selected fault boundary');}
  };
+ if(process.argv[3]==='cash-binding'){
+   const selection={...input,...cashFields(4501),stakeCents:4501};
+   const picked=await inspect(selection);
+   assert.equal(picked.proposed.capitalCents,4501);
+   assert.equal(picked.contract,'PREVIEW_ONLY_HELD_CHAMPION_CASH_V4');
+   for(const override of [{action},{capitalBudgetCents:4500},{presetRevision:2},
+      {presetId:'strata-cash-all-in-allocation-50pct-v1'},{previewDigest:original.previewDigest},
+      {expectedRevision:2},{stakeCents:4502,capitalBudgetCents:4502}]){
+     await assert.rejects(()=>attempt(picked,a,override),/review_changed/);
+   }
+   assert.equal(await count(),0);pass('cash_stage_exact_request_and_challenge');
+   const both=await Promise.allSettled([attempt(picked,a),attempt(picked,b)]);
+   assert.equal(both.filter(r=>r.status==='fulfilled').length,1);
+   const lost=both.find(r=>r.status==='rejected');
+   assert(lost&&lost.status==='rejected'&&/review_scope_changed/.test(lost.reason.message));
+   const entry=(await setup.query('SELECT * FROM '+staged)).rows;
+   assert.equal(entry.length,1);assert.equal(entry[0].stake_cents,4501);
+   assert.equal(entry[0].execution_authority,false);
+   assert.equal(entry[0].challenge_digest,picked.previewDigest);
+   assert.equal(entry[0].owner_session_digest,createSessionDigest(owner,origin,session));
+   assert.equal(entry[0].nonce,picked.nonce);
+   assert.equal(await snapshot(),prior);
+   pass('concurrent_stage_exactly_one_4501_no_permission_or_order');
+   return;
+ }
  if(process.argv[3]==='binding-positive'){
    const picked=await inspect({...input,stakeCents:2001});
    const result=await attempt(picked);
