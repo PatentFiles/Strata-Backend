@@ -101,3 +101,31 @@ Reference: https://docs.kalshi.com/api-reference/portfolio/get-fills and https:/
 ### Explicit disabled-live transport admission
 
 Although the V5 venue adapter contains a signed order writer for future integration, this candidate has no release authority. POST/DELETE methods now refuse unless invoked inside Node's isolated test context with an injected non-network fetch; a production process cannot issue live V5 orders through this module. The regression suite verifies that even supplying realistic RSA credentials and a final-check callback results in zero production HTTP writes. Full live execution requires a distinct, explicitly qualified and versioned implementation of account-ledger reservations, owner-scoped persistent dispatch/cancel claims, complete balance/fill/settlement reconciliation, and owner START consent.
+
+## Warren V5: shared production custody integration
+
+This version adds schema and original V13 shared-ledger custody for independently qualified Warren V5. It does not change V4.1, C52/C53, selected bot, funds, or credentials.
+
+New components:
+- spec.ts: a separately versioned strike-quantitative-v5 identity and policy hash.
+- postgresCustody.ts: owner/account/policy/lease/model-bound PostgreSQL reservation, one-use submission and cancellation claims, UNKNOWN holds, and shared V13 cash/positions/settlement reconciliation. STOP/KILL still permits protective cancellation, while a changed worker fence forbids old prepared orders.
+- qualification.ts: independent probability calibration, authentic executed-market net profit, and confidence-bound evaluation. It does not assert 85% wins without data.
+- originalObservationImport.ts: original already-recorded live V4.1 probability/ask snapshots, including both PASS and BLOCKED evaluations, with one prespecified 120-second observation per market, original record ID/timestamp, immutable digest, and no invented executions or retroactively selected prices.
+- New migration 20261223131609_warren_v5_owned_intent_source.sql: separate private append-only original source and privileged model-release tables, owner/account foreign keys, and backward-compatible V13 intent source. Restricted API runtime cannot forge an official settlement result or admit a model.
+
+Reproduction:
+  node research/warren-v5/run.mjs test
+
+Native isolated PostgreSQL 16/17 regression (from artifacts/api-server):
+  node scripts/run-v13-disposable-postgres.mjs src/lib/strike/v5/postgresCustody.postgres.test.ts
+
+These tests use synthetic exchange fixtures and admitted synthetic model artifacts ONLY inside a disposable PG cluster.
+
+Outstanding before any real-money V5 START:
+1. The owner catalog/ARM/START still selects V4.1. V5 has no funded dispatch service; the PR #618 venue writer intentionally refuses production POST/DELETE. Introduce independent, original release-qualified owner runtime and server-vault signer only after live probability validation.
+2. Verify Kalshi open resting-collateral behavior, partial fill, cancellation races and archived histories against the actual signed subaccount, not solely test fixtures. An HTTP 204/201 is not settlement evidence.
+3. As of Dec 23, 2026, the owner log has only 20 compatible independent 120-second V4.1 market observations. Previously 17 official settlements were matched and zero showed positive conservative modeled edge at that horizon. The release requirement is at least 400 independent markets and chronological calibration, plus authentic signed filled/settled profitability for full-sized execution. An 85% sustainable profitable win rate is NOT established.
+4. Ordinary API runtime may append source observations but cannot verify outcomes or create model releases. An independent official outcome attester and user-approved exact-SHA execution release are still required.
+5. Do NOT apply this migration or activate V5 production orders before exact-SHA native schema preflight, account-owner readiness, bounded risk and owner START, rollback plan, and authentic market evidence.
+
+Status: isolated infrastructure implementation, NOT a funded live trading release.

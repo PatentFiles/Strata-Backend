@@ -5,12 +5,16 @@ on:
     paths:
       - "artifacts/api-server/src/lib/strike/v5/**"
       - "research/warren-v5/**"
+      - "supabase/migrations/*warren_v5*"
+      - "artifacts/api-server/src/lib/v13-production/types.ts"
       - ".github/workflows/warren-v5-candidate.yml"
   push:
     branches: [main]
     paths:
       - "artifacts/api-server/src/lib/strike/v5/**"
       - "research/warren-v5/**"
+      - "supabase/migrations/*warren_v5*"
+      - "artifacts/api-server/src/lib/v13-production/types.ts"
       - ".github/workflows/warren-v5-candidate.yml"
 
 permissions:
@@ -37,4 +41,46 @@ jobs:
         run: |
           pnpm --filter @workspace/api-server exec tsc --noEmit --strict --esModuleInterop --target ES2022 \
             --module CommonJS --moduleResolution Node --types node --skipLibCheck \
-            src/lib/strike/v5/opportunity.test.ts src/lib/strike/v5/orderLifecycle.test.ts src/lib/strike/v5/requestBridge.test.ts src/lib/strike/v5/venueFillHistory.test.ts
+            src/lib/strike/v5/opportunity.test.ts src/lib/strike/v5/orderLifecycle.test.ts src/lib/strike/v5/requestBridge.test.ts src/lib/strike/v5/venueFillHistory.test.ts src/lib/strike/v5/qualification.test.ts
+
+  native-v5-ledger:
+    name: V5 shared cash ledger and custody
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [16, 17]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+      - name: Install exact locked dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Configure isolated native PostgreSQL package feeds
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py" --self-test
+          python3 "$GITHUB_WORKSPACE/scripts/ci_native_apt_sources.py"
+      - name: Install disposable PostgreSQL binaries
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl --fail --silent --show-error -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-${{ matrix.postgres }}
+          echo "/usr/lib/postgresql/${{ matrix.postgres }}/bin" >> "$GITHUB_PATH"
+      - name: Strict typecheck of the owner-scoped V5 custody and qualification modules
+        working-directory: artifacts/api-server
+        run: |
+          pnpm exec tsc --noEmit --strict --esModuleInterop --target ES2022 \
+            --module esnext --moduleResolution bundler --types node --skipLibCheck \
+            src/lib/strike/v5/postgresCustody.ts src/lib/strike/v5/qualification.test.ts src/lib/strike/v5/postgresCustody.postgres.test.ts
+      - name: V5 shared ledger reservations, STOP cancellation and terminal settlement
+        working-directory: artifacts/api-server
+        run: node scripts/run-v13-disposable-postgres.mjs src/lib/strike/v5/postgresCustody.postgres.test.ts

@@ -37,13 +37,21 @@ export function buildV5WireCandidate(snapshot: V5Input, decision: V5Plan): V5Wir
   if (!Number.isSafeInteger(requestedHundredths) || requestedHundredths < 100) {
     throw new Error("v5_wire_quantity_invalid");
   }
+  // One immutable V13-compatible UUID wire ID per strategy decision, so
+  // the original account intent/position/event ledger can own every fill.
+  const rawId = createHash("sha256").update(JSON.stringify({version:"v5.0.0",
+    account: snapshot.accountBinding, market: fresh.market,
+    decisionId: fresh.clientOrderId, action: fresh.action,
+    price: fresh.priceMicros, quantity: fresh.quantityContracts})).digest("hex");
+  const clientOrderId = "v13p-" + rawId.slice(0,8) + "-" + rawId.slice(8,12) +
+    "-4" + rawId.slice(13,16) + "-8" + rawId.slice(17,20) + "-" + rawId.slice(20,32);
   const request: V5OrderRequest = {
     market: fresh.market, side: fresh.side,
     action: isSell ? "SELL" : "BUY",
     mode: fresh.action === "QUOTE_MAKER" ? "POST_ONLY_GTC" : "IOC",
     priceMicros: fresh.priceMicros,
     quantityHundredths: requestedHundredths,
-    clientOrderId: fresh.clientOrderId,
+    clientOrderId,
     bestYesBidMicros: snapshot.yes.bidMicros,
     bestYesAskMicros: snapshot.yes.askMicros,
     decisionAtMs: snapshot.nowMs,
