@@ -28,7 +28,7 @@ async function buildAll() {
     entryPoints: ["src/index.ts", "src/paperWorkerMain.ts", "src/telemetryArchiveWorkerMain.ts", "src/operatorAccountReadinessMain.ts", "src/operatorBrtiWorkerProofMain.ts", "src/strikeWorkerMain.ts", "src/cryptoMain.ts"].map((entry) => path.resolve(artifactDir, entry)),
     platform: "node",
     bundle: true,
-    define: { __BTC_RELEASE__: JSON.stringify(buildReleaseIdentity(path.resolve(artifactDir, "../.."))), __STRATA_BUILD__:JSON.stringify(metadata) },
+    define: { __STRATA_OFFLINE_SAVE_PROOF__: "false", __BTC_RELEASE__: JSON.stringify(buildReleaseIdentity(path.resolve(artifactDir, "../.."))), __STRATA_BUILD__:JSON.stringify(metadata) },
     format: "esm",
     outdir: distDir,
     outExtension: { ".js": ".mjs" },

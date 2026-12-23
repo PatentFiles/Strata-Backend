@@ -1,4 +1,6 @@
 declare const __STRATA_OFFLINE_OWNER_CHAIN__:boolean;
+declare const __STRATA_OFFLINE_SAVE_PROOF__:boolean;
+import {beginOwnerSavedTerms} from "./ownerSavedTermsEvidence";
 import {approvedFromRow} from './approvedPolicyRow';
 export {approvedFromRow} from './approvedPolicyRow';
 import {unresolvedEconomicExposureSQL} from "./economicExitDischargeScope";
@@ -60,6 +62,9 @@ export async function amendOwnedStakePolicy(
   let committed = false;
   const reject = (reason: string): StakeAmendmentResult => ({ok:false,reason});
   try {
+    const collectSavedTerms = typeof __STRATA_OFFLINE_SAVE_PROOF__ !== "undefined" && __STRATA_OFFLINE_SAVE_PROOF__ === true
+      ? beginOwnerSavedTerms(ownerId, accountId, stakeCents, expectedRevision, presetSelection)
+      : null;
     tx = await db.connect();
     await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
     await tx.query("SET LOCAL lock_timeout='1500ms'");
@@ -402,9 +407,11 @@ export async function amendOwnedStakePolicy(
     const releaseAudit={ownerId,accountId,stakeCents,policyId:next.id,
       priorApprovalsRevoked:revokedOwnerRelease.rows.length,
       reason:"stake_or_risk_envelope_changed_requires_requalification"};
+    const invalidationId = randomUUID();
+    const invalidationDigest = v13Digest(releaseAudit);
     await tx.query(`INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest)
       VALUES($1,$2,'OWNER_STAKE_RELEASE_INVALIDATED',$3::jsonb,$4)`,
-      [randomUUID(),accountId,JSON.stringify(releaseAudit),v13Digest(releaseAudit)]);
+      [invalidationId,accountId,JSON.stringify(releaseAudit),invalidationDigest]);
     const activated=await tx.query(`SELECT EXISTS(SELECT 1 FROM public.v13_production_observation
        WHERE account_id=$1 AND kind='OWNER_ACTIVATION_REQUEST') AS requested`,[accountId]);
     if(activated.rows[0]?.requested===true) {
@@ -418,6 +425,10 @@ export async function amendOwnedStakePolicy(
     if(typeof __STRATA_OFFLINE_OWNER_CHAIN__!=='undefined'&&__STRATA_OFFLINE_OWNER_CHAIN__){
       const {captureInertOwnerSave}=await import('./flexShadow');
       await captureInertOwnerSave(tx,ownerId,accountId,stakeCents,expectedRevision);
+    }
+    if (collectSavedTerms) {
+      await collectSavedTerms(tx, next.id, next.policyHash, int(saved.rows[0]?.revision),
+        invalidationId, invalidationDigest, JSON.stringify(releaseAudit), policyConfirmation === OWNER_STAKE_POLICY_CONFIRM);
     }
     await tx.query("COMMIT");
     committed=true;

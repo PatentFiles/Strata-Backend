@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+umask 077
+node=$1
+esbuild=$2
+pg=$3
+root=$PWD
+doc=docs/operations/flex-issuer-candidate/pg17
+scratch=$(mktemp -d /private/tmp/flex611.XXXXXXXX)
+test -d "$scratch" && test ! -e "$scratch/data"
+profile="(version 1)(allow default)(deny network*)(allow network* (local unix-socket (subpath \"$scratch\")))(allow network* (remote unix-socket (subpath \"$scratch\")))"
+offline(){
+  env -i HOME="$scratch" PATH=/usr/bin:/bin TZ=UTC LC_ALL=C NODE_PATH="$root/artifacts/api-server/node_modules" \
+    NODE_ENV=test STRATA_OFFLINE_ORDERS_DISABLED=true LIVE_EXECUTION_ENABLED=false \
+    V13_PRODUCTION_EXECUTION_ENABLED=false FORWARD_TEST_PRODUCTION_WORKER_ENABLED=false \
+    /usr/bin/sandbox-exec -p "$profile" "$@"
+}
+cleanup(){
+  if test -f "$scratch/data/postmaster.pid"; then offline "$pg/pg_ctl" -D "$scratch/data" -m fast -w stop >/dev/null;fi
+  test ! -f "$scratch/data/postmaster.pid" && rm -rf "$scratch"
+}
+trap cleanup EXIT
+printf '%s\n' 'export const pool = new Proxy({}, {get(){throw Error("ambient_pool_forbidden");}});' > "$scratch/closed.ts"
+fixture='{"version":"STRATA_BUILD_V1","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","dirty":false,"provenance":"git-at-build","sourceSha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","sourceFiles":1,"digestPolicy":"synthetic","executionAuthority":"NONE"}'
+offline "$esbuild" "$doc/restricted-save.fixture.ts" --format=cjs --bundle --platform=node \
+  --alias:@workspace/db="$scratch/closed.ts" --define:__STRATA_BUILD__="$fixture" \
+  --define:__STRATA_OFFLINE_OWNER_CHAIN__=false --define:__STRATA_OFFLINE_SAVE_PROOF__=true --outfile="$scratch/test.cjs"
+offline "$pg/initdb" -D "$scratch/data" --no-locale --encoding=UTF8 --no-sync --auth-host=reject --auth-local=trust -U fixture_setup > "$scratch/init.log"
+offline "$pg/pg_ctl" -D "$scratch/data" -l "$scratch/pg.log" -o "-h '' -k $scratch -c unix_socket_permissions=0700 -c jit=off -c log_min_error_statement=panic" -w start > /dev/null
+offline "$node" "$scratch/test.cjs" "$scratch"

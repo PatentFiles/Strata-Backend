@@ -1,5 +1,5 @@
 import {authenticatedMarketStatus} from './marketStatus.mjs';
-import {OrderBooks, offers} from '../../lib/strategies/matchedReplay/book.ts';
+import {OrderBooks, offers, fixed} from '../../lib/strategies/matchedReplay/book.ts';
 import {ObservationContinuity} from './marketDataContinuity.mjs';
 
 const safe=Number.isSafeInteger;
@@ -9,6 +9,27 @@ const sameTarget=(message,t)=>message.market_ticker===t.ticker
   && (message.open_ts===undefined||message.open_ts===t.openMs/1000)
   && (message.close_ts===undefined||message.close_ts===t.closeMs/1000)
   && (message.exchange_index===undefined||message.exchange_index===t.exchangeIndex);
+
+// Only an otherwise valid fresh forward delta at the actual sequence check
+// may identify a gap. Mark the local frame identity, never a caller field.
+// Neither the frame nor a fabricated replacement sequence reaches the book.
+const gaps=new WeakSet();
+export const rejectedBookGap=frame=>gaps.delete(frame);
+function validGapDelta(raw,t,book,received,now){
+  const m=raw.msg;
+  if(raw.type!=='orderbook_delta'||!sameTarget(m,t)||!book||book.sid!==raw.sid||
+     !offers(book)||!boundedTime(book.providerAtMs,now)||book.providerAtMs<t.openMs||
+     !boundedTime(raw.sending_ts_ms,now)||!boundedTime(m.ts_ms,raw.sending_ts_ms)||
+     !boundedTime(m.ts_ms,now)||m.ts_ms<book.providerAtMs||now>=t.closeMs||
+     !safe(m.clock)||m.clock<book.clock||m.clock<=book.snapshotClock||
+     (m.side!=='yes'&&m.side!=='no')||m.is_deactivated===true||m.result!=null||
+     (m.sid!==undefined&&m.sid!==raw.sid)||received<book.receivedAtMs)return false;
+  try{
+    const price=fixed(m.price_dollars,4),change=fixed(m.delta_fp,2,true);
+    const next=(book[m.side].get(price)??0)+change;
+    return price>0&&price<10000&&change!==0&&safe(next)&&next>=0&&next<=100000000;
+  }catch{return false}
+}
 
 /** Orders-off raw-frame boundary. The caller must authenticate subscriptions;
  * this module does not open a socket or sign anything. */
@@ -72,7 +93,13 @@ export class RawStreamObserver {
       return fail();
     const stream=raw.sid===this.#channels.lifecycle?'lifecycle':raw.sid===this.#channels.book?'book':null;
     if(stream==='book'&&this.#terminalBook)return false;
-    if(!stream||(this.#last[stream]!==undefined&&raw.seq!==this.#last[stream]+1))return fail();
+    if(!stream)return fail();
+    if(this.#last[stream]!==undefined&&raw.seq!==this.#last[stream]+1){
+      if(stream==='book'&&raw.seq>this.#last.book+1&&
+         validGapDelta(raw,this.#target,this.#books.books.get(this.#target.ticker),receivedAtMs,this.#clock()))
+        gaps.add(raw);
+      return fail();
+    }
     this.#last[stream]=raw.seq;
     const t=this.#target,m=raw.msg;
     const deliver=value=>this.#data.consume({epoch,stream,sequence:raw.seq,ticker:value?t.ticker:'other',value});

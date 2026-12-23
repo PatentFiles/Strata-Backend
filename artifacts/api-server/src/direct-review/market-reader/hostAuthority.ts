@@ -1,8 +1,9 @@
+import { recoveryClaim, gapLocators, recordGap } from './readerGapRecovery';
 import { observationAllowed } from './reviewedObservation';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
-import { readerDb } from './probeConnection';
+import { readerDb, withProbeClient } from './probeConnection';
 import type { RequestHandler } from 'express';
 import { authenticatedArmSession } from '../../lib/strata/supabaseAuth';
 import type { bindReaderOwnerAuthorization } from './ownerGrantBinding';
@@ -63,6 +64,7 @@ type Pins = {
   issuerBinding: string;
   subaccount: number;
   issuerReviewDigest: string;
+  gapRecovery?: () => boolean;
 };
 type Bound = ReturnType<typeof bindReaderOwnerAuthorization>;
 type Read = {
@@ -103,6 +105,7 @@ export function hostAuthority(
   )
     throw Error('reader_host_scope');
   const requests = new AsyncLocalStorage<Local>();
+  const gaps = gapLocators();
 
   const live = (s: Read) => {
     try {
@@ -214,7 +217,7 @@ export function hostAuthority(
       fresh.until >= prior.until
     );
   }
-  function bind(owner: Bound): Bound {
+  function bind(owner: Bound) {
     const authMiddleware: RequestHandler = (req, res, next) =>
       owner.authMiddleware(req, res, (err?: unknown) => {
         if (err) return next(err);
@@ -225,8 +228,42 @@ export function hostAuthority(
         }
         requests.run({ owner: subject }, () => next());
       });
-    return {
+    // A fresh explicit owner action can recover a witnessed gap in the same
+    // process, registration, target and login only. No retry on a spent claim.
+    const recoverGap = async (subject: unknown, signal: AbortSignal) => {
+      if (!pins.gapRecovery?.() || signal.aborted || typeof subject !== 'string') return null;
+      const session = authenticatedArmSession(subject);
+      const gap = gaps.get(session.digest);
+      if (!gap || gap.sessionUntil !== session.expires || gap.until <= now()) return null;
+      const review = await owner.resolveReconciliation(subject, gap.id, gap.ticker, signal);
+      if (!review || review.publicFingerprint !== gap.fingerprint || review.revision !== gap.revision)
+        return null;
+      const snap = await read({ownerId:subject, reference:gap.id, ticker:gap.ticker},
+        'probe_current', gap.fingerprint, signal);
+      if (!snap || !same(snap.scope, review.scope) || snap.row.target_digest !== gap.target ||
+          snap.scope.sessionDigest !== session.digest || snap.sessionUntil !== session.expires ||
+          !live(snap) || gaps.get(session.digest) !== gap) return null;
+      snap.until = Math.min(gap.until, snap.until);
+      requests.getStore()!.snapshot = snap;
+      const claim = recoveryClaim(pool,gap,subject,session.digest,releaseSha,issuerBinding,signal);
+      return Object.freeze({
+        ...review,
+        withConnection:<T>(work:()=>Promise<T>)=>withProbeClient(pool,signal,work),
+        admit: async () => {
+          if (!pins.gapRecovery?.() || !live(snap) || !(await review.current()) || gaps.get(session.digest) !== gap ||
+              !observationAllowed(snap.row,now()) || !live(snap)) return false;
+          if (!(await claim.consume())) return false;
+          if (!gaps.take(session.digest, gap)) return false;
+          snap.until = Math.min(snap.until,claim.deadline());
+          return live(snap);
+        },
+        current: async () => pins.gapRecovery?.() === true && live(snap) && await review.current() &&
+          await unchanged(snap,'probe_current') && await claim.current() && live(snap),
+      });
+    };
+    const verified: Bound & { recoverGap?: typeof recoverGap } = {
       ...owner,
+      ...(pins.gapRecovery ? {recoverGap} : {}),
       authMiddleware,
       async consumeEnrollmentOwnerGrant(o, id, t, signal) {
         const snap = requests.getStore()?.snapshot;
@@ -275,6 +312,15 @@ export function hostAuthority(
         let admitted = false;
         return Object.freeze({
           ...grant,
+          noteBookGap: async () => {
+            if (!pins.gapRecovery?.() || !admitted || !live(snap) || !valid(snap.row.target_digest) ||
+                !(await grant.current()) || !(await unchanged(snap, 'probe_current')) || !live(snap)) return;
+            const event = await recordGap(pool,{
+              id, ticker:t, until:snap.until, sessionUntil:snap.sessionUntil,
+              target:snap.row.target_digest, revision:grant.revision, fingerprint:grant.publicFingerprint,
+            },o,snap.scope.sessionDigest,releaseSha,issuerBinding,signal);
+            if (event && live(snap)) gaps.remember(snap.scope.sessionDigest,event);
+          },
           admit: async () => {
             if (admitted || !live(snap) || !observationAllowed(snap.row, now()) || !(await grant.admit())) return false;
             admitted = true;
@@ -285,6 +331,7 @@ export function hostAuthority(
         });
       },
     };
+    return verified;
   }
   async function stageApprovedOwner(v: Readonly<Record<string, unknown>>, signal: AbortSignal) {
     const p = requestOf(v);
@@ -349,11 +396,11 @@ export function hostAuthority(
   }
   function isPrivateOwnerScopeCurrent(scope: unknown) {
     const s = requests.getStore()?.snapshot;
-    return !!s && same(s.scope, scope) && live(s);
+    return !!s && same(s.scope, scope) && live(s) && (s.phase !== 'probe_current' || pins.gapRecovery?.() === true);
   }
   function resolveTrustedExactTarget(t: string, index: number) {
     const s = requests.getStore()?.snapshot;
-    if (!s || s.phase !== 'probe' || !live(s) || s.scope.ticker !== t || s.scope.exchangeIndex !== index)
+    if (!s || (s.phase !== 'probe' && !(pins.gapRecovery?.() && s.phase === 'probe_current')) || !live(s) || s.scope.ticker !== t || s.scope.exchangeIndex !== index)
       return null;
     const r = s.row,
       openMs = Number(r.open_ms),
@@ -391,6 +438,7 @@ export function hostAuthority(
   }
   return {
     bind,
+    clearGaps: () => gaps.clear(),
     stageApprovedOwner,
     authorizeProviderOwnerIntent,
     checkPersistedProviderIntent,

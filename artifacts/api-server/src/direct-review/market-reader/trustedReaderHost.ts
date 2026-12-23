@@ -1,14 +1,15 @@
+import { recoveryCatalog } from './readerGapRecovery';
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { X509Certificate } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { bindPrivatePairProbe } from './privatePairProbe';
+import { bindPrivatePairProbe, socketIdentity } from './privatePairProbe';
 import { reconciledPairScope } from './reconciledPairScope';
 import type { PoolConfig } from 'pg';
 import { Pool } from 'pg';
 import { remoteJwks } from '../../lib/strata/supabaseAuth';
 import { readerDeploymentIdentity, type Identity } from './readerDeploymentIdentity.mjs';
-import { startHostedReader, verifyNarrowConnection } from './hostedReaderMain';
+import { startHostedReader, verifyNarrowConnection, hostedConfigAllowed } from './hostedReaderMain';
 import { hostAuthority } from './hostAuthority';
 
 type Gates = Record<string, string>;
@@ -172,7 +173,17 @@ export async function startVerifiedHost(
   keys: import('jose').JWTVerifyGetKey,
 ) {
   const path = plan.root;
-  const pins = { ...plan, pool };
+  const root = resolve(path);
+  let socketPin: string | undefined;
+  const compatible = () =>
+    env.STRATA_READER_GAP_RECOVERY_ENABLED === 'true' && env.STRATA_READER_VERIFIED_PAIR_ENABLED === 'true' &&
+    env.RAILWAY_VOLUME_MOUNT_PATH === root && env.RAILWAY_GIT_COMMIT_SHA === plan.releaseSha &&
+    hostedConfigAllowed(env) && !process.env.NODE_DEBUG;
+  const gapRecovery = env.STRATA_READER_GAP_RECOVERY_ENABLED === 'true' ? () =>
+    compatible() && socketPin !== undefined && socketIdentity(root) === socketPin : undefined;
+  if (gapRecovery && (!compatible() || !(await recoveryCatalog(pool))))
+    throw Error('reader_recovery_unavailable');
+  const pins = { ...plan, pool, gapRecovery };
   const pending = env.STRATA_READER_VERIFIED_PAIR_ENABLED === 'true' ? reconciledPairScope(pins) : null;
   const host = hostAuthority(pins, pending?.remember);
   const secret = (k: string) => Buffer.from(value(env, k, hex), 'hex');
@@ -186,7 +197,10 @@ export async function startVerifiedHost(
     // Socket identity is pinned only after listen + chmod. No owner action
     // is triggered by startup, metadata reconciliation or registration.
     bindCurrentPair: pending
-      ? () => bindPrivatePairProbe(env, { ...plan, root: resolve(path) }, keys, pending.resolve)
+      ? () => {
+          if (gapRecovery) socketPin = socketIdentity(root);
+          return bindPrivatePairProbe(env, { ...plan, root }, keys, pending.resolve);
+        }
       : undefined,
     expectedDbRole: role,
     jwks: keys,
@@ -202,6 +216,8 @@ export async function startVerifiedHost(
   });
   if (!service.ok || !pending) return service;
   return { ...service, close: () => {
+    socketPin = undefined;
+    host.clearGaps();
     pending.close();
     return service.close();
   } } as const;
