@@ -1,3 +1,5 @@
+import {privateEvidenceContract} from "./savedTermsPrivateBuild";
+import { savedTermsIsolation } from "./savedTermsManagedCatalog";
 import type { Pool } from 'pg';
 import type { SavedStakeReviewPort } from './savedStakeReviewTransaction';
 import { authenticatedArmSession } from '../lib/strata/supabaseAuth';
@@ -12,10 +14,9 @@ type Contract = Readonly<{
 declare const __STRATA_OFFLINE_SAVE_PROOF__: boolean;
 declare const __STRATA_SAVED_TERMS_FIXTURE_CONTRACT__: Contract;
 
-// No reviewed managed gate, role or pin is installed. Configuration, variables
-// and a client-supplied digest cannot activate one. Fixture builds test the
-// exact state machine on local Unix sessions only.
-const managedContract = (): Contract | null => null;
+// This adapter is unmounted. Only a verified private build can name the
+// evidence gate. Its own distinct database session still has to prove all
+// catalog, transaction, release and scope bindings.
 const refuse = (): never => { throw Error('saved_review_database_unavailable'); };
 const signature = '(uuid,text,bigint,text,bigint,uuid,text,text,text,jsonb,text)';
 const catalog = `WITH
@@ -57,7 +58,7 @@ const catalog = `WITH
   AND has_schema_privilege(u.oid,f.pronamespace,'USAGE')
   AND NOT EXISTS(SELECT FROM aclexplode(coalesce(f.proacl,acldefault('f',f.proowner))) a
     WHERE a.grantee NOT IN (w.oid,u.oid) OR (a.grantee=u.oid AND a.is_grantable))
-  AND NOT EXISTS(SELECT FROM pg_auth_members WHERE member IN (u.oid,w.oid) OR roleid IN (u.oid,w.oid))
+  AND ${savedTermsIsolation('review')}
   AND NOT has_database_privilege(u.oid,current_database(),'CREATE')
   AND NOT has_database_privilege(w.oid,current_database(),'CREATE')
   AND NOT EXISTS(SELECT FROM pg_namespace n WHERE n.nspname !~ '^pg_' AND
@@ -68,10 +69,6 @@ const catalog = `WITH
      (has_any_column_privilege(u.oid,t.oid,'SELECT,INSERT,UPDATE,REFERENCES') OR
       has_table_privilege(u.oid,t.oid,'DELETE,TRUNCATE,TRIGGER'))) OR
      (t.relkind='S' AND has_sequence_privilege(u.oid,t.oid,'SELECT,UPDATE,USAGE'))))
-  AND NOT EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-    WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema' AND p.oid<>f.oid
-    AND (p.proowner IN (u.oid,w.oid) OR (has_schema_privilege(u.oid,n.oid,'USAGE')
-      AND has_function_privilege(u.oid,p.oid,'EXECUTE'))))
   AND (SELECT count(*)=2 FROM evidence)
   AND NOT EXISTS(SELECT FROM evidence t WHERE t.relowner IN (u.oid,w.oid)
     OR NOT has_table_privilege(w.oid,t.oid,'SELECT')
@@ -102,7 +99,7 @@ export function savedStakePostgresPort(
   pool: Pool, scope: Scope, action: 'preview'|'confirm',
 ): SavedStakeReviewPort {
   const local = offline();
-  const reviewed = local ? __STRATA_SAVED_TERMS_FIXTURE_CONTRACT__ : managedContract();
+  const reviewed = local ? __STRATA_SAVED_TERMS_FIXTURE_CONTRACT__ : privateEvidenceContract(scope);
   if (!reviewed || !isDigest(reviewed.gateHash) || !isDigest(reviewed.immutabilityHash) ||
       !/^[a-z_][a-z_0-9]*\.[a-z_][a-z_0-9]*$/.test(reviewed.gate) ||
       (action !== 'preview' && action !== 'confirm')) return refuse();
@@ -116,6 +113,7 @@ export function savedStakePostgresPort(
         scope.binding.mode !== 'OWNER_ONLY') return false;
     if (local) return /^\/private\/tmp\/flex611\.[a-zA-Z0-9]{8}$/.test(cfg.host ?? '') &&
       scope.binding.authIssuer === 'https://synthetic.invalid/auth/v1';
+    if (privateEvidenceContract(scope)!==reviewed) return false;
     const ssl = cfg.ssl;
     return /^https:\/\/[a-z0-9]{20}\.supabase\.co\/auth\/v1$/.test(scope.binding.authIssuer) &&
       cfg.host === 'db.'+new URL(scope.binding.authIssuer).hostname && cfg.port === 5432 &&

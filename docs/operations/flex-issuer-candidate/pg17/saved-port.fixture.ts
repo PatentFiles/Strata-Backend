@@ -1,3 +1,4 @@
+import { privateBuildDenials, managedBootstrap, installAsManagedCreator, exposeOriginalTriggers, checkDrift } from "./managed-catalog.fixture";
 import {privateOriginalSavePort} from "../../../../artifacts/api-server/src/direct-review/privateOriginalSavePort";
 import { savedStakePostgresPort } from "../../../../artifacts/api-server/src/direct-review/savedStakePostgresPort";
 // REVIEW FIXTURE ONLY. No service installation, active permission, venue or trade code.
@@ -47,8 +48,13 @@ async function main(){
   });
   assert.equal(code,'EPERM'); pass('tcp_denied_'+(addr==='::1'?'v6':'v4'));
  }
+ const creator=process.argv[3]==='managed' ? await managedBootstrap(isolated,host) : null;
  const setup=await isolated('fixture_setup');
- const raw=async (file:string)=>setup.query(readFileSync(docs+'/'+file,'utf8'));
+ const raw=async (file:string)=>{
+   const sql=readFileSync(docs+'/'+file,'utf8');
+   return setup.query(creator && ['pg17/saved-reader.fixture.sql','pg17/saved-capture.fixture.sql'].includes(file)
+     ? await installAsManagedCreator(creator,sql) : sql);
+ };
  await raw('pg17/saved-terms-fixture.sql');
  await raw('saved-terms-evidence.review.sql');
  await raw('pg17/restricted-save.fixture.sql');
@@ -68,6 +74,7 @@ async function main(){
  assert.equal((await setup.query("SELECT NOT has_schema_privilege('fixture_api','strata_saved_terms_capture','USAGE') AND NOT EXISTS(SELECT FROM pg_roles WHERE rolname IN ('strata_saved_terms_submit_v1','strata_saved_terms_writer_v1')) ok")).rows[0].ok,true);
  pass('capture_closed_by_default');
  await raw('pg17/saved-capture.fixture.sql');
+ if(creator){await privateBuildDenials(setup);pass('private_binding_jsonb_order_exact_types_and_keys');pass('exact_private_owner_profile_only');await exposeOriginalTriggers(setup,creator);pass('pg17_managed_creator_and_exact_triggers');}
  const inspector=await isolated('strata_saved_terms_reader_v1');
  for(const table of ['private.strata_owner_saved_terms_v1','private.strata_direct_review_custody_v1',
     'public.strata_configured_stake','strata_saved_terms_review.attested']){
@@ -148,24 +155,55 @@ async function main(){
  // Separate fresh cluster. This is a negative test using the real V2 policy
  // and HOLD guards with a synthetic durable standing predecessor. No owner
  // permission, signed decision or live account is inserted.
- if(process.argv[3]==='held'){
+ if(process.argv[3]==='held'||process.argv[3]==='preview'||['binding','binding-positive'].includes(process.argv[3]!)){
    const pdf=readFileSync('attached_assets/0_kalshi-fee-schedule_1790474920034.pdf');
    const durable=await import('../../../../artifacts/api-server/src/lib/strata/historicalOwnerFeeBaseline');
    const {createHash}=await import('node:crypto');
    assert.equal(createHash('sha256').update(pdf).digest('hex'),durable.HISTORICAL_BASELINE_SHA256);
    const model='92222222-2222-4222-8222-222222222222';
-   const policy='class-v2-'+sha+'-'+'e'.repeat(64);
+   // An isolated input projection. No live approval, signing operation or
+   // runtime authority. Only the original V2 retention format is modeled.
+   const bindFixture=['binding','binding-positive'].includes(process.argv[3]!), projection=process.argv[3]==='preview'||bindFixture;
+   const originSha='d'.repeat(40),oldSlot='a0000000-0000-4000-8000-000000000001';
+   const diagnostic={deploymentId:'a0000000-0000-4000-8000-000000000002',diagnosticSha:'2'.repeat(40),
+     observedAtMs:Date.parse('2026-11-30T00:00:00Z'),keyMetadataDigest:'1'.repeat(64),balanceResponseDigest:'2'.repeat(64),
+     receiptDigest:''};
+   diagnostic.receiptDigest=createHash('sha256').update(JSON.stringify({
+     kind:'DIRECT_SCOPE_REVIEW_ONLY_V1',executionAuthority:'NONE',accountId:account,subaccount:1,exchangeIndex:2,
+     executionFingerprint:'b'.repeat(64),verificationFingerprint:'f'.repeat(64),
+     observedAtMs:diagnostic.observedAtMs,ok:true,balanceResponseDigest:diagnostic.balanceResponseDigest,
+     keyMetadataDigest:diagnostic.keyMetadataDigest})).digest('hex');
+   const {controlledRunRules,policyDigest}=await import('../../../../artifacts/api-server/src/lib/strata/directRoundingReviewEvidence');
+   if(projection)await setup.query("UPDATE private.kalshi_connection_credentials SET verified_at='2026-11-29T00:00:00Z'");
+   const identities=(await setup.query("SELECT id,role,extract(epoch from verified_at)::text AS stamp FROM private.kalshi_connection_credentials ORDER BY role")).rows;
+   const receipt={version:'DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1',
+     owner,account,previous:'previous',hash:'8'.repeat(64),sha:originSha,rules:controlledRunRules,documentation:policyDigest,
+     diagnostic:diagnostic.receiptDigest,custody:oldSlot,source:'5'.repeat(64),feeDigest:durable.HISTORICAL_BASELINE_SHA256,
+     feeVersion:durable.HISTORICAL_FEE_VERSION,formula:'standard-quadratic-0.07-v1',
+     champion:V13_CHAMPION_PARAMETER_SET.id,parameters:V13_CHAMPION_PARAMETER_HASH,brtiMs:3000,quoteMs:1000,previousFeeMs:1000,feeMs:1000,
+     feeConsent:null,scoutMicros:520000,confirmMicros:530000,observedOffer:'IMMUTABLE_QUALIFICATION',
+     sizing:'WORST_PRICE_ALL_IN',timeInForce:'IOC',native:'ONE_DISTINCT_SIGNED_TERMINAL_ZERO_SAME_CLASS',
+     hold:'HOLD_TO_SETTLEMENT_V1',entryCents:1500,capitalCents:4500,connection:'22222222-2222-4222-8222-222222222222',
+     provider:'33333333-3333-4333-8333-333333333333',epoch:'4',executionId:identities[0].id,verificationId:identities[1].id,
+     executionAt:identities[0].stamp,verificationAt:identities[1].stamp,execution:'b'.repeat(64),verification:'f'.repeat(64),
+     confirmation:'APPROVE_CHAMPION_CEILING_V2_WITH_HOLD',issued:'2026-11-30T23:59:45.000Z',
+     nonce:model,aal:'aal2',action:'approve',previousModel:'a0000000-0000-4000-8000-000000000003',successorModel:model,
+     modelOrigin:sha,baseline:durable.HISTORICAL_BASELINE_ID,modelConsent:'BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1'};
+   const decision=(await setup.query("SELECT encode(sha256(convert_to($1::jsonb::text,'UTF8')),'hex') AS digest",[receipt])).rows[0].digest;
+   const policy=projection?'class-v2-'+originSha+'-'+decision:'class-v2-'+sha+'-'+'e'.repeat(64);
+
    const previous=await setup.query("SELECT * FROM public.v13_live_money_policy WHERE id='initial'");
    const held={...previous.rows[0],id:policy,version:2,supersedes_policy_id:'previous',
      fee_policy_version:durable.HISTORICAL_FEE_VERSION,
      fee_source_url:'strata-durable-owner-fee://'+model,
      entry_limit_source:'DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1'};
+   if(projection)held.approved_at='2026-12-01T00:00:00Z';
    const mapped=approvedFromRow(held);assert(mapped);
    const hash=computeV13LiveMoneyPolicyHash(mapped);
-   await setup.query("UPDATE public.v13_live_money_policy SET id=$1,version=2,supersedes_policy_id=$2,fee_policy_version=$3,fee_source_url=$4,entry_limit_source=$5,policy_hash=$6",
-     [policy,'previous',held.fee_policy_version,held.fee_source_url,held.entry_limit_source,hash]);
-   await setup.query("UPDATE public.v13_production_account SET policy_id=$1,execution_enabled=true,fee_artifact_digest=$2,owner_held_policy=$3",
-     [policy,durable.HISTORICAL_BASELINE_SHA256,JSON.stringify({name:'HOLD_TO_SETTLEMENT_V1',ownerId:owner,accountId:account,policyId:policy,policyHash:hash})]);
+   await setup.query("UPDATE public.v13_live_money_policy SET id=$1,version=2,supersedes_policy_id=$2,fee_policy_version=$3,fee_source_url=$4,entry_limit_source=$5,policy_hash=$6,approved_at=$7",
+     [policy,'previous',held.fee_policy_version,held.fee_source_url,held.entry_limit_source,hash,held.approved_at]);
+   await setup.query("UPDATE public.v13_production_account SET policy_id=$1,execution_enabled=$4,kill_switch=$5,fee_artifact_digest=$2,owner_held_policy=$3",
+     [policy,durable.HISTORICAL_BASELINE_SHA256,JSON.stringify({name:'HOLD_TO_SETTLEMENT_V1',ownerId:owner,accountId:account,policyId:policy,policyHash:hash}),!bindFixture,bindFixture]);
    await setup.query(`CREATE ROLE service_role NOLOGIN; CREATE ROLE authenticated NOLOGIN; CREATE ROLE anon NOLOGIN;
      CREATE ROLE strata_direct_review_service NOLOGIN; CREATE ROLE strata_api_runtime NOLOGIN;
      CREATE TABLE private.strata_durable_owner_fee_model(model_id uuid,owner_user_id uuid,execution_account_id text,
@@ -195,6 +233,184 @@ async function main(){
      FROM private.strata_direct_review_custody_v1`);
    process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED='true';
    delete process.env.STRATA_OWNER_SAVED_TERMS_SHA;
+   if(projection){
+    const {previewHeldTerms}=await import('../../../../artifacts/api-server/src/direct-review/heldStakePreview');
+    const revStart=ddl.indexOf('CREATE TABLE private.strata_class_revocation_v2 (');
+    const revEnd=ddl.indexOf('GRANT SELECT(id,email_confirmed_at,banned_until)',revStart);
+    assert(revStart>0&&revEnd>revStart);
+    await setup.query(ddl.slice(revStart,revEnd));
+    await setup.query(`INSERT INTO private.strata_class_review_v2
+       (policy_id,account_id,owner_id,predecessor,previous_hash,policy_hash,release_sha,decision,evidence,confirmed_at)
+       VALUES ($1,$2,$3,'previous',$4,$5,$6,$7,$8,'2026-12-01T00:00:00Z')`,[policy,account,owner,receipt.hash,hash,originSha,decision,receipt]);
+    await setup.query(`ALTER TABLE private.strata_durable_historical_baseline ADD COLUMN source_kind text
+        DEFAULT 'OWNER_ATTESTED_HISTORICAL_BASELINE';
+      ALTER TABLE private.strata_durable_owner_fee_state ADD COLUMN monitor_state text DEFAULT 'unchanged';
+      ALTER TABLE private.strata_durable_owner_fee_model ADD COLUMN approved_at timestamptz DEFAULT '2026-12-01T00:00:00Z';
+      ALTER TABLE public.v13_production_account ADD COLUMN evidence_digest text DEFAULT repeat('8',64);
+      CREATE TABLE private.strata_runtime_auth_user_v1(id uuid,email_confirmed_at timestamptz,banned_until timestamptz);
+      INSERT INTO private.strata_runtime_auth_user_v1 SELECT owner_user_id,now(),NULL FROM public.v13_production_account;
+      CREATE TABLE private.strata_durable_fee_release_authorization(model_id uuid,owner_user_id uuid,
+        execution_account_id text,original_release_sha text,release_commit_sha text,policy_hash text,source_digest text,state text);
+      CREATE TABLE private.strata_railway_official_fee_capture_v5(capture_id bigint PRIMARY KEY,execution_account_id text,
+        content_sha256 text,effective_date date,canonical_url text,source_kind text,captured_at timestamptz,
+        expires_at timestamptz,original_bytes bytea,byte_length integer,policy_version text);
+      CREATE TABLE private.strata_durable_fee_publication_observation(model_id uuid,source_capture_id bigint,
+        source_digest text,result text);
+      CREATE TABLE private.strata_platform_official_fee_capture_v1 (content_sha256 text);
+      UPDATE public.strata_configured_stake SET risk_capital_cents=4500,risk_preset_id='strata-fixed-15-no-loss-cap-v1';`);
+    await setup.query(`INSERT INTO private.strata_railway_official_fee_capture_v5 VALUES
+      (77,$1,$2,'2026-07-07','https://kalshi.com/docs/kalshi-fee-schedule.pdf','railway_canonical_https_direct',
+      now()-interval '1 minute',now()+interval '50 minutes',$3,$4,'issuer_pdf_55m_signed_api_recheck_v2')`,
+      [account,durable.HISTORICAL_BASELINE_SHA256,pdf,pdf.length]);
+    await setup.query("INSERT INTO private.strata_durable_fee_publication_observation VALUES($1,77,$2,'unchanged')",
+      [model,durable.HISTORICAL_BASELINE_SHA256]);
+    await setup.query(`INSERT INTO private.strata_durable_owner_fee_model
+      SELECT $1,owner_user_id,execution_account_id,release_commit_sha,$2,source_capture_id,official_source_digest,
+      source_kind,historical_baseline_id,policy_version,formula_version,effective_date,confirmation,genuine_source_verified,
+      '2026-11-29T00:00:00Z' FROM private.strata_durable_owner_fee_model`,[receipt.previousModel,receipt.hash]);
+    await setup.query('INSERT INTO private.strata_durable_owner_fee_state VALUES($1,true,false)',[receipt.previousModel]);
+    await setup.query(`UPDATE private.strata_direct_review_custody_v1 SET service_binding=
+      service_binding||jsonb_build_object('diagnostic',$1::jsonb,'documentationPolicyDigest',$2::text)`,[diagnostic,policyDigest]);
+    await setup.query(`INSERT INTO private.strata_direct_review_custody_v1 SELECT $1,account_id,owner_user_id,financial_account_id,
+      provider_connection_id,execution_fingerprint,service_binding||jsonb_build_object('issuerRevision',$2::text,'issuerSourceDigest',repeat('5',64)),
+      '2026-11-30T00:00:01Z','2026-12-01T00:01:00Z',configured_at,verification_fingerprint FROM private.strata_direct_review_custody_v1`,[oldSlot,originSha]);
+    await setup.query("UPDATE public.v13_production_account SET reconciled_at=clock_timestamp()");
+    const trust={custody:service.id,revision:sha,tree,backendDigest:backend,issuerDigest:'e'.repeat(64),authIssuer:origin+'/auth/v1'};
+    const input={accountId:account,expectedRevision:1,stakeCents:2503};
+    const snapshot=async()=>JSON.stringify((await setup.query(`SELECT to_jsonb(a) owner,to_jsonb(s) stake,to_jsonb(p) policy,
+      (SELECT jsonb_agg(g) FROM private.strata_class_review_v2 g) reviews,
+      (SELECT jsonb_agg(f ORDER BY f.model_id) FROM private.strata_durable_owner_fee_model f) fees,
+      (SELECT jsonb_agg(ds ORDER BY ds.model_id) FROM private.strata_durable_owner_fee_state ds) fee_status,
+      (SELECT jsonb_agg(w) FROM private.kalshi_account_worker_lease w) lease,
+      (SELECT jsonb_agg(sa) FROM private.strata_owner_sha_approvals sa) approvals,
+      (SELECT count(*) FROM private.strata_owner_saved_terms_v1) saves,
+      (SELECT count(*) FROM public.v13_production_intent) intents
+      FROM public.v13_production_account a JOIN public.strata_configured_stake s ON s.execution_account_id=a.id
+      JOIN public.v13_live_money_policy p ON p.id=a.policy_id`)).rows);
+    const prior=await snapshot();
+    const access=createStrataAccess({verifyToken:token=>verifySupabaseAccessToken(token,
+      {supabaseUrl:origin,keys:async()=>keys.publicKey}),roleOf:async()=>null});
+    const inspect=async(body:any=input,change?:(row:any)=>void,pins=trust,subject=owner,realPin=false,cut=false)=>{
+      const token=await new SignJWT({role:'authenticated',aal:'aal2',session_id:session}).setProtectedHeader({alg:'ES256'})
+       .setSubject(subject).setIssuer(origin+'/auth/v1').setAudience('authenticated').setExpirationTime(expires).sign(keys.privateKey);
+      const req={header:()=> 'Bearer '+token,socket:{destroyed:false},aborted:false};
+      const res=Object.assign(new EventEmitter(),{locals:{} as any});
+      let result:Awaited<ReturnType<typeof previewHeldTerms>>|undefined;
+      let error:unknown;
+      let read:Promise<void>|undefined;
+      await access.requireUser(req as any,res as any,()=>{read=(async()=>{
+       await setup.query('BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY');
+       try{
+        result=await previewHeldTerms({query:async(sql,args)=>{
+         const r=await setup.query(sql,args);
+         if(change&&r.rows[0])change(r.rows[0]);
+         if(cut)res.emit('close');
+         return r;
+        }},pins,res.locals.strata.subject,body,realPin?undefined:diagnostic);
+       }catch(e){error=e;}finally{await setup.query('ROLLBACK');}
+      })();});
+      await read;res.emit('close');
+      if(error)throw error;
+      assert(result);return result;
+    };
+    if(bindFixture){
+     const {exerciseBinding}=await import('./held-binding.fixture');
+     const staged=readFileSync(docs+'/01-default-off-schema.sql','utf8');
+     const start=staged.indexOf('CREATE TABLE private.strata_champion_flex_staged_receipt_v3 (');
+     const stop=staged.indexOf('CREATE TABLE private.strata_champion_flex_transition_v3 (');
+     assert(start>0&&stop>start);
+     await setup.query(staged.slice(start,stop));
+     await setup.query(`ALTER TABLE private.strata_champion_flex_staged_receipt_v3 ENABLE ROW LEVEL SECURITY;
+       ALTER TABLE private.strata_champion_flex_staged_receipt_v3 FORCE ROW LEVEL SECURITY;
+       CREATE TRIGGER fixture_no_change BEFORE UPDATE OR DELETE ON private.strata_champion_flex_staged_receipt_v3
+       FOR EACH ROW EXECUTE FUNCTION private.strata_immutable_class_receipt();`);
+     await exerciseBinding({setup,api,connect:()=>isolated('fixture_setup'),access,keys,expires,diagnostic,trust,
+       input,session,owner,other,origin,inspect,snapshot,prior,pass,decision});
+     console.log(JSON.stringify({cases,passed:cases.length,pg:(await setup.query('SHOW server_version')).rows[0].server_version,
+       mode:process.argv[3],syntheticOnly:true,staged:1,policiesChanged:0,permissionsIssued:0,orders:0}));
+     return;
+    }
+    const first=await inspect();
+    assert(Object.isFrozen(first)&&Object.isFrozen(first.proposed)&&first.ownerDecisionRequired&&
+      !first.executionAuthority&&!first.tradingAuthorized&&!first.releaseAuthorized&&!first.decisionRecorded&&!first.policyChanged);
+    assert.equal(first.previousCents,1500);
+    assert.deepEqual([first.proposed.stakeCents,first.proposed.allInCents,first.proposed.stakeRevision,first.proposed.policyVersion],[2503,2503,2,3]);
+    assert.equal(first.proposed.capitalCents,4500);assert.equal(first.proposed.hold,'HOLD_TO_SETTLEMENT_V1');
+    assert.equal(first.proposed.maxTotalLossCents,4500);assert.equal(first.proposed.maxDailyLossCents,4500);
+    assert.notEqual(first.previewDigest,decision);assert.notEqual(first.nonce,model);
+    assert.notEqual((await inspect()).previewDigest,first.previewDigest);pass('fresh_unconsented_preview_2503');
+    for(const cents of [500,2001,4500]){
+      const next=await inspect({...input,stakeCents:cents});
+      assert.equal(next.proposed.allInCents,cents);assert.equal(next.proposed.capitalCents,4500);
+      assert.equal(next.proposed.scoutMicros,520000);assert.equal(next.proposed.confirmMicros,530000);
+      pass('eligible_terms_'+cents);
+    }
+    const blocked=async(name:string,...args:Parameters<typeof inspect>)=>{
+     await assert.rejects(()=>inspect(...args),/held_terms_unverified|owner_arm_current_session_required/);pass(name);
+    };
+    for(const cents of [0,499,1500,4501,2503.1])await blocked('amount_'+String(cents),{...input,stakeCents:cents});
+    await blocked('revision_drift',{...input,expectedRevision:2});
+    await blocked('other_owner',input,undefined,trust,other);
+    await blocked('historical_decision_not_authority',{...input,confirmation:receipt.confirmation,decision});
+    await blocked('new_preview_not_authority',{...input,confirmation:first.required,previewDigest:first.previewDigest});
+    await blocked('old_release',input,undefined,{...trust,revision:originSha});
+    await blocked('no_synthetic_as_retained',input,undefined,trust,owner,true);
+    await blocked('session_ended',input,undefined,trust,owner,false,true);
+    const rehash=(r:any)=>{
+      const p=approvedFromRow(r.policy);assert(p);r.policy.policy_hash=computeV13LiveMoneyPolicyHash(p);
+    };
+    const forge=(r:any,changes:any)=>{
+      r.proof=JSON.stringify({...JSON.parse(r.proof),...changes});
+      r.decision=createHash('sha256').update(r.proof).digest('hex');
+      r.policy.id='class-v2-'+r.origin+'-'+r.decision;rehash(r);
+    };
+    const mutations:[string,(r:any)=>void][]=[
+      ['forged_loss_with_rehash',r=>{r.policy.max_daily_loss_cents=9000;rehash(r)}],
+      ['forged_owner_with_rehash',r=>{r.policy.champion_selected_by=other;rehash(r)}],
+      ['forged_class_with_rehash',r=>{r.policy.strategy_parameter_hash='6'.repeat(64);rehash(r)}],
+      ['forged_hold_with_rehash',r=>forge(r,{hold:'other'})],
+      ['forged_terms_with_rehash',r=>forge(r,{entryCents:2503})],
+      ['forged_fee_with_rehash',r=>forge(r,{previousFeeMs:15000})],
+      ['forged_proof_with_rehash',r=>forge(r,{confirmation:first.required})],
+      ['rule_hash',r=>r.proof=r.proof.replace('520000','530000')],
+      ['stored_policy',r=>r.policy.max_total_loss_cents=9000],
+      ['stake_revision',r=>r.revision='3'],['source_bytes',r=>r.bytes=Buffer.from('not baseline')],
+      ['expired',r=>r.valid_until=r.observed],['stale_cash',r=>r.reconciled_at=new Date(r.observed.getTime()-5000)],
+      ['unavailable_cash',r=>r.cash='25029999'],['wrong_slot',r=>r.prior_slot=service.id],
+      ['changed_credential',r=>r.verifier='5'.repeat(64)],['new_credential',r=>r.exec_id=other],
+      ['prior_model',r=>r.model=other],['wrong_binding',r=>r.binding.issuerSourceDigest='2'.repeat(64)],
+    ];
+    for(const [name,change] of mutations)await blocked(name,input,change);
+    const failures=[
+      ["UPDATE private.strata_durable_owner_fee_model SET release_commit_sha=repeat('d',40)","UPDATE private.strata_durable_owner_fee_model SET release_commit_sha=repeat('a',40)",'fee_release_unbound'],
+      ["UPDATE private.strata_railway_official_fee_capture_v5 SET expires_at=now()","UPDATE private.strata_railway_official_fee_capture_v5 SET expires_at=captured_at+interval '51 minutes'",'fee_publication_expired'],
+      ["UPDATE private.strata_railway_official_fee_capture_v5 SET original_bytes='bad'::bytea","UPDATE private.strata_railway_official_fee_capture_v5 SET original_bytes=(SELECT original_bytes FROM private.strata_durable_historical_baseline)",'fee_publication_corrupt'],
+      ["UPDATE private.strata_durable_fee_publication_observation SET model_id=NULL","UPDATE private.strata_durable_fee_publication_observation SET model_id='92222222-2222-4222-8222-222222222222'",'fee_publication_unobserved'],
+      ["UPDATE private.strata_durable_owner_fee_state SET entry_revoked=false WHERE entry_revoked","UPDATE private.strata_durable_owner_fee_state SET entry_revoked=true WHERE model_id='a0000000-0000-4000-8000-000000000003'",'prior_model_not_retired'],
+      ["UPDATE private.strata_durable_owner_fee_state SET entry_revoked=true WHERE model_id='92222222-2222-4222-8222-222222222222'","UPDATE private.strata_durable_owner_fee_state SET entry_revoked=false WHERE model_id='92222222-2222-4222-8222-222222222222'",'model_revoked'],
+      ["UPDATE private.strata_durable_owner_fee_state SET monitor_state='changed'","UPDATE private.strata_durable_owner_fee_state SET monitor_state='unchanged'",'fee_changed'],
+      ["UPDATE private.strata_durable_owner_fee_state SET monitor_state='unavailable'","UPDATE private.strata_durable_owner_fee_state SET monitor_state='unchanged'",'fee_unverified'],
+      ["INSERT INTO private.strata_platform_official_fee_capture_v1 VALUES(repeat('7',64))","DELETE FROM private.strata_platform_official_fee_capture_v1",'publication_conflict'],
+      ["UPDATE private.kalshi_account_worker_lease SET arm_requested=true","UPDATE private.kalshi_account_worker_lease SET arm_requested=false",'arm_pending'],
+      ["UPDATE private.kalshi_account_worker_lease SET state='owned'","UPDATE private.kalshi_account_worker_lease SET state='released'",'active_worker'],
+      ["INSERT INTO private.strata_owner_arm_attempt VALUES('strata-account-'||repeat('1',24),7,'STARTING')","DELETE FROM private.strata_owner_arm_attempt",'startup_pending'],
+      ["UPDATE public.v13_production_account SET reserved_micros=1","UPDATE public.v13_production_account SET reserved_micros=0",'reserve'],
+      ["INSERT INTO public.v13_production_position VALUES('strata-account-'||repeat('1',24),1,1)","DELETE FROM public.v13_production_position",'position'],
+      ["INSERT INTO public.v13_production_intent VALUES('strata-account-'||repeat('1',24),'DISPATCHED')","DELETE FROM public.v13_production_intent",'unknown_intent'],
+    ];
+    for(const [change,restore,label] of failures){
+      await setup.query(change);try{await blocked(label);}finally{await setup.query(restore);}
+    }
+    assert.equal((await inspect()).proposed.historicalSourceAuthenticityVerified,false);
+    assert.equal(await snapshot(),prior);pass('no_changes_to_owner_held_policy_stake_model_decision_or_intent');
+    await setup.query(`INSERT INTO private.strata_class_revocation_v2 SELECT policy_id,owner_id,repeat('e',64),
+       jsonb_build_object('owner',owner_id,'previous',policy_id,'aal','aal2','confirmation','REVOKE_CHAMPION_CEILING_V2_KEEP_HOLD'),now()
+       FROM private.strata_class_review_v2`);
+    await blocked('revoked_prior_v2');
+    console.log(JSON.stringify({cases,passed:cases.length,pg:(await setup.query('SHOW server_version')).rows[0].server_version,
+      previewOnly:true,executionAuthority:false,orders:0,decisionsIssued:0}));
+    return;
+   }
    const writer=await isolated('strata_saved_terms_submit_v1');
    let reason='', reachedInsert=false, reachedCapture=false;
    const port=privateOriginalSavePort(scope,{connect:async()=>({
@@ -334,6 +550,7 @@ async function main(){
     await setup.query(change);
     try{await reject(label);}finally{await setup.query(restore);}
   }
+  if(creator)await checkDrift(setup,async label=>reject(label),'submit');
   const saved=await expectStatus(privateRequest(dedicated,inputs),200,'original_save');
   req.revision=3;
   assert.equal(saved.revision,3);assert.equal(ownerWrites,1);
@@ -363,6 +580,9 @@ async function main(){
     try {await expectStatus(privateRequest(confirm,check),403,label);}
     finally {await setup.query(revert);}
   }
+  if(creator)await checkDrift(setup,async label=>{
+    await expectStatus(privateRequest(confirm,check),403,label);
+  },'reader');
   const ddl=(await setup.query("SELECT pg_get_functiondef(p.oid) src FROM pg_proc p JOIN pg_namespace n ON p.pronamespace=n.oid WHERE n.nspname='strata_saved_terms_review' AND p.proname='review'")).rows[0].src as string;
   const changed=ddl.replace("DECLARE x record;","DECLARE  x record;");
   assert.notEqual(ddl,changed);
