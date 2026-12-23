@@ -64,3 +64,40 @@ A 11,374-row user live-history CSV was evaluated using the **predeclared 120-sec
 This sample is insufficient for the 400-market initial calibration gate and must never be used to activate a real-money V5 strategy. Adjacent markets are serially dependent; a 16/17 directional count does not establish profitable trade expectancy.
 
 The recorded-history CLI uses the authentic CSV facts at a fixed horizon, fetches exact official outcome by market ticker, verifies the contract's close time, and exclusively creates a new JSON result. That result is **recorded-market analysis**, not a paper trading session. Historical Kalshi settlements do not reconstruct unrecorded order-book depth or actual queue position.
+
+## V5 order transport and reconciliation upgrade (2026-12-23)
+
+The new V5 modules add Kalshi V2 order encoding and cancellation math. They are not a production admission path.
+
+- requestBridge.ts binds V5 probability/EV opportunities to deterministic V2 order candidates and rejects decision drift.
+- venueOrders.ts implements server-side RSA-PSS signatures for the event-market order POST, scoped DELETE and authenticated GET. Maker orders must be noncrossing post-only GTC and expire before close. IOC orders never have GTC expiration. The transport requires a one-use final check and server-held credentials.
+- orderLifecycle.ts is a pure state-transition reducer, NOT a PostgreSQL ledger. It models resting, partial, cancel-claimed, cancel-unknown, terminal-unreconciled and financially reconciled states. It validates owner/account identity, fill quantities, immutable per-fill digests, and chronological snapshots. Neither an HTTP 201 nor 204 releases funds or proves finality.
+- The dedicated tests cover maker/IOC YES/NO encoding, expiration, bad quotes, cryptographic signatures, missing and reused fences, partial fills during cancel, inaccurate order history, cross-owner access, restart and financially unreconciled states.
+
+Official V2 API references:
+- https://docs.kalshi.com/api-reference/orders/create-order-v2
+- https://docs.kalshi.com/api-reference/orders/cancel-order-v2
+- https://docs.kalshi.com/api-reference/orders/get-order
+
+### Remaining BLOCKERS before any real-money V5 START
+
+1. The existing V13 order/cash/position ledger only admits IOC requests. Its conservation equation sums reservations from the V13 production-intent table. A separate maker journal alone cannot reserve or release money while maintaining this invariant. Implement a jointly transactional, backward-compatible GTC extension across all order and ledger paths, not an independent balance counter.
+2. Persist one-use order and cancellation claims atomically under the genuine account lease and database fencing token BEFORE each network write. Keep the original client-order ID and original fee terms. On ambiguous acknowledgments and crashes recover from full provider history, never automatically resubmit.
+3. Reconcile authenticated COMPLETE order, fill, balance and settlement histories with ledger cash and per-intent reservations, including late fills and out-of-order updates, under the same account transaction. No order can start until unresolved prior risk is reconciled.
+4. Add separately versioned V5 owner selection, authenticated AAL2 START/STOP, fee/stake consent, kill and protective-exit paths. Prevent simultaneous V4/V5 or C52/C53 execution for the same account. Current Warren START still selects V4.1.
+5. Independent calibration remains insufficient: only 17 matched official finalized markets from the provided export, with zero conservative modeled positive edge at the fixed evaluation horizon. The initial gate requires 400 chronologically independent markets and real observed maker fill/slippage data. No 85% long-run success rate or reliable positive net EV is established.
+6. Run native disposable PostgreSQL two-owner multi-process, partial-fill/cancel/restart and financial conservation regressions, exact release CI, deployment provenance, final account readback and deliberate user START.
+
+These modules have NO production worker import or exchange order authority and make no changes to live funds, settings, account states, credentials or trading strategies. Merging them independently is safe foundation work, NOT proof that the V5 bot is ready for live funds.
+
+### Authentic V2 fill history and archive guard
+
+The new venueFillHistory.ts and its tests decode authenticated Kalshi portfolio/fills pages with exact six-decimal prices, two-decimal quantities, venue fee_cost, canonical outcome_side/book_side, exchange shard and subaccount, immutable fill ID/digest, and complete cursor traversal. GET requests are RSA-PSS signed on the URL pathname only; each page requires a fresh caller-scoped final read check.
+
+The venue adapter reads historical/cutoff first. If the order predates or is too close to the live trade-fill cutoff, it refuses to claim that the live fills endpoint is complete. This avoids silently discarding an old fill after Kalshi archives records; full historical/fills plus balance/position settlement integration remains necessary before production financial authority. Neither a completed fill cursor nor an order receipt authorizes releasing reserved cash or changing account balances.
+
+Reference: https://docs.kalshi.com/api-reference/portfolio/get-fills and https://docs.kalshi.com/getting_started/historical_data
+
+### Explicit disabled-live transport admission
+
+Although the V5 venue adapter contains a signed order writer for future integration, this candidate has no release authority. POST/DELETE methods now refuse unless invoked inside Node's isolated test context with an injected non-network fetch; a production process cannot issue live V5 orders through this module. The regression suite verifies that even supplying realistic RSA credentials and a final-check callback results in zero production HTTP writes. Full live execution requires a distinct, explicitly qualified and versioned implementation of account-ledger reservations, owner-scoped persistent dispatch/cancel claims, complete balance/fill/settlement reconciliation, and owner START consent.
