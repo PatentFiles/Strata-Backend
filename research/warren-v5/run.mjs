@@ -66,7 +66,17 @@ try {
       entryPoints: ['src/lib/strike/v5/opportunity.test.ts'],
       bundle: true, platform: 'node', format: 'cjs', outfile: dest,
       logLevel: 'warning' });
-    const test = spawnSync(process.execPath, ['--test', dest, join(home, 'recordedHistory.test.mjs')],
+    const makerDest = join(temporary, 'orderLifecycle.test.cjs');
+    buildSync({ absWorkingDir: api,
+      entryPoints: ['src/lib/strike/v5/orderLifecycle.test.ts'],
+      bundle: true, platform: 'node', format: 'cjs', outfile: makerDest,
+      logLevel: 'warning' });
+    const bridgeDest = join(temporary, 'requestBridge.test.cjs');
+    buildSync({ absWorkingDir: api,
+      entryPoints: ['src/lib/strike/v5/requestBridge.test.ts'],
+      bundle: true, platform: 'node', format: 'cjs', outfile: bridgeDest,
+      logLevel: 'warning' });
+    const test = spawnSync(process.execPath, ['--test', dest, makerDest, bridgeDest, join(home, 'recordedHistory.test.mjs')],
       { stdio: 'inherit', cwd: api });
     process.exitCode = test.status ?? 1;
   } else if (cmd === 'validate-history-csv' && args.length === 2) {
