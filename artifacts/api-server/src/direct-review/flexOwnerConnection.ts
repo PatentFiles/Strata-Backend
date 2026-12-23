@@ -1,3 +1,4 @@
+import {isolatedFlexRoles} from './market-reader/pg17RoleIsolation';
 import type { Pool, PoolClient, PoolConfig } from 'pg';
 import type { IssuerScope } from './config';
 
@@ -67,10 +68,7 @@ async function roleProof(c:PoolClient){
      AND has_function_privilege(l.oid,g.oid,'EXECUTE')
      AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(g.proacl,acldefault('f',g.proowner))) a
        WHERE a.grantee NOT IN (l.oid,w.oid) OR (a.grantee=l.oid AND a.is_grantable)))
-   AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_auth_members m,login l
-      WHERE m.member=l.oid OR m.roleid=l.oid)
-   AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_auth_members m,writer w
-      WHERE m.member=w.oid OR m.roleid=w.oid)
+   AND ${isolatedFlexRoles}
    AND NOT EXISTS(SELECT 1 FROM login l WHERE has_database_privilege(l.oid,current_database(),'CREATE'))
    AND NOT EXISTS(SELECT 1 FROM login l,pg_catalog.pg_namespace n WHERE n.nspname NOT IN ('pg_catalog','information_schema')
      AND n.nspname !~ '^pg_' AND (n.nspowner=l.oid OR has_schema_privilege(l.oid,n.oid,'CREATE')))
