@@ -1,3 +1,4 @@
+import profile from './renewal-delivery-profile.cjs';
 import {isolatedDatabase} from './renewal-isolation.mjs';
 import {execFileSync} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
@@ -49,7 +50,7 @@ const compile=async (name,roleBinding)=>{
   bundle:true,write:false,metafile:true,platform:'node',format:'esm',target:'node24',
   external:['pg','pg-native'],
   banner:{js:'import {createRequire as createRestrictedRequire} from "node:module"; const require=createRestrictedRequire(import.meta.url);'},
-  define:{__STRATA_SCOPED_RENEWAL_REVIEW__:'true',__STRATA_DISPOSABLE_PG17__:'false',
+  define:{__STRATA_DELIVERY_PROFILE__:profile.deliveryProfile(),__STRATA_SCOPED_RENEWAL_REVIEW__:'true',__STRATA_DISPOSABLE_PG17__:'false',
    __STRATA_RENEWAL_BUILD__:JSON.stringify({...release,...roleBinding})},
   plugins:[isolatedDatabase(root,name==='renewal-observer')]
  });
@@ -78,7 +79,7 @@ const compile=async (name,roleBinding)=>{
 const observer=await compile('renewal-observer',{role:'observer'});
 const observerBundle=hash(observer);
 const operator=await compile('renew-reconcile',{role:'operator',observerBundle,templates});
-const manifest={version:'STRATA_STOPPED_RENEWAL_BUILD_V1',...release,observerBundle,operatorBundle:hash(operator),
+const manifest={version:'STRATA_STOPPED_RENEWAL_BUILD_V2',...release,observerBundle,operatorBundle:hash(operator),
  templates,schema:hash(readFileSync(resolve(root,base+'renewal-inbox.review.sql'))),executionAuthority:'NONE',activated:false};
 check(JSON.stringify(verifiedRelease(root))===JSON.stringify(release));
 function save(rel,bytes){

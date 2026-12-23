@@ -15,6 +15,7 @@ globalThis.WebSocket=undefined;
 const base=resolve('artifacts/api-server/dist/stopped-renewal',git('HEAD'));
 const get=p=>readFileSync(resolve(base,p));
 const m=JSON.parse(get('release.json'));
+assert.equal(m.version,'STRATA_STOPPED_RENEWAL_BUILD_V2');
 assert.equal(m.revision,git('HEAD'));
 assert.equal(m.tree,git('HEAD^{tree}'));
 assert.equal(m.executionAuthority,'NONE');
@@ -23,18 +24,22 @@ const observer='restricted/observer.mjs',operator='managed/docs/qualification/op
 for(const [path,digest] of Object.entries({[observer]:m.observerBundle,[operator]:m.operatorBundle,...Object.fromEntries(Object.entries(m.templates).map(([p,h])=>['managed/'+p,h]))})){
  assert.equal(createHash('sha256').update(get(path)).digest('hex'),digest);
 }
+for(const target of [observer,operator]){
+ const bytes=get(target).toString('utf8');
+ assert.ok(bytes.includes('strata_renewal_delivery_v1')&&!bytes.includes('CREATE ROLE')&&!bytes.includes('ALTER ROLE'));
+}
 const {reviewStoppedRenewal}=await import(pathToFileURL(resolve(base,operator)));
 const {createRestrictedCollector}=await import(pathToFileURL(resolve(base,observer)));
 const noConnection={getTransactionStatus:()=>'I',connection:{stream:{}},query(){calls++;throw Error('forbidden')}};
 const collector=createRestrictedCollector();
 const pin={revision:m.revision,tree:m.tree,source:m.source,issuerBundle:m.issuerBundle,observerBundle:m.observerBundle,
- spki:collector.spki,login:'synthetic',host:'disposable.invalid'};
+ spki:collector.spki,login:'strata_renewal_delivery_v1',proofLogin:'synthetic',loginOid:10001,proofOid:10002,host:'disposable.invalid'};
 for(const key of ['source','issuerBundle','observerBundle'])
  await assert.rejects(reviewStoppedRenewal(noConnection,{}, {...pin,[key]:'1'.repeat(64)}),/release_pair_mismatch/);
 for(const key of ['revision','tree'])
  await assert.rejects(reviewStoppedRenewal(noConnection,{}, {...pin,[key]:'1'.repeat(40)}),/build_unverified/);
 await assert.rejects(reviewStoppedRenewal(noConnection,{},pin),/direct_verified_tls_required/);
-await assert.rejects(collector.publish(noConnection,pin,'0'.repeat(64),'bad'),/direct_verified_tls_required/);
-await assert.rejects(collector.publish(noConnection,pin,'0'.repeat(64),'bad'),/observer_spent/);
+await assert.rejects(collector.publish(noConnection,{...noConnection},pin,'0'.repeat(64),'bad'),/direct_verified_tls_required/);
+await assert.rejects(collector.publish(noConnection,{...noConnection},pin,'0'.repeat(64),'bad'),/observer_spent/);
 assert.equal(calls,0);
 console.log(JSON.stringify({integrity:8,refusals:8,activated:false,calls}));

@@ -1,6 +1,7 @@
 // Isolated private child. Parent cannot send SQL, key material or a callback.
 import {Client} from 'pg';
 import {generateKeyPairSync,randomUUID} from 'node:crypto';
+import {verifyPair} from './renewal-wire.review';
 import {createRestrictedCollector} from './renewal-observer.review';
 import {dedicatedSignerFingerprint} from '../../artifacts/api-server/src/lib/strata/commissioning';
 import {inspectOwnerSignedExchangeReleaseProof as actual} from '../../artifacts/api-server/src/lib/strata/ownerSignedExchangeReleaseProof';
@@ -16,7 +17,17 @@ globalThis.__iso_signed=async (id:string,options:any)=>actual(id,{...options,mat
 process.on('message',async(m:any)=>{
  if(m.cmd==='stop'){await rc.end();process.disconnect();return}
  if(m.cmd==='next'){observer=createRestrictedCollector();process.send!({spki:observer.spki});return}
- try{mode=m.mode;process.send!(await observer.publish(rc,m.pin,m.plan,m.nonce))}
+ const delivery=new Client({host:process.cwd(),port:48659,database:'postgres',user:'strata_renewal_delivery_v1'});
+ try{
+   mode=m.mode;await delivery.connect();
+   if(m.cmd==='swapped'){
+     try{await verifyPair(rc,delivery,m.pin);process.send!({refused:'accepted'})}
+     catch(e){process.send!({refused:e.message==='unverified_channel'?'unverified_channel':'unexpected'})}
+     return;
+   }
+   process.send!(await observer.publish(delivery,rc,m.pin,m.plan,m.nonce))
+ }
  catch(e){process.send!({refused:['observer_spent','observer_pin_refused','observer_bundle_changed','build_unverified','observation_unconfirmed_no_retry'].includes(e.message)?e.message:'other'})}
+ finally{await delivery.end()}
 });
 process.send!({fp});
