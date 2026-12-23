@@ -1,7 +1,7 @@
 # Private stopped renewal handoff for review
 
-This overlay is unmounted. It has no activation command, HTTP handler, production
-credential reader, automatic installer or permission issuer. The offline compiler emits separate operator and collector modules.
+The connection adapter has no listener or automatic activation. It neither
+provisions credentials nor issues permissions. The offline compiler emits separate operator and collector modules.
 The ordinary application and approval service do not import them. No account can trade from a handoff, challenge or consumed receipt.
 
 ## Proposed path
@@ -117,3 +117,39 @@ has no challenge binding. It cannot substitute for this observation. The
 database inbox and runtime grants require separate review and are never
 installed by these build commands. Do not use the disposable flag, a test
 identity or a human-supplied account result as live evidence.
+
+## Direct connection adapter
+
+The existing proof host calls `connectRestrictedHandoff(proof, scope)` inside
+the restricted process. The first argument is its own independently authenticated
+proof and quota client. The second is a server-verified release descriptor with
+no key, nonce, credential or plan. Verify the actual Railway project, service,
+deployment and commit independently. The configured host ID is a comparison,
+not a self-issued identity. Do not point this at Direct Review or the trading worker.
+
+The host must be explicitly enabled with `STRATA_RENEWAL_RESTRICTED_HOST_ENABLED`,
+the reviewed `STRATA_RENEWAL_RESTRICTED_HOST_ID`, and its approved database CA.
+Its custodian must first register a dedicated sealed service credential under
+`STRATA_RENEWAL_DELIVERY_PASSWORD`. This is a separate operation. Never use
+a project-wide variable, a worker login, an operator login or a credential
+printed in SQL. The adapter verifies the production origin, pins, proof
+session, delivery OID and role profile before trying a new direct session.
+It checks the TLS peer before asking for the password. It has no connection
+pool or credential fallback. A connection error is reported as a fixed
+category only. The host always closes the delivery session after observation
+or refusal. Call `close()` on cancellation or expiry before observation.
+The host retains responsibility for closing its own proof connection.
+
+The separate managed operator runs `previewConnectedHandoff(client, proposal, pin)`
+on an already authenticated, idle managed session. Preview rolls back and
+does not set a decision. Verify the ephemeral public key independently. The
+approved process still has to request the exact challenge, journal the nonce,
+verify the resulting observation and read back the commit on an independent
+connection. No deadlines change. The handoff cannot start itself.
+
+Run `bash docs/qualification/renewal-connection.sh /absolute/node /absolute/pg17/bin`
+on macOS with the locked dependencies. This checks actual SCRAM and TLS using
+a newly generated test identity, a private local database and loopback port
+48836 only. It must fail if the port is occupied. The Unix-only integration
+test checks both host and operator roles against the complete scoped schema.
+The separate tests do not attest production credentials or enable a service.

@@ -57,3 +57,69 @@ export function restrictedHandoff(){
    return collector.publish(db,proof,pin,approvedPlan,nonce);
  }});
 }
+
+// Private process only. No caller can provide an observer key or nonce.
+// Authenticate the existing proof login and recheck the complete expected
+// role inventory on that session before opening the delivery session.
+async function prepareBoundConnections(proof:Link,input:Omit<Pin,'spki'>,
+ open:()=>Promise<{db:Link;close():Promise<void>}>){
+ must(!Object.hasOwn(input,'spki'),'server_key_required');
+ const handoff=restrictedHandoff(),pin=Object.freeze({...input,spki:handoff.spki});
+ await channel(proof,pin,true,true);
+ const roles=await proof.query(loginSql(2),[pin.login,ids(pin)]);
+ must(roles.rowCount===1,'observer_login_unverified');
+ const delivery=await open();
+ try{
+   await verifyPair(delivery.db,proof,pin);
+   let used=false;
+   return Object.freeze({
+     spki:pin.spki,
+     async close(){used=true;await delivery.close()},
+     async observe(approvedPlan:string){
+       must(!used,'observer_spent');
+       used=true;
+       try{return await handoff.observe(delivery.db,proof,pin,approvedPlan)}
+       finally{await delivery.close()}
+     }
+   });
+ }catch{
+   await delivery.close();
+   throw Error('restricted_pair_unverified');
+ }
+}
+
+// A preauthenticated caller retains both sessions and owns their cleanup.
+export async function prepareRestrictedHandoff(delivery:Link,proof:Link,input:Omit<Pin,'spki'>){
+ must(proof!==delivery,'separate_sessions_required');
+ const ready=await prepareBoundConnections(proof,input,async()=>({db:delivery,async close(){}}));
+ return Object.freeze({spki:ready.spki,observe:ready.observe});
+}
+
+// Trusted host entry. The proof session must already be authenticated by
+// the commissioned restricted process. Only its *separate* protected delivery
+// supplier may be used here. The observer never receives an operator session.
+import {channel} from './renewal-wire.review';
+import {stagedService} from '../../artifacts/api-server/src/direct-review/stagedService';
+import {privateDelivery} from './renewal-connection.review';
+export async function connectRestrictedHandoff(
+ proof:Link,input:Omit<Pin,'spki'>
+){
+ must(!Object.hasOwn(input,'spki'),'server_key_required');
+ const scope=Object.freeze({...input});
+ const env=process.env;
+ const host='db.'+new URL(stagedService.authIssuer).hostname;
+ must(scope.host===host&&env.RAILWAY_PROJECT_ID===stagedService.projectId&&
+   env.RAILWAY_ENVIRONMENT_ID===stagedService.environmentId&&
+   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(env.RAILWAY_SERVICE_ID??'')&&
+   env.RAILWAY_SERVICE_ID!==stagedService.serviceId&&
+   env.STRATA_RENEWAL_RESTRICTED_HOST_ID===env.RAILWAY_SERVICE_ID&&
+   env.STRATA_RENEWAL_RESTRICTED_HOST_ENABLED==='true'&&
+   env.STRATA_MEMBER_READ_BUDGET==='experimental_v1'&&typeof env.STRATA_DATABASE_CA_CERT==='string'&&
+   Object.hasOwn(env,'STRATA_RENEWAL_DELIVERY_PASSWORD'),
+   'restricted_host_unavailable');
+ const ca=env.STRATA_DATABASE_CA_CERT;
+ return prepareBoundConnections(proof,scope,async()=>privateDelivery(
+   {host,port:5432,ca,oid:scope.loginOid},
+   async()=>process.env.STRATA_RENEWAL_DELIVERY_PASSWORD??''
+ ));
+}
