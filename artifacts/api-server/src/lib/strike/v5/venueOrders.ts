@@ -94,7 +94,9 @@ export class WarrenV5Venue {
     if (!/^\d{13}$/.test(timestamp) || !path.startsWith(PREFIX + "/") ||
       /[\r\n]/.test(path)) throw new Error("v5_request_invalid");
     const signer = createSign("sha256");
-    signer.update(timestamp + method + path);
+    // Kalshi signs the full URL pathname WITHOUT query parameters.
+    // The query remains on the HTTP request for exchange shard routing.
+    signer.update(timestamp + method + path.split("?")[0]);
     signer.end();
     const signature = signer.sign({
       key: createPrivateKey(this.credentials.privateKeyPem),

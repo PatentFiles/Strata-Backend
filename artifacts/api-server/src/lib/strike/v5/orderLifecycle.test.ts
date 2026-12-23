@@ -150,10 +150,16 @@ test("signed cancel callback runs before a single DELETE; response is not termin
       const headers=init!.headers as Record<string,string>;
       const path=String(url).replace("https://external-api.kalshi.com","");
       const v=createVerify("sha256");
-      v.update(headers["KALSHI-ACCESS-TIMESTAMP"]+"DELETE"+path);
+      v.update(headers["KALSHI-ACCESS-TIMESTAMP"]+"DELETE"+path.split("?")[0]);
       v.end();
       assert.equal(v.verify({key:publicKey,padding:constants.RSA_PKCS1_PSS_PADDING,saltLength:32},
         headers["KALSHI-ACCESS-SIGNATURE"],"base64"),true);
+      const incorrectlySignedQuery=createVerify("sha256");
+      incorrectlySignedQuery.update(headers["KALSHI-ACCESS-TIMESTAMP"]+"DELETE"+path);
+      incorrectlySignedQuery.end();
+      assert.equal(incorrectlySignedQuery.verify({key:publicKey,
+        padding:constants.RSA_PKCS1_PSS_PADDING,saltLength:32},
+        headers["KALSHI-ACCESS-SIGNATURE"],"base64"),false);
       return new Response(null,{status:204});
     },()=>NOW);
   const result=await venue.cancel({market:MARKET,orderId,subaccount:1,exchangeIndex:2},
