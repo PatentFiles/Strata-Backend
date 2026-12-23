@@ -86,7 +86,29 @@ try {
       entryPoints:['src/lib/strike/v5/qualification.test.ts'],
       bundle:true,platform:'node',format:'cjs',outfile:releaseDest,
       logLevel:'warning'});
-    const test = spawnSync(process.execPath, ['--test', dest, makerDest, bridgeDest, fillDest, releaseDest, join(home, 'recordedHistory.test.mjs')],
+    // Original live BRTI/book capture and owner-scoped readiness are tested
+    // alongside the fee/ledger model, without creating a trading session.
+    const readinessDest = join(temporary, 'ownerReadiness.test.cjs');
+    buildSync({absWorkingDir:api,
+      entryPoints:['src/lib/strike/v5/ownerReadiness.test.ts'],
+      bundle:true,platform:'node',format:'cjs',outfile:readinessDest,
+      logLevel:'warning'});
+    const observationDest = join(temporary, 'strikeLiveDecision.test.cjs');
+    buildSync({absWorkingDir:api,
+      entryPoints:['src/lib/strike/v4/strikeLiveDecision.test.ts'],
+      bundle:true,platform:'node',format:'cjs',outfile:observationDest,
+      logLevel:'warning',external:['pg-native']});
+    const dataDest = join(temporary, 'dataOnlyWorker.test.cjs');
+    buildSync({absWorkingDir:api,
+      entryPoints:['src/lib/strike/v5/dataOnlyWorker.test.ts'],
+      bundle:true,platform:'node',format:'cjs',outfile:dataDest,
+      logLevel:'warning',external:['pg-native']});
+    const routerDest = join(temporary, 'botRuntimeRouting.test.cjs');
+    buildSync({absWorkingDir:api,
+      entryPoints:['src/lib/strata/botRuntimeRouting.test.ts'],
+      bundle:true,platform:'node',format:'cjs',outfile:routerDest,
+      logLevel:'warning',external:['pg-native']});
+    const test = spawnSync(process.execPath, ['--test', dest, makerDest, bridgeDest, fillDest, releaseDest, readinessDest, observationDest, dataDest, routerDest, join(home, 'recordedHistory.test.mjs')],
       { stdio: 'inherit', cwd: api });
     process.exitCode = test.status ?? 1;
   } else if (cmd === 'validate-history-csv' && args.length === 2) {

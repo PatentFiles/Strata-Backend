@@ -4,6 +4,7 @@ import { dedicatedTelemetryPool } from "../../v13-production/telemetryWriterPool
 import { writeLiveDecisionBatch } from "../../v13-production/liveDecisionAnalytics";
 import { deployedGitSha } from "../../strata/deployedGitSha";
 import { STRIKE_WARREN_BOT } from "../../strategies/warrenStrikeIdentity";
+import { collectV5LiveMarketEvidence } from "../v5/liveMarketEvidence";
 import { strikeExecutionAuthorized } from "./activation";
 import type { Snapshot } from "./engine";
 import { PARAMETER_HASH, STRIKE } from "./spec";
@@ -177,6 +178,13 @@ export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<s
     settlementStatus: input.settlementStatus ?? null,
     marketTicker: input.market ?? evaluation?.estimate.market ?? snapshot?.market.settlement.market ?? null,
   };
+  // Enrich the EXISTING original LIVE decision. This does not generate an
+  // independent trade, change V4 order economics, or authorize V5 execution.
+  // Invalid/stale venue or BRTI evidence cannot become calibrated training data.
+  if (snapshot && input.stage === "OBSERVATION") {
+    const v5Evidence = collectV5LiveMarketEvidence(snapshot, input.observedAtMs);
+    if (v5Evidence) Object.assign(facts, v5Evidence);
+  }
   for (const [name, value] of Object.entries(input.facts ?? {})) {
     if (!(value === null || typeof value === "boolean" || typeof value === "string" ||
       (typeof value === "number" && Number.isFinite(value)))) continue;

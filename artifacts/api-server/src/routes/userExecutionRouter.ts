@@ -3,6 +3,8 @@ import {expiredReadyRouter} from "./expiredReadyRoute";
 import {previewDirectReview} from "../lib/strata/directRoundingReview";
 import {pool} from '@workspace/db';
 import {readOwnerBotCatalog,selectOwnedBot,prepareOwnerBotChange} from '../lib/strategies/ownerBotCatalog';
+import {readV5OwnerReadiness} from '../lib/strike/v5/ownerReadiness';
+import {v5DataCollectionStatus} from '../lib/strike/v5/dataOnlyOwnerSession';
 import {economicDischargeRouter} from './economicExitDischargeRoute';
 import {createEconomicDischargeService} from '../lib/strata/economicExitDischargeService';
 import {economicSettlementRouter} from './ownerEconomicSettlementRoute';
@@ -402,6 +404,37 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
     res.setHeader('Cache-Control','private, no-store');
     const result=await selectOwnedBot(owner,req.body,pool);
     res.status(result.ok?200:409).json(sanitizePublic(result));
+  });
+  // Read-only owner-specific V5 qualification: no claim, ARM, START, order or
+  // financial mutation. The route shares the same authenticated/AAL2 owner.
+  router.get('/bots/warren-v5/data-status',async(_req,res)=>{
+    const owner=subject(res);
+    if(!owner)return void res.status(401).json({ok:false,reason:'unauthorized'});
+    res.setHeader('Cache-Control','private, no-store');
+    try {
+      const scope=await readV5OwnerReadiness(pool,owner);
+      const status=v5DataCollectionStatus(owner,scope.accountId);
+      return void res.status(200).json({ok:true,
+        ...status,selectedBot:scope.activeSelection,
+        originalIndependentMarkets:scope.originalIndependentMarkets,
+        modelQualified:scope.modelReleaseAdmitted,
+        liveOrdersEnabled:false});
+    }catch{
+      return void res.status(503).json({ok:false,reason:'v5_data_status_unavailable',
+        liveOrdersEnabled:false,ordersSubmitted:0});
+    }
+  });
+  router.get('/bots/warren-v5/readiness',async(_req,res)=>{
+    const owner=subject(res);
+    if(!owner)return void res.status(401).json({ok:false,reason:'unauthorized'});
+    res.setHeader('Cache-Control','private, no-store');
+    try {
+      const report=await readV5OwnerReadiness(pool,owner);
+      return void res.status(200).json({ok:true,...report});
+    } catch {
+      return void res.status(503).json({ok:false,reason:'warren_v5_readiness_unavailable',
+        v5LiveOrdersEnabled:false,v5ArmReady:false,v5StartReady:false});
+    }
   });
   router.get('/bots/catalog',async(_req,res)=>{
     const owner=subject(res);

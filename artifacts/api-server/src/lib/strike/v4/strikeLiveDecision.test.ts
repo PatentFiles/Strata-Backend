@@ -70,6 +70,17 @@ test("STRIKE live decisions record strategy identity, probabilities and null leg
   assert.equal(typeof row!.facts.yesProbability === "number" || row!.facts.yesProbability === null, true);
   assert.equal(row!.facts.velocity, 0);
   assert.equal(row!.facts.availableLiquidityHundredths, 4000);
+  // Original public quote and BRTI evidence is captured with the live decision.
+  // These are actual observations, not simulated fills or trading authority.
+  assert.equal(row!.facts.v5EvidenceVersion, "WARREN_V5_GENUINE_MARKET_V1");
+  assert.equal(row!.facts.v5YesBidMicros, 490000);
+  assert.equal(row!.facts.v5NoBidMicros, 490000);
+  assert.equal(row!.facts.v5YesAskMicros, 510000);
+  assert.equal(row!.facts.v5NoAskMicros, 510000);
+  assert.equal(row!.facts.v5YesBidDepthHundredths, 2000);
+  assert.equal(row!.facts.v5NoBidDepthHundredths, 2000);
+  assert.equal(row!.facts.v5ActualFillObserved, false);
+  assert.equal(row!.facts.v5MarketCloseMs, closeMs);
   assert.notEqual(row!.reason_code, "no_intent");
 });
 
