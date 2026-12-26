@@ -1,6 +1,7 @@
 // Private issuer candidate. The host must verify AAL2 independently on every call,
 // obtain the server-owned account, and implement Port using the restricted SQL gate.
 // No client-supplied policy, build, account, source, fee, cash or role is accepted.
+import { controlledRunRules, policyDigest, retainedDiagnostic } from '../../../artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { computeV13LiveMoneyPolicyHash as policyHash, decodePolicy } from '../../../artifacts/api-server/src/lib/v13MoneyPolicyCodec.ts';
 
@@ -58,11 +59,24 @@ type HistoricalModel=Readonly<{
  monitor:'never_checked'|'unchanged'|'unavailable'|'changed';knownPublicationChange:boolean;
  entryRevoked:boolean;accountCaptureConflict:boolean;platformCaptureConflict:boolean;
 }>;
+// Source values must be read from both verified credential rows under the
+// custody binding. Preserve PostgreSQL epoch text exactly, including micros.
+type Route=Readonly<{
+ connection:string;provider:string;executionId:string;verificationId:string;
+ executionAt:string;verificationAt:string;verification:string;
+}>;
+function checkRoute(r:Route,execution:string,now:number){
+ shape(r,'connection,executionAt,executionId,provider,verification,verificationAt,verificationId');
+ check([r.connection,r.provider,r.executionId,r.verificationId].every(uuid)&&
+   r.executionId!==r.verificationId&&digest(r.verification)&&r.verification!==execution&&
+   [r.executionAt,r.verificationAt].every(t=>typeof t==='string'&&/^[1-9][0-9]{8,10}\.[0-9]{6}$/.test(t)&&
+     BigInt(t.replace('.',''))/1000n<=BigInt(now)));
+}
 export type State=Readonly<{
  now:number;owner:string;account:string;sha:string;issuerDigest:string;custody:string;custodyExpires:number;
  policy:Policy;proofDigest:string;priorChainVerified:boolean;held:{name:string;policyId:string;policyHash:string;ownerId:string;accountId:string};
  stake:{id:string;revision:number;amount:number;capital:number;presetRevision:number};
- accountRevision:string;epoch:string;fence:string;credentialBinding:string;executionFingerprint:string;
+ accountRevision:string;epoch:string;fence:string;route:Route;credentialBinding:string;executionFingerprint:string;
  killSwitch:boolean;executionEnabled:boolean;accountClear:boolean;released:boolean;armRequested:boolean;
  cashMicros:string;reservedMicros:string;signedCashDigest:string;signedAt:number;flat:boolean;
  evidenceValidUntilMs:number;model:HistoricalModel;
@@ -98,7 +112,15 @@ export type Transaction=Readonly<{
    view:WalletView;modelId:string;retired:boolean;armInvalidated:boolean;commissioningDigest:string;
    amount:number;presetId:string;noActivePriorApprovals:boolean;priorApprovalsRevoked:number;authority:'NONE';now:number}>>;
 }>;
+// Only the independently authenticated signed-cash reader can refresh this
+// evidence. A policy confirmation cannot itself attest a balance or a time.
+export type CashRequest=Readonly<{owner:string;account:string;sha:string;nonce:string;
+ priorRevision:string;priorDigest:string;requestedAt:number;deadline:number}>;
+export type CashReadback=Readonly<{owner:string;account:string;sha:string;nonce:string;
+ priorRevision:string;accountRevision:string;signedCashDigest:string;signedAt:number;
+ cashMicros:string;reservedMicros:string;flat:boolean}>;
 export type Port=Readonly<{
+ refresh:(s:Session,request:CashRequest)=>Promise<CashReadback>;
  snapshot:(s:Session)=>Promise<State>;
  // Must COMMIT only on a successful callback. Roll back on any error, and
  // distinguish lost COMMIT responses. A failed challenge is never auto-replayed.
@@ -111,6 +133,7 @@ function verify(s:Session,z:State,sel:Selection){
        /^[a-f0-9]{40}$/.test(s.sha)&&s.sha===z.sha&&uuid(s.custody)&&s.custody===z.custody&&
        Number.isSafeInteger(z.now)&&Math.abs(z.now-Date.now())<5000&&
        [s.expiresMs,z.custodyExpires,z.evidenceValidUntilMs].every(n=>Number.isSafeInteger(n)&&n>Math.max(Date.now(),z.now)));
+ checkRoute(z.route,z.executionFingerprint,z.now);
  check(z.priorChainVerified===true&&z.killSwitch===true&&z.executionEnabled===false&&z.released===true&&
        z.armRequested===false&&z.flat===true&&z.accountClear===true&&digest(z.credentialBinding)&&digest(z.executionFingerprint)&&
        [z.accountRevision,z.fence,z.epoch].every(n=>typeof n==='string'&&/^[1-9][0-9]*$/.test(n)));
@@ -157,27 +180,34 @@ function feeFacts(m:HistoricalModel){
    platformCaptureConflict:m.platformCaptureConflict,uploadId:m.upload?.id??null,supportedTerms:m.upload?.terms??null,
    publicationWithdrawn:m.upload?.withdrawn??null,marketFeeCheckRequired:true};
 }
-function context(s:Session,z:State,sel:Selection,nonce:string,issued:number,expires:number){
+function sessionScope(s:Session){
+ return hash([s.subject,s.aal,s.account,s.sessionDigest,s.expiresMs,s.sha,s.custody,s.issuerDigest]);
+}
+type PreviewCash=Readonly<{revision:string;signed:string;signedAt:number}>;
+function context(s:Session,z:State,sel:Selection,nonce:string,issued:number,expires:number,initial:PreviewCash){
  return hash({change,approval,feeConsent,sel,nonce,issued,expires,owner:s.subject,account:s.account,
   session:s.sessionDigest,expiry:s.expiresMs,sha:z.sha,issuer:z.issuerDigest,custody:z.custody,end:z.custodyExpires,
   policy:z.policy.policyHash,prior:z.proofDigest,model:z.model.id,origin:z.model.release,source:z.model.source,
-  history:feeFacts(z.model),cutoff:z.evidenceValidUntilMs,stake:z.stake.amount,preset:z.stake.id,revision:z.accountRevision,
-  fence:z.fence,epoch:z.epoch,credentials:z.credentialBinding,execution:z.executionFingerprint,cash:z.cashMicros,signed:z.signedCashDigest,signedAt:z.signedAt});
+  history:feeFacts(z.model),cutoff:z.evidenceValidUntilMs,stake:z.stake.amount,preset:z.stake.id,initial,
+  fence:z.fence,epoch:z.epoch,credentials:z.credentialBinding,execution:z.executionFingerprint,cash:z.cashMicros,routing:[z.route.connection,z.route.provider,z.route.executionId,z.route.verificationId,z.route.executionAt,z.route.verificationAt,z.route.verification],rules:controlledRunRules,documentation:policyDigest,diagnostic:retainedDiagnostic.receiptDigest});
 }
 type Proposal=Readonly<{selection:Selection;prior:State;next:Policy;owner:string;account:string;
   approval:string;feeConsent:string;change:string;previewDigest:string;sessionDigest:string;nonce:string;
   decision:string;proofText:string;issued:number;expires:number;commissioningDigest:string}>;
 export function heldStakeIssuer(port:Port){
- const pending=new Map<string,{sel:Selection;nonce:string;issued:number;expires:number}>();
+ const pending=new Map<string,{sel:Selection;nonce:string;issued:number;expires:number;initial:PreviewCash;scope:string}>();
  const none={tradingAuthorized:false,releaseAuthorized:false} as const;
  return {
   async preview(s:Session,body:unknown){
    const sel=readWallet(body),z=await port.snapshot(s);verify(s,z,sel);
    for(const [id,p] of pending)if(p.expires<=Date.now())pending.delete(id);
    check(pending.size<128);
-   const nonce=randomUUID(),issued=z.now,expires=Math.min(z.signedAt+5000,z.evidenceValidUntilMs,s.expiresMs,z.custodyExpires);
-   const previewDigest=context(s,z,sel,nonce,issued,expires);
-   pending.set(previewDigest,{sel,nonce,issued,expires});
+   // Allow a person to read the terms. Neither this timer nor the signed
+   // preview can authorize a write. Confirmation requires a new signed read.
+   const nonce=randomUUID(),issued=z.now,expires=Math.min(issued+120000,z.evidenceValidUntilMs,s.expiresMs,z.custodyExpires);
+   const initial=Object.freeze({revision:z.accountRevision,signed:z.signedCashDigest,signedAt:z.signedAt});
+   const previewDigest=context(s,z,sel,nonce,issued,expires,initial);
+   pending.set(previewDigest,{sel,nonce,issued,expires,initial,scope:sessionScope(s)});
    return Object.freeze({...none,previewDigest,expires,previous:z.stake.amount,...sel,allInCents:sel.amount,
     includesFees:true,capitalCents:sel.amount,hold,scoutCents:52,confirmCents:53,lossHistoryCutoff:false,
     maxOpenPositions:1,feeSource:z.model.source,feeMode:z.model.mode,feeFormula:z.policy.feeFormulaVersion,
@@ -190,14 +220,29 @@ export function heldStakeIssuer(port:Port){
    check(typeof d==='string'&&digest(d)&&body.confirmation===approval&&body.modelConsent===feeConsent&&body.stakeConsent===change);
    const offer=pending.get(d);check(offer&&offer.expires>Date.now());
    pending.delete(d);
+   const {sel,nonce,issued,initial}=offer,requestedAt=Date.now();
+   check(offer.scope===sessionScope(s)&&s.aal==='aal2'&&requestedAt>=issued&&requestedAt<offer.expires);
+   const read=Object.freeze({...await port.refresh(s,Object.freeze({owner:s.subject,account:s.account,sha:s.sha,nonce,
+     priorRevision:initial.revision,priorDigest:initial.signed,requestedAt,deadline:offer.expires}))});
+   check(read.owner===s.subject&&read.account===s.account&&read.sha===s.sha&&read.nonce===nonce&&
+      read.priorRevision===initial.revision&&read.flat===true&&read.reservedMicros==='0'&&
+      Number.isSafeInteger(read.signedAt)&&read.signedAt>=requestedAt&&read.signedAt>initial.signedAt&&
+      digest(read.signedCashDigest)&&read.signedCashDigest!==initial.signed&&
+      (read.accountRevision===initial.revision||read.accountRevision===String(BigInt(initial.revision)+1n)));
+   const expires=Math.min(offer.expires,read.signedAt+5000);
+   check(Date.now()<expires);
    return port.serializable(s,async tx=>{
-    const z=await tx.inspect(),{sel,nonce,issued,expires}=offer;
+    const z=await tx.inspect();
     verify(s,z,sel);
-    check(z.now>=issued&&z.now<expires&&context(s,z,sel,nonce,issued,expires)===d);
+    check(z.now>=requestedAt&&z.now<expires&&context(s,z,sel,nonce,issued,offer.expires,initial)===d&&
+      z.accountRevision===read.accountRevision&&z.signedCashDigest===read.signedCashDigest&&
+      z.signedAt===read.signedAt&&z.cashMicros===read.cashMicros&&z.reservedMicros===read.reservedMicros);
     const p=z.policy,amount=sel.amount;
     const bound={
       account:s.account,owner:s.subject,version,previous:p.id,hash:p.policyHash,sha:s.sha,
-      previousDecision:z.proofDigest,custody:s.custody,source:s.issuerDigest,nonce,aal:'aal2',action:'approve',
+      rules:controlledRunRules,documentation:policyDigest,diagnostic:retainedDiagnostic.receiptDigest,...z.route,
+      confirmedAfterMs:requestedAt,signedAtMs:z.signedAt,cashMicros:z.cashMicros,accountRevision:z.accountRevision,
+      previousCashDigest:initial.signed,previousDecision:z.proofDigest,custody:s.custody,source:s.issuerDigest,nonce,aal:'aal2',action:'approve',
       confirmation:approval,modelConsent:feeConsent,stakeConsent:change,policyConfirmation:sel.policyConfirmation,previewDigest:d,sessionDigest:s.sessionDigest,
       issued:new Date(issued).toISOString(),entryCents:amount,capitalCents:amount,presetId:sel.savedId,presetRevision:sel.presetRevision,
       stakeRevision:sel.revision+1,selectedPresetId:sel.selectedId,allInCents:amount,allocationPercent:100,
@@ -211,7 +256,8 @@ export function heldStakeIssuer(port:Port){
     };
     const proofText=await tx.prepare(Object.freeze(bound));
     const proof=JSON.parse(proofText);
-    check(Object.entries(bound).every(([k,v])=>Object.hasOwn(proof,k)&&proof[k]===v)&&
+    check(proof&&typeof proof==='object'&&!Array.isArray(proof)&&Object.keys(proof).length===Object.keys(bound).length&&
+          Object.entries(bound).every(([k,v])=>Object.hasOwn(proof,k)&&proof[k]===v)&&
           !Object.hasOwn(proof,'successorConsent')&&!Object.hasOwn(proof,'publicationCapture')&&Date.now()<expires);
     const decision=createHash('sha256').update(proofText).digest('hex');
     const next={...p,id:'class-v2-'+s.sha+'-'+decision,version:p.version+1,supersedesPolicyId:p.id,

@@ -6,7 +6,10 @@ import type {Session,State,Port,Transaction} from './heldStakeIssue.ts';
 
 type Proposal=Parameters<Transaction['record']>[0];
 type Receipt=Awaited<ReturnType<Transaction['record']>>;
-type Gate=Readonly<{
+export type Gate=Readonly<{
+ // Private signed reader with independent authentication. No client or
+ // issuer database connection may be used to sign the exchange request.
+ refresh:Port['refresh'];
  // Verify database, actual release, role ACLs, gate digests and valid custody.
  preflight:(client:PoolClient,session:Session)=>Promise<boolean>;
  // In write mode take the account lock first, re-read and lock the inputs.
@@ -69,6 +72,7 @@ export function heldPostgresPort(pool:Pick<Pool,'connect'>,gate:Gate):Port {
   }
  }
  return Object.freeze({
+  refresh:(s:Session,request:Parameters<Port['refresh']>[1])=>gate.refresh(s,request),
   snapshot:(s:Session)=>run(s,false,c=>gate.inspect(c,s,false)),
   serializable:<T>(s:Session,cb:(tx:Transaction)=>Promise<T>)=>run(s,true,async(c,deadline)=>{
    let prior:State|undefined,proof:string|undefined,done=false;

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {heldStakeIssuer} from './heldStakeIssue.ts';
+import {controlledRunRules,policyDigest,retainedDiagnostic} from '../../../artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts';
 import {heldPostgresPort} from './heldPostgresPort.ts';
 import {computeV13LiveMoneyPolicyHash as policyHash} from '../../../artifacts/api-server/src/lib/v13MoneyPolicyCodec.ts';
 const digest=x=>createHash('sha256').update(x).digest('hex');
@@ -32,6 +33,8 @@ function setup({manual=false,monitor='never_checked'}={}){
  const z={owner,account,sha,custody,issuerDigest,custodyExpires:now+60000,evidenceValidUntilMs:now+30000,policy,proofDigest,priorChainVerified:true,
    held:{name:'HOLD_TO_SETTLEMENT_V1',policyId:policy.id,policyHash:policy.policyHash,ownerId:owner,accountId:account},
    stake:{id:'strata-fixed-15-no-loss-cap-v1',revision:1,amount:1500,capital:4500,presetRevision:1},
+   route:{connection:randomUUID(),provider:randomUUID(),executionId:randomUUID(),verificationId:randomUUID(),
+     executionAt:'1781000010.120340',verificationAt:'1781000011.000001',verification:h()},
    accountRevision:'7',epoch:'5',fence:'1',credentialBinding:h(),executionFingerprint:h(),
    killSwitch:true,executionEnabled:false,accountClear:true,released:true,armRequested:false,
    cashMicros:'80000000',reservedMicros:'0',signedCashDigest:h(),signedAt:now-15,flat:true,
@@ -49,7 +52,16 @@ function setup({manual=false,monitor='never_checked'}={}){
  const read=()=>{let x=JSON.parse(db.prepare('select data from state').get().data);
    x.policy.approvedAt=new Date(x.policy.approvedAt);x.policy.championSelectedAt=new Date(x.policy.championSelectedAt);x.now=Date.now();return x};
  const fault={};
- const port={snapshot:async()=>read(),serializable:async(s,cb)=>{
+ const port={snapshot:async()=>read(),refresh:async(s,request)=>{
+   const current=read();
+   assert.equal(request.priorDigest,current.signedCashDigest);
+   if(current.signedAt===Date.now())await new Promise(resolve=>setTimeout(resolve,2));
+   const signedAt=Date.now(),signedCashDigest=h();
+   db.prepare("UPDATE state SET data=json_set(data,'$.signedAt',?,'$.signedCashDigest',?)").run(signedAt,signedCashDigest);
+   return {owner:current.owner,account:current.account,sha:current.sha,nonce:request.nonce,
+     priorRevision:request.priorRevision,accountRevision:current.accountRevision,
+     signedCashDigest,signedAt,cashMicros:current.cashMicros,reservedMicros:current.reservedMicros,flat:current.flat,...fault.refresh};
+ },serializable:async(s,cb)=>{
    db.exec('BEGIN IMMEDIATE');
    try{
     let row=read();fault.state?.(row);
@@ -68,6 +80,11 @@ function setup({manual=false,monitor='never_checked'}={}){
        if(fault.halfway)throw Error('interrupted');
        db.prepare('insert into fee values(?,1)').run(x.nonce);
        const receipt=JSON.parse(x.proofText);
+       assert.equal(receipt.rules,controlledRunRules);assert.equal(receipt.documentation,policyDigest);
+       assert.equal(receipt.diagnostic,retainedDiagnostic.receiptDigest);
+       for(const [key,value] of Object.entries(row.route))assert.equal(receipt[key],value);
+       assert.equal(receipt.cashDigest,row.signedCashDigest);assert.equal(receipt.signedAtMs,row.signedAt);
+       assert.notEqual(receipt.cashDigest,receipt.previousCashDigest);
        assert.equal(receipt.publicationMonitor,row.model.monitor);
        assert.equal(receipt.genuineSourceVerified,false);assert.equal(receipt.sourceCaptureId,null);
        assert.equal(receipt.baseline,row.model.baselineId);assert.equal(receipt.marketFeeCheckRequired,true);
@@ -309,4 +326,42 @@ test('private preview never writes and cannot commit a partial decision',async()
  assert.equal(calls.at(-1),'ROLLBACK');
  await assert.rejects(port.serializable(session,async()=>({ok:true})),/held_stake_refused/);
  assert.equal(calls.filter(x=>x==='ROLLBACK').length,2);assert.equal(calls.includes('COMMIT'),false);db.close();
+});
+
+test('time for owner review never extends the five-second signed cash deadline',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.now()});
+ const {session,db,issuer,read,fault}=setup();
+ const p=await issuer.preview(session,save(2000));
+ t.mock.timers.tick(8000);
+ const result=await issuer.confirm(session,consent(p));
+ assert.equal(result.view.configuredStakeCents,2000);
+ assert.equal(read().signedAt,Date.now());
+ t.mock.timers.tick(1);
+ const next=await issuer.preview(session,save(2500,2));
+ t.mock.timers.tick(8000);
+ fault.refresh={signedAt:Date.now()-5001};
+ await assert.rejects(issuer.confirm(session,consent(next)));
+ assert.equal(read().stake.amount,2000);
+ db.close();
+});
+test('reject substituted route, unbound cash, or missing worker evidence',async()=>{
+ const {session,db,issuer,read,fault}=setup();
+ const cases=[{refresh:{nonce:randomUUID()}},{refresh:{account:randomUUID()}},{refresh:{flat:false}},
+   {refresh:{sha:'f'.repeat(40)}},{refresh:{signedCashDigest:h()}},{refresh:{cashMicros:'75000000'}},
+   {refresh:{accountRevision:'9'}},{refresh:{owner:randomUUID()}},{refresh:{reservedMicros:'1'}},
+   {state:z=>z.route.verification=z.executionFingerprint},{state:z=>z.route.executionAt='18000'},
+   {state:z=>z.route.executionId=randomUUID()},{state:z=>z.route.verificationAt='1781000011.000000'}];
+ for(const field of ['rules','documentation','diagnostic','connection','provider','executionId','verificationId',
+     'execution','verification','executionAt','verificationAt','accountRevision','signedAtMs','confirmedAfterMs']){
+   cases.push({proof:{[field]:undefined}},{proof:{[field]:h()}});
+ }
+ for(const change of cases){
+  const p=await issuer.preview(session,save(2000));
+  Object.assign(fault,change);
+  await assert.rejects(issuer.confirm(session,consent(p)),/held_stake_refused/);
+  delete fault[Object.keys(change)[0]];
+  assert.equal(read().stake.amount,1500);
+  assert.equal(db.prepare('select count(*) n from receipt').get().n,0);
+ }
+ db.close();
 });

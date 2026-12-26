@@ -44,10 +44,37 @@ export async function requiresDirectRun(db:Reader,scope:RunScope):Promise<boolea
 // No shadow table lookup on unmodified legacy installations. The pinned class policy
 // additionally pins both credential incarnations, immutable receipt and exact
 // policy hash on every worker authority read, in the original locked statement.
+const legacyTerms=`r.final_stake_cents=1500 AND p.capital_limit_cents BETWEEN 1 AND 4500
+   AND p.max_entry_stake_cents BETWEEN 1 AND 1500 AND p.max_entry_all_in_cents BETWEEN 1 AND 1500`;
+const legacySignal=`(p.entry_limit_source='SIGNAL_REFERENCE_OFFER' AND ${legacyTerms})`;
+
+// A changed stake requires an explicit class receipt AND run approval for the
+// same immutable terms. Read optional preset columns from the row as JSON so
+// older two-column stake schemas can only satisfy their original contract.
+const cashClassTerms=`(
+   r.final_stake_cents BETWEEN 500 AND 2500000
+   AND p.capital_limit_cents=r.final_stake_cents
+   AND p.max_entry_stake_cents=r.final_stake_cents AND p.max_entry_all_in_cents=r.final_stake_cents
+   AND to_jsonb(st)->'risk_capital_cents'=to_jsonb(r.final_stake_cents)
+   AND to_jsonb(st)->>'risk_preset_id'='strata-cash-all-in-no-loss-v1'
+   AND to_jsonb(st)->'risk_preset_revision'=to_jsonb(1)
+   AND (to_jsonb(st)->>'revision')::bigint BETWEEN 1 AND 9007199254740991
+   AND g.run_binding->'stakeCents'=to_jsonb(r.final_stake_cents)
+   AND g.run_binding->'entryCents'=to_jsonb(r.final_stake_cents)
+   AND g.run_binding->'capitalCents'=to_jsonb(r.final_stake_cents)
+   AND g.run_binding->'presetId'=to_jsonb(st)->'risk_preset_id'
+   AND g.run_binding->'presetRevision'=to_jsonb(st)->'risk_preset_revision'
+   AND g.run_binding->'stakeRevision'=to_jsonb(st)->'revision'
+   AND cr.evidence->'entryCents'=g.run_binding->'entryCents'
+   AND cr.evidence->'capitalCents'=g.run_binding->'capitalCents'
+   AND cr.evidence->'presetId'=g.run_binding->'presetId'
+   AND cr.evidence->'presetRevision'=g.run_binding->'presetRevision'
+   AND cr.evidence->'stakeRevision'=g.run_binding->'stakeRevision'
+)`;
 const reviewedPricePolicy=()=>
   process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA&&
   process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA===process.env.RAILWAY_GIT_COMMIT_SHA?
-  `(p.entry_limit_source='SIGNAL_REFERENCE_OFFER' OR
+  `(${legacySignal} OR
     (p.entry_limit_source='${CLASS_IOC_V2}' AND EXISTS (
       SELECT 1 FROM private.strata_class_review_v2 cr
       WHERE cr.account_id=a.id AND cr.owner_id=a.owner_user_id AND cr.release_sha=g.run_binding->>'releaseSha'
@@ -64,11 +91,12 @@ const reviewedPricePolicy=()=>
         AND cr.evidence->>'executionAt'=g.run_binding->>'executionAt'
         AND cr.evidence->>'verificationAt'=g.run_binding->>'verificationAt'
         AND cr.evidence->>'provider'=g.run_binding->>'provider' AND cr.evidence->>'connection'=g.run_binding->>'connection'
-    )))`:"p.entry_limit_source='SIGNAL_REFERENCE_OFFER'";
+        AND ((${legacyTerms} AND p.capital_limit_cents=4500
+              AND g.run_binding->'stakeRevision' IS NULL AND cr.evidence->'stakeRevision' IS NULL)
+            OR ${cashClassTerms})
+    )))`:legacySignal;
 const policyMatch=()=>`p.id=a.policy_id AND p.execution_account_id=a.id
    AND p.policy_hash=r.final_policy_hash AND p.state='APPROVED'
-   AND r.final_stake_cents=1500 AND p.capital_limit_cents BETWEEN 1 AND 4500
-   AND p.max_entry_stake_cents BETWEEN 1 AND 1500 AND p.max_entry_all_in_cents BETWEEN 1 AND 1500
    AND p.max_quote_age_ms BETWEEN 1 AND 5000 AND ${reviewedPricePolicy()}`;
 /** Saved monetary consent survives a software deployment, not a financial
  * change. A fresh authenticated owner ARM/START still supplies r below.
@@ -120,8 +148,8 @@ const runRead=(bounded:boolean)=>`
    SELECT 1 FROM public.v13_live_money_policy p CROSS JOIN public.strata_configured_stake st
    WHERE ${policyMatch()} AND ${STAKE_MATCH}
    OFFSET 0
- ) financial ON true`:`JOIN public.v13_live_money_policy p ON ${policyMatch()}
- JOIN public.strata_configured_stake st ON ${STAKE_MATCH}`}
+ ) financial ON true`:`JOIN public.v13_live_money_policy p ON p.id=a.policy_id
+ JOIN public.strata_configured_stake st ON ${STAKE_MATCH} AND ${policyMatch()}`}
  JOIN private.kalshi_connection_credentials e ON e.owner_user_id=a.owner_user_id
    AND e.financial_account_id=a.kalshi_connection_id AND e.role='restricted_execution'
    AND e.key_fingerprint=a.key_fingerprint AND e.revoked_at IS NULL AND e.verified_at<=clock_timestamp()

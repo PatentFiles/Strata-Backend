@@ -54,6 +54,28 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
    // Rehearse only the SAVE audit section on a temporary history table.
    // No grant or signed evidence is synthesized for a real account.
    const fragment=read("heldStakeIssue.fragment.sql");
+   // Compile each complete PL/pgSQL body in pg_temp with invoker rights.
+   // This is a syntax and refusal test only. No grants or owner impersonation.
+   const {createHash}=await import("node:crypto");
+   const hostSource=read("heldOwnerGate.ts");
+   const bodies=[["save",fragment,"p_input jsonb"],["run",read("run-binding.fragment.sql"),"p_decision text"]] as const;
+   for(const [label,body,last] of bodies){
+    assert.ok(!body.includes("$candidate$")&&body.trimEnd().endsWith("END;"));
+    const hash=createHash("sha256").update(body).digest("hex");
+    assert.ok(hostSource.includes("'"+hash+"'"),"review digest mismatch for "+label);
+    await db.query(`CREATE FUNCTION pg_temp.held_${label}(
+      p_custody uuid,p_binding jsonb,p_subject uuid,p_account text,${last}
+    ) RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $candidate$${body}$candidate$`);
+    const digestCheck=await db.query(`SELECT encode(sha256(convert_to(prosrc,'UTF8')),'hex') AS h
+      FROM pg_proc WHERE pronamespace=pg_my_temp_schema() AND proname=$1 AND NOT prosecdef`,["held_"+label]);
+    assert.deepEqual(digestCheck.rows,[{h:hash}]);
+   }
+   await db.query("SAVEPOINT unauthorized_save");
+   await assert.rejects(db.query("SELECT pg_temp.held_save(NULL,'{}',NULL,NULL,'{}')"),/held_scope_refused/);
+   await db.query("ROLLBACK TO SAVEPOINT unauthorized_save");
+   const denied=await db.query("SELECT pg_temp.held_run(NULL,'{}',NULL,NULL,NULL) AS result");
+   assert.deepEqual(denied.rows,[{result:null}]);
+   console.log("HELD_GATE_PG17: compiled exact private save and run bodies, verified both hashes and unauthorized refusal");
    const start=fragment.indexOf(" -- ARM can renew a superseded release");
    const end=fragment.indexOf(" -- Read back the wallet after all writes.",start);
    assert.ok(start>0&&end>start);

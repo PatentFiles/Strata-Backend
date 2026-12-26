@@ -253,16 +253,16 @@ $function$;
 DO $verify$
 BEGIN
  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE oid='private.strata_class_refusal_scope(text,text,jsonb,jsonb)'::regprocedure AND NOT prosecdef
-   AND proconfig=ARRAY['search_path=pg_catalog'] AND encode(sha256(convert_to(prosrc||chr(10),'UTF8')),'hex')='950aa26af5ba40bff77153488a3b1fc53c5b3852778f878c2eef626443bfc735')
+   AND proconfig=ARRAY['search_path=pg_catalog'] AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='6538f918a5dc1d8e5d773f71ce0bf062a09da8f84c43385c68ac8a976eeebce6')
  THEN RAISE EXCEPTION 'unexpected_candidate_strata_class_refusal_scope'; END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE oid='private.strata_class_intent_guard()'::regprocedure AND NOT prosecdef
-   AND proconfig=ARRAY['search_path=pg_catalog'] AND encode(sha256(convert_to(prosrc||chr(10),'UTF8')),'hex')='ceee776e25efe703176ccb4675ac085f685741aab950dd0642ea55ef292ee9c6')
+   AND proconfig=ARRAY['search_path=pg_catalog'] AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='d59c127cd2eb00bbb5fd1d5e3c27957cb81455ba202ddb8e0a4d058f94a51a3d')
  THEN RAISE EXCEPTION 'unexpected_candidate_strata_class_intent_guard'; END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE oid='private.strata_native_zero_source_guard()'::regprocedure AND NOT prosecdef
-   AND proconfig=ARRAY['search_path=pg_catalog'] AND encode(sha256(convert_to(prosrc||chr(10),'UTF8')),'hex')='67953805fc08fd424b5c7514826482e459c0b7eb5ad1b30bc89e13d5ff3362f1')
+   AND proconfig=ARRAY['search_path=pg_catalog'] AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='835c4d7cda2ff25f83708369f40cf030a9170996c8ee1b71d802729464a42cf5')
  THEN RAISE EXCEPTION 'unexpected_candidate_strata_native_zero_source_guard'; END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE oid='private.strata_native_zero_registered()'::regprocedure AND NOT prosecdef
-   AND proconfig=ARRAY['search_path=pg_catalog'] AND encode(sha256(convert_to(prosrc||chr(10),'UTF8')),'hex')='4c07740201d1e8ba2d1ab3b7af99557489c43a99252c46b74e637399c2f04177')
+   AND proconfig=ARRAY['search_path=pg_catalog'] AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='939a63fe1837dc8d471abf4a60db37f010babb10ee4ca18100c4792ce2397275')
  THEN RAISE EXCEPTION 'unexpected_candidate_strata_native_zero_registered'; END IF;
 END $verify$;
 COMMIT;

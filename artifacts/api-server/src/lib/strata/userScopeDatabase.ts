@@ -38,6 +38,8 @@ import {ownerTopupStatus,prepareOwnerTopup,executeOwnerTopup,reconcileOwnerTopup
 import { accountCredentialControls } from "./accountCredentialControls";
 import type { PersonalSessionControl } from "./personalExecutionSupervisor";
 import { verifyPersonalStartupAuthority } from "./personalStartupAuthority";
+import { executionRuntimeRole } from "./warrenRuntimeBoundary";
+import { ownedRuntimeBot, warrenServiceRuntime } from "./ownedRuntimeScope";
 import { strikeAccountMonitor, strikeWorkerPhase } from "../strike/v4/strikeWorkerMonitor";
 import { LATEST_OWNER_STRIKE_DECISION_SQL } from "./ownerStrikeDecisionReadback";
 import {
@@ -334,6 +336,19 @@ function accountFrom(userId: string, row: Record<string, unknown>): ScopedAccoun
   };
 }
 
+// Only Warren runs the STRIKE sampler. Champion uses a separate decision
+// publisher. Never infer its feed readiness or activity from a STRIKE buffer.
+async function showStrikeDiagnostics(db: UserScopeQuery, owner: string, account: string): Promise<boolean> {
+  const role = executionRuntimeRole();
+  if (role !== "COMBINED") return role === "WARREN";
+  try {
+    return warrenServiceRuntime(await ownedRuntimeBot(db, owner, account));
+  } catch {
+    // Unavailable or ambiguous bot selection supplies no display evidence.
+    return false;
+  }
+}
+
 function viewFrom(userId: string, account: ScopedAccount | null): UserExecutionView {
   const view = emptyUserExecutionView(userId);
   if (!account || account.ownerUserId !== userId) return view;
@@ -523,7 +538,7 @@ export function createDatabaseUserScopePort(
       const account = await ownedAccount(userId);
       if (account && options.session?.isScheduled(userId, account.id) === true) account.workerRunning = true;
       const view = viewFrom(userId, account);
-      if (account) {
+      if (account && await showStrikeDiagnostics(db, userId, account.id)) {
         const scheduled = options.session?.isScheduled(userId, account.id) === true;
         const monitor = strikeAccountMonitor(userId, account.id);
         view.workerPhase = strikeWorkerPhase({ scheduled, monitor, nowMs: Date.now() });
