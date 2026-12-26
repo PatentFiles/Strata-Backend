@@ -115,8 +115,8 @@ export async function readRetainedZeroFillOrders(db:Query,accountId:string,inten
  * identity disagreement is a contradiction, not an excuse to hide the row.
  * Absent proven historical zero-fill orders do not change cash or positions.
  */
-export function currentExpectedHistoryRequests(history:{expectedRequests:Request[];retainedZeroFillOrders?:RetainedZeroFillOrder[]},snapshot:Snapshot):Request[]{
- const archives=history.retainedZeroFillOrders??[];
+export function currentExpectedHistoryRequests(history:{expectedRequests:Request[];reviewedZeros?:ReviewedZero[];retainedZeroFillOrders?:RetainedZeroFillOrder[]},snapshot:Snapshot):Request[]{
+ const archives=[...(history.retainedZeroFillOrders??[]),...(history.reviewedZeros??[])];
  if(!archives.length)return history.expectedRequests;
  requireProof(snapshot.complete&&snapshot.authenticated&&snapshot.cashExact&&!snapshot.unexplainedCashActivity,FAIL);
  const omitted=new Set<string>();
@@ -130,4 +130,40 @@ export function currentExpectedHistoryRequests(history:{expectedRequests:Request
    present[0]!.filledHundredths==='0'&&digest(present[0]!.request)===p.requestDigest,FAIL);
  }
  return history.expectedRequests.filter(r=>!omitted.has(r.clientOrderId));
+}
+
+const reviewedTags = new Set([
+ '3cc9bccb78a143037bcc05a7f3cc964fb68f5af98b6b8beb44ae2a365d4c5fea',
+ 'c3943199e1a04f73fb3e7fcc74130a452920bca53a68584dae44ecdcf6c92044',
+ 'dfe8d17698b0de6e6863323d0ead9e1642997ac9249cc20ee104f94a126abf25',
+ '8012f9a64c075190019f8dcdbdb8bb4fd50e6d1c175ae51e797ca7d182543704',
+]);
+export type ReviewedZero = Pick<RetainedZeroFillOrder,'intentId'|'clientOrderId'|'orderId'|'requestDigest'|'sourceObservedAtMs'> & {reviewTag:string};
+
+// Owner review of four terminal IOC records only. Never issued as exchange receipts.
+export async function reviewedDecemberOrders(db:Query,account:string,intents:Row[]):Promise<ReviewedZero[]> {
+ const candidates=intents.filter(i=>i.account_id===account && i.state==='TERMINAL' &&
+  (i.market==='KXBTC15M-26DEC031415-15'||i.market==='KXBTC15M-26DEC031645-45') &&
+  i.terminal===true && String(i.filled_hundredths)==='0' && String(i.reserved_micros)==='0' && i.cancel_attempted===false);
+ if(candidates.length!==4)return [];
+ const {rows}=await db.query(`SELECT i.id, encode(sha256(convert_to(concat_ws('|',i.account_id,a.owner_user_id,i.id,i.client_order_id,i.exchange_order_id,i.market,i.kind,i.side,coalesce(i.parent_id,'-'),i.capability_digest),'UTF8')),'hex') AS tag
+ FROM public.v13_production_intent i
+ JOIN public.v13_production_account a ON a.id=i.account_id
+ JOIN public.v13_production_position p ON p.account_id=i.account_id AND p.id=coalesce(i.parent_id,i.id)
+ WHERE i.account_id=$1 AND i.id=ANY($2::text[]) AND i.terminal AND i.state='TERMINAL'
+ AND i.filled_hundredths=0 AND i.reserved_micros=0 AND NOT i.cancel_attempted
+ AND p.quantity_hundredths=0 AND p.basis_micros=0 AND (i.kind='EXIT' OR p.realized_pnl_micros=0)
+ AND NOT EXISTS(SELECT 1 FROM public.v13_production_event e WHERE e.account_id=i.account_id AND e.intent_id=i.id) ORDER BY i.id`,[account,candidates.map(i=>String(i.id))]);
+ if(rows.length!==4||new Set(rows.map(r=>r.tag)).size!==4||rows.some(r=>!reviewedTags.has(String(r.tag))))return [];
+ return rows.map(r=>{
+  const i=candidates.find(x=>x.id===r.id);
+  requireProof(i&&object(i.request)&&object(i.decision)&&typeof i.exchange_order_id==='string'&&
+   typeof i.client_order_id==='string'&&i.request.clientOrderId===i.client_order_id&&
+   i.request.market===i.market&&i.request.side===i.side&&i.request.timeInForce==='IOC'&&
+   (i.kind==='ENTRY'?i.request.action==='BUY'&&i.request.reduceOnly===false:
+    i.kind==='EXIT'&&i.request.action==='SELL'&&i.request.reduceOnly===true)&&
+   i.capability_digest===digest({id:i.id,request:i.request,decision:i.decision,policyHash:i.policy_hash,fee:i.fee_fingerprint}),FAIL);
+  return {intentId:String(i.id),clientOrderId:i.client_order_id,orderId:i.exchange_order_id,
+   requestDigest:digest(i.request),reviewTag:String(r.tag),sourceObservedAtMs:Date.parse('2026-12-20T18:34:40.303Z')};
+ });
 }
