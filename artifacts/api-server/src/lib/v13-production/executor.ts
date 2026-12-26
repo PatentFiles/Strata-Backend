@@ -971,7 +971,11 @@ export class ProductionExecutor {
         book.fee.cashRisk.policyHash===p.policyHash,"production_cash_risk_identity_invalid");
       if(pending){
         requireProof(this.#nativeZero&&direct&&this.authorizeFinalEntry&&invocationActive?.()&&
-          holdPolicyHash===p.policyHash&&!!executionCeiling&&p.maxEntryAllInCents===stake.cents&&
+          holdPolicyHash===p.policyHash&&
+          (executionCeiling?.approvedCashCents===undefined
+            ? p.capitalLimitCents===4500&&stake.cents===1500
+            : stake.presetId===CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID&&p.capitalLimitCents===stake.cents)&&
+          p.maxEntryAllInCents===stake.cents&&
           p.maxEntryStakeCents===stake.cents&&stake.cents===championBudget(executionCeiling)&&pf.plannedAllInCents<=stake.cents&&
           pf.cashRisk?.holdPolicyHash===p.policyHash&&pf.cashRisk?.reservedExitFeeCents===0,
           "native_recross_risk_or_activation_changed");
