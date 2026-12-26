@@ -1,3 +1,4 @@
+import {accountingSettlements} from './retainedZeroFillOrderEvidence';
 import {currentExpectedHistoryRequests} from './retainedZeroFillOrderEvidence';
 import {orderedOwnerReads,readEconomicHistoryBatch} from './economicRecoveryReadBatch';
 import {assertNoEconomicExitContradiction} from './economicExitDischargeScope';
@@ -151,7 +152,7 @@ export function verifyReconciledReleaseRenewalSnapshot(history:ReconciledRelease
   filled.set(id,(filled.get(id)??0n)+qty);
  }
  const settled=new Set<string>();
- for(const s of snapshot.settlements){
+ for(const s of accountingSettlements(history,snapshot)){
   const parents=history.rows.filter(i=>i.kind==='ENTRY'&&i.state==='TERMINAL'&&i.market===s.market&&i.side===s.side&&(remaining.get(String(i.id))??0n)>0n);
   requireProof(parents.length===1&&unsigned(s.quantityHundredths)&&unsigned(s.payoutMicros)&&unsigned(s.feeMicros)&&
    ['YES','NO'].includes(s.side)&&['YES','NO'].includes(s.result)&&s.feeMicros==='0'&&
