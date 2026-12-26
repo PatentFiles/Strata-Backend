@@ -1,4 +1,3 @@
-import {championCashTerms} from "../lib/v13ClassIocTerms";
 import {randomUUID} from "node:crypto";
 import type {Pool,PoolClient} from "pg";
 import {controlledRunRules,isAccount,isDigest,matchesDiagnostic,policyDigest,retainedDiagnostic} from "../lib/strata/directRoundingReviewEvidence";
@@ -18,7 +17,9 @@ const denied={ok:false,reason:"owner_policy_unavailable",reviewRecorded:false,re
 export function reviewedChampionTerms(p:{maxEntryStakeCents:number;maxEntryAllInCents:number;capitalLimitCents:number},legacy:boolean){
   const {maxEntryStakeCents:entryCents,maxEntryAllInCents:allIn,capitalLimitCents:capitalCents}=p;
   const original=entryCents===1500&&capitalCents===4500&&allIn===1500;
-  if(!original&&(legacy||!championCashTerms(entryCents,capitalCents,allIn)))throw Error("scope");
+  const cash=Number.isSafeInteger(entryCents)&&entryCents>=500&&entryCents<=2500000&&
+    entryCents===capitalCents&&entryCents===allIn;
+  if(!original&&(legacy||!cash))throw Error("scope");
   return {scoutCents:52,confirmCents:53,entryCents,capitalCents};
 }
 type Policy=ReturnType<typeof decodePolicy>;
