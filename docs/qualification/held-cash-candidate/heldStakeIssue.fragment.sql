@@ -12,6 +12,7 @@ DECLARE
   amount integer := (proof->>'entryCents')::integer;
   revised integer := (proof->>'stakeRevision')::integer;
   received bigint;
+  wallet_view jsonb;
   cash_preset constant text := 'strata-cash-all-in-no-loss-v1';
   next_commissioning text;
 BEGIN
@@ -44,7 +45,7 @@ BEGIN
     AND proof->>'modelConsent'='BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1'
     AND proof->>'hold'='HOLD_TO_SETTLEMENT_V1' AND proof->'scoutMicros'='520000'::jsonb
     AND proof->'confirmMicros'='530000'::jsonb AND proof->>'presetId'=cash_preset
-    AND proof->>'selectedPresetId'='strata-cash-all-in-allocation-100pct-v1'
+    AND proof->>'selectedPresetId'=cash_preset
     AND proof->'presetRevision'='1'::jsonb AND proof->'allocationPercent'='100'::jsonb
     AND proof->'stakeRevision'=to_jsonb(revised) AND proof->'entryCents'=to_jsonb(amount)
     AND proof->'capitalCents'=to_jsonb(amount) AND proof->'allInCents'=to_jsonb(amount)
@@ -262,9 +263,51 @@ BEGIN
      IF NOT FOUND THEN RAISE EXCEPTION 'held_audit_not_recorded'; END IF;
    END LOOP;
  END;
+ -- Read back the wallet after all writes. INTO STRICT rejects a missing or
+ -- ambiguous identity. Never echo request fields as persisted values.
+ SELECT jsonb_build_object(
+   'ownerUserId',acct.owner_user_id,'executionAccountId',acct.id,
+   'executionAccountExists',acct.id IS NOT NULL,'configuredStakeCents',saved.configured_stake_cents,
+   'riskCapitalCents',saved.risk_capital_cents,'riskPresetId',saved.risk_preset_id,
+   'riskPresetRevision',saved.risk_preset_revision,'stakeRevision',saved.revision,
+   'policyApproved',pol.state='APPROVED','policyVersion',pol.version,
+   'policyId',pol.id,'policyHash',pol.policy_hash,
+   'approvedMaxEntryStakeCents',pol.max_entry_stake_cents,
+   'approvedMaxEntryAllInCents',pol.max_entry_all_in_cents)
+ INTO STRICT wallet_view
+ FROM public.v13_production_account acct
+ JOIN public.strata_configured_stake saved ON saved.execution_account_id=acct.id
+ JOIN public.v13_live_money_policy pol ON pol.id=acct.policy_id AND pol.execution_account_id=acct.id
+ JOIN private.kalshi_account_worker_lease lease ON lease.execution_account_id=acct.id
+   AND lease.owner_user_id=acct.owner_user_id
+ WHERE acct.id=p_account AND acct.owner_user_id=p_subject AND acct.kill_switch AND NOT acct.execution_enabled
+   AND acct.revision=a.revision+1 AND acct.commissioning_digest=next_commissioning
+   AND lease.state='released' AND NOT lease.arm_requested AND NOT lease.account_kill
+   AND lease.fencing_token::text=proof->>'fencingToken'
+   AND acct.owner_held_policy=jsonb_build_object('name','HOLD_TO_SETTLEMENT_V1','ownerId',acct.owner_user_id,
+      'accountId',acct.id,'policyId',pol.id,'policyHash',pol.policy_hash)
+   AND saved.id=st.id AND saved.revision=revised AND saved.risk_preset_revision=1
+   AND saved.risk_preset_id=cash_preset AND saved.risk_preset_id=proof->>'selectedPresetId'
+   AND saved.risk_capital_cents=amount AND saved.configured_stake_cents=amount
+   AND pol.id=next_id AND pol.policy_hash=next_hash AND pol.state='APPROVED'
+   AND pol.approved_by=p_subject::text AND pol.version=p.version+1 AND pol.supersedes_policy_id=p.id
+   AND pol.capital_limit_cents=amount AND pol.max_entry_all_in_cents=amount AND pol.max_entry_stake_cents=amount;
  IF clock_timestamp()>=least(c.valid_until,valid_before,a.reconciled_at+interval '5 seconds')
  THEN RAISE EXCEPTION 'held_audit_deadline_expired'; END IF;
- RETURN jsonb_build_object('decision',fingerprint,'policy',to_jsonb(next_row),
+ -- Return only facts reloaded under the same locks. Zero revoked approvals
+ -- is valid on a stopped account if no unrevoked approval remains.
+ RETURN jsonb_build_object('decision',fingerprint,'policy',to_jsonb(next_row),'view',wallet_view,
+   'retired',EXISTS(SELECT FROM public.v13_live_money_policy prior
+     JOIN private.strata_durable_owner_fee_state prior_fee ON prior_fee.model_id=source_model
+     WHERE prior.id=p.id AND prior.execution_account_id=p_account AND prior.policy_hash=p.policy_hash
+       AND prior.state='REVOKED' AND prior_fee.entry_revoked),
+   'armInvalidated',NOT EXISTS(SELECT FROM private.strata_owner_arm_attempt attempt
+     WHERE attempt.execution_account_id=p_account AND attempt.control_epoch>=a.owner_control_epoch
+       AND attempt.state IN ('PREPARING','READY','STARTING','STARTED')),
+   'noActivePriorApprovals',NOT EXISTS(SELECT FROM private.strata_owner_sha_approvals approval_row
+     WHERE approval_row.owner_user_id=p_subject AND approval_row.execution_account_id=p_account
+       AND approval_row.revoked_at IS NULL),
+   'now',floor(extract(epoch FROM clock_timestamp())*1000)::bigint,
    'priorApprovalsRevoked',received,'commissioningDigest',next_commissioning,
    'revision',revised,'modelId',successor,'presetId',cash_preset,'amount',amount,'authority','NONE');
 END;

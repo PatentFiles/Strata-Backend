@@ -55,7 +55,7 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
    // No grant or signed evidence is synthesized for a real account.
    const fragment=read("heldStakeIssue.fragment.sql");
    const start=fragment.indexOf(" -- ARM can renew a superseded release");
-   const end=fragment.indexOf(" RETURN jsonb_build_object('decision'",start);
+   const end=fragment.indexOf(" -- Read back the wallet after all writes.",start);
    assert.ok(start>0&&end>start);
    const audit=fragment.slice(start,end).replaceAll("public.v13_production_observation","pg_temp.audit_observation");
    assert.doesNotMatch(audit,/\b(?:public|private)\./);
@@ -94,6 +94,58 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
     assert.equal(invalid.policyId,change.newPolicyId);
     assert.equal(invalid.stakeCents,change.newMaxStakeCents);
    }
+   // Exercise the actual final SELECT against synthetic rows. None of the
+   // receipt fields may come from the submitted amount or from a write echo.
+   const from=fragment.indexOf(" SELECT jsonb_build_object(",end);
+   const to=fragment.indexOf(" IF clock_timestamp()>=least(c.valid_until",from);
+   assert.ok(from>end&&to>from);
+   const select=fragment.slice(from,to).replace("INTO STRICT wallet_view","AS view")
+     .replace("public.v13_production_account","account_row")
+     .replace("public.strata_configured_stake","stake_row")
+     .replace("public.v13_live_money_policy","policy_row")
+     .replace("private.kalshi_account_worker_lease","lease_row").trim().replace(/;$/,"");
+   assert.doesNotMatch(select,/\b(?:public|private)\./);
+   const wallet=await db.query(`WITH inputs AS (
+    SELECT generate_series(0,12) AS n, 'example'::text AS p_account,
+      '10000000-0000-4000-8000-000000000001'::uuid AS p_subject, 'new' AS next_id,repeat('c',64) AS next_hash,
+      repeat('f',64) AS next_commissioning,4 AS revised,2000 AS amount,'strata-cash-all-in-no-loss-v1' AS cash_preset,
+      jsonb_build_object('fencingToken','3','selectedPresetId','strata-cash-all-in-no-loss-v1') AS proof
+   )
+   SELECT n, result.view FROM inputs
+    CROSS JOIN (VALUES (5)) a(revision)
+    CROSS JOIN (VALUES ('old',8)) p(id,version)
+    CROSS JOIN (VALUES ('saved')) st(id)
+    LEFT JOIN LATERAL (
+      WITH account_row AS (
+       SELECT 'example' AS id,p_subject AS owner_user_id,'new' AS policy_id,6 AS revision,
+       n<>1 AS kill_switch,n=2 AS execution_enabled,repeat('f',64) AS commissioning_digest,
+       jsonb_build_object('name','HOLD_TO_SETTLEMENT_V1','ownerId',p_subject,'accountId','example',
+         'policyId','new','policyHash',repeat(CASE WHEN n=3 THEN 'd' ELSE 'c' END,64)) AS owner_held_policy
+      ),stake_row AS (
+       SELECT 'saved' AS id,'example' AS execution_account_id,CASE WHEN n=4 THEN 3 ELSE 4 END AS revision,
+        1 AS risk_preset_revision,CASE WHEN n=5 THEN 'strata-cash-all-in-allocation-100pct-v1'
+          ELSE 'strata-cash-all-in-no-loss-v1' END AS risk_preset_id,
+        CASE WHEN n=6 THEN 4500 ELSE 2000 END AS risk_capital_cents,CASE WHEN n=7 THEN 1500 ELSE 2000 END AS configured_stake_cents
+      ),policy_row AS (
+       SELECT 'new' AS id,'example' AS execution_account_id,9 AS version,'old' AS supersedes_policy_id,
+        repeat('c',64) AS policy_hash,CASE WHEN n=8 THEN 'REVOKED' ELSE 'APPROVED' END AS state,
+        p_subject::text AS approved_by,2000 AS capital_limit_cents,2000 AS max_entry_stake_cents,
+        CASE WHEN n=9 THEN 1500 ELSE 2000 END AS max_entry_all_in_cents
+      ),lease_row AS (
+       SELECT 'example' AS execution_account_id,CASE WHEN n=10 THEN NULL ELSE p_subject END AS owner_user_id,
+        'released' AS state,n=11 AS arm_requested,false AS account_kill,CASE WHEN n=12 THEN 4 ELSE 3 END AS fencing_token
+      )
+      ${select}
+    ) result ON true ORDER BY n`);
+   assert.equal(wallet.rows.length,13);
+   assert.deepEqual(wallet.rows[0].view,{
+     ownerUserId:"10000000-0000-4000-8000-000000000001",executionAccountId:"example",executionAccountExists:true,
+     configuredStakeCents:2000,riskCapitalCents:2000,riskPresetId:"strata-cash-all-in-no-loss-v1",riskPresetRevision:1,
+     stakeRevision:4,policyApproved:true,policyVersion:9,policyId:"new",policyHash:"c".repeat(64),
+     approvedMaxEntryStakeCents:2000,approvedMaxEntryAllInCents:2000,
+   });
+   for(const row of wallet.rows.slice(1))assert.equal(row.view,null,"unexpected wallet match for case "+row.n);
+   console.log("HELD_WALLET_PG17: exact $20 all-in revision and 12 mismatches verified");
    console.log("HELD_SAVE_PG17: matched activation history, canonical digests and release invalidation timestamps");
    console.log("HELD_CASH_PG17: 80/80 predicate cases, pinned fixture installation and invoker triggers verified; rolling back");
   }finally{try{await db.query("ROLLBACK");}finally{await db.end();}}

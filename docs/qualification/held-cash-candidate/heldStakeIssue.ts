@@ -2,13 +2,14 @@
 // obtain the server-owned account, and implement Port using the restricted SQL gate.
 // No client-supplied policy, build, account, source, fee, cash or role is accepted.
 import { createHash, randomUUID } from 'node:crypto';
-import { computeV13LiveMoneyPolicyHash as policyHash } from '../../../artifacts/api-server/src/lib/v13MoneyPolicyCodec.ts';
+import { computeV13LiveMoneyPolicyHash as policyHash, decodePolicy } from '../../../artifacts/api-server/src/lib/v13MoneyPolicyCodec.ts';
 
 type Policy = Parameters<typeof policyHash>[0] & { executionAccountId:string };
 type Row = Record<string,unknown>;
 const hold = 'HOLD_TO_SETTLEMENT_V1';
-const wallet = 'strata-cash-all-in-allocation-100pct-v1';
-const stored = 'strata-cash-all-in-no-loss-v1';
+// Only the exact all-in wallet selection is understood by the run gate. Never
+// silently change a percentage preset to a different ID after confirmation.
+const exactAllIn = 'strata-cash-all-in-no-loss-v1';
 const fixed = 'strata-fixed-15-no-loss-cap-v1';
 const approval = 'APPROVE_CHAMPION_CEILING_V2_WITH_HOLD';
 const feeConsent = 'BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1';
@@ -36,8 +37,8 @@ function readWallet(body:unknown){
  const {configuredStakeCents:amount,policyConfirmation,presetSelection:s,revision:r}=body;
  shape(s,'capitalBudgetCents,presetId,presetRevision');
  check(policyConfirmation==='I_APPROVE_MY_OWN_STAKE_RISK_POLICY_REVISION'&&revision(r)&&cents(amount)&&
-       s.capitalBudgetCents===amount&&s.presetId===wallet&&s.presetRevision===1);
- return Object.freeze({amount,policyConfirmation,revision:r,selectedId:wallet,savedId:stored,presetRevision:1,allocationPercent:100});
+       s.capitalBudgetCents===amount&&s.presetId===exactAllIn&&s.presetRevision===1);
+ return Object.freeze({amount,policyConfirmation,revision:r,selectedId:s.presetId,savedId:s.presetId,presetRevision:1,allocationPercent:100});
 }
 // These types are internal ports, not request schemas. The signed-cash receipt and
 // publication must come from the existing reader and issuer, never the request.
@@ -67,6 +68,23 @@ export type State=Readonly<{
  evidenceValidUntilMs:number;model:HistoricalModel;
 }>;
 type Selection=ReturnType<typeof readWallet>;
+// Parsed from a SELECT of the account, stake, lease and approved policy after
+// all writes. Never construct a successful wallet view from the request.
+type WalletView=Readonly<{
+ ownerUserId:string;executionAccountId:string;executionAccountExists:boolean;
+ configuredStakeCents:number;riskCapitalCents:number;riskPresetId:string;riskPresetRevision:number;
+ stakeRevision:number;policyApproved:boolean;policyVersion:number;policyId:string;policyHash:string;
+ approvedMaxEntryStakeCents:number;approvedMaxEntryAllInCents:number;
+}>;
+function verifyReadback(v:WalletView,s:Session,sel:Selection,next:Policy){
+ shape(v,'approvedMaxEntryAllInCents,approvedMaxEntryStakeCents,configuredStakeCents,executionAccountExists,executionAccountId,ownerUserId,policyApproved,policyHash,policyId,policyVersion,riskCapitalCents,riskPresetId,riskPresetRevision,stakeRevision');
+ check(v.ownerUserId===s.subject&&v.executionAccountId===s.account&&v.executionAccountExists===true&&
+   v.configuredStakeCents===sel.amount&&v.riskCapitalCents===sel.amount&&v.riskPresetId===sel.selectedId&&
+   v.riskPresetRevision===sel.presetRevision&&v.stakeRevision===sel.revision+1&&
+   v.policyApproved===true&&v.policyId===next.id&&v.policyHash===next.policyHash&&v.policyVersion===next.version&&
+   v.approvedMaxEntryStakeCents===sel.amount&&v.approvedMaxEntryAllInCents===sel.amount);
+ return Object.freeze({...v});
+}
 export type Transaction=Readonly<{
  // SQL must serialize against cash and policy changes. inspect() must re-derive
  // identity, account, lease, custody, worker, signed cash and publication facts.
@@ -74,9 +92,11 @@ export type Transaction=Readonly<{
  // The service must return proof::text in PostgreSQL JSONB serialization.
  // Recompute the same proof under lock on record() and check the hash again.
  prepare:(fields:Readonly<Row>)=>Promise<string>;
- record:(x:Proposal)=>Promise<Readonly<{policy:Policy;policyHash:string;policyId:string;revision:number;decision:string;
-   modelId:string;retired:boolean;armInvalidated:boolean;commissioningDigest:string;heldPolicyHash:string;
-   amount:number;presetId:string;priorApprovalRevoked:boolean;authority:'NONE';now:number}>>;
+ // The unmodified JSONB result of the restricted gate. Decode the same
+ // snake_case policy row as the production issuer before checking its hash.
+ record:(x:Proposal)=>Promise<Readonly<{policy:Row;revision:number;decision:string;
+   view:WalletView;modelId:string;retired:boolean;armInvalidated:boolean;commissioningDigest:string;
+   amount:number;presetId:string;noActivePriorApprovals:boolean;priorApprovalsRevoked:number;authority:'NONE';now:number}>>;
 }>;
 export type Port=Readonly<{
  snapshot:(s:Session)=>Promise<State>;
@@ -99,7 +119,7 @@ function verify(s:Session,z:State,sel:Selection){
        Number.isSafeInteger(z.signedAt)&&z.signedAt<=z.now&&z.signedAt+5000>Math.max(z.now,Date.now()));
  check(st.revision===sel.revision&&st.presetRevision===1&&
        ((st.id===fixed&&st.amount===1500&&st.capital===4500)||
-        (st.id===stored&&cents(st.amount)&&st.capital===st.amount&&st.amount!==sel.amount)));
+        (st.id===exactAllIn&&cents(st.amount)&&st.capital===st.amount&&st.amount!==sel.amount)));
  check(p.state==='APPROVED'&&p.executionAccountId===s.account&&p.createdBy===s.subject&&p.approvedBy===s.subject&&
        p.championSelectedBy===s.subject&&p.entryLimitSource===version&&p.strategyVersion==='V1.3'&&
        p.strategyParameterSetId==='v13-champion-2-c52-confirm53'&&p.strategyParameterHash===parameters&&
@@ -179,8 +199,8 @@ export function heldStakeIssuer(port:Port){
       account:s.account,owner:s.subject,version,previous:p.id,hash:p.policyHash,sha:s.sha,
       previousDecision:z.proofDigest,custody:s.custody,source:s.issuerDigest,nonce,aal:'aal2',action:'approve',
       confirmation:approval,modelConsent:feeConsent,stakeConsent:change,policyConfirmation:sel.policyConfirmation,previewDigest:d,sessionDigest:s.sessionDigest,
-      issued:new Date(issued).toISOString(),entryCents:amount,capitalCents:amount,presetId:stored,presetRevision:1,
-      stakeRevision:sel.revision+1,selectedPresetId:wallet,allInCents:amount,allocationPercent:100,
+      issued:new Date(issued).toISOString(),entryCents:amount,capitalCents:amount,presetId:sel.savedId,presetRevision:sel.presetRevision,
+      stakeRevision:sel.revision+1,selectedPresetId:sel.selectedId,allInCents:amount,allocationPercent:100,
       previousModel:z.model.id,successorModel:nonce,modelOrigin:z.model.release,feeDigest:baseline,
       feeVersion:p.feePolicyVersion,formula:p.feeFormulaVersion,feeMs:p.maxFeeEvidenceAgeMs,
       previousFeeMs:p.maxFeeEvidenceAgeMs,feeConsent:null,quoteMs:p.maxQuoteAgeMs,brtiMs:3000,
@@ -202,12 +222,19 @@ export function heldStakeIssuer(port:Port){
     const commissioningDigest=hash({accountId:s.account,fingerprint:z.executionFingerprint,fee:baseline,policyId:next.id});
     const v=await tx.record({selection:sel,prior:z,next,owner:s.subject,account:s.account,approval,feeConsent,change,
       previewDigest:d,sessionDigest:s.sessionDigest,nonce,decision,proofText,issued,expires,commissioningDigest});
-    check(v.policyHash===next.policyHash&&v.policy.policyHash===next.policyHash&&policyHash(v.policy)===next.policyHash&&
-       v.policy.executionAccountId===s.account&&v.policyId===next.id&&v.revision===sel.revision+1&&v.decision===decision&&
-       v.modelId===nonce&&v.retired===true&&v.armInvalidated===true&&v.commissioningDigest===commissioningDigest&&
-       v.heldPolicyHash===next.policyHash&&v.amount===amount&&v.presetId===stored&&v.priorApprovalRevoked===true&&
+    shape(v,'amount,armInvalidated,authority,commissioningDigest,decision,modelId,noActivePriorApprovals,now,policy,presetId,priorApprovalsRevoked,retired,revision,view');
+    check(v.policy&&Object.hasOwn(v.policy,'policy_hash')&&Object.hasOwn(v.policy,'execution_account_id')&&
+       Object.keys(v.policy).every(k=>/^[a-z][a-z0-9_]*$/.test(k)));
+    const persisted=decodePolicy(v.policy);
+    check(persisted.policyHash===next.policyHash&&policyHash(persisted)===next.policyHash&&
+       'executionAccountId' in persisted&&persisted.executionAccountId===s.account&&persisted.id===next.id&&
+       v.revision===sel.revision+1&&v.decision===decision&&v.modelId===nonce&&
+       v.retired===true&&v.armInvalidated===true&&v.commissioningDigest===commissioningDigest&&
+       v.amount===amount&&v.presetId===sel.selectedId&&v.noActivePriorApprovals===true&&
+       Number.isSafeInteger(v.priorApprovalsRevoked)&&v.priorApprovalsRevoked>=0&&
        v.authority==='NONE'&&Number.isSafeInteger(v.now)&&v.now>=z.now&&Math.max(Date.now(),v.now)<expires);
-    return Object.freeze({...none,recorded:true,revision:v.revision,policyHash:v.policyHash,amount,presetId:v.presetId});
+    const view=verifyReadback(v.view,s,sel,next);
+    return Object.freeze({...none,recorded:true,view,revision:v.revision,policyHash:persisted.policyHash,amount,presetId:v.presetId});
    });
   }
  };

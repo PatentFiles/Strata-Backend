@@ -56,7 +56,7 @@ BEGIN
           'entryCents',NEW.max_entry_stake_cents,'allInCents',NEW.max_entry_all_in_cents,
           'capitalCents',NEW.capital_limit_cents,'stakeRevision',st.revision+1,
           'presetId','strata-cash-all-in-no-loss-v1','presetRevision',1,'allocationPercent',100,
-          'selectedPresetId','strata-cash-all-in-allocation-100pct-v1',
+          'selectedPresetId','strata-cash-all-in-no-loss-v1',
           'previousFeeMs',p.max_fee_evidence_age_ms,'feeMs',NEW.max_fee_evidence_age_ms)
        AND st.configured_stake_cents=p.max_entry_stake_cents AND st.risk_capital_cents=p.capital_limit_cents
        AND st.risk_preset_revision=1 AND ((st.risk_preset_id='strata-fixed-15-no-loss-cap-v1'

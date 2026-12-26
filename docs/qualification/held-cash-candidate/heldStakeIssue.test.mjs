@@ -4,11 +4,12 @@ import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {heldStakeIssuer} from './heldStakeIssue.ts';
+import {heldPostgresPort} from './heldPostgresPort.ts';
 import {computeV13LiveMoneyPolicyHash as policyHash} from '../../../artifacts/api-server/src/lib/v13MoneyPolicyCodec.ts';
 const digest=x=>createHash('sha256').update(x).digest('hex');
 const h=()=>digest(randomUUID());
 const save=(amount,revision=1)=>({configuredStakeCents:amount,policyConfirmation:'I_APPROVE_MY_OWN_STAKE_RISK_POLICY_REVISION',
- presetSelection:{capitalBudgetCents:amount,presetId:'strata-cash-all-in-allocation-100pct-v1',presetRevision:1},revision});
+ presetSelection:{capitalBudgetCents:amount,presetId:'strata-cash-all-in-no-loss-v1',presetRevision:1},revision});
 const consent=({previewDigest,modelConsent,confirmation,stakeConsent})=>({previewDigest,modelConsent,confirmation,stakeConsent});
 const repoId='repository-july-07-2026-c326a69f-v1',feeDigest='c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601';
 const manualId='platform-upload-'+feeDigest;
@@ -78,8 +79,16 @@ function setup({manual=false,monitor='never_checked'}={}){
        const revision=x.selection.revision+1;
        row.stake={id:x.selection.savedId,revision,amount,capital:amount,presetRevision:1};
        assert.equal(db.prepare('update state set revision=?, data=? where revision=?').run(revision,JSON.stringify(row),revision-1).changes,1);
-       return {policy:{...x.next,...fault.policy},amount,presetId:row.stake.id,policyId:x.next.id,policyHash:x.next.policyHash,revision,decision:x.decision,modelId:x.nonce,
-        retired:true,armInvalidated:true,priorApprovalRevoked:true,commissioningDigest:x.commissioningDigest,heldPolicyHash:x.next.policyHash,
+       const persisted=read(),pol=persisted.policy,st=persisted.stake;
+       const view={ownerUserId:persisted.owner,executionAccountId:persisted.account,executionAccountExists:!!persisted.account,
+         configuredStakeCents:st.amount,riskCapitalCents:st.capital,riskPresetId:st.id,riskPresetRevision:st.presetRevision,
+         stakeRevision:st.revision,policyApproved:pol.state==='APPROVED',policyVersion:pol.version,policyId:pol.id,
+         policyHash:pol.policyHash,approvedMaxEntryStakeCents:pol.maxEntryStakeCents,
+         approvedMaxEntryAllInCents:pol.maxEntryAllInCents,...fault.view};
+       const policy=JSON.parse(JSON.stringify(Object.fromEntries(Object.entries({...pol,...fault.policy})
+         .map(([key,value])=>[key.replace(/[A-Z]/g,c=>'_'+c.toLowerCase()),value]))));
+       return {view,policy,amount,presetId:st.id,revision,decision:x.decision,modelId:x.nonce,
+        retired:true,armInvalidated:true,noActivePriorApprovals:true,priorApprovalsRevoked:0,commissioningDigest:x.commissioningDigest,
         now:Date.now(),authority:'NONE',...fault.result};
     }});
     db.exec('COMMIT');return result;
@@ -107,7 +116,7 @@ test('reject invalid wallet and insufficient signed cash',async()=>{
  const {db,issuer,session}=setup();
  for(const n of [0,499,2500001,NaN,2000.1,8001,'2000'])await assert.rejects(issuer.preview(session,save(n)));
  for(const b of [{owner:session.subject},{revision:2},{policyConfirmation:'approve'},{presetSelection:{...save(2000).presetSelection,presetId:'strata-cash-all-in-allocation-99pct-v1'}},
-   {presetSelection:{...save(2000).presetSelection,presetId:'strata-cash-all-in-no-loss-v1'}},{presetSelection:{...save(2000).presetSelection,capitalBudgetCents:2001}}])
+   {presetSelection:{...save(2000).presetSelection,presetId:'strata-cash-all-in-allocation-100pct-v1'}},{presetSelection:{...save(2000).presetSelection,capitalBudgetCents:2001}}])
    await assert.rejects(issuer.preview(session,{...save(2000),...b}));db.close();
 });
 test('reject stale, cross-session, cross-tenant, unauthorized or mislabeled confirmations',async()=>{
@@ -133,6 +142,9 @@ test('roll back on changed consent context, mismatched evidence, partial write o
   {state:z=>z.armRequested=true},{state:z=>z.executionEnabled=true},{state:z=>z.killSwitch=false},{state:z=>z.flat=false},
   {state:z=>z.signedAt=Date.now()-5001},{state:z=>z.priorChainVerified=false},{state:z=>z.held.policyId='unrelated'},
   {proof:{policyConfirmation:'omitted'}},{proof:{capitalCents:3000}},{proof:{stakeRevision:8}},{proof:{successorConsent:'renew'}},
+  {proof:{selectedPresetId:'strata-cash-all-in-allocation-100pct-v1'}},{result:{presetId:'strata-cash-all-in-allocation-100pct-v1'}},
+  {result:{armInvalidated:false}},{result:{priorApprovalsRevoked:-1}},{result:{noActivePriorApprovals:false}},
+  {result:{priorApprovalsRevoked:null}},{result:{policy:{policyHash:'test'}}},
   {halfway:true},{policy:{executionAccountId:randomUUID()}},{policy:{maxEntryStakeCents:2200}},{result:{modelId:randomUUID()}},{result:{authority:'LIVE'}},{result:{revision:99}},{result:{retired:false}}];
  for(const c of cases){
    const p=await issuer.preview(session,save(2000));Object.assign(fault,c);
@@ -196,4 +208,105 @@ test('manual upload must be the current supported nonwithdrawn baseline on every
   await assert.rejects(issuer.confirm(session,consent(p)));
  }
  assert.equal(db.prepare('select count(*) n from receipt').get().n,0);db.close();
+});
+
+test('exact all-in $15 to $20, saved revision 3 to 4, matches the authenticated wallet',async()=>{
+ const {db,read,session,issuer}=setup();
+ db.exec("UPDATE state SET revision=3,data=json_set(data,'$.stake.revision',3)");
+ const body=save(2000,3),selected=body.presetSelection;
+ const preview=await issuer.preview(session,body);
+ assert.equal(preview.previous,1500);assert.equal(preview.selectedId,selected.presetId);
+ assert.equal(preview.allocationPercent,100);assert.equal(preview.includesFees,true);
+ const result=await issuer.confirm(session,consent(preview));
+ const view=result.view,persisted=read(),proof=JSON.parse(db.prepare('SELECT payload FROM receipt').get().payload);
+ assert.equal(proof.selectedPresetId,selected.presetId);assert.equal(proof.presetId,selected.presetId);
+ assert.equal(proof.policyConfirmation,body.policyConfirmation);
+ assert.equal(persisted.stake.id,selected.presetId);assert.equal(persisted.stake.revision,4);
+ assert.deepEqual(view,{ownerUserId:session.subject,executionAccountId:session.account,executionAccountExists:true,
+   configuredStakeCents:2000,riskCapitalCents:2000,riskPresetId:selected.presetId,riskPresetRevision:1,stakeRevision:4,
+   policyApproved:true,policyVersion:9,policyId:persisted.policy.id,policyHash:persisted.policy.policyHash,
+   approvedMaxEntryStakeCents:2000,approvedMaxEntryAllInCents:2000});
+ assert.equal(persisted.held.policyHash,view.policyHash);assert.equal(persisted.held.name,'HOLD_TO_SETTLEMENT_V1');
+ assert.equal(result.tradingAuthorized,false);assert.equal(result.releaseAuthorized,false);
+ db.close();
+});
+test('roll back when the persisted wallet would not confirm the same decision',async()=>{
+ const {db,issuer,session,fault,read}=setup();
+ for(const changes of [{ownerUserId:randomUUID()},{executionAccountId:randomUUID()},{executionAccountExists:false},
+    {configuredStakeCents:1500},{riskCapitalCents:4500},{riskPresetId:'strata-cash-all-in-allocation-100pct-v1'},
+    {riskPresetRevision:2},{stakeRevision:1},{policyApproved:false},{policyVersion:8},{policyId:'old'},
+    {policyHash:h()},{approvedMaxEntryStakeCents:1500},{approvedMaxEntryAllInCents:2001},{extra:true},null]){
+   if(changes===null)fault.result={view:null};else fault.view=changes;
+   const p=await issuer.preview(session,save(2000));
+   await assert.rejects(issuer.confirm(session,consent(p)),/held_stake_refused/);
+   assert.equal(read().stake.revision,1);assert.equal(read().stake.amount,1500);
+   assert.equal(db.prepare('SELECT count(*) n FROM receipt').get().n,0);
+   assert.equal(db.prepare('SELECT count(*) n FROM policy').get().n,1);
+   assert.equal(db.prepare('SELECT count(*) n FROM fee WHERE current=1').get().n,1);
+ }
+ db.close();
+});
+
+test('private transaction controls use one connection, verify before COMMIT and never replay an unknown result',async()=>{
+ const {session,db,read}=setup();
+ for(const fault of ['none','role','custody','secondPreflight','readback','lostCommit','rollbackInstead']){
+  const calls=[];let checks=0,releases=0,discarded=false;
+  const c={
+   query:async(sql,args)=>{
+    calls.push(sql.split(' ')[0]);
+    if(sql.startsWith('SELECT session_user')){
+     assert.deepEqual(args,['off']);
+     return {rows:[{valid:fault!=='role'}]};
+    }
+    if(sql==='COMMIT'&&fault==='lostCommit')throw Error('lost reply');
+    return {command:sql==='COMMIT'&&fault==='rollbackInstead'?'ROLLBACK':sql};
+   },
+   release:discard=>{releases++;discarded=discard}
+  };
+  const pool={connect:async()=>c};
+  const gate={
+   preflight:async(client,s)=>{assert.equal(client,c);assert.equal(s,session);checks++;
+     return fault!=='custody'&&!(fault==='secondPreflight'&&checks===2)},
+   inspect:async(client,s,lock)=>{assert.equal(client,c);assert.equal(lock,true);return read()},
+   prepare:async(client,s,fields)=>{assert.equal(client,c);return JSON.stringify(fields)},
+   record:async(client,s,x)=>{assert.equal(client,c);calls.push('record');return {decision:x.decision}}
+  };
+  const port=heldPostgresPort(pool,gate);
+  const attempt=()=>port.serializable(session,async tx=>{
+   const prior=await tx.inspect();
+   const proofText=await tx.prepare({fixture:true});
+   const receipt=await tx.record({prior,proofText,owner:session.subject,account:session.account,
+     sessionDigest:session.sessionDigest,decision:'decision',expires:prior.signedAt+5000});
+   if(fault==='readback')throw Error('mismatch');
+   assert.equal(receipt.decision,'decision');
+   return 'checked';
+  });
+  if(fault==='none'){
+   assert.equal(await attempt(),'checked');assert.equal(checks,2);assert.equal(discarded,false);
+   assert.deepEqual(calls,['BEGIN','SET','SET','SELECT','record','SELECT','COMMIT']);
+  }else if(fault==='lostCommit'||fault==='rollbackInstead'){
+   await assert.rejects(attempt(),/held_commit_unknown_read_back_before_retry/);
+   assert.equal(calls.filter(x=>x==='COMMIT').length,1);
+   assert.equal(calls.includes('ROLLBACK'),false);
+  }else{
+   await assert.rejects(attempt(),/held_stake_refused/);
+   assert.equal(calls.includes('COMMIT'),false);assert.equal(calls.at(-1),'ROLLBACK');
+   if(fault==='role'||fault==='custody')assert.equal(calls.includes('record'),false);
+  }
+  assert.equal(releases,1);assert.equal(discarded,fault!=='none');
+ }
+ db.close();
+});
+test('private preview never writes and cannot commit a partial decision',async()=>{
+ const {db,read,session}=setup();const calls=[];
+ const c={query:async(sql,args)=>{
+   calls.push(sql.split(' ')[0]);if(sql.startsWith('SELECT session_user')){assert.deepEqual(args,[calls.length===4?'on':'off']);return {rows:[{valid:true}]}}
+   return {command:sql};
+ },release:()=>{}};
+ const gate={preflight:async()=>true,inspect:async(client,s,lock)=>{assert.equal(lock,false);return read()}};
+ const port=heldPostgresPort({connect:async()=>c},gate);
+ assert.equal((await port.snapshot(session)).stake.amount,1500);
+ assert.equal(calls.at(-1),'ROLLBACK');
+ await assert.rejects(port.serializable(session,async()=>({ok:true})),/held_stake_refused/);
+ assert.equal(calls.filter(x=>x==='ROLLBACK').length,2);assert.equal(calls.includes('COMMIT'),false);db.close();
 });
