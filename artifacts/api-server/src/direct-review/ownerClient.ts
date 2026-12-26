@@ -1,6 +1,7 @@
+import {heldOwnerClient} from "./heldOwnerPanel";
 // This code runs solely in the private owner page. A new, in-memory session
 // goes directly to Supabase Auth. No storage, URL tokens or shared session.
-export const ownerClient=String.raw`"use strict";
+export const ownerPageScript=(held=false)=>String.raw`"use strict";
 (()=>{
   const el=id=>document.getElementById(id);
   const {auth,key}=document.documentElement.dataset;
@@ -29,7 +30,8 @@ export const ownerClient=String.raw`"use strict";
       body:JSON.stringify(body),signal:AbortSignal.timeout(15000)});
     const data=await r.json();
     if(!r.ok||data.ok!==true||data.releaseAuthorized!==false||data.tradingAuthorized!==false){
-      if(r.status===403&&data.reviewRecorded===false)uncertain=false;
+      if(r.status===403&&(data.reviewRecorded===false||
+        (path==="held-stake/confirm"&&data.ok===false&&data.recorded===false&&data.reason==="held_owner_action_refused")))uncertain=false;
       throw Error();
     }
     return data;
@@ -207,5 +209,7 @@ export const ownerClient=String.raw`"use strict";
     try{await authCall("/logout?scope=local",{},token);}finally{location.replace(base);}
   });
   addEventListener("pagehide",()=>{access="";clear();});
+  ${held?heldOwnerClient:""}
 })();
 `;
+export const ownerClient=ownerPageScript();

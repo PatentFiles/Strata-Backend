@@ -1,9 +1,10 @@
 import type {Express} from "express";
-import {ownerClient} from "./ownerClient";
+import {ownerPageScript} from "./ownerClient";
+import {heldOwnerMarkup} from "./heldOwnerPanel";
 
 /** Only the isolated issuer may serve this first-party page. The private
  * forward must terminate on loopback, with no public or shared ingress. */
-export function mountOwnerApp(app:Express,authIssuer:string,publishableKey:string,price=false) {
+export function mountOwnerApp(app:Express,authIssuer:string,publishableKey:string,price=false,held=false) {
   if(!/^https:\/\/[a-z0-9]{20}\.supabase\.co\/auth\/v1$/.test(authIssuer)||
      !/^sb_publishable_[A-Za-z0-9_-]{16,160}$/.test(publishableKey))throw Error("owner_client_configuration_required");
   const base="/rounding/direct/owner";
@@ -19,7 +20,7 @@ export function mountOwnerApp(app:Express,authIssuer:string,publishableKey:strin
         "script-src 'self'; style-src 'unsafe-inline'; connect-src 'self' "+new URL(authIssuer).origin});
     next();
   });
-  app.get(base+"/client.js",(_req,res)=>{res.type("application/javascript").send(ownerClient);});
+  app.get(base+"/client.js",(_req,res)=>{res.type("application/javascript").send(ownerPageScript(held));});
   app.get(base+"/",(_req,res)=>{res.type("html").send(`<!doctype html>
 <html lang="en" data-auth="${authIssuer}" data-key="${publishableKey}"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -45,7 +46,7 @@ button:disabled{opacity:.45;cursor:default}#revoke{background:#8e3126}#logout{co
 <button id="verify">Verify code</button></section>
 <section id="lookup" hidden><h2>Review account evidence</h2>
 <label>Execution account ID<input id="account" spellcheck="false" autocomplete="off"></label>
-${price?'<button id="policy">Preview Champion pricing</button> ':""}<button id="preview">Preview evidence</button></section>
+${price?'<button id="policy">Preview Champion pricing</button> ':""}<button id="preview">Preview evidence</button>${held?heldOwnerMarkup:""}</section>
 <section id="review" hidden><h2 id="title">Owner decision</h2><div id="evidence"></div>
 <p><a href="https://docs.kalshi.com/getting_started/fee_rounding" target="_blank" rel="noreferrer noopener">Kalshi fee rounding documentation</a></p>
 <p id="clock" role="timer"></p>

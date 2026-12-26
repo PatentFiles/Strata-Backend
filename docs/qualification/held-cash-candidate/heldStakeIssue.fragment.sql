@@ -30,9 +30,20 @@ BEGIN
    AND (mode='approve' OR p_input=jsonb_build_object('action',mode))) IS NOT TRUE
  THEN RAISE EXCEPTION 'held_scope_refused'; END IF;
  IF mode='resolve' THEN
-   RETURN (SELECT jsonb_build_object('account',slot.account_id)
+   -- Resolve the saved revision from the authenticated owner and installation.
+   -- Also usable after an uncertain acknowledgement. No signer, lock or write.
+   RETURN (SELECT jsonb_build_object('account',slot.account_id,'owner',slot.owner_user_id,
+       'amount',st.configured_stake_cents,'capital',st.risk_capital_cents,
+       'revision',st.revision,'preset',st.risk_preset_id)
      FROM private.strata_direct_review_custody_v1 slot
      JOIN public.v13_production_account acct ON acct.id=slot.account_id AND acct.owner_user_id=slot.owner_user_id
+     JOIN public.strata_configured_stake st ON st.execution_account_id=acct.id AND st.risk_preset_revision=1
+     JOIN public.v13_live_money_policy pol ON pol.execution_account_id=acct.id AND pol.id=acct.policy_id
+       AND pol.state='APPROVED' AND pol.entry_limit_source=version_name
+       AND pol.max_entry_stake_cents=st.configured_stake_cents AND pol.max_entry_all_in_cents=st.configured_stake_cents
+       AND pol.capital_limit_cents=st.risk_capital_cents
+       AND acct.owner_held_policy=jsonb_build_object('name','HOLD_TO_SETTLEMENT_V1','ownerId',acct.owner_user_id,
+         'accountId',acct.id,'policyId',pol.id,'policyHash',pol.policy_hash)
      JOIN private.strata_runtime_auth_user_v1 u ON u.id=acct.owner_user_id
      WHERE slot.id=p_custody AND slot.owner_user_id=p_subject AND slot.service_binding=p_binding
       AND u.email_confirmed_at IS NOT NULL AND (u.banned_until IS NULL OR u.banned_until<=clock_timestamp())

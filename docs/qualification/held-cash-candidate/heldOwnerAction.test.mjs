@@ -49,7 +49,8 @@ function setup(build){
   };
   async function resolve(owner,custody){
     counts.resolve++;assert.equal(owner,subject);assert.equal(custody,scope.custodyId);
-    flags.duringLookup?.();return flags.missingAccount?null:account;
+    flags.duringLookup?.();return flags.missingAccount?null:{account,owner:subject,amount:1500,capital:4500,revision:3,
+      preset:'strata-fixed-15-no-loss-cap-v1',...flags.current};
   }
   let pending;
   const issuer={
@@ -191,7 +192,7 @@ test('a green service or a login alone cannot authorize a save',async()=>{
     if(sql.includes('session_user='))return {rows:[{valid:true}]};
     if(sql.includes('strata_held_stake_gate_v1')){
      const {action}=JSON.parse(params[4]);trace.push(action);
-     if(action==='resolve')return {rows:[{result:missing==='account'?null:{account}}]};
+     if(action==='resolve')return {rows:[{result:missing==='account'?null:{account,owner:params[2]}}]};
      if(action==='snapshot')return {rows:[{result:{policy:{},route:{verification:'x'},now:Date.now()}}]};
      throw Error('unexpected write');
     }
@@ -212,4 +213,23 @@ test('a green service or a login alone cannot authorize a save',async()=>{
   assert.equal(trace.includes('resolve'),['account','diagnostic'].includes(missing));
   assert.equal(trace.includes('approve')||trace.includes('confirm')||trace.includes('COMMIT'),false);
  }
+});
+
+test('read saved stake after MFA without a client owner, preview, signer or write',async()=>{
+ const {dispatch,subject,account,flags,counts}=setup();
+ for(const b of [null,[],{subject},{account},{revision:4},{approved:true}])
+   assert.equal((await dispatch('current',b)).code,403);
+ assert.equal(counts.resolve,0);
+ const first=await dispatch('current',{});
+ assert.equal(first.code,200);
+ assert.deepEqual(first.data,{ok:true,ownerUserId:subject,executionAccountId:account,configuredStakeCents:1500,
+   riskCapitalCents:4500,stakeRevision:3,recorded:false,executionAuthority:'NONE',releaseAuthorized:false,tradingAuthorized:false});
+ flags.current={amount:2000,capital:2000,preset:exact,revision:4};
+ const changed=await dispatch('current',{});
+ assert.equal(changed.code,200);assert.equal(changed.data.stakeRevision,4);
+ for(const current of [{owner:randomUUID()},{capital:2000},{revision:0},{account:''},{amount:2000}]){
+   flags.current=current;
+   assert.equal((await dispatch('current',{})).code,403);
+ }
+ assert.equal(counts.preview,0);assert.equal(counts.confirm,0);
 });

@@ -167,7 +167,7 @@ BEGIN
        'previous',pol.supersedes_policy_id,'hash',cr.previous_hash,
        'version',pol.entry_limit_source,'champion',pol.strategy_parameter_set_id,'parameters',pol.strategy_parameter_hash,
        'action','approve','aal','aal2','confirmation','APPROVE_CHAMPION_CEILING_V2_WITH_HOLD',
-       'execution',evidence->>'executionFingerprint','verification',evidence->>'verificationFingerprint',
+       'execution',legacy->'evidence'->>'executionFingerprint','verification',legacy->'evidence'->>'verificationFingerprint',
        'documentation',p_binding->>'documentationPolicyDigest','diagnostic',p_binding#>>'{diagnostic,receiptDigest}',
        'hold','HOLD_TO_SETTLEMENT_V1','feeDigest',r.final_fee_digest,'feeVersion',pol.fee_policy_version,
        'formula',pol.fee_formula_version,'quoteMs',pol.max_quote_age_ms,'feeMs',pol.max_fee_evidence_age_ms,

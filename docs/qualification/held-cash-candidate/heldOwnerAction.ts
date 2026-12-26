@@ -9,8 +9,8 @@ import type { Session, heldStakeIssuer } from './heldStakeIssue.ts';
 type Auth = Pick<typeof import('../../../artifacts/api-server/src/lib/strata/supabaseAuth.ts'),
   'verifySupabaseAccessToken'|'createStrataAccess'|'authenticatedArmSession'>;
 type Issuer = ReturnType<typeof heldStakeIssuer>;
-type Resolve = (subject:string, custodyId:string)=>Promise<string|null>;
-type Action = 'preview'|'confirm';
+type Resolve = (subject:string, custodyId:string)=>Promise<Row|null>;
+type Action = 'current'|'preview'|'confirm';
 type Row = Record<string,unknown>;
 const closed = Object.freeze({executionAuthority:'NONE',releaseAuthorized:false,tradingAuthorized:false});
 const exact = 'strata-cash-all-in-no-loss-v1';
@@ -23,7 +23,7 @@ const cents = (v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger
 function check(ok:unknown):asserts ok { if(!ok)throw Error('held_owner_action_refused'); }
 function fields(value:unknown,names:string):asserts value is Row {
   check(value&&typeof value==='object'&&Object.getPrototypeOf(value)===Object.prototype);
-  const keys=names.split(',');
+  const keys=names?names.split(','):[];
   check(Reflect.ownKeys(value).length===keys.length&&keys.every(k=>{
     const d=Object.getOwnPropertyDescriptor(value,k);
     return d?.enumerable===true&&Object.hasOwn(d,'value');
@@ -33,6 +33,10 @@ function fields(value:unknown,names:string):asserts value is Row {
 // Copy validated scalar fields before any asynchronous identity or account lookup.
 // Neither request can nominate a principal, account, release, signer or fee source.
 function read(action:Action,b:unknown) {
+  if(action==='current'){
+    fields(b,'');
+    return Object.freeze({});
+  }
   if(action==='preview'){
     fields(b,'configuredStakeCents,revision,policyConfirmation,presetSelection');
     const {configuredStakeCents,revision,policyConfirmation,presetSelection:s}=b;
@@ -56,6 +60,15 @@ export function assertHeldOwnerSession(auth:Pick<Auth,'authenticatedArmSession'>
     Number.isSafeInteger(s.expiresMs)&&s.expiresMs===now.expires&&s.expiresMs>Date.now());
 }
 
+function publicCurrent(row:Row,s:Session){
+  const {amount,capital,revision,preset}=row;
+  check(row.owner===s.subject&&row.account===s.account&&cents(amount)&&cents(capital)&&
+    ((preset===exact&&capital===amount)||
+     (preset==='strata-fixed-15-no-loss-cap-v1'&&amount===1500&&capital===4500))&&
+    typeof revision==='number'&&Number.isSafeInteger(revision)&&revision>0&&revision<2147483647);
+  return Object.freeze({ok:true,...closed,recorded:false,ownerUserId:s.subject,
+    executionAccountId:s.account,configuredStakeCents:amount,riskCapitalCents:capital,stakeRevision:revision});
+}
 function publicPreview(p:Awaited<ReturnType<Issuer['preview']>>,s:Session){
   check(p.releaseAuthorized===false&&p.tradingAuthorized===false&&p.selectedId===exact&&p.savedId===exact&&
     p.confirmation===confirmation&&p.modelConsent===modelConsent&&p.stakeConsent===stakeConsent&&
@@ -63,7 +76,7 @@ function publicPreview(p:Awaited<ReturnType<Issuer['preview']>>,s:Session){
     cents(p.amount)&&p.amount===p.capitalCents&&p.amount===p.allInCents&&p.allocationPercent===100&&
     p.includesFees===true&&p.hold==='HOLD_TO_SETTLEMENT_V1'&&p.scoutCents===52&&p.confirmCents===53&&
     p.historicalSourceAuthenticityVerified===false&&p.publicationKnownCurrent===false&&p.marketFeeCheckRequired===true);
-  return Object.freeze({ok:true,...closed,recorded:false,previewDigest:p.previewDigest,expires:p.expires,
+  return Object.freeze({ok:true,...closed,recorded:false,ownerUserId:s.subject,executionAccountId:s.account,previewDigest:p.previewDigest,expires:p.expires,
     previous:p.previous,amount:p.amount,revision:p.revision,presetId:p.selectedId,presetRevision:p.presetRevision,
     allocationPercent:p.allocationPercent,includesFees:p.includesFees,capitalCents:p.capitalCents,allInCents:p.allInCents,
     hold:p.hold,scoutCents:p.scoutCents,confirmCents:p.confirmCents,lossHistoryCutoff:p.lossHistoryCutoff,
@@ -81,7 +94,7 @@ function publicReceipt(r:Awaited<ReturnType<Issuer['confirm']>>,s:Session){
     Number.isSafeInteger(r.revision)&&r.revision>=2&&v.stakeRevision===r.revision);
   // Return only the persisted wallet fields. No bearer, session digest, service
   // identity, evidence, account credentials or internal policy object.
-  const view=Object.freeze({ownerUserId:v.ownerUserId,executionAccountExists:v.executionAccountExists,
+  const view=Object.freeze({ownerUserId:v.ownerUserId,executionAccountId:v.executionAccountId,executionAccountExists:v.executionAccountExists,
     configuredStakeCents:v.configuredStakeCents,riskCapitalCents:v.riskCapitalCents,riskPresetId:v.riskPresetId,
     riskPresetRevision:v.riskPresetRevision,stakeRevision:v.stakeRevision,policyApproved:v.policyApproved,
     policyVersion:v.policyVersion,approvedMaxEntryStakeCents:v.approvedMaxEntryStakeCents,
@@ -133,13 +146,15 @@ export function privateHeldOwnerActions(scope:IssuerScope,keys:JWTVerifyGetKey,r
         const input=bodies.get(req);bodies.delete(req);
         check(input&&uuid(subject));
         const current=auth.authenticatedArmSession(subject);
-        const account=await resolveAccount(subject,custody);
+        const row=await resolveAccount(subject,custody);
+        check(row&&row.owner===subject);
+        const {account}=row;
         check(typeof account==='string'&&/^strata-account-[0-9a-f]{24}$/.test(account));
         const s:Session=Object.freeze({subject,aal:'aal2',sessionDigest:current.digest,expiresMs:current.expires,
           account,sha,custody,issuerDigest});
         verifyScope();assertHeldOwnerSession(auth,s);
         confirming=action==='confirm';
-        const result=action==='preview'?publicPreview(await issuer.preview(s,input),s):publicReceipt(await issuer.confirm(s,input),s);
+        const result=action==='current'?publicCurrent(row,s):action==='preview'?publicPreview(await issuer.preview(s,input),s):publicReceipt(await issuer.confirm(s,input),s);
         verifyScope();assertHeldOwnerSession(auth,s);
         res.status(200).json(result);
       }catch(error){
@@ -152,5 +167,5 @@ export function privateHeldOwnerActions(scope:IssuerScope,keys:JWTVerifyGetKey,r
     };
     return Object.freeze({path,handlers:Object.freeze([boundary,access.requireUser,handle])});
   }
-  return Object.freeze({preview:route('preview'),confirm:route('confirm')});
+  return Object.freeze({current:route('current'),preview:route('preview'),confirm:route('confirm')});
 }

@@ -94,6 +94,119 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
       FROM pg_proc WHERE pronamespace=pg_my_temp_schema() AND proname=$1 AND NOT prosecdef`,["held_"+label]);
     assert.deepEqual(digestCheck.rows,[{h:hash}]);
    }
+   // Plan the same SELECT under PL/pgSQL even without an authorized owner.
+   // The empty identity must resolve no row. Ambiguous columns are errors.
+   const runBody=read("run-binding.fragment.sql");
+   const runJoinStart=runBody.indexOf("SELECT r.request_id,r.control_epoch");
+   const runJoinEnd=runBody.indexOf(";\n  IF attempt.terms",runJoinStart);
+   const decl=runBody.slice(runBody.indexOf("DECLARE"),runBody.indexOf("\nBEGIN"));
+   assert.ok(runJoinStart>0&&runJoinEnd>runJoinStart&&decl.startsWith("DECLARE"));
+   await db.query(`DO $held_plan$
+    ${decl}
+    p_subject uuid; p_account text; p_binding jsonb;
+    BEGIN
+     ${runBody.slice(runJoinStart,runJoinEnd)};
+     RAISE EXCEPTION 'unexpected_owner_selected';
+    EXCEPTION WHEN no_data_found THEN NULL;
+    END;
+   $held_planimport assert from "node:assert/strict";
+import test from "node:test";
+import {runEconomicDischargeFullCycle} from "./heldSupervisorDispatch.postgres.fixture";
+
+const mode=process.env.STRATA_OFFLINE_NATIVE_ZERO;
+assert.ok(mode==="reviewed"||mode==="durable");
+assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED,"true");
+assert.equal(process.env.NODE_ENV,"test");
+assert.match(process.env.STRATA_COMBINED_FIXTURE_SHA??"",/^[a-f0-9]{40}$/);
+assert.equal(process.env.DATABASE_URL,process.env.V13_DISPOSABLE_DATABASE_URL);
+assert.match(process.env.DATABASE_URL??"",/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/);
+
+if(process.env.STRATA_DISPOSABLE_CLAIM_LOSS==="true"){
+  test("worker process loss between claim and schedule acknowledgement",async()=>{
+    const {loseAfterFencedClaim}=await import("../../direct-review/controlledNative.fixture");
+    await loseAfterFencedClaim();
+    assert.fail("process did not terminate");
+  });
+}else test(mode+(process.env.STRATA_FIXTURE_CLASS_VARIANT?.startsWith("class-refusal-")?
+  " Champion over-cap PREPARE refusal then fresh crossing, restricted worker, loopback only":
+  process.env.STRATA_FIXTURE_CLASS_VARIANT?.startsWith("ack-gap")?
+  " delayed ACK history with four discharged exits, loopback only":process.env.STRATA_FIXTURE_FEE_WINDOW?" owner fee-window amendment only, no run or transport":
+  " Direct sizing on native recross under restricted runtime, no order transport"),async()=>{
+  await runEconomicDischargeFullCycle(false,"candidate",mode==="durable",undefined,true,false,true,
+    undefined,false,false,undefined,false,"direct_native_combined");
+});
+
+// Extend one existing PG17 loopback profile after its original assertions.
+// No connection to an application account or external order service.
+if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-yes"){
+ test("held cash candidate: policy and recross guard rehearsal on a disposable clone",async()=>{
+  const {readFileSync}=await import("node:fs");
+  const {Client}=await import("pg");
+  const read=(file:string)=>readFileSync("../../docs/qualification/held-cash-candidate/"+file,"utf8");
+  const db=new Client({connectionString:process.env.V13_DISPOSABLE_DATABASE_URL});
+  await db.connect();
+  try{
+   const result=await db.query(read("recross.cash.test.sql"));
+   assert.deepEqual(result.rows,[{cases:"80",passed:"80"}]);
+   const current=await db.query("SELECT current_setting('server_version_num')::integer/10000 AS major");
+   assert.equal(current.rows[0].major,17);
+   await db.query("BEGIN");
+   for(const name of ["policy.pg17.fixture.sql","recross.pg17.fixture.sql"]){
+     const src=read(name);
+     assert.equal(src.match(/^BEGIN;$/gm)?.length,1);
+     assert.equal(src.match(/^COMMIT;$/gm)?.length,1);
+     await db.query(src.replace(/^BEGIN;$/m,"").replace(/^COMMIT;$/m,""));
+   }
+   const guard=await db.query(`SELECT count(*)::int n FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+    WHERE NOT p.prosecdef AND t.tgenabled='O' AND p.pronamespace='private'::regnamespace
+      AND p.proname IN ('strata_class_intent_guard','strata_native_zero_source_guard',
+        'strata_native_zero_registered','strata_review_policy_guard')`);
+   assert.equal(guard.rows[0].n,4);
+   // A publisher already holding the exclusive lock must exclude the save
+   // before its serializable snapshot. Rollback/disconnect releases every lock.
+   const peer=new Client({connectionString:process.env.V13_DISPOSABLE_DATABASE_URL});
+   await peer.connect();
+   try{
+    await peer.query("BEGIN");
+    const left=await peer.query("SELECT pg_try_advisory_xact_lock(1958371201,1) AS held");
+    assert.equal(left.rows[0].held,true);
+    const refused=await db.query("SELECT pg_try_advisory_lock_shared(1958371201,1) AS held");
+    assert.equal(refused.rows[0].held,false);
+    await peer.query("ROLLBACK");
+    const pinned=await peer.query("SELECT pg_try_advisory_lock_shared(1958371201,1) AS held");
+    assert.equal(pinned.rows[0].held,true);
+    await peer.query("BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE");
+    const visible=await peer.query(`SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()
+      AND classid=1958371201::oid AND objid=1::oid AND objsubid=2 AND granted AND pg_locks.mode='ShareLock') AS held`);
+    assert.equal(visible.rows[0].held,true);
+    const withdraw=await db.query("SELECT pg_try_advisory_xact_lock(1958371201,1) AS held");
+    assert.equal(withdraw.rows[0].held,false);
+    await peer.query("ROLLBACK");
+    const released=await peer.query("SELECT pg_advisory_unlock_shared(1958371201,1) AS done");
+    assert.equal(released.rows[0].done,true);
+   }finally{await peer.runJoinEnd()}
+   console.log("HELD_PUBLICATION_PG17: publisher and pre-snapshot save exclude each other on separate sessions");
+   // Rehearse only the SAVE audit section on a temporary history table.
+   // No grant or signed evidence is synthesized for a real account.
+   const fragment=read("heldStakeIssue.fragment.sql");
+   // Compile each complete PL/pgSQL body in pg_temp with invoker rights.
+   // This is a syntax and refusal test only. No grants or owner impersonation.
+   const {createHash}=await import("node:crypto");
+   const hostSource=read("heldOwnerGate.ts");
+   const bodies=[["save",fragment,"p_input jsonb"],["run",read("run-binding.fragment.sql"),"p_decision text"]] as const;
+   for(const [label,body,last] of bodies){
+    assert.ok(!body.includes("$candidate$")&&body.trimEnd().endsWith("END;"));
+    const hash=createHash("sha256").update(body).digest("hex");
+    assert.ok(hostSource.includes("'"+hash+"'"),"review digest mismatch for "+label);
+    await db.query(`CREATE FUNCTION pg_temp.held_${label}(
+      p_custody uuid,p_binding jsonb,p_subject uuid,p_account text,${last}
+    ) RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $candidate$${body}$candidate$`);
+    const digestCheck=await db.query(`SELECT encode(sha256(convert_to(prosrc,'UTF8')),'hex') AS h
+      FROM pg_proc WHERE pronamespace=pg_my_temp_schema() AND proname=$1 AND NOT prosecdef`,["held_"+label]);
+    assert.deepEqual(digestCheck.rows,[{h:hash}]);
+   }
+);
+   console.log("HELD_PLAN_PG17: run join resolved with no owner selected");
    await db.query("SAVEPOINT unauthorized_save");
    await assert.rejects(db.query("SELECT pg_temp.held_save(NULL,'{}',NULL,NULL,'{}')"),/held_scope_refused/);
    await db.query("ROLLBACK TO SAVEPOINT unauthorized_save");

@@ -11,7 +11,7 @@ type OwnerArgs=Parameters<typeof privateHeldOwnerActions>;
 type Scope=OwnerArgs[0];
 type Db=Pick<Pool,'connect'>;
 type Row=Record<string,unknown>;
-type Host=Readonly<{
+export type Host=Readonly<{
  // Existing private host verifies the independently approved ACL profile,
  // release and custody. The API and wallet cannot select these dependencies.
  approved:(c:PoolClient,scope:Scope)=>Promise<boolean>;
@@ -20,11 +20,11 @@ type Host=Readonly<{
  refreshPreview:(s:Session)=>Promise<void>;
  refresh:Gate['refresh'];
 }>;
-const heldSource='796b0bc4e7a0fd2fc1b5a4a46955e10a076bc5420605e52430647c67ec74277a';
-const runSource='e8524fabf22f0684936d5867990d5b140746f806d611a15865b5dffc32973d3b';
+const heldSource='393f8abf8480dfdc4b1451336484c556dad736d51d4a95c5b00fa9d00f2018b0';
+const runSource='481a74359c4a67ee9dc27106c8cf75dbc32bf13b5ded860bcc47a774d231236f';
 function requireTrue(ok:unknown):asserts ok {if(ok!==true)throw Error('held_stake_refused')}
 
-async function verifyInstallation(c:PoolClient,scope:Scope,host:Host){
+export async function verifyInstallation(c:PoolClient,scope:Scope,host:Host){
  const {binding}=scope;
  requireTrue(scope.runMode===true&&binding.mode==='OWNER_ONLY'&&binding.documentationPolicyDigest===policyDigest&&
    binding.diagnostic.receiptDigest===retainedDiagnostic.receiptDigest);
@@ -111,7 +111,7 @@ export function connectHeldOwnerActions(db:Db,scope:Scope,keys:OwnerArgs[1],auth
     const row=await invoke(c,scope,subject,null,{action:'resolve'});
     requireTrue(typeof row.account==='string');
     await c.query('ROLLBACK');open=false;failed=false;
-    return row.account as string;
+    return row;
    }finally{
     if(open)try{await c.query('ROLLBACK')}catch{failed=true}
     c.release(failed);

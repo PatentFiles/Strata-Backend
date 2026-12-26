@@ -18,6 +18,13 @@ const select=part('SELECT r.request_id,r.control_epoch',';\n  IF attempt.terms')
 const credential=part('SELECT e.id AS eid',';\n\n routing:=');
 const revoke=part('prior.state=\'APPROVED\' AND prior.review_provenance=',') IS TRUE THEN\n  binding:=prior.run_binding');
 
+test('the class receipt join distinguishes the locked V1 evidence from cr.evidence',()=>{
+ // Reject ambiguous PL/pgSQL identifiers before the SQLite adapter can mask them.
+ assert.doesNotMatch(select,/(?<![.'])\b(?:evidence|decision)\b/);
+ for(const key of ['executionFingerprint','verificationFingerprint'])
+   assert.ok(select.includes("legacy->'evidence'->>'"+key+"'"));
+});
+
 test('account-first lock order, exact immutable decision and audited readback',()=>{
  const locks=['FOR UPDATE OF a','FOR SHARE OF k','FOR SHARE OF r,st,pol','INTO STRICT attempt','INSERT INTO private.strata_direct_rounding_review_audit'];
  for(let i=1;i<locks.length;i++)assert.ok(body.indexOf(locks[i-1])>0&&body.indexOf(locks[i-1])<body.indexOf(locks[i]));
@@ -107,7 +114,8 @@ function evaluate(data,revocation){
        .replaceAll("encode(sha256(convert_to(cr.evidence,'UTF8')),'hex')","shaOf(cr.evidence)")
        .replaceAll("cr.evidence?'stakeRevision'","json_type(cr.evidence,'$.stakeRevision') IS NOT NULL")
        .replaceAll("p_binding#>>'{diagnostic,receiptDigest}'","p_binding->>'$.diagnostic.receiptDigest'")
-       .replaceAll(/\bp_binding\b/g,str(binding)).replaceAll(/(?<!\.)\bevidence\b/g,str(evidence))
+       .replaceAll(/\bp_binding\b/g,str(binding)).replaceAll(/(?<![.'])\bevidence\b/g,str(evidence))
+       .replaceAll(/\blegacy\b/g,str({evidence}))
        .replaceAll(/\bp_subject\b/g,"'"+actor+"'").replaceAll(/\bp_account\b/g,"'"+account+"'")
        .replaceAll(/(cr.evidence|prior.run_binding) @> routing/g,"contains_json($1,"+str(routing)+")")
        .replaceAll(/cr\.evidence @> jsonb_build_object\(([\s\S]*?)\)/g,'contains_json(cr.evidence,json_object($1))')

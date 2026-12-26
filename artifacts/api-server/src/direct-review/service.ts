@@ -137,17 +137,30 @@ async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|nu
 
 export const preflight=(db:Pool,scope:IssuerScope)=>review(db,scope,"preflight",null,null);
 
-export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey,publishableKey?:string, inspection?:ReceiptInspection) {
+// Only the verified private host supplies these handlers. There is no setting,
+// account input or browser parameter that enables installation.
+type HeldEndpoints=Readonly<Record<"current"|"preview"|"confirm",Readonly<{
+  path:string;handlers:readonly import("express").RequestHandler[];
+}>>>;
+export function reviewApp(db:Pool,scope:IssuerScope,keys:JWTVerifyGetKey,publishableKey?:string, inspection?:ReceiptInspection, held?:HeldEndpoints) {
   // The production build never imports, provisions or mounts a fixture issuer.
   if(inspection && (typeof __STRATA_OFFLINE_OWNER_CHAIN__==='undefined'||__STRATA_OFFLINE_OWNER_CHAIN__!==true||
     process.env.NODE_ENV!=='test'||process.env.STRATA_OFFLINE_ORDERS_DISABLED!=='true'||
     scope.binding.authIssuer!=='https://synthetic.invalid/auth/v1')) throw Error('inspection_requires_disposable');
+  if(held&&(!publishableKey||inspection||scope.binding.mode!=="OWNER_ONLY"||!scope.runMode))
+    throw Error("private_owner_host_required");
   const app=express();
   app.disable("x-powered-by");
   app.use((_req,res,next)=>{res.setHeader("Cache-Control","private, no-store");next();});
   const price=publishableKey&&priceEnabled(scope)?priceReview(db,scope):null;
-  if(publishableKey)mountOwnerApp(app,scope.binding.authIssuer,publishableKey,!!price);
+  if(publishableKey)mountOwnerApp(app,scope.binding.authIssuer,publishableKey,!!price,!!held);
   app.use(express.json({limit:"4kb",strict:true,inflate:false}));
+  if(held)for(const name of ["current","preview","confirm"] as const){
+    const handler=held[name];
+    if(handler.path!=="/rounding/direct/owner/held-stake/"+name||handler.handlers.length!==3||
+       !handler.handlers.every(fn=>typeof fn==="function"))throw Error("invalid_held_registry");
+    app.post(handler.path,...handler.handlers);
+  }
   const origin=scope.binding.authIssuer.replace(/\/auth\/v1$/,"");
   for (const action of ["preview","confirm","revoke",...(inspection?["inspection/preview","inspection/confirm"]:[]),...(price?["policy/preview","policy/confirm","policy/revoke"]:[])]) {
     app.post("/rounding/direct/owner/"+action,async(req,res)=>{
