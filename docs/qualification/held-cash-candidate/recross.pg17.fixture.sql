@@ -37,9 +37,7 @@ BEGIN
    AND c->>'parameterSetId'='v13-champion-2-c52-confirm53'
    AND c->>'parameterHash'='314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161'
    AND c->'scoutMicros'='520000'::jsonb AND c->'confirmMicros'='530000'::jsonb
-   AND c->>'cashModel' ~ '^[0-9a-f]{64}$function$
- AND c->>'rulesDigest' ~ '^[0-9a-f]{64}$function$
-
+   AND c->>'cashModel' ~ '^[0-9a-f]{64}$' AND c->>'rulesDigest' ~ '^[0-9a-f]{64}$'
    AND a.policy_id=c->>'policyId'
    AND a.owner_held_policy::jsonb=jsonb_build_object('name','HOLD_TO_SETTLEMENT_V1','ownerId',a.owner_user_id,
      'accountId',a.id,'policyId',a.policy_id,'policyHash',c->>'policyHash')
