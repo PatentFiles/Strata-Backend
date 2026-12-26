@@ -137,15 +137,23 @@ const reviewedTags = new Set([
  'c3943199e1a04f73fb3e7fcc74130a452920bca53a68584dae44ecdcf6c92044',
  'dfe8d17698b0de6e6863323d0ead9e1642997ac9249cc20ee104f94a126abf25',
  '8012f9a64c075190019f8dcdbdb8bb4fd50e6d1c175ae51e797ca7d182543704',
+ 'b917f5aa169a6619f35d0a619ee843eae19e85faaf954a6e16f5e6e5af98b8ec',
+ '3b562fe3e35a4a8ac228947cd694f8c3c3728d527ee01dd7bccb8f13010760a3',
+ 'bb068c5de881c278b482651f3f897e7056d8df14284d289e8c55cd6b6d8fd3fd',
+ '590339c97ca077b21ba625d9e5120e4f05b4449750eb1e8c2b74f19ca60ae1de',
 ]);
 export type ReviewedZero = Pick<RetainedZeroFillOrder,'intentId'|'clientOrderId'|'orderId'|'requestDigest'|'sourceObservedAtMs'> & {reviewTag:string};
 
-// Owner review of four terminal IOC records only. Never issued as exchange receipts.
+// Ledger review of eight terminal IOC records only. Never issued as exchange receipts.
 export async function reviewedDecemberOrders(db:Query,account:string,intents:Row[]):Promise<ReviewedZero[]> {
  const candidates=intents.filter(i=>i.account_id===account && i.state==='TERMINAL' &&
-  (i.market==='KXBTC15M-26DEC031415-15'||i.market==='KXBTC15M-26DEC031645-45') &&
+  (i.market==='KXBTC15M-26DEC031415-15'||i.market==='KXBTC15M-26DEC031645-45'||
+   i.market==='KXBTC15M-26DEC171100-00'||
+   i.market==='KXBTC15M-26DEC111945-45'||
+   i.market==='KXBTC15M-26DEC040730-30'||
+   i.market==='KXBTC15M-26DEC041300-00') &&
   i.terminal===true && String(i.filled_hundredths)==='0' && String(i.reserved_micros)==='0' && i.cancel_attempted===false);
- if(candidates.length!==4)return [];
+ if(candidates.length!==reviewedTags.size)return [];
  const {rows}=await db.query(`SELECT i.id, encode(sha256(convert_to(concat_ws('|',i.account_id,a.owner_user_id,i.id,i.client_order_id,i.exchange_order_id,i.market,i.kind,i.side,coalesce(i.parent_id,'-'),i.capability_digest),'UTF8')),'hex') AS tag
  FROM public.v13_production_intent i
  JOIN public.v13_production_account a ON a.id=i.account_id
@@ -154,7 +162,8 @@ export async function reviewedDecemberOrders(db:Query,account:string,intents:Row
  AND i.filled_hundredths=0 AND i.reserved_micros=0 AND NOT i.cancel_attempted
  AND p.quantity_hundredths=0 AND p.basis_micros=0 AND (i.kind='EXIT' OR p.realized_pnl_micros=0)
  AND NOT EXISTS(SELECT 1 FROM public.v13_production_event e WHERE e.account_id=i.account_id AND e.intent_id=i.id) ORDER BY i.id`,[account,candidates.map(i=>String(i.id))]);
- if(rows.length!==4||new Set(rows.map(r=>r.tag)).size!==4||rows.some(r=>!reviewedTags.has(String(r.tag))))return [];
+ if(rows.length!==reviewedTags.size||new Set(rows.map(r=>r.id)).size!==reviewedTags.size||
+    new Set(rows.map(r=>r.tag)).size!==reviewedTags.size||rows.some(r=>!reviewedTags.has(String(r.tag))))return [];
  return rows.map(r=>{
   const i=candidates.find(x=>x.id===r.id);
   requireProof(i&&object(i.request)&&object(i.decision)&&typeof i.exchange_order_id==='string'&&
