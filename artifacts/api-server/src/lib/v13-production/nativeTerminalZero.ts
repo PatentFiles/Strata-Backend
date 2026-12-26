@@ -1,3 +1,4 @@
+import {championBudget} from '../v13ClassIocTerms';
 import {checkInspectionTransaction,inspectionBudget,type CommittedInspection} from "../strata/committedRecrossInspection";
 import {matchesClassTerms,type ClassExecutionCeiling} from "../v13ClassIocTerms";
 import type {PoolClient} from "@workspace/db";
@@ -89,11 +90,10 @@ export class NativeTerminalZero {
   assertLocked(tx:PoolClient,a:Account,source:DirectEvaluation,policy:string,now:number,
     claimed?:{id:string;reserved:string;state:"PREPARED"|"DISPATCHED";snapshot?:Snapshot},
     ceiling?:ClassExecutionCeiling) {
-    return this.#assertBound(1500,tx,a,source,policy,now,claimed,ceiling);
+    return this.#assertBound(championBudget(ceiling),tx,a,source,policy,now,claimed,ceiling);
   }
 
-  // This is an audit of an inert row in disposable PostgreSQL. The real
-  // assertLocked entry point always supplies its original fixed limit.
+  // This is an audit of an inert row in disposable PostgreSQL. The live limit comes from the policy-bound ceiling.
   async inspectCommittedClaim(w:CommittedInspection,tx:PoolClient,a:Account,source:DirectEvaluation,policy:string,now:number,
     claimed?:{id:string;reserved:string;state:"PREPARED"|"DISPATCHED";snapshot?:Snapshot},
     ceiling?:ClassExecutionCeiling) {
