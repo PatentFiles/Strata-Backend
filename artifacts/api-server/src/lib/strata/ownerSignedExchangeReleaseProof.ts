@@ -1,3 +1,4 @@
+import {accountingSettlements} from './retainedZeroFillOrderEvidence';
 import {checkMissingOrderMarkets} from "./checkMissingOrderMarkets";
 import {orderHistoryDiagnostic} from "./orderHistoryDiagnostic";
 import {digest as maintenanceDigest} from "../v13-production/types";
@@ -279,7 +280,9 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  if(audit && !collecting && exchangeFlat && cashMatch){
   try {
    const events=(await db.query("SELECT event_id,digest,payload FROM public.v13_production_event WHERE account_id=$1 ORDER BY event_id LIMIT 3001",[account.id])).rows;
-   const signed=[...mapped.fills.map(f=>({key:'fill:'+f.id,value:f})),...mapped.settlements.map(s=>({key:'settlement:'+s.id,value:s}))];
+   const accounted=accountingSettlements(history!,mapped);
+   if(accounted!==mapped.settlements)blockedReasons.push('accounting_only_prior_verified_settlement_KXBTC15M-26NOV031000-00');
+   const signed=[...mapped.fills.map(f=>({key:'fill:'+f.id,value:f})),...accounted.map(s=>({key:'settlement:'+s.id,value:s}))];
    const byKey=new Map(signed.map(e=>[e.key,e.value] as const));
    const local=new Set(events.map(e=>String(e.event_id)));
    const missing=events.filter(e=>!byKey.has(String(e.event_id)));
