@@ -1,3 +1,4 @@
+import {accountingSettlements} from './retainedZeroFillOrderEvidence';
 import {zeroFillExitFixture} from './retainedZeroFillExitFixture';
 import {durableReauthorizationHistoryIsFlat} from './durableFeeReauthorization';
 import test from 'node:test';
@@ -132,4 +133,17 @@ test('EXIT archive reader binds the actual parent and rejects financial events o
  row.has_financial_events=true;await assert.rejects(readRetainedZeroFillOrders(db,f.account,[f.parent,f.intent]));
  row.has_financial_events=false;row.owner_id='22222222-2222-4222-8222-222222222222';
  await assert.rejects(readRetainedZeroFillOrders(db,f.account,[f.parent,f.intent]));
+});
+
+test('accounting projection never admits an unbound loss or mutates signed evidence',()=>{
+ const settlement={market:'KXBTC15M-26NOV031000-00',id:'unrelated'};
+ const snapshot={settlements:[],fills:[],positions:[],identity:{},complete:true,authenticated:true,cashExact:true,observedAtMs:2} as unknown as Snapshot;
+ assert.equal(accountingSettlements({},snapshot),snapshot.settlements);
+ const proof={sourceObservationId:'a',sourceObservedAtMs:1,priorLoss:{settlement,identityDigest:digest(snapshot.identity)}};
+ for(const proofs of [[proof],[proof,proof],[proof,{...proof,sourceObservationId:'b'}]]){
+  const history={retainedZeroFillOrders:proofs} as unknown as Parameters<typeof accountingSettlements>[0];
+  assert.throws(()=>accountingSettlements(history,snapshot));
+  assert.throws(()=>accountingSettlements(history,{...snapshot,settlements:[settlement] as unknown as Snapshot['settlements']}));
+ }
+ assert.deepEqual(snapshot.settlements,[]);
 });
