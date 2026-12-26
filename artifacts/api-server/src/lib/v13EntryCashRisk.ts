@@ -1,5 +1,5 @@
 import {inspectionBudget,type CommittedInspection} from "./strata/committedRecrossInspection";
-import {matchesClassTerms,type ClassExecutionCeiling} from "./v13ClassIocTerms";
+import {championBudget,matchesClassTerms,type ClassExecutionCeiling} from "./v13ClassIocTerms";
 import {prepareVerifiedEntryFeeRepricing,validEntryFeePriceGrid} from "./entryCashFeeRepricing";
 import {digest} from "./v13-production/types";
 import {V13_CHAMPION_PARAMETER_SET} from "@workspace/v13-strategy";
@@ -79,7 +79,7 @@ export function directChampionCeiling(signal:V13ExecutionSignal,offer:number):nu
 type CashInput={signal:V13ExecutionSignal;direction:V13ExecutionDirection;referenceOffer:number;
  maxStakeCents:number;bestAskDollars:string|null;askLevels:V13DepthLevel[];fee:V13VerifiedFeeEvidence;budgetCents:number;retainQualifiedReference?:boolean;holdPolicyHash?:string;sealQualifiedCeiling?:boolean;executionCeiling?:ClassExecutionCeiling};
 export function planCashBoundEntry(input:CashInput) {
- return planWithSealedLimit(input,1500);
+ return planWithSealedLimit(input,championBudget(input.executionCeiling));
 }
 
 // A separate non-executing entry point can inspect the same calculation.
