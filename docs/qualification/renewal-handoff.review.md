@@ -153,3 +153,14 @@ a newly generated test identity, a private local database and loopback port
 48836 only. It must fail if the port is occupied. The Unix-only integration
 test checks both host and operator roles against the complete scoped schema.
 The separate tests do not attest production credentials or enable a service.
+
+## Coordinating one managed attempt
+
+The restricted bundle exports `prepareRenewalProofHost`. The managed bundle separately exports `prepareStoppedRenewal`, `openRenewalJournal` and `readBackStoppedRenewal`. The build and verifier cannot activate them. Keep the existing proof process and an independent operator process on their original hosts. Validate the package, source, deployment, direct TLS sessions and the delivery profile before use.
+
+1. On the controlled operator host, open an existing dedicated, owner-only directory on durable storage with `openRenewalJournal`. The journal writes a reservation and a separate challenge reference with exclusive creation and synchronous file and directory flushes. Keep both files private. No journal entry is an approval.
+2. On the authenticated proof host, prepare the one-use observer. Independently verify its public key and pins. On the managed side preview the exact plan. Keep the verified proof key, account and release paired with that plan. Cancel and close the observer if approval is missing or expires.
+3. After the exact technical digest has been approved through the managed channel, bind both authenticated operator sessions to that digest and account. Start the observer with the verified key and digest. Call the prepared operator's `run` once with the separate readback session, reviewed digest and journal. The original deadlines still apply.
+4. Require `CONFIRMED_STOPPED` from the independent reader. A lost response permits readback only. Recover the reference with `journal.recover` and pass it to `readBackStoppedRenewal` on a separate authenticated connection. Missing or damaged records require investigation. Do not retry an ambiguous attempt.
+
+The owner edit, exact fee acceptance, release approval and ARM remain separate. No step grants trading authority.

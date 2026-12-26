@@ -46,7 +46,7 @@ const files=Object.fromEntries(['artifacts/api-server/scripts/direct-review-plan
 const templates=Object.fromEntries(Object.entries(files).map(([p,b])=>[p,hash(b)]));
 const compile=async (name,roleBinding)=>{
  const result=await build({
-  absWorkingDir:root,entryPoints:[base+name+'.review.ts'],
+  absWorkingDir:root,entryPoints:[base+(name==='renewal-observer'?'renewal-proof-host':'renewal-coordinate')+'.review.ts'],
   bundle:true,write:false,metafile:true,platform:'node',format:'esm',target:'node24',
   external:['pg','pg-native'],
   banner:{js:'import {createRequire as createRestrictedRequire} from "node:module"; const require=createRestrictedRequire(import.meta.url);'},
@@ -58,9 +58,12 @@ const compile=async (name,roleBinding)=>{
  check(result.outputFiles.length===1&&!inputs.some(p=>p.includes('.fixture.')||p.includes('synthetic:')));
  check(inputs.includes('artifacts/api-server/src/lib/strata/ownerSignedExchangeReleaseProof.ts')===observer);
  check(!observer||!inputs.includes(base+'renew-reconcile.review.ts'));
+ check(inputs.includes(base+'renewal-journal.review.ts')===!observer);
+ check(inputs.includes(base+'renewal-proof-host.review.ts')===observer);
+ check(inputs.includes(base+'renewal-coordinate.review.ts')===!observer);
  const allowed=new Set([
   '<define:__STRATA_RENEWAL_BUILD__>',
-  base+'renew-reconcile.review.ts',base+'renewal-wire.review.ts',base+'renewal-delivery.review.ts',
+  base+'renewal-coordinate.review.ts',base+'renewal-journal.review.ts',base+'renew-reconcile.review.ts',base+'renewal-wire.review.ts',base+'renewal-delivery.review.ts',
   ...['index','parameters','release'].map(f=>'lib/v13-strategy/src/'+f+'.ts'),
   ...['v13-production/types','v13-production/requestQuantity','v13-production/reconciliationObservation','v13-production/prepareReadTiming',
       'strata/retainedZeroFillOrderEvidence','strata/economicRecoveryReadBatch','strata/economicExitDischargeScope',

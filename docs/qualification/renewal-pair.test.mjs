@@ -28,10 +28,13 @@ for(const target of [observer,operator]){
  const bytes=get(target).toString('utf8');
  assert.ok(bytes.includes('strata_renewal_delivery_v1')&&!bytes.includes('CREATE ROLE')&&!bytes.includes('ALTER ROLE'));
 }
-const {reviewStoppedRenewal}=await import(pathToFileURL(resolve(base,operator)));
-const {createRestrictedCollector,connectRestrictedHandoff}=await import(pathToFileURL(resolve(base,observer)));
+const {openRenewalJournal,prepareStoppedRenewal,readBackStoppedRenewal,reviewStoppedRenewal}=await import(pathToFileURL(resolve(base,operator)));
+const {prepareRenewalProofHost,createRestrictedCollector,connectRestrictedHandoff}=await import(pathToFileURL(resolve(base,observer)));
 const noConnection={getTransactionStatus:()=>'I',connection:{stream:{}},query(){calls++;throw Error('forbidden')}};
 const collector=createRestrictedCollector();
+for(const api of [openRenewalJournal,prepareStoppedRenewal,readBackStoppedRenewal,prepareRenewalProofHost])assert.equal(typeof api,'function');
+assert.equal('prepareStoppedRenewal' in await import(pathToFileURL(resolve(base,observer))),false);
+assert.equal('prepareRenewalProofHost' in await import(pathToFileURL(resolve(base,operator))),false);
 const pin={revision:m.revision,tree:m.tree,source:m.source,issuerBundle:m.issuerBundle,observerBundle:m.observerBundle,
  spki:collector.spki,login:'strata_renewal_delivery_v1',proofLogin:'synthetic',loginOid:10001,proofOid:10002,host:'disposable.invalid'};
 for(const key of ['source','issuerBundle','observerBundle'])

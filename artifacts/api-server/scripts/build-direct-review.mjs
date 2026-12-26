@@ -9,7 +9,9 @@ import {captureBuildMetadata} from "../../../scripts/build-metadata.mjs";
 const privateBuild=process.argv[2]==="--private-owner";
 if(process.argv.length!==(privateBuild?3:2))throw Error("unknown_direct_build_target");
 const root = fileURLToPath(new URL("../../../", import.meta.url));
-const paths = ["artifacts/api-server/src/direct-review","artifacts/api-server/src/lib/buildProvenance.ts",
+const heldRoot="docs/qualification/held-cash-candidate/";
+const heldInputs=["heldOwnerAction.ts","heldOwnerGate.ts","heldPrivateApp.ts","heldPostgresPort.ts","heldStakeIssue.ts"].map(p=>heldRoot+p);
+const paths = [...heldInputs,heldRoot+"heldStakeIssue.fragment.sql",heldRoot+"run-binding.fragment.sql","artifacts/api-server/src/direct-review","artifacts/api-server/src/lib/buildProvenance.ts",
   "artifacts/api-server/src/direct-review/flexOwnerConnection.ts",
   "artifacts/api-server/src/direct-review/market-reader/pg17RoleIsolation.ts",
   "artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts","artifacts/api-server/src/lib/strata/supabaseAuth.ts",
@@ -25,10 +27,27 @@ const result = await build({absWorkingDir:root,entryPoints:["artifacts/api-serve
   define:{__STRATA_BUILD__:JSON.stringify(metadata),__STRATA_PRIVATE_OWNER_BUILD__:JSON.stringify(privateBuild)},
   outfile:resolve(root,privateBuild?"artifacts/api-server/dist/direct-owner-private.cjs":"artifacts/api-server/dist/direct-review.cjs")});
 const inputs = Object.keys(result.metafile.inputs).filter(p=>p!=="<define:__STRATA_BUILD__>" && !p.includes("node_modules/"));
-if (inputs.some(p=>!paths.includes(p) && !/^artifacts\/api-server\/src\/direct-review\/(config|decision|main|preflight|service|stagedService|ownerApp|ownerClient|priceReview|pricePreflight|readiness)\.ts$/.test(p)))
+if (inputs.some(p=>!paths.includes(p) && !/^artifacts\/api-server\/src\/direct-review\/(config|decision|main|preflight|service|stagedService|ownerApp|ownerClient|heldOwnerPanel|priceReview|pricePreflight|readiness)\.ts$/.test(p)))
   throw Error("unexpected_direct_review_dependency");
 await mkdir(resolve(root,"artifacts/api-server/dist"),{recursive:true});
 await writeFile(result.outputFiles[0].path,result.outputFiles[0].contents);
+// A separate, listener-free entry for a commissioned private host. Nothing in
+// this build provisions an operator, opens a socket or starts a trading worker.
+if(privateBuild){
+  const held=await build({absWorkingDir:root,entryPoints:[heldRoot+"heldPrivateApp.ts"],
+    bundle:true,platform:"node",format:"cjs",target:"node22",metafile:true,write:false,
+    define:{__STRATA_BUILD__:JSON.stringify(metadata),__STRATA_PRIVATE_OWNER_BUILD__:"true"},
+    outfile:resolve(root,"artifacts/api-server/dist/direct-held-private.cjs")});
+  const source=Object.keys(held.metafile.inputs).filter(p=>!p.includes("node_modules/")&&p!=="<define:__STRATA_BUILD__>");
+  if(source.some(p=>!inputs.includes(p)&&!heldInputs.includes(p))||heldInputs.some(p=>!source.includes(p))||
+     held.outputFiles.length!==1)throw Error("unexpected_private_stake_dependency");
+  const output=held.outputFiles[0];
+  await writeFile(output.path,output.contents);
+  await writeFile(resolve(root,"artifacts/api-server/dist/direct-held-private-manifest.json"),JSON.stringify({
+    version:"STRATA_HELD_PRIVATE_V1",target:"private-held-owner",build:metadata,
+    bundleSha256:createHash("sha256").update(output.contents).digest("hex"),
+    executionAuthority:"NONE",activated:false})+"\n");
+}
 const stem=privateBuild?'direct-owner-private':'direct-review';
 await writeFile(resolve(root,'artifacts/api-server/dist',stem+'-manifest.json'),JSON.stringify({version:'STRATA_DIRECT_REVIEW_BUNDLE_V1',
  target:privateBuild?'private-owner':'preflight-only',build:metadata,bundleSha256:createHash('sha256').update(result.outputFiles[0].contents).digest('hex')})+'\n');
