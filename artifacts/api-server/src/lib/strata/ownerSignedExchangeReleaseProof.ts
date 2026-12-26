@@ -221,7 +221,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  let currentExpected:Request[];
  try{currentExpected=currentExpectedHistoryRequests(history!,mapped);}catch{return no('retained_zero_fill_history_unverified',true);}
  const flat=contradicted?{ok:false as const,reason:"proven_never_posted_provider_record_conflict"}:
-  history!.neverPosted.length>0&&read.historicalCoverageComplete!==true
+  (history!.reviewedZeros?.length||history!.neverPosted.length>0)&&read.historicalCoverageComplete!==true
    ?{ok:false as const,reason:"authenticated_exchange_history_incomplete"}
    :(deps.flat??migrationFlatHistoryCheck)(mapped,currentExpected);
  const cashMatch=digits(read.cashMicros)&&read.cashMicros===String(account.cash_micros);

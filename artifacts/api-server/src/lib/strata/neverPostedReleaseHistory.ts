@@ -1,4 +1,4 @@
-import {readRetainedZeroFillOrders,type RetainedZeroFillOrder} from './retainedZeroFillOrderEvidence';
+import {reviewedDecemberOrders,type ReviewedZero,readRetainedZeroFillOrders,type RetainedZeroFillOrder} from './retainedZeroFillOrderEvidence';
 import {readBlockedDischargeEvidence,type readLockedDischargeHistoryAndMoney} from './economicRecoveryReadBatch';
 import {readEconomicExitDischarges,verifyEconomicExitDischargeRows} from './economicExitDischargeScope';
 import {digest,type Request} from '../v13-production/types';
@@ -19,10 +19,12 @@ export async function readNeverPostedReleaseHistory(db:Query,accountId:string,lo
  diagnostic?:{expiredExitOwnerId:string;batchDischargeEvidence?:boolean},preloaded?:{intents:Row[];discharges:Row[];downstream:Awaited<ReturnType<typeof readLockedDischargeHistoryAndMoney>>|null}){
  if(preloaded&&!lock)throw Error('release_history_preloaded_rows_require_lock');
  const discharges=preloaded?await verifyEconomicExitDischargeRows(db,accountId,preloaded.discharges):await readEconomicExitDischarges(db,accountId,lock,diagnostic?.batchDischargeEvidence===true);
- const finish=async<T extends {rows:Row[];expectedRequests:Request[];historyDigest:string}>(h:T):Promise<T&{economicDischarges?:Row[];retainedZeroFillOrders?:RetainedZeroFillOrder[]}>=>{
+ const finish=async<T extends {rows:Row[];expectedRequests:Request[];historyDigest:string}>(h:T):Promise<T&{economicDischarges?:Row[];reviewedZeros?:ReviewedZero[];retainedZeroFillOrders?:RetainedZeroFillOrder[]}>=>{
   const retained=await readRetainedZeroFillOrders(db,accountId,h.rows,lock);
-  const base=retained.length?{...h,retainedZeroFillOrders:retained,
+  const archived=retained.length?{...h,retainedZeroFillOrders:retained,
    historyDigest:digest({history:h.historyDigest,retainedZeroFillOrders:retained})}:h;
+  const reviewedZeros=(await reviewedDecemberOrders(db,accountId,h.rows)).filter(x=>!retained.some(y=>y.intentId===x.intentId));
+  const base=reviewedZeros.length?{...archived,reviewedZeros,historyDigest:digest({history:archived.historyDigest,reviewedZeros})}:archived;
   if(!discharges.length)return base;
   const clients=new Set(discharges.map(d=>String(d.client_order_id)));
   return {...base,expectedRequests:base.expectedRequests.filter(r=>!clients.has(r.clientOrderId)),economicDischarges:discharges,
