@@ -46,7 +46,7 @@ if(privateBuild){
   await writeFile(resolve(root,"artifacts/api-server/dist/direct-held-private-manifest.json"),JSON.stringify({
     version:"STRATA_HELD_PRIVATE_V1",target:"private-held-owner",build:metadata,
     bundleSha256:createHash("sha256").update(output.contents).digest("hex"),
-    executionAuthority:"NONE",activated:false})+"\\n");
+    executionAuthority:"NONE",activated:false})+"\n");
 }
 const stem=privateBuild?'direct-owner-private':'direct-review';
 await writeFile(resolve(root,'artifacts/api-server/dist',stem+'-manifest.json'),JSON.stringify({version:'STRATA_DIRECT_REVIEW_BUNDLE_V1',

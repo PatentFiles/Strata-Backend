@@ -42,6 +42,7 @@ export function openRenewalJournal(directory:string):ManagedRenewalJournal&{
        writeFileSync(fd,content,'utf8');fsyncSync(fd);
      }finally{closeSync(fd)}
      fsyncSync(dir);
+     return undefined;
    }finally{closeSync(dir)}
  }
  const receipt=(r:RenewalReference)=>JSON.stringify({digest:r.digest,operatorPid:r.operatorPid,nonce:r.nonce});
