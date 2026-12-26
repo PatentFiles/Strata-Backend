@@ -1,3 +1,7 @@
+import {createDecisionBrtiReader} from './brtiDecisionFeed';
+import {liveBrtiMode} from './liveBrtiRelease';
+import {deployedGitSha} from './deployedGitSha';
+import {isCurrentDecisionBrti} from '../brtiDecisionEvents';
 import {accountingSettlements} from './retainedZeroFillOrderEvidence';
 import {checkMissingOrderMarkets} from "./checkMissingOrderMarkets";
 import {orderHistoryDiagnostic} from "./orderHistoryDiagnostic";
@@ -247,6 +251,25 @@ export async function inspectOwnerSignedExchangeReleaseProof(
   exit=v?.ok===true&&v.checks.protectiveExitRelease===true;
   ownerSha=v?.ok===true&&v.checks.ownerShaApproval===true;
  }catch{/* remain false; never grant permission */}
+ // The STRIKE buffer is independent. Sample the actual Champion reader
+ // without creating a worker, reserving funds or changing the signed proof.
+ let readerReport:string|undefined;
+ if(audit && !collecting && !deps.read && process.env.STRATA_EXECUTION_RUNTIME_ROLE==='CHAMPION'){
+  readerReport='champion_decision_reader_unavailable';
+  try{
+   if(liveBrtiMode(deployedGitSha())==='kalshi_authenticated_5hz'){
+    const readTick=createDecisionBrtiReader(),signal=AbortSignal.timeout(3500);
+    const first=(await readTick(signal)).brti;
+    const second=(await readTick(signal)).brti;
+    const third=(await readTick(signal)).brti;
+    if(first&&second&&third&&[first,second,third].every(isCurrentDecisionBrti)&&
+      first.generation===second.generation&&second.generation===third.generation&&
+      first.continuity===second.continuity&&second.continuity===third.continuity&&
+      first.sid===second.sid&&second.sid===third.sid&&first.seq<second.seq&&second.seq<third.seq)
+     readerReport='diagnostic_only_champion_execution_reader_verified_three_fresh_brti_ticks';
+   }else readerReport='champion_brti_mode_not_selected';
+  }catch{/* Readiness stays unverified. Never substitute display quotes. */}
+ }
  // Final read is after ALL exchange/fee/readiness awaits. No locks span network.
  try{
   if(history!.neverPosted.length>0||collecting||audit){
@@ -275,6 +298,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
    historyDigest:history!.historyDigest,snapshotDigest:maintenanceDigest(mapped)});
  }
  const blockedReasons:string[]=[];
+ if(readerReport)blockedReasons.push(readerReport);
  // Compare the exact same event keys as commissioning. This branch is only
  // exposed to the authenticated owner diagnostic, never to the collector.
  if(audit && !collecting && exchangeFlat && cashMatch){
