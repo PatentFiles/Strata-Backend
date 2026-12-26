@@ -1,0 +1,162 @@
+-- UNINSTALLED PL/pgSQL block for the private, owner-authenticated gate only.
+-- No CREATE, GRANT, bypass or customer credential. NOT a standalone migration.
+-- Enter only after: account-first lock, lease lock, source/custody and credential
+-- checks, serializable snapshot, issuer-role/preflight, current-chain proof,
+-- durable fee source validation & shared publication lock, fresh signed flat-cash
+-- verification, withdrawal/top-up exclusion, original proof reconstruction.
+-- proof is rebuilt on the server from those locked facts and exact input fields.
+-- The host verifies the complete returned policy with the canonical codec before COMMIT.
+DECLARE
+  a public.v13_production_account%ROWTYPE;
+  st public.strata_configured_stake%ROWTYPE;
+  amount integer := (proof->>'entryCents')::integer;
+  revised integer := (proof->>'stakeRevision')::integer;
+  received bigint;
+  cash_preset constant text := 'strata-cash-all-in-no-loss-v1';
+  next_commissioning text;
+BEGIN
+ IF (session_user='strata_direct_review_service' AND current_user='strata_champion_policy_writer'
+    AND current_setting('transaction_isolation')='serializable'
+    AND current_setting('transaction_read_only')='off'
+    AND current_setting('session_replication_role')='origin'
+    AND current_setting('row_security')='on'
+    AND mode='approve' AND action_name='approve'
+    AND amount BETWEEN 500 AND 2500000 AND revised BETWEEN 2 AND 2147483647
+    AND next_hash ~ '^[0-9a-f]{64}$' AND next_hash<>p.policy_hash
+    AND successor IS NOT NULL AND successor<>source_model AND successor::text=proof->>'nonce'
+    AND source_model::text=proof->>'previousModel' AND successor::text=proof->>'successorModel'
+    AND c.id=p_custody AND c.owner_user_id=p_subject AND c.account_id=p_account AND c.service_binding=p_binding
+    AND c.revoked_at IS NULL AND c.valid_until>clock_timestamp()
+    AND at_time>=issued AND at_time<=clock_timestamp() AND clock_timestamp()<valid_before
+    AND p.entry_limit_source=version_name AND p.fee_policy_version='owner_attested_historical_terms_v1'
+    AND p.fee_source_url='strata-durable-owner-fee://'||source_model::text AND p.state='APPROVED'
+    AND fee_ms=p.max_fee_evidence_age_ms AND fee_ms BETWEEN 1 AND 5000
+    AND p.execution_account_id=p_account AND p.approved_by=p_subject::text AND p.created_by=p.approved_by
+    AND p.champion_selected_by=p.approved_by AND p.max_open_positions=1 AND p.require_full_depth
+    AND p.max_quote_age_ms BETWEEN 1 AND 5000
+    AND proof->>'sessionDigest' ~ '^[0-9a-f]{64}$' AND proof->>'previewDigest' ~ '^[0-9a-f]{64}$'
+    AND fingerprint=encode(sha256(convert_to(proof::text,'UTF8')),'hex')
+    AND proof->>'owner'=p_subject::text AND proof->>'account'=p_account AND proof->>'sha'=sha
+    AND proof->>'hash'=p.policy_hash AND proof->>'previous'=p.id AND proof->>'version'=version_name
+    AND proof->>'action'='approve' AND NOT (proof ? 'successorConsent') AND proof->>'aal'='aal2'
+    AND proof->>'stakeConsent'='APPROVE_HELD_CHAMPION_CASH_ALL_IN_V1'
+    AND proof->>'confirmation'='APPROVE_CHAMPION_CEILING_V2_WITH_HOLD'
+    AND proof->>'modelConsent'='BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1'
+    AND proof->>'hold'='HOLD_TO_SETTLEMENT_V1' AND proof->'scoutMicros'='520000'::jsonb
+    AND proof->'confirmMicros'='530000'::jsonb AND proof->>'presetId'=cash_preset
+    AND proof->>'selectedPresetId'='strata-cash-all-in-allocation-100pct-v1'
+    AND proof->'presetRevision'='1'::jsonb AND proof->'allocationPercent'='100'::jsonb
+    AND proof->'stakeRevision'=to_jsonb(revised) AND proof->'entryCents'=to_jsonb(amount)
+    AND proof->'capitalCents'=to_jsonb(amount) AND proof->'allInCents'=to_jsonb(amount)
+    AND proof->>'feeDigest'='c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601'
+    AND proof->>'previousDecision'=prev.decision AND prev.policy_id=p.id AND prev.policy_hash=p.policy_hash
+    AND prev.confirmed_at=p.approved_at AND prev.account_id=p_account AND prev.owner_id=p_subject
+    AND prev.decision=encode(sha256(convert_to(prev.evidence::text,'UTF8')),'hex')
+    AND NOT EXISTS(SELECT FROM private.strata_class_revocation_v2 WHERE policy_id=p.id))
+ IS NOT TRUE THEN RAISE EXCEPTION 'held_revision_unverified'; END IF;
+ SELECT * INTO STRICT a FROM public.v13_production_account
+   WHERE id=p_account AND owner_user_id=p_subject AND policy_id=p.id AND kill_switch AND NOT execution_enabled
+     AND owner_control_epoch::text=proof->>'epoch' AND fee_artifact_digest=proof->>'feeDigest'
+     AND key_fingerprint=proof->>'execution' AND commissioned AND subaccount=1 AND exchange_index=2
+     AND blocked_reason IS NULL AND cash_precision_verified AND reserved_micros=0
+     AND cash_micros>=amount::bigint*10000 AND evidence_digest=proof->>'cashDigest'
+     AND reconciled_at<=issued AND reconciled_at+interval '5 seconds'>clock_timestamp()
+     AND owner_held_policy=jsonb_build_object('name','HOLD_TO_SETTLEMENT_V1','ownerId',p_subject,
+       'accountId',p_account,'policyId',p.id,'policyHash',p.policy_hash) FOR UPDATE;
+ PERFORM 1 FROM private.kalshi_account_worker_lease l WHERE l.execution_account_id=p_account
+     AND l.owner_user_id=p_subject AND l.fencing_token::text=proof->>'fencingToken'
+     AND l.state='released' AND NOT l.arm_requested AND NOT l.account_kill FOR UPDATE;
+ IF NOT FOUND OR EXISTS(SELECT 1 FROM private.strata_owner_arm_attempt x WHERE x.execution_account_id=p_account
+   AND x.control_epoch>=a.owner_control_epoch AND x.state IN ('PREPARING','READY','STARTING','STARTED'))
+   OR NOT EXISTS(SELECT 1 FROM private.strata_champion_clear_v2 WHERE account_id=p_account)
+   OR EXISTS(SELECT 1 FROM public.v13_production_position x WHERE x.account_id=p_account
+     AND (x.quantity_hundredths IS DISTINCT FROM 0 OR x.basis_micros IS DISTINCT FROM 0))
+ THEN RAISE EXCEPTION 'held_account_not_clear'; END IF;
+ SELECT * INTO STRICT st FROM public.strata_configured_stake WHERE execution_account_id=p_account
+     AND revision=revised-1 AND risk_preset_revision=1 AND configured_stake_cents=p.max_entry_stake_cents
+     AND configured_stake_cents=p.max_entry_all_in_cents AND risk_capital_cents=p.capital_limit_cents
+     AND risk_capital_cents=p.max_daily_loss_cents AND risk_capital_cents=p.max_total_loss_cents
+     AND ((risk_preset_id='strata-fixed-15-no-loss-cap-v1' AND configured_stake_cents=1500 AND risk_capital_cents=4500)
+       OR (risk_preset_id=cash_preset AND risk_capital_cents=configured_stake_cents AND configured_stake_cents<>amount
+           AND prev.evidence->'stakeRevision'=to_jsonb(revised-1) AND prev.evidence->>'presetId'=cash_preset
+           AND prev.evidence->'entryCents'=to_jsonb(configured_stake_cents))) FOR UPDATE;
+ PERFORM 1 FROM private.strata_durable_owner_fee_state fs WHERE fs.model_id=source_model
+     AND fs.monitor_state='unchanged' AND NOT fs.known_publication_change AND NOT fs.entry_revoked FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'held_source_changed'; END IF;
+ next_id:='class-v2-'||sha||'-'||fingerprint;
+ INSERT INTO private.strata_class_review_v2
+   (policy_id,account_id,owner_id,predecessor,previous_hash,policy_hash,release_sha,decision,evidence,confirmed_at)
+   VALUES (next_id,p_account,p_subject,p.id,p.policy_hash,next_hash,sha,fingerprint,proof,at_time);
+ UPDATE public.v13_live_money_policy SET state='REVOKED' WHERE id=p.id AND state='APPROVED' AND policy_hash=p.policy_hash;
+ IF NOT FOUND THEN RAISE EXCEPTION 'predecessor_changed'; END IF;
+ INSERT INTO public.v13_live_money_policy
+       (id,version,supersedes_policy_id,state,execution_account_id,created_by,
+        strategy_version,strategy_parameter_set_id,strategy_parameter_hash,entry_policy_version,
+        champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,champion_selected_at,
+        capital_limit_cents,max_entry_stake_cents,max_entry_all_in_cents,max_open_positions,
+        max_daily_loss_cents,max_total_loss_cents,max_quote_age_ms,max_fee_evidence_age_ms,
+        fee_policy_version,fee_source_url,fee_formula_version,require_full_depth,
+        entry_time_in_force,entry_limit_source,policy_hash,approved_by,approved_at)
+       SELECT next_id,version+1,id,'APPROVED',execution_account_id,created_by,
+        strategy_version,strategy_parameter_set_id,strategy_parameter_hash,entry_policy_version,
+        champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,champion_selected_at,
+        amount,amount,amount,max_open_positions,
+        amount,amount,max_quote_age_ms,fee_ms,
+        fee_policy_version,coalesce('strata-durable-owner-fee://'||successor::text,fee_source_url),fee_formula_version,require_full_depth,
+        entry_time_in_force,version_name,next_hash,approved_by,at_time FROM public.v13_live_money_policy
+        WHERE id=p.id AND state='REVOKED' RETURNING * INTO STRICT next_row;
+ IF successor IS NOT NULL THEN
+   INSERT INTO private.strata_durable_owner_fee_model
+    (model_id,owner_user_id,execution_account_id,release_commit_sha,approved_policy_hash,
+     source_capture_id,official_source_digest,policy_version,formula_version,effective_date,
+     confirmation,genuine_source_verified,source_kind,historical_baseline_id)
+   SELECT successor,owner_user_id,execution_account_id,release_commit_sha,next_hash,
+     source_capture_id,official_source_digest,policy_version,formula_version,effective_date,
+     confirmation,genuine_source_verified,source_kind,historical_baseline_id
+    FROM private.strata_durable_owner_fee_model WHERE model_id=source_model
+      AND owner_user_id=p_subject AND execution_account_id=p_account AND approved_policy_hash=p.policy_hash;
+   IF NOT FOUND THEN RAISE EXCEPTION 'fee_predecessor_changed'; END IF;
+   INSERT INTO private.strata_durable_owner_fee_state(model_id) VALUES(successor);
+   UPDATE private.strata_durable_owner_fee_state SET entry_revoked=true
+    WHERE model_id=source_model AND NOT entry_revoked AND NOT known_publication_change;
+   IF NOT FOUND THEN RAISE EXCEPTION 'fee_predecessor_revoked'; END IF;
+ END IF;
+ UPDATE public.v13_production_account SET policy_id=next_id,
+   owner_held_policy=owner_held_policy||jsonb_build_object('policyId',next_id,'policyHash',next_hash)
+   WHERE id=p_account AND owner_user_id=p_subject AND policy_id=p.id AND kill_switch AND NOT execution_enabled;
+ IF NOT FOUND THEN RAISE EXCEPTION 'hold_transition_failed'; END IF;
+ -- Flush the existing deferred historical-capture check under its restricted
+ -- writer. The account and publication locks remain held until commit.
+ IF successor IS NOT NULL THEN
+   SET CONSTRAINTS private.durable_enrollment_deadline IMMEDIATE;
+   SET CONSTRAINTS private.durable_enrollment_deadline DEFERRED;
+ END IF;
+
+ -- Write risk and historical receipt atomically. The held-policy trigger protects
+ -- the one permitted reassignment; independently updated audit fields must match
+ -- the same transition in the same transaction.
+ UPDATE public.strata_configured_stake SET configured_stake_cents=amount,risk_capital_cents=amount,
+   risk_preset_id=cash_preset,risk_preset_revision=1,revision=revised,updated_at=at_time
+   WHERE execution_account_id=p_account AND revision=st.revision AND id=st.id;
+ IF NOT FOUND THEN RAISE EXCEPTION 'held_revision_changed'; END IF;
+ -- Recompute exactly as ownerStakePolicyAmendment with deterministic JSON field order.
+ next_commissioning:=encode(sha256(convert_to('{"accountId":'||to_json(p_account)::text||
+   ',"fingerprint":'||to_json(a.key_fingerprint)::text||',"fee":'||to_json(a.fee_artifact_digest)::text||
+   ',"policyId":'||to_json(next_id)::text||'}','UTF8')),'hex');
+ UPDATE public.v13_production_account SET revision=revision+1,commissioning_digest=next_commissioning
+   WHERE id=p_account AND owner_user_id=p_subject AND policy_id=next_id AND revision=a.revision
+   AND kill_switch AND NOT execution_enabled AND owner_held_policy->>'policyHash'=next_hash;
+ IF NOT FOUND THEN RAISE EXCEPTION 'held_receipt_changed'; END IF;
+ UPDATE private.strata_owner_sha_approvals SET revoked_at=at_time WHERE owner_user_id=p_subject
+   AND execution_account_id=p_account AND revoked_at IS NULL;
+ GET DIAGNOSTICS received=ROW_COUNT;
+ IF EXISTS(SELECT FROM private.strata_owner_sha_approvals WHERE owner_user_id=p_subject
+    AND execution_account_id=p_account AND revoked_at IS NULL)
+    OR clock_timestamp()>=least(c.valid_until,valid_before,a.reconciled_at+interval '5 seconds')
+ THEN RAISE EXCEPTION 'held_gate_expired'; END IF;
+ -- Include prior receipt count and the signed owner decision in the normal
+ -- stake invalidation observation. Never generate ARM, START or live permission.
+ RETURN jsonb_build_object('decision',fingerprint,'policy',to_jsonb(next_row),
+   'priorApprovalsRevoked',received,'commissioningDigest',next_commissioning,
+   'revision',revised,'modelId',successor,'presetId',cash_preset,'amount',amount,'authority','NONE');
+END;
