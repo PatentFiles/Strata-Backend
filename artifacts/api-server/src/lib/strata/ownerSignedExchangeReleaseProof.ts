@@ -287,9 +287,15 @@ export async function inspectOwnerSignedExchangeReleaseProof(
   } as const;
   blockedReasons.push(message[marketRecheck.status]);
  }
+ // Owner-only context for the existing incomplete monetary authority notice.
+ const absentReviewed=audit && read.historicalCoverageComplete===true && !contradicted
+  ? (history!.reviewedZeros??[]).filter(z=>!currentExpected.some(r=>r.clientOrderId===z.clientOrderId))
+     .map(z=>z.orderId.slice(-8)).filter(t=>/^[0-9a-f]{8}$/i.test(t)).sort()
+  : [];
  if(!cashMatch)blockedReasons.push("exchange_cash_differs_from_persisted_ledger");
  if(!feeMetadata)blockedReasons.push("current_series_market_fee_metadata_unverified");
  blockedReasons.push("complete_issuer_monetary_terms_and_owner_fee_authority_not_verified_here");
+ if(absentReviewed.length)blockedReasons.push('diagnostic_only_absent_terminal_zero_fill_order_suffixes_'+absentReviewed.join('_'));
  if(!exit)blockedReasons.push("exact_sha_protective_exit_release_missing");
  if(!ownerSha)blockedReasons.push("exact_sha_owner_mfa_release_missing");
  return {
