@@ -80,8 +80,54 @@ BEGIN
        OR (risk_preset_id=cash_preset AND risk_capital_cents=configured_stake_cents AND configured_stake_cents<>amount
            AND prev.evidence->'stakeRevision'=to_jsonb(revised-1) AND prev.evidence->>'presetId'=cash_preset
            AND prev.evidence->'entryCents'=to_jsonb(configured_stake_cents))) FOR UPDATE;
- PERFORM 1 FROM private.strata_durable_owner_fee_state fs WHERE fs.model_id=source_model
-     AND fs.monitor_state='unchanged' AND NOT fs.known_publication_change AND NOT fs.entry_revoked FOR UPDATE;
+ -- Verify V2 historical owner evidence under the same shared publication lock
+ -- as platform upload/withdrawal and enrollment. Earlier verified information
+ -- is not authority to bypass this read. An upload is not an issuer capture.
+ PERFORM pg_advisory_xact_lock_shared(1958371201,1);
+ PERFORM 1 FROM private.strata_durable_owner_fee_model m
+   JOIN private.strata_durable_owner_fee_state fs USING(model_id)
+   JOIN private.strata_durable_historical_baseline b ON b.baseline_id=m.historical_baseline_id
+   WHERE m.model_id=source_model AND m.execution_account_id=p_account AND m.owner_user_id=p_subject
+     AND m.approved_policy_hash=p.policy_hash AND p.fee_source_url='strata-durable-owner-fee://'||m.model_id::text
+     AND m.model_id<>successor AND m.approved_at<=issued AND m.release_commit_sha ~ '^[0-9a-f]{40}$'
+     AND proof->>'modelOrigin'=m.release_commit_sha
+     AND proof->'modelApprovedAtMs'=to_jsonb(floor(extract(epoch FROM m.approved_at)*1000)::bigint)
+     AND NOT fs.entry_revoked AND NOT fs.known_publication_change
+     AND fs.monitor_state IN ('never_checked','unchanged','unavailable')
+     AND proof->>'publicationMonitor'=fs.monitor_state AND NOT (proof ? 'publicationCapture')
+     AND proof->'entryRevoked'='false'::jsonb AND proof->'knownPublicationChange'='false'::jsonb
+     AND proof->'accountCaptureConflict'='false'::jsonb AND proof->'platformCaptureConflict'='false'::jsonb
+     AND proof->'marketFeeCheckRequired'='true'::jsonb
+     AND m.source_kind='OWNER_ATTESTED_HISTORICAL_BASELINE' AND b.source_kind=m.source_kind
+     AND proof->>'sourceKind'=m.source_kind AND proof->>'baseline'=b.baseline_id
+     AND NOT m.genuine_source_verified AND m.source_capture_id IS NULL
+     AND proof->'sourceCaptureId'='null'::jsonb AND proof->'genuineSourceVerified'='false'::jsonb
+     AND m.confirmation='I_APPROVE_OWNER_ATTESTED_HISTORICAL_FEE_TERMS_V1'
+     AND proof->>'modelConfirmation'=m.confirmation
+     AND m.policy_version=p.fee_policy_version AND proof->>'feeVersion'=m.policy_version
+     AND m.formula_version=p.fee_formula_version AND m.formula_version='standard-quadratic-0.07-v1'
+     AND proof->>'formula'=m.formula_version AND proof->'feeMs'=to_jsonb(p.max_fee_evidence_age_ms)
+     AND proof->'previousFeeMs'=proof->'feeMs' AND proof->'feeConsent'='null'::jsonb
+     AND b.formula_version=m.formula_version AND m.effective_date=b.effective_date AND b.effective_date='2026-07-07'
+     AND proof->>'effectiveDate'='2026-07-07'
+     AND m.official_source_digest=a.fee_artifact_digest AND b.content_sha256=a.fee_artifact_digest
+     AND encode(sha256(b.original_bytes),'hex')=a.fee_artifact_digest
+     AND proof->>'retainedDigest'=b.content_sha256 AND proof->>'baselineDigest'=b.content_sha256
+     AND a.fee_artifact_digest='c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601'
+     AND ((b.baseline_id='repository-july-07-2026-c326a69f-v1' AND proof->'uploadId'='null'::jsonb
+           AND proof->'supportedTerms'='null'::jsonb AND proof->'publicationWithdrawn'='null'::jsonb)
+      OR (b.baseline_id='platform-upload-'||a.fee_artifact_digest AND EXISTS(
+       SELECT FROM private.strata_platform_uploaded_fee_schedule u WHERE u.baseline_id=b.baseline_id
+       AND u.supported_terms_id='kalshi-july-07-2026-eea4ebde-v1'
+       AND proof->'uploadId'=to_jsonb(u.upload_id::text) AND proof->>'supportedTerms'=u.supported_terms_id
+       AND proof->'publicationWithdrawn'='false'::jsonb
+       AND u.upload_id=(SELECT max(upload_id) FROM private.strata_platform_uploaded_fee_schedule)
+       AND NOT EXISTS(SELECT FROM private.strata_platform_fee_withdrawal w WHERE w.upload_id=u.upload_id))))
+     AND NOT EXISTS(SELECT FROM private.strata_railway_official_fee_capture_v5 x
+        WHERE x.execution_account_id=p_account AND x.content_sha256 IS DISTINCT FROM a.fee_artifact_digest)
+     AND NOT EXISTS(SELECT FROM private.strata_platform_official_fee_capture_v1 x
+        WHERE x.content_sha256 IS DISTINCT FROM a.fee_artifact_digest)
+   FOR UPDATE OF fs;
  IF NOT FOUND THEN RAISE EXCEPTION 'held_source_changed'; END IF;
  next_id:='class-v2-'||sha||'-'||fingerprint;
  INSERT INTO private.strata_class_review_v2
@@ -116,9 +162,22 @@ BEGIN
     FROM private.strata_durable_owner_fee_model WHERE model_id=source_model
       AND owner_user_id=p_subject AND execution_account_id=p_account AND approved_policy_hash=p.policy_hash;
    IF NOT FOUND THEN RAISE EXCEPTION 'fee_predecessor_changed'; END IF;
+   -- Never copy a monitor result or assert source authenticity on a new model.
    INSERT INTO private.strata_durable_owner_fee_state(model_id) VALUES(successor);
+   PERFORM 1 FROM private.strata_durable_owner_fee_model m
+    JOIN private.strata_durable_owner_fee_state fs USING(model_id)
+    WHERE m.model_id=successor AND m.owner_user_id=p_subject AND m.execution_account_id=p_account
+     AND m.approved_policy_hash=next_hash AND m.release_commit_sha=proof->>'modelOrigin'
+     AND m.historical_baseline_id=proof->>'baseline' AND m.official_source_digest=proof->>'feeDigest'
+     AND m.source_capture_id IS NULL AND NOT m.genuine_source_verified
+     AND m.source_kind=proof->>'sourceKind' AND m.confirmation=proof->>'modelConfirmation'
+     AND m.policy_version=p.fee_policy_version AND m.formula_version=p.fee_formula_version
+     AND m.effective_date='2026-07-07' AND fs.monitor_state='never_checked'
+     AND NOT fs.entry_revoked AND NOT fs.known_publication_change;
+   IF NOT FOUND THEN RAISE EXCEPTION 'held_source_rebind_invalid'; END IF;
    UPDATE private.strata_durable_owner_fee_state SET entry_revoked=true
-    WHERE model_id=source_model AND NOT entry_revoked AND NOT known_publication_change;
+    WHERE model_id=source_model AND NOT entry_revoked AND NOT known_publication_change
+      AND monitor_state=proof->>'publicationMonitor';
    IF NOT FOUND THEN RAISE EXCEPTION 'fee_predecessor_revoked'; END IF;
  END IF;
  UPDATE public.v13_production_account SET policy_id=next_id,
@@ -154,8 +213,57 @@ BEGIN
     AND execution_account_id=p_account AND revoked_at IS NULL)
     OR clock_timestamp()>=least(c.valid_until,valid_before,a.reconciled_at+interval '5 seconds')
  THEN RAISE EXCEPTION 'held_gate_expired'; END IF;
- -- Include prior receipt count and the signed owner decision in the normal
- -- stake invalidation observation. Never generate ARM, START or live permission.
+ -- ARM can renew a superseded release only if these two immutable observations
+ -- agree with the revocation time and the account's newly approved policy.
+ -- The wallet consent is part of the authenticated SAVE request, bound into
+ -- the decision separately from the new price and historical-fee consent.
+ IF proof->>'policyConfirmation' IS DISTINCT FROM 'I_APPROVE_MY_OWN_STAKE_RISK_POLICY_REVISION'
+    OR next_row.approved_at IS DISTINCT FROM at_time OR next_row.approved_by IS DISTINCT FROM p_subject::text
+    OR next_row.id IS DISTINCT FROM next_id OR next_row.policy_hash IS DISTINCT FROM next_hash
+ THEN RAISE EXCEPTION 'held_risk_consent_unverified'; END IF;
+ DECLARE
+   audit_kind text;
+   audit_payload jsonb;
+   wire text;
+   amendment jsonb:=jsonb_build_object('ownerId',p_subject,'accountId',p_account,
+     'oldPolicyId',p.id,'newPolicyId',next_id,'previousFeeModelId',source_model,
+     'newFeeModelId',successor,'previousFeeSourceDigest',a.fee_artifact_digest,
+     'previousMaxStakeCents',p.max_entry_stake_cents,'newMaxStakeCents',amount,
+     'policyVersion',next_row.version,'confirmation',proof->>'policyConfirmation',
+     'presetSelection',jsonb_build_object('presetId',cash_preset,'presetRevision',1,'capitalBudgetCents',amount));
+   invalidation jsonb:=jsonb_build_object('ownerId',p_subject,'accountId',p_account,
+     'stakeCents',amount,'policyId',next_id,'priorApprovalsRevoked',received,
+     'reason','stake_or_risk_envelope_changed_requires_requalification');
+ BEGIN
+   FOR audit_kind,audit_payload IN
+     SELECT 'OWNER_STAKE_POLICY_AMENDMENT',amendment
+     UNION ALL SELECT 'OWNER_STAKE_RELEASE_INVALIDATED',invalidation
+     UNION ALL SELECT 'OWNER_ACTIVATION_REQUEST',jsonb_build_object('accountId',p_account,
+       'policyId',next_id,'feeDigest',a.fee_artifact_digest,'stakeCents',amount,
+       'commissioningDigest',next_commissioning,'minimumExitMicros',a.minimum_exit_micros)
+       WHERE EXISTS(SELECT FROM public.v13_production_observation o
+          WHERE o.account_id=p_account AND o.kind='OWNER_ACTIVATION_REQUEST')
+   LOOP
+     -- Match v13-production/types.canonical for these exact server-created
+     -- scalar records with one nested preset. Never hash jsonb::text directly.
+     SELECT canon INTO STRICT wire FROM LATERAL (
+       SELECT '{'||string_agg(to_json(k)::text||':'||
+          CASE WHEN jsonb_typeof(v)='object' THEN
+            (SELECT '{'||string_agg(to_json(sk)::text||':'||sv::text,',' ORDER BY sk COLLATE "C")||'}'
+             FROM jsonb_each(v) nested(sk,sv))
+          ELSE v::text END,',' ORDER BY k COLLATE "C")||'}' AS canon
+   FROM jsonb_each(audit_payload) fields(k,v)
+     ) encoded;
+     IF wire IS NULL OR wire::jsonb IS DISTINCT FROM audit_payload
+       THEN RAISE EXCEPTION 'held_audit_encoding_invalid'; END IF;
+     INSERT INTO public.v13_production_observation(id,account_id,kind,payload,digest,observed_at)
+       VALUES(gen_random_uuid()::text,p_account,audit_kind,audit_payload,
+         encode(sha256(convert_to(wire,'UTF8')),'hex'),at_time);
+     IF NOT FOUND THEN RAISE EXCEPTION 'held_audit_not_recorded'; END IF;
+   END LOOP;
+ END;
+ IF clock_timestamp()>=least(c.valid_until,valid_before,a.reconciled_at+interval '5 seconds')
+ THEN RAISE EXCEPTION 'held_audit_deadline_expired'; END IF;
  RETURN jsonb_build_object('decision',fingerprint,'policy',to_jsonb(next_row),
    'priorApprovalsRevoked',received,'commissioningDigest',next_commissioning,
    'revision',revised,'modelId',successor,'presetId',cash_preset,'amount',amount,'authority','NONE');

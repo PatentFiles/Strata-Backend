@@ -51,6 +51,50 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
       AND p.proname IN ('strata_class_intent_guard','strata_native_zero_source_guard',
         'strata_native_zero_registered','strata_review_policy_guard')`);
    assert.equal(guard.rows[0].n,4);
+   // Rehearse only the SAVE audit section on a temporary history table.
+   // No grant or signed evidence is synthesized for a real account.
+   const fragment=read("heldStakeIssue.fragment.sql");
+   const start=fragment.indexOf(" -- ARM can renew a superseded release");
+   const end=fragment.indexOf(" RETURN jsonb_build_object('decision'",start);
+   assert.ok(start>0&&end>start);
+   const audit=fragment.slice(start,end).replaceAll("public.v13_production_observation","pg_temp.audit_observation");
+   assert.doesNotMatch(audit,/\b(?:public|private)\./);
+   const {digest}=await import("../v13-production/types");
+   await db.query("CREATE TEMP TABLE audit_observation (LIKE public.v13_production_observation) ON COMMIT DROP");
+   for(const n of [0,16]){
+    await db.query("TRUNCATE pg_temp.audit_observation");
+    if(n)await db.query(`INSERT INTO pg_temp.audit_observation(id,account_id,kind,payload,digest,observed_at)
+      VALUES ('seed','fixture','OWNER_ACTIVATION_REQUEST','{}',repeat('0',64),now())`);
+    await db.query(`DO $test$
+     DECLARE
+       at_time timestamptz:=clock_timestamp(); valid_before timestamptz:=at_time+interval '5 seconds';
+       p_subject uuid:=gen_random_uuid(); p_account text:='fixture';
+       source_model uuid:=gen_random_uuid(); successor uuid:=gen_random_uuid();
+       next_id text:='next'; next_hash text:=repeat('f',64); received bigint:=${n};
+       next_commissioning text:=repeat('c',64); amount integer:=3333;
+       cash_preset text:='strata-cash-all-in-no-loss-v1';
+       proof jsonb:='{"policyConfirmation":"I_APPROVE_MY_OWN_STAKE_RISK_POLICY_REVISION"}';
+       a record; c record; p record; next_row record;
+     BEGIN
+       SELECT at_time reconciled_at,repeat('b',64) fee_artifact_digest,10000 minimum_exit_micros INTO a;
+       SELECT valid_before valid_until INTO c;
+       SELECT 'prior'::text id,1500 max_entry_stake_cents INTO p;
+       SELECT at_time approved_at,p_subject::text approved_by,next_id id,next_hash policy_hash,9 AS version INTO next_row;
+       ${audit}
+     END $test$`);
+    const out=await db.query("SELECT kind,payload,digest,observed_at FROM pg_temp.audit_observation WHERE id<>'seed'");
+    assert.equal(out.rows.length,n?3:2);
+    assert.equal(new Set(out.rows.map(r=>r.observed_at.toISOString())).size,1);
+    for(const row of out.rows)assert.equal(row.digest,digest(row.payload));
+    const change=out.rows.find(r=>r.kind==="OWNER_STAKE_POLICY_AMENDMENT")?.payload;
+    const invalid=out.rows.find(r=>r.kind==="OWNER_STAKE_RELEASE_INVALIDATED")?.payload;
+    assert.equal(change.newPolicyId,"next");
+    assert.equal(change.presetSelection.capitalBudgetCents,3333);
+    assert.equal(invalid.priorApprovalsRevoked,n);
+    assert.equal(invalid.policyId,change.newPolicyId);
+    assert.equal(invalid.stakeCents,change.newMaxStakeCents);
+   }
+   console.log("HELD_SAVE_PG17: matched activation history, canonical digests and release invalidation timestamps");
    console.log("HELD_CASH_PG17: 80/80 predicate cases, pinned fixture installation and invoker triggers verified; rolling back");
   }finally{try{await db.query("ROLLBACK");}finally{await db.end();}}
  });

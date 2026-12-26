@@ -10,7 +10,9 @@ const h=()=>digest(randomUUID());
 const save=(amount,revision=1)=>({configuredStakeCents:amount,policyConfirmation:'I_APPROVE_MY_OWN_STAKE_RISK_POLICY_REVISION',
  presetSelection:{capitalBudgetCents:amount,presetId:'strata-cash-all-in-allocation-100pct-v1',presetRevision:1},revision});
 const consent=({previewDigest,modelConsent,confirmation,stakeConsent})=>({previewDigest,modelConsent,confirmation,stakeConsent});
-function setup(){
+const repoId='repository-july-07-2026-c326a69f-v1',feeDigest='c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601';
+const manualId='platform-upload-'+feeDigest;
+function setup({manual=false,monitor='never_checked'}={}){
  const db=new DatabaseSync(':memory:');
  db.exec('create table state(revision int primary key, data text not null);create table policy(id text primary key, digest text unique); create table fee(id text primary key, current int);create table receipt(decision text unique, payload text);');
  const owner=randomUUID(),account='synthetic-'+randomUUID(),sha='b'.repeat(40),now=Date.now(),custody=randomUUID(),issuerDigest=h();
@@ -26,14 +28,20 @@ function setup(){
    feeFormulaVersion:'standard-quadratic-0.07-v1',requireFullDepth:true,entryTimeInForce:'IOC',
    entryLimitSource:'DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1',createdBy:owner,approvedBy:owner,approvedAt:new Date(now-6000)};
  policy.policyHash=policyHash(policy);
- const z={owner,account,sha,custody,issuerDigest,custodyExpires:now+60000,policy,proofDigest,priorChainVerified:true,
+ const z={owner,account,sha,custody,issuerDigest,custodyExpires:now+60000,evidenceValidUntilMs:now+30000,policy,proofDigest,priorChainVerified:true,
    held:{name:'HOLD_TO_SETTLEMENT_V1',policyId:policy.id,policyHash:policy.policyHash,ownerId:owner,accountId:account},
    stake:{id:'strata-fixed-15-no-loss-cap-v1',revision:1,amount:1500,capital:4500,presetRevision:1},
    accountRevision:'7',epoch:'5',fence:'1',credentialBinding:h(),executionFingerprint:h(),
    killSwitch:true,executionEnabled:false,accountClear:true,released:true,armRequested:false,
    cashMicros:'80000000',reservedMicros:'0',signedCashDigest:h(),signedAt:now-15,flat:true,
    model:{id:modelId,policyHash:policy.policyHash,owner,account,source:'c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601',
-    mode:'OWNER_ATTESTED_HISTORICAL_BASELINE',bindingVerified:true,entryRevoked:false,monitor:'unchanged',capture:'1',expires:now+60000,release:'a'.repeat(40)}};
+    mode:'OWNER_ATTESTED_HISTORICAL_BASELINE',bindingVerified:true,entryRevoked:false,monitor,release:'a'.repeat(40),
+    confirmation:'I_APPROVE_OWNER_ATTESTED_HISTORICAL_FEE_TERMS_V1',approvedAtMs:now-5900,sourceCaptureId:null,
+    genuineSourceVerified:false,knownPublicationChange:false,accountCaptureConflict:false,platformCaptureConflict:false,
+    policyVersion:policy.feePolicyVersion,formula:policy.feeFormulaVersion,effectiveDate:'2026-07-07',
+    baselineId:manual?manualId:repoId,baselineEnabled:true,baselineKind:'OWNER_ATTESTED_HISTORICAL_BASELINE',
+    baselineDate:'2026-07-07',baselineFormula:policy.feeFormulaVersion,baselineDigest:feeDigest,retainedDigest:feeDigest,
+    upload:manual?{id:'73',latestId:'73',baselineId:manualId,terms:'kalshi-july-07-2026-eea4ebde-v1',withdrawn:false}:null}};
  db.prepare('insert into state values(1,?)').run(JSON.stringify(z));
  db.prepare('insert into policy values(?,?)').run(policy.id,policy.policyHash);
  db.prepare('insert into fee values(?,1)').run(modelId);
@@ -58,7 +66,13 @@ function setup(){
        assert.equal(db.prepare('update fee set current=0 where id=? and current=1').run(row.model.id).changes,1);
        if(fault.halfway)throw Error('interrupted');
        db.prepare('insert into fee values(?,1)').run(x.nonce);
-       row.model={...row.model,id:x.nonce,policyHash:x.next.policyHash};row.policy=x.next;row.proofDigest=x.decision;
+       const receipt=JSON.parse(x.proofText);
+       assert.equal(receipt.publicationMonitor,row.model.monitor);
+       assert.equal(receipt.genuineSourceVerified,false);assert.equal(receipt.sourceCaptureId,null);
+       assert.equal(receipt.baseline,row.model.baselineId);assert.equal(receipt.marketFeeCheckRequired,true);
+       assert.equal(receipt.retainedDigest,feeDigest);assert.equal(receipt.uploadId,row.model.upload?.id??null);
+       assert.equal('publicationCapture' in receipt,false);
+       row.model={...row.model,id:x.nonce,policyHash:x.next.policyHash,approvedAtMs:Date.now(),monitor:'never_checked'};row.policy=x.next;row.proofDigest=x.decision;
        row.held={...row.held,policyId:x.next.id,policyHash:x.next.policyHash};
        row.accountRevision=String(Number(row.accountRevision)+1);
        const revision=x.selection.revision+1;
@@ -83,6 +97,7 @@ test('save $20, $25, $30, $33.33, then down to $15 and $5 with prior fee rebindi
    assert.equal(r.tradingAuthorized,false);assert.equal(r.releaseAuthorized,false);
    const a=read();assert.equal(a.policy.maxEntryAllInCents,amount);assert.equal(a.model.policyHash,a.policy.policyHash);
    assert.equal(a.stake.id,p.savedId);assert.equal(a.held.name,'HOLD_TO_SETTLEMENT_V1');assert.equal(a.held.policyId,a.policy.id);
+   assert.equal(a.model.monitor,'never_checked');assert.equal(a.model.sourceCaptureId,null);assert.equal(a.model.genuineSourceVerified,false);
    assert.equal(a.executionEnabled,false);assert.equal(a.killSwitch,true);
    await assert.rejects(issuer.confirm(session,consent(p)));
  }
@@ -113,11 +128,11 @@ test('disallow stale double approvals and challenge replay',async()=>{
 test('roll back on changed consent context, mismatched evidence, partial write or forged receipt',async()=>{
  const {db,issuer,session,fault,read}=setup();
  const cases=[{state:z=>z.cashMicros='1'},{state:z=>z.signedCashDigest=h()},{state:z=>z.model.entryRevoked=true},
-  {state:z=>z.model.monitor='changed'},{state:z=>z.model.capture='2'},{state:z=>z.model.id=randomUUID()},
+  {state:z=>z.model.monitor='changed'},{state:z=>z.model.sourceCaptureId='2'},{state:z=>z.model.id=randomUUID()},
   {state:z=>z.policy.maxQuoteAgeMs=5001},{state:z=>z.epoch='6'},{state:z=>z.fence='2'},{state:z=>z.accountRevision='8'},
   {state:z=>z.armRequested=true},{state:z=>z.executionEnabled=true},{state:z=>z.killSwitch=false},{state:z=>z.flat=false},
   {state:z=>z.signedAt=Date.now()-5001},{state:z=>z.priorChainVerified=false},{state:z=>z.held.policyId='unrelated'},
-  {proof:{capitalCents:3000}},{proof:{stakeRevision:8}},{proof:{successorConsent:'renew'}},
+  {proof:{policyConfirmation:'omitted'}},{proof:{capitalCents:3000}},{proof:{stakeRevision:8}},{proof:{successorConsent:'renew'}},
   {halfway:true},{policy:{executionAccountId:randomUUID()}},{policy:{maxEntryStakeCents:2200}},{result:{modelId:randomUUID()}},{result:{authority:'LIVE'}},{result:{revision:99}},{result:{retired:false}}];
  for(const c of cases){
    const p=await issuer.preview(session,save(2000));Object.assign(fault,c);
@@ -127,4 +142,58 @@ test('roll back on changed consent context, mismatched evidence, partial write o
    assert.equal(db.prepare('select count(*) n from receipt').get().n,0);
  }
  db.close();
+});
+
+test('repository and current manual terms preserve unknown publication freshness on each successor',async()=>{
+ for(const manual of [false,true])for(const monitor of ['never_checked','unchanged','unavailable']){
+   const {db,session,issuer,read}=setup({manual,monitor});
+   for(const [rev,amount] of [[1,2000],[2,2500],[3,3000]]){
+     const p=await issuer.preview(session,save(amount,rev));
+     assert.equal(p.publicationMonitor,rev===1?monitor:'never_checked');
+     assert.equal(p.historicalSourceAuthenticityVerified,false);assert.equal(p.publicationKnownCurrent,false);
+     assert.equal(p.marketFeeCheckRequired,true);assert.equal(p.tradingAuthorized,false);
+     await issuer.confirm(session,consent(p));
+     assert.equal(read().model.baselineId,manual?manualId:repoId);
+     assert.equal(read().model.monitor,'never_checked');assert.equal(read().model.sourceCaptureId,null);
+     assert.equal(db.prepare('select count(*) n from fee where current=1').get().n,1);
+   }
+   db.close();
+ }
+});
+test('locked recheck rejects changed identity, provenance, publication, revocation, or expiry',async()=>{
+ const {db,session,issuer,fault,read}=setup();
+ for(const changes of [{source:h()},{mode:'FRESH_CANONICAL_CAPTURE'},{owner:randomUUID()},{account:randomUUID()},
+   {release:'c'.repeat(40)},{entryRevoked:true},{knownPublicationChange:true},{platformCaptureConflict:true},
+   {accountCaptureConflict:true},{monitor:'changed'},{monitor:'unknown'},{monitor:'unchanged'},{monitor:'unavailable'},
+   {approvedAtMs:Date.now()+60000},{approvedAtMs:Date.now()-5000},{bindingVerified:false},{baselineEnabled:false},
+   {genuineSourceVerified:true},{sourceCaptureId:'1'},{sourceCaptureId:undefined},{confirmation:'other'},{formula:'other'},
+   {effectiveDate:'2025-01-01'},{policyVersion:'other'},{baselineDate:'2027-01-01'},{baselineKind:'other'},
+   {baselineFormula:'other'},{baselineId:manualId},{baselineId:'other'},{retainedDigest:h()},{baselineDigest:h()},
+   {upload:{id:'1',terms:'incorrect'}}]){
+   const p=await issuer.preview(session,save(2000));
+   fault.state=z=>Object.assign(z.model,changes);
+   await assert.rejects(issuer.confirm(session,consent(p)));
+   assert.equal(read().stake.revision,1);
+ }
+ for(const changes of [{knownPublicationChange:true},{publicationMonitor:'unchanged'},{publicationCapture:'1'},
+    {sourceCaptureId:'1'},{genuineSourceVerified:true},{modelConfirmation:'other'},{retainedDigest:h()},
+    {marketFeeCheckRequired:false},{baseline:manualId},{feeMs:5001}]){
+   delete fault.state;fault.proof=changes;
+   const p=await issuer.preview(session,save(2000));await assert.rejects(issuer.confirm(session,consent(p)));
+ }
+ delete fault.proof;
+ for(const mutation of [z=>z.evidenceValidUntilMs=Date.now()-1,z=>z.signedAt=Date.now()-5001]){
+   const p=await issuer.preview(session,save(2000));fault.state=mutation;
+   await assert.rejects(issuer.confirm(session,consent(p)));
+ }
+ assert.equal(db.prepare('select count(*) n from receipt').get().n,0);db.close();
+});
+test('manual upload must be the current supported nonwithdrawn baseline on every approval',async()=>{
+ const {db,session,issuer,fault}=setup({manual:true});
+ for(const changes of [{id:'72'},{latestId:'74'},{withdrawn:true},{withdrawn:null},{terms:'other'},{baselineId:repoId},
+    {id:'74',latestId:'74'}]){
+  const p=await issuer.preview(session,save(2000));fault.state=z=>Object.assign(z.model.upload,changes);
+  await assert.rejects(issuer.confirm(session,consent(p)));
+ }
+ assert.equal(db.prepare('select count(*) n from receipt').get().n,0);db.close();
 });
