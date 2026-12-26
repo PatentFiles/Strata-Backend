@@ -1,0 +1,177 @@
+// Private issuer candidate. The host must verify AAL2 independently on every call,
+// obtain the server-owned account, and implement Port using the restricted SQL gate.
+// No client-supplied policy, build, account, source, fee, cash or role is accepted.
+import { createHash, randomUUID } from 'node:crypto';
+import { computeV13LiveMoneyPolicyHash as policyHash } from '../../../artifacts/api-server/src/lib/v13MoneyPolicyCodec.ts';
+
+type Policy = Parameters<typeof policyHash>[0] & { executionAccountId:string };
+type Row = Record<string,unknown>;
+const hold = 'HOLD_TO_SETTLEMENT_V1';
+const wallet = 'strata-cash-all-in-allocation-100pct-v1';
+const stored = 'strata-cash-all-in-no-loss-v1';
+const fixed = 'strata-fixed-15-no-loss-cap-v1';
+const approval = 'APPROVE_CHAMPION_CEILING_V2_WITH_HOLD';
+const feeConsent = 'BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1';
+const change = 'APPROVE_HELD_CHAMPION_CASH_ALL_IN_V1';
+const baseline = 'c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601';
+const version = 'DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1';
+const parameters = '314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161';
+const hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
+const digest=(v:unknown)=>typeof v==='string'&&/^[0-9a-f]{64}$/.test(v);
+const uuid=(v:unknown)=>typeof v==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(v);
+function check(ok:unknown):asserts ok{if(!ok)throw Error('held_stake_refused')}
+function shape(value:unknown, fields:string):asserts value is Row{
+ check(value&&typeof value==='object'&&Object.getPrototypeOf(value)===Object.prototype&&
+       Object.keys(value).sort().join(',')===fields);
+}
+function cents(n:unknown):n is number{return typeof n==='number'&&Number.isSafeInteger(n)&&n>=500&&n<=2500000}
+function revision(n:unknown):n is number{return typeof n==='number'&&Number.isSafeInteger(n)&&n>0&&n<2147483647}
+function readWallet(body:unknown){
+ shape(body,'configuredStakeCents,policyConfirmation,presetSelection,revision');
+ const {configuredStakeCents:amount,policyConfirmation,presetSelection:s,revision:r}=body;
+ shape(s,'capitalBudgetCents,presetId,presetRevision');
+ check(policyConfirmation==='I_APPROVE_MY_OWN_STAKE_RISK_POLICY_REVISION'&&revision(r)&&cents(amount)&&
+       s.capitalBudgetCents===amount&&s.presetId===wallet&&s.presetRevision===1);
+ return Object.freeze({amount,revision:r,selectedId:wallet,savedId:stored,presetRevision:1,allocationPercent:100});
+}
+// These types are internal ports, not request schemas. The signed-cash receipt and
+// publication must come from the existing reader and issuer, never the request.
+export type Session=Readonly<{subject:string;aal:'aal2';sessionDigest:string;expiresMs:number;
+ account:string;sha:string;custody:string;issuerDigest:string}>;
+export type State=Readonly<{
+ now:number;owner:string;account:string;sha:string;issuerDigest:string;custody:string;custodyExpires:number;
+ policy:Policy;proofDigest:string;priorChainVerified:boolean;held:{name:string;policyId:string;policyHash:string;ownerId:string;accountId:string};
+ stake:{id:string;revision:number;amount:number;capital:number;presetRevision:number};
+ accountRevision:string;epoch:string;fence:string;credentialBinding:string;executionFingerprint:string;
+ killSwitch:boolean;executionEnabled:boolean;accountClear:boolean;released:boolean;armRequested:boolean;
+ cashMicros:string;reservedMicros:string;signedCashDigest:string;signedAt:number;flat:boolean;
+ model:{id:string;policyHash:string;source:string;owner:string;account:string;mode:string;
+  bindingVerified:boolean;entryRevoked:boolean;monitor:string;capture:string;expires:number;release:string};
+}>;
+type Selection=ReturnType<typeof readWallet>;
+export type Transaction=Readonly<{
+ // SQL must serialize against cash and policy changes. inspect() must re-derive
+ // identity, account, lease, custody, worker, signed cash and publication facts.
+ inspect:()=>Promise<State>;
+ // The service must return proof::text in PostgreSQL JSONB serialization.
+ // Recompute the same proof under lock on record() and check the hash again.
+ prepare:(fields:Readonly<Row>)=>Promise<string>;
+ record:(x:Proposal)=>Promise<Readonly<{policy:Policy;policyHash:string;policyId:string;revision:number;decision:string;
+   modelId:string;retired:boolean;armInvalidated:boolean;commissioningDigest:string;heldPolicyHash:string;
+   amount:number;presetId:string;priorApprovalRevoked:boolean;authority:'NONE';now:number}>>;
+}>;
+export type Port=Readonly<{
+ snapshot:(s:Session)=>Promise<State>;
+ // Must COMMIT only on a successful callback. Roll back on any error, and
+ // distinguish lost COMMIT responses. A failed challenge is never auto-replayed.
+ serializable:<T>(s:Session,cb:(tx:Transaction)=>Promise<T>)=>Promise<T>;
+}>;
+function verify(s:Session,z:State,sel:Selection){
+ const p=z.policy,st=z.stake,m=z.model,h=z.held;
+ check(s.aal==='aal2'&&uuid(s.subject)&&s.subject===z.owner&&s.account===z.account&&!!z.account&&
+       digest(s.sessionDigest)&&digest(s.issuerDigest)&&s.issuerDigest===z.issuerDigest&&
+       /^[a-f0-9]{40}$/.test(s.sha)&&s.sha===z.sha&&uuid(s.custody)&&s.custody===z.custody&&
+       Number.isSafeInteger(z.now)&&Math.abs(z.now-Date.now())<5000&&
+       [s.expiresMs,z.custodyExpires,m.expires].every(n=>Number.isSafeInteger(n)&&n>Math.max(Date.now(),z.now)));
+ check(z.priorChainVerified===true&&z.killSwitch===true&&z.executionEnabled===false&&z.released===true&&
+       z.armRequested===false&&z.flat===true&&z.accountClear===true&&digest(z.credentialBinding)&&digest(z.executionFingerprint)&&
+       [z.accountRevision,z.fence,z.epoch].every(n=>typeof n==='string'&&/^[1-9][0-9]*$/.test(n)));
+ check(z.reservedMicros==='0'&&typeof z.cashMicros==='string'&&/^\d+$/.test(z.cashMicros)&&
+       BigInt(z.cashMicros)>=BigInt(sel.amount)*10000n&&digest(z.signedCashDigest)&&
+       Number.isSafeInteger(z.signedAt)&&z.signedAt<=z.now&&z.signedAt+5000>Math.max(z.now,Date.now()));
+ check(st.revision===sel.revision&&st.presetRevision===1&&
+       ((st.id===fixed&&st.amount===1500&&st.capital===4500)||
+        (st.id===stored&&cents(st.amount)&&st.capital===st.amount&&st.amount!==sel.amount)));
+ check(p.state==='APPROVED'&&p.executionAccountId===s.account&&p.createdBy===s.subject&&p.approvedBy===s.subject&&
+       p.championSelectedBy===s.subject&&p.entryLimitSource===version&&p.strategyVersion==='V1.3'&&
+       p.strategyParameterSetId==='v13-champion-2-c52-confirm53'&&p.strategyParameterHash===parameters&&
+       p.entryPolicyVersion==='v13-first-qualifying-cross-v2'&&p.entryTimeInForce==='IOC'&&
+       p.maxOpenPositions===1&&p.requireFullDepth===true&&p.maxEntryStakeCents===st.amount&&
+       p.maxEntryAllInCents===st.amount&&p.capitalLimitCents===st.capital&&p.maxDailyLossCents===st.capital&&
+       p.maxTotalLossCents===st.capital&&[p.maxQuoteAgeMs,p.maxFeeEvidenceAgeMs].every(n=>Number.isInteger(n)&&n>0&&n<=5000)&&
+       revision(p.version)&&p.version>=2&&p.supersedesPolicyId&&p.supersedesPolicyId!==p.id&&
+       /^class-v2-[0-9a-f]{40}-[0-9a-f]{64}$/.test(p.id)&&digest(z.proofDigest)&&p.id.endsWith('-'+z.proofDigest)&&
+       !!p.championSelectionReviewId&&digest(p.championSelectionEvidenceHash)&&
+       p.approvedAt&&p.championSelectedAt&&p.championSelectedAt<=p.approvedAt&&p.approvedAt.getTime()<=z.now&&
+       digest(p.policyHash)&&p.policyHash===policyHash(p));
+ check(h.name===hold&&h.ownerId===s.subject&&h.accountId===s.account&&h.policyId===p.id&&h.policyHash===p.policyHash);
+ check(p.feePolicyVersion==='owner_attested_historical_terms_v1'&&p.feeFormulaVersion==='standard-quadratic-0.07-v1'&&
+       m.mode==='OWNER_ATTESTED_HISTORICAL_BASELINE'&&m.source===baseline&&m.policyHash===p.policyHash&&
+       m.owner===s.subject&&m.account===s.account&&m.bindingVerified===true&&m.entryRevoked===false&&
+       m.monitor==='unchanged'&&typeof m.capture==='string'&&/^[1-9][0-9]*$/.test(m.capture)&&
+       /^[a-f0-9]{40}$/.test(m.release)&&uuid(m.id)&&p.feeSourceUrl==='strata-durable-owner-fee://'+m.id);
+}
+function context(s:Session,z:State,sel:Selection,nonce:string,issued:number,expires:number){
+ return hash({change,approval,feeConsent,sel,nonce,issued,expires,owner:s.subject,account:s.account,
+  session:s.sessionDigest,expiry:s.expiresMs,sha:z.sha,issuer:z.issuerDigest,custody:z.custody,end:z.custodyExpires,
+  policy:z.policy.policyHash,prior:z.proofDigest,model:z.model.id,origin:z.model.release,source:z.model.source,
+  publication:z.model.capture,cutoff:z.model.expires,stake:z.stake.amount,preset:z.stake.id,revision:z.accountRevision,
+  fence:z.fence,epoch:z.epoch,credentials:z.credentialBinding,execution:z.executionFingerprint,cash:z.cashMicros,signed:z.signedCashDigest,signedAt:z.signedAt});
+}
+type Proposal=Readonly<{selection:Selection;prior:State;next:Policy;owner:string;account:string;
+  approval:string;feeConsent:string;change:string;previewDigest:string;sessionDigest:string;nonce:string;
+  decision:string;proofText:string;issued:number;expires:number;commissioningDigest:string}>;
+export function heldStakeIssuer(port:Port){
+ const pending=new Map<string,{sel:Selection;nonce:string;issued:number;expires:number}>();
+ const none={tradingAuthorized:false,releaseAuthorized:false} as const;
+ return {
+  async preview(s:Session,body:unknown){
+   const sel=readWallet(body),z=await port.snapshot(s);verify(s,z,sel);
+   for(const [id,p] of pending)if(p.expires<=Date.now())pending.delete(id);
+   check(pending.size<128);
+   const nonce=randomUUID(),issued=z.now,expires=Math.min(z.signedAt+5000,z.model.expires,s.expiresMs,z.custodyExpires);
+   const previewDigest=context(s,z,sel,nonce,issued,expires);
+   pending.set(previewDigest,{sel,nonce,issued,expires});
+   return Object.freeze({...none,previewDigest,expires,previous:z.stake.amount,...sel,allInCents:sel.amount,
+    includesFees:true,capitalCents:sel.amount,hold,scoutCents:52,confirmCents:53,lossHistoryCutoff:false,
+    maxOpenPositions:1,feeSource:z.model.source,feeMode:z.model.mode,feeFormula:z.policy.feeFormulaVersion,
+    confirmation:approval,modelConsent:feeConsent,stakeConsent:change});
+  },
+  async confirm(s:Session,body:unknown){
+   shape(body,'confirmation,modelConsent,previewDigest,stakeConsent');
+   const d=body.previewDigest;
+   check(typeof d==='string'&&digest(d)&&body.confirmation===approval&&body.modelConsent===feeConsent&&body.stakeConsent===change);
+   const offer=pending.get(d);check(offer&&offer.expires>Date.now());
+   pending.delete(d);
+   return port.serializable(s,async tx=>{
+    const z=await tx.inspect(),{sel,nonce,issued,expires}=offer;
+    verify(s,z,sel);
+    check(z.now>=issued&&z.now<expires&&context(s,z,sel,nonce,issued,expires)===d);
+    const p=z.policy,amount=sel.amount;
+    const bound={
+      account:s.account,owner:s.subject,version,previous:p.id,hash:p.policyHash,sha:s.sha,
+      previousDecision:z.proofDigest,custody:s.custody,source:s.issuerDigest,nonce,aal:'aal2',action:'approve',
+      confirmation:approval,modelConsent:feeConsent,stakeConsent:change,previewDigest:d,sessionDigest:s.sessionDigest,
+      issued:new Date(issued).toISOString(),entryCents:amount,capitalCents:amount,presetId:stored,presetRevision:1,
+      stakeRevision:sel.revision+1,selectedPresetId:wallet,allInCents:amount,allocationPercent:100,
+      previousModel:z.model.id,successorModel:nonce,modelOrigin:z.model.release,feeDigest:baseline,
+      feeVersion:p.feePolicyVersion,formula:p.feeFormulaVersion,feeMs:p.maxFeeEvidenceAgeMs,
+      previousFeeMs:p.maxFeeEvidenceAgeMs,feeConsent:null,quoteMs:p.maxQuoteAgeMs,brtiMs:3000,
+      champion:p.strategyParameterSetId,parameters,scoutMicros:520000,confirmMicros:530000,hold,
+      observedOffer:'IMMUTABLE_QUALIFICATION',sizing:'WORST_PRICE_ALL_IN',timeInForce:'IOC',
+      native:'ONE_DISTINCT_SIGNED_TERMINAL_ZERO_SAME_CLASS',epoch:z.epoch,execution:z.executionFingerprint,
+      fencingToken:z.fence,cashDigest:z.signedCashDigest,publicationCapture:z.model.capture
+    };
+    const proofText=await tx.prepare(Object.freeze(bound));
+    const proof=JSON.parse(proofText);
+    check(Object.entries(bound).every(([k,v])=>Object.hasOwn(proof,k)&&proof[k]===v)&&
+          !Object.hasOwn(proof,'successorConsent')&&Date.now()<expires);
+    const decision=createHash('sha256').update(proofText).digest('hex');
+    const next={...p,id:'class-v2-'+s.sha+'-'+decision,version:p.version+1,supersedesPolicyId:p.id,
+     maxEntryStakeCents:amount,maxEntryAllInCents:amount,capitalLimitCents:amount,maxDailyLossCents:amount,
+     maxTotalLossCents:amount,feeSourceUrl:'strata-durable-owner-fee://'+nonce,approvedAt:new Date(z.now)};
+    next.policyHash=policyHash(next);
+    Object.freeze(next);
+    const commissioningDigest=hash({accountId:s.account,fingerprint:z.executionFingerprint,fee:baseline,policyId:next.id});
+    const v=await tx.record({selection:sel,prior:z,next,owner:s.subject,account:s.account,approval,feeConsent,change,
+      previewDigest:d,sessionDigest:s.sessionDigest,nonce,decision,proofText,issued,expires,commissioningDigest});
+    check(v.policyHash===next.policyHash&&v.policy.policyHash===next.policyHash&&policyHash(v.policy)===next.policyHash&&
+       v.policy.executionAccountId===s.account&&v.policyId===next.id&&v.revision===sel.revision+1&&v.decision===decision&&
+       v.modelId===nonce&&v.retired===true&&v.armInvalidated===true&&v.commissioningDigest===commissioningDigest&&
+       v.heldPolicyHash===next.policyHash&&v.amount===amount&&v.presetId===stored&&v.priorApprovalRevoked===true&&
+       v.authority==='NONE'&&Number.isSafeInteger(v.now)&&v.now>=z.now&&Math.max(Date.now(),v.now)<expires);
+    return Object.freeze({...none,recorded:true,revision:v.revision,policyHash:v.policyHash,amount,presetId:v.presetId});
+   });
+  }
+ };
+}
