@@ -139,7 +139,7 @@ async function executeClaimedDurableFeeMigration(ownerId:string,raw:unknown,deps
    return fail('authenticated_exchange_history_incomplete');
  let expected:Request[];
  try{expected=currentExpectedHistoryRequests(history!,mapped);}catch{return fail('retained_zero_fill_history_unverified');}
- if((history!.retainedZeroFillOrders?.length||history!.economicDischarges?.length)&&feeds.historicalCoverageComplete!==true)
+ if((history!.reviewedZeros?.length||history!.retainedZeroFillOrders?.length||history!.economicDischarges?.length)&&feeds.historicalCoverageComplete!==true)
    return fail('authenticated_exchange_history_incomplete');
  const flat=v3MigrationFlatHistoryCheck(mapped,expected);
  if(!flat.ok)return fail(flat.reason);
