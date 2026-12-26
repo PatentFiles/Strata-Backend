@@ -274,6 +274,29 @@ export async function inspectOwnerSignedExchangeReleaseProof(
    historyDigest:history!.historyDigest,snapshotDigest:maintenanceDigest(mapped)});
  }
  const blockedReasons:string[]=[];
+ // Compare the exact same event keys as commissioning. This branch is only
+ // exposed to the authenticated owner diagnostic, never to the collector.
+ if(audit && !collecting && exchangeFlat && cashMatch){
+  try {
+   const events=(await db.query("SELECT event_id,digest,payload FROM public.v13_production_event WHERE account_id=$1 ORDER BY event_id LIMIT 3001",[account.id])).rows;
+   const signed=[...mapped.fills.map(f=>({key:'fill:'+f.id,value:f})),...mapped.settlements.map(s=>({key:'settlement:'+s.id,value:s}))];
+   const byKey=new Map(signed.map(e=>[e.key,e.value] as const));
+   const local=new Set(events.map(e=>String(e.event_id)));
+   const missing=events.filter(e=>!byKey.has(String(e.event_id)));
+   const extra=signed.filter(e=>!local.has(e.key));
+   const changed=events.filter(e=>byKey.has(String(e.event_id))&&maintenanceDigest(byKey.get(String(e.event_id)))!==e.digest);
+   if(events.length>=3001||missing.length||extra.length||changed.length||byKey.size!==signed.length||local.size!==events.length){
+    blockedReasons.push(`audit_ledger_${events.length}_signed_fills_${mapped.fills.length}_settlements_${mapped.settlements.length}_ledger_only_${missing.length}_signed_only_${extra.length}_changed_${changed.length}`);
+    const label=(key:string,p:unknown)=>{
+     const m=(p as {market?:unknown}|null)?.market;
+     return (key.startsWith('fill:')?'fill_':'settlement_')+(typeof m==='string'&&/^KXBTC15M-[A-Z0-9-]{4,42}$/.test(m)?m:'unknown');
+    };
+    for(const [kind,items] of [['ledger',missing],['changed',changed]] as const)
+     for(const e of items.slice(0,5))blockedReasons.push(kind+'_'+label(String(e.event_id),e.payload));
+    for(const e of extra.slice(0,5))blockedReasons.push('signed_'+label(e.key,e.value));
+   }
+  }catch{blockedReasons.push('event_comparison_unavailable');}
+ }
  if(!exchangeFlat)blockedReasons.push(flat.ok?"exchange_flatness_unverified":flat.reason);
  // Existing Wallets shows only these fixed, account-safe reasons. A targeted
  // response never resolves a discrepancy with the complete signed history.
