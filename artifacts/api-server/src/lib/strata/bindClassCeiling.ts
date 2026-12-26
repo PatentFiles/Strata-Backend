@@ -1,6 +1,6 @@
 import {createHash} from "node:crypto";
 import {canonicalV13StrategyParameters, V13_CHAMPION_PARAMETER_SET} from "@workspace/v13-strategy";
-import {CLASS_IOC_V2, CLASS_HASH, matchesClassPolicy, type ClassExecutionCeiling} from "../v13ClassIocTerms";
+import {CLASS_IOC_V2, CLASS_HASH, championCashTerms, matchesClassPolicy, type ClassExecutionCeiling} from "../v13ClassIocTerms";
 import {computeV13LiveMoneyPolicyHash, type V13ApprovedLiveMoneyPolicy} from "../v13LiveMoneyRisk";
 import {validDirectAccountRoundingEvidence} from "./directAccountRoundingEvidence";
 import {controlledRunRules, policyDigest} from "./directRoundingReviewEvidence";
@@ -29,6 +29,7 @@ export function bindClassCeiling(p: V13ApprovedLiveMoneyPolicy, accountId: strin
   const executionCeilingMicros = s.signal === "SCOUT" ? Math.min(scoutMicros, params.scoutMaxOffer * 1e6)
     : s.signal === "CONFIRM" ? Math.min(confirmMicros, params.confirmMaxOffer * 1e6) : 0;
   const c: ClassExecutionCeiling = {
+    ...(championCashTerms(p.maxEntryStakeCents,p.capitalLimitCents,p.maxEntryAllInCents)?{approvedCashCents:p.maxEntryStakeCents}:{}),
     version: CLASS_IOC_V2, signal: s.signal, observedOffer: s.entry_offer, executionCeilingMicros,
     scoutMicros, confirmMicros, parameterSetId:s.strategy_parameter_set_id, parameterHash:s.strategy_parameter_hash,
     accountId, ownerId, policyId:p.id, policyHash:p.policyHash, releaseSha:sha,
