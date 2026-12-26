@@ -10,7 +10,8 @@ const FAIL='retained_zero_fill_history_unverified';
 export const ZERO_FILL_ARCHIVE_KIND='TERMINAL_ZERO_FILL_ARCHIVE_V1';
 export const ZERO_FILL_EXIT_ARCHIVE_KIND='TERMINAL_ZERO_FILL_EXIT_ARCHIVE_V1';
 export type RetainedZeroFillOrder={intentId:string;clientOrderId:string;orderId:string;requestDigest:string;
- archiveObservationId:string;archiveDigest:string;sourceObservationId:string;sourceSnapshotDigest:string;sourceObservedAtMs:number};
+ archiveObservationId:string;archiveDigest:string;sourceObservationId:string;sourceSnapshotDigest:string;sourceObservedAtMs:number;
+ priorLoss?:{settlement:Snapshot['settlements'][number];identityDigest:string}};
 
 /** Recover historical facts, never a current exchange response or no-send claim.
  * The entire original normalized snapshot must hash to an already persisted,
@@ -75,7 +76,11 @@ export function validateRetainedZeroFillOrder(intent:Row,receipt:Row,source:Row,
    quantity<=BigInt(String(parent.filled_hundredths))&&holding.length===1&&
    /^[1-9]\d*$/.test(holding[0]!.quantityHundredths)&&quantity<=BigInt(holding[0]!.quantityHundredths),FAIL);
  }
- return {intentId:String(intent.id),clientOrderId:request.clientOrderId,orderId:String(intent.exchange_order_id),requestDigest:digest(request),
+ const loss=snapshot.settlements.filter(s=>s.market===LOSS_MARKET);
+ const buys=snapshot.fills.filter(f=>f.market===LOSS_MARKET);
+ const priorLoss=loss.length===1&&digest(loss[0])===LOSS_DIGEST&&buys.length===1&&digest(buys[0])===BUY_DIGEST&&
+  snapshot.observedAtMs>=loss[0]!.occurredAtMs?{settlement:loss[0]!,identityDigest:digest(snapshot.identity)}:undefined;
+ return {...(priorLoss?{priorLoss}:{}),intentId:String(intent.id),clientOrderId:request.clientOrderId,orderId:String(intent.exchange_order_id),requestDigest:digest(request),
   archiveObservationId:String(receipt.id),archiveDigest:String(receipt.digest),sourceObservationId:String(source.id),
   sourceSnapshotDigest:String(s.fullSnapshotDigest),sourceObservedAtMs:snapshot.observedAtMs};
 }
@@ -175,4 +180,28 @@ export async function reviewedDecemberOrders(db:Query,account:string,intents:Row
   return {intentId:String(i.id),clientOrderId:i.client_order_id,orderId:i.exchange_order_id,
    requestDigest:digest(i.request),reviewTag:String(r.tag),sourceObservedAtMs:Date.parse('2026-12-20T18:34:40.303Z')};
  });
+}
+
+const LOSS_MARKET='KXBTC15M-26NOV031000-00';
+const LOSS_DIGEST='de99cbe021c39c6bdf5cc0ec3c5bdf59f950deacbd448f4bbdbf72bde2dc550a';
+const BUY_DIGEST='497ea4a5bc3799877af1ebff40fafb61dd7ff031fa936774b2803f631e0695ad';
+
+// Accounting projection only. Never modify the signed snapshot or its digest.
+// Each priorLoss comes from a fully checked immutable reconciliation above.
+export function accountingSettlements(history:{retainedZeroFillOrders?:RetainedZeroFillOrder[]},snapshot:Snapshot){
+ const proofs=(history.retainedZeroFillOrders??[]).filter(p=>p.priorLoss);
+ if(!proofs.length)return snapshot.settlements;
+ const prior=proofs[0]!.priorLoss!.settlement;
+ const current=snapshot.settlements.filter(s=>s.market===LOSS_MARKET||s.id===prior.id);
+ if(current.length){
+  requireProof(current.length===1&&digest(current[0])===LOSS_DIGEST,FAIL);
+  return snapshot.settlements;
+ }
+ const fills=snapshot.fills.filter(f=>f.market===LOSS_MARKET);
+ requireProof(snapshot.complete&&snapshot.authenticated&&snapshot.cashExact&&!snapshot.unexplainedCashActivity&&
+  new Set(proofs.map(p=>p.sourceObservationId)).size>=2&&
+  proofs.every(p=>p.sourceObservedAtMs<=snapshot.observedAtMs&&p.priorLoss!.identityDigest===digest(snapshot.identity)&&
+   digest(p.priorLoss!.settlement)===LOSS_DIGEST)&&fills.length===1&&digest(fills[0])===BUY_DIGEST&&
+  !snapshot.positions.some(p=>p.market===LOSS_MARKET),FAIL);
+ return [...snapshot.settlements,prior];
 }
