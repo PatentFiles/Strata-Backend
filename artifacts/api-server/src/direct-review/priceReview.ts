@@ -1,3 +1,4 @@
+import {championCashTerms} from "../lib/v13ClassIocTerms";
 import {randomUUID} from "node:crypto";
 import type {Pool,PoolClient} from "pg";
 import {controlledRunRules,isAccount,isDigest,matchesDiagnostic,policyDigest,retainedDiagnostic} from "../lib/strata/directRoundingReviewEvidence";
@@ -12,7 +13,14 @@ const modelConsent="BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1";
 const successorConsent="APPROVE_SAME_CHAMPION_TERMS_FOR_NEW_RELEASE_V1";
 const revoke="REVOKE_CHAMPION_CEILING_V2_KEEP_HOLD";
 const denied={ok:false,reason:"owner_policy_unavailable",reviewRecorded:false,releaseAuthorized:false,tradingAuthorized:false};
-const terms={scoutCents:52,confirmCents:53,entryCents:1500,capitalCents:4500};
+// Only disclose terms from the authenticated, hash-checked policy. The original
+// signal-to-class migration remains fixed. This never authorizes a stake change.
+export function reviewedChampionTerms(p:{maxEntryStakeCents:number;maxEntryAllInCents:number;capitalLimitCents:number},legacy:boolean){
+  const {maxEntryStakeCents:entryCents,maxEntryAllInCents:allIn,capitalLimitCents:capitalCents}=p;
+  const original=entryCents===1500&&capitalCents===4500&&allIn===1500;
+  if(!original&&(legacy||!championCashTerms(entryCents,capitalCents,allIn)))throw Error("scope");
+  return {scoutCents:52,confirmCents:53,entryCents,capitalCents};
+}
 type Policy=ReturnType<typeof decodePolicy>;
 type Session={subject:string;expiresMs:number;sessionBinding?:string};
 type Preview={owner:string;account:string;p:Policy;nonce:string;issued:string;until:number;action:"approve"|"revoke";
@@ -41,8 +49,7 @@ function validate(p:Policy,account:string,owner:string,fee:string,legacy:boolean
     p.championSelectedBy!==owner||p.createdBy!==owner||p.approvedBy!==owner||p.entryTimeInForce!=="IOC"||
     p.entryPolicyVersion!=="v13-first-qualifying-cross-v2"||p.strategyParameterSetId!=="v13-champion-2-c52-confirm53"||
     p.strategyParameterHash!=="314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161"||
-    !p.requireFullDepth||p.maxOpenPositions!==1||p.capitalLimitCents!==4500||p.maxEntryStakeCents!==1500||
-    p.maxEntryAllInCents!==1500||!(p.maxQuoteAgeMs>0&&p.maxQuoteAgeMs<=5000)||
+    !p.requireFullDepth||p.maxOpenPositions!==1||!(p.maxQuoteAgeMs>0&&p.maxQuoteAgeMs<=5000)||
     p.feeFormulaVersion!=="standard-quadratic-0.07-v1"||!isDigest(fee))throw Error("scope");
   const id="[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
   if(p.feePolicyVersion==="owner_attested_historical_terms_v1"&&fee==="c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601"&&
@@ -115,6 +122,7 @@ export function priceReview(db:Pool,scope:IssuerScope) {
         const successor=value.action==="approve"&&p.entryLimitSource===ceiling;
         const legacy=value.action==="approve"&&!successor;
         const feeMode=validate(p,account,owner,value.fee,legacy);
+        const terms=reviewedChampionTerms(p,legacy);
         const window=feeTerms(p,legacy);
         let successorScope:Preview["successor"];
         if(successor){
