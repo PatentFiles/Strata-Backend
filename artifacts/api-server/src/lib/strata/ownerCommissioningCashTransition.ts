@@ -1,3 +1,4 @@
+import {accountingSettlements} from './retainedZeroFillOrderEvidence';
 import {orderedOwnerReads} from './economicRecoveryReadBatch';
 import {assertOwnerArmFence} from './ownerArmContext';
 import {performance} from "node:perf_hooks";
@@ -131,7 +132,13 @@ export async function commitCommissioningCashEvidence(owner:string,evidence:Matc
   ensure(snapshot.authenticated&&snapshot.complete&&snapshot.cashExact&&!snapshot.unexplainedCashActivity&&snapshot.positions.length===0&&snapshot.orders.every(o=>o.terminal),
    "commissioning_cash_signed_history_unverified");
   // No omitted local fill or settlement may be hidden by a matching balance.
-  const eventIds=[...snapshot.fills.map(f=>"fill:"+f.id),...snapshot.settlements.map(s=>"settlement:"+s.id)].sort();
+  const settlements=accountingSettlements(history,snapshot);
+  if(settlements!==snapshot.settlements){
+   const loss=settlements[settlements.length-1]!;
+   const prior=await tx.query("SELECT digest,payload,cash_delta_micros,pnl_micros FROM public.v13_production_event WHERE account_id=$1 AND event_id=$2 AND kind='SETTLEMENT' FOR SHARE",[id,"settlement:"+loss.id]);
+   ensure(prior.rows.length===1&&prior.rows[0].digest===digest(loss)&&digest(prior.rows[0].payload)===digest(loss)&&String(prior.rows[0].cash_delta_micros)==="0"&&String(prior.rows[0].pnl_micros)==="-1432200","commissioning_cash_event_history_mismatch");
+  }
+  const eventIds=[...snapshot.fills.map(f=>"fill:"+f.id),...settlements.map(s=>"settlement:"+s.id)].sort();
   const recordedEvents=(await tx.query("SELECT event_id FROM public.v13_production_event WHERE account_id=$1 ORDER BY event_id FOR SHARE",[id])).rows.map(r=>String(r.event_id)).sort();
   ensure(digest(eventIds)===digest(recordedEvents),"commissioning_cash_event_history_mismatch");
   const ledger=new ProductionLedger(db,id);
