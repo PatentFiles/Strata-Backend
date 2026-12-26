@@ -29,6 +29,22 @@ async function gate(c:PoolClient, scope:IssuerScope, actor:string|null, account:
   return r.rows.length===1?r.rows[0].outcome:null;
 }
 
+// Only the pinned PostgreSQL gate supplies this object. A cash binding is
+// reconstructed on both preview and confirmation from the active receipt,
+// approved policy, stake revision and exact ARM attempt. A client amount is
+// never accepted. Preserve the original response contract for fixed runs.
+export function reviewedRunStake(run:Record<string,unknown>):boolean {
+  const cents=run.stakeCents;
+  const cash=["entryCents","capitalCents","presetId","presetRevision","stakeRevision"];
+  if(!cash.some(k=>Object.hasOwn(run,k)))return cents===1500;
+  return typeof cents==="number"&&Number.isSafeInteger(cents)&&cents>=500&&cents<=2_500_000&&
+    run.entryCents===cents&&run.capitalCents===cents&&
+    run.presetId==="strata-cash-all-in-no-loss-v1"&&run.presetRevision===1&&
+    typeof run.stakeRevision==="number"&&Number.isSafeInteger(run.stakeRevision)&&run.stakeRevision>=1&&
+    typeof run.policyId==="string"&&/^class-v2-[a-f0-9]{40}-[a-f0-9]{64}$/.test(run.policyId)&&
+    isDigest(run.policyHash)&&isDigest(run.feeDigest);
+}
+
 async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|null,body:unknown) {
   const deny=()=>refused("direct_review_scope_unavailable");
   const revoke=action==="revoke",confirm=action==="confirm"||revoke;
@@ -69,7 +85,7 @@ async function review(db:Pool,scope:IssuerScope,action:Action,session:Session|nu
     const previewDigest=current.previewDigest;
     if (!isDigest(previewDigest)) return deny();
     if (run && (!e.run || !isUser(e.run.requestId) || e.run.rules!==controlledRunRules ||
-      e.run.kind!=="DIRECT_OWNER_RUN_V2" || e.run.stakeCents!==1500 ||
+      e.run.kind!=="DIRECT_OWNER_RUN_V2" || !reviewedRunStake(e.run) ||
       e.run.releaseSha!==scope.binding.issuerRevision || !/^[1-9][0-9]*$/.test(e.run.epoch) ||
       (e.canApprove===true)===(e.canRevoke===true))) return deny();
     if (!confirm) return {

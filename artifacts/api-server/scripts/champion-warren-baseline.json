@@ -1,5 +1,5 @@
 {
-  "baseline": "c93f7858a13a2e41e450cbee5d543295f05f4680",
+  "baseline": "a742cc4b512261f63c18aa99a52b6238b551b90a",
   "files": [
     {
       "path": "lib/v13-strategy/src/index.ts",
@@ -60,7 +60,8 @@
     },
     {
       "path": "artifacts/api-server/src/lib/v13LiveMoneyEntryPreflight.ts",
-      "sha256": "e297c759abbd0dac622e06b603a5f5b442e6aefb0b8ea421218e772239292ed2"
+      "sha256": "fb299dace3df26c3012ba1722f6c279c5a0c57964dad4f4b7ffeb52cb6fb8a4f",
+      "previousSha256": "e297c759abbd0dac622e06b603a5f5b442e6aefb0b8ea421218e772239292ed2"
     }
   ],
   "approvedChampionUpdate": {

@@ -80,15 +80,19 @@ export const ownerClient=String.raw`"use strict";
   if(el("policy"))action("policy",async()=>{
     clear();const accountId=el("account").value.trim();
     const v=await request("policy/preview",{accountId});
+    const successor="previousRelease" in v||"successorConsent" in v;
+    const {entryCents,capitalCents}=v.terms;
+    const original=entryCents===1500&&capitalCents===4500;
+    const cash=(successor||v.action==="revoke"||v.action==="revoked")&&
+      Number.isSafeInteger(entryCents)&&entryCents>=500&&entryCents<=2500000&&capitalCents===entryCents;
     if(v.reviewRecorded!==false||v.accountId!==accountId||el("account").value.trim()!==accountId||
        v.reason!=="owner_policy_preview"||!Number.isSafeInteger(v.previewUntilMs)||
        v.previewUntilMs>Date.now()+121000||v.previewUntilMs<=Date.now()||
        !/^[a-f0-9]{40}$/.test(v.releaseSha)||!/^[a-f0-9]{64}$/.test(v.policyHash)||
        v.entryVersion!=="DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1"||
-       v.terms.scoutCents!==52||v.terms.confirmCents!==53||v.terms.capitalCents!==4500||v.terms.entryCents!==1500||
+       v.terms.scoutCents!==52||v.terms.confirmCents!==53||(!original&&!cash)||
        !["durable","reviewed"].includes(v.feeMode)||!["approve","revoke","revoked"].includes(v.action)||
        (v.action==="approve")!==!!v.confirmation||(v.action==="revoke")!==!!v.revocation)throw Error();
-    const successor="previousRelease" in v||"successorConsent" in v;
     if(successor&&(v.action!=="approve"||v.confirmation!=="APPROVE_CHAMPION_CEILING_V2_WITH_HOLD"||
        v.successorConsent!==successorConsent||typeof v.previousRelease!=="string"||
        typeof v.releaseSha!=="string"||!/^[a-f0-9]{40}$/.test(v.previousRelease)||v.previousRelease===v.releaseSha||
@@ -124,7 +128,8 @@ export const ownerClient=String.raw`"use strict";
         "This replaces the signal price limit on this release. The observed offer still qualifies the signal.",
       "One immediate-or-cancel order may pay up to 52¢ for SCOUT or 53¢ for CONFIRM. A 50¢ SCOUT may pay 52¢.",
       "Size at the maximum price including fees. A cheaper ask may fill fewer contracts than before. Require full depth.",
-      "$15 all-in per entry · $45 capital · Hold to settlement",
+      original?"$15 all-in per entry · $45 capital · Hold to settlement":
+        "$"+(entryCents/100).toFixed(2)+" all-in per entry · $"+(capitalCents/100).toFixed(2)+" capital · Hold to settlement",
       "BRTI up to 3 seconds · Quote up to "+v.quoteMs+" ms · Fee evidence up to "+v.feeMs+" ms",
       ...(v.feeConsent?["Current fee evidence limit 15,000 ms. Proposed limit 5,000 ms.",
         "Older evidence will block entry. Your fee formula, fee source and cash limits stay the same."]:[]),
@@ -143,7 +148,8 @@ export const ownerClient=String.raw`"use strict";
        v.reason!=="owner_decision_required"||!Number.isSafeInteger(v.previewUntilMs)||
        !Number.isSafeInteger(v.evidenceValidUntilMs)||v.previewUntilMs>Date.now()+121000)throw Error();
     const run=v.controlledRun;
-    if(run&&(!/^[a-f0-9]{40}$/.test(run.releaseSha)||!/^[a-f0-9]{64}$/.test(run.rules)||
+    if(run&&(!Number.isSafeInteger(run.stakeCents)||run.stakeCents<500||run.stakeCents>2500000||
+        !/^[a-f0-9]{40}$/.test(run.releaseSha)||!/^[a-f0-9]{64}$/.test(run.rules)||
         !/^[a-f0-9-]{36}$/.test(run.requestId)||!/^[1-9][0-9]*$/.test(run.epoch)||
         v.canApprove!==Boolean(v.confirmation)||v.canApprove===Boolean(v.revocation)))throw Error();
     view=v;el("review").hidden=false;el("revoke").hidden=!v.revocation;

@@ -138,10 +138,18 @@ export function preflightV13LiveMoneyEntry(
     askLevels: input.askLevels,
     retainQualifiedReference: input.retainQualifiedReference,
   };
-  if(input.sealQualifiedCeiling===true&&(!input.feeEvidence.cashRisk||!input.requireCashRisk||
-      input.noLossCap!==true||input.policy.capitalLimitCents!==4500||input.policy.maxEntryAllInCents!==1500||
-      input.policy.maxEntryStakeCents!==1500||configured!==1500))
-    return {ok:false,reason:"live_money_direct_ceiling_scope_unproven"};
+  if(input.sealQualifiedCeiling===true){
+    // matchesClassPolicy above binds a cash ceiling to this approved policy.
+    // Missing class evidence must never convert a legacy order into a cash order.
+    const cash=input.executionCeiling?.approvedCashCents;
+    const amountMatches=cash===undefined
+      ? input.policy.capitalLimitCents===4500&&input.policy.maxEntryAllInCents===1500&&
+        input.policy.maxEntryStakeCents===1500&&configured===1500
+      : configured===cash&&input.holdPolicyHash===input.policy.policyHash&&
+        budgetCents===cash&&input.feeEvidence.cashRisk?.policyHash===input.policy.policyHash;
+    if(!input.feeEvidence.cashRisk||!input.requireCashRisk||input.noLossCap!==true||!amountMatches)
+      return {ok:false,reason:"live_money_direct_ceiling_scope_unproven"};
+  }
   const plan=input.feeEvidence.cashRisk?planCashBoundEntry({...planInput,sealQualifiedCeiling:input.sealQualifiedCeiling,fee:input.feeEvidence,budgetCents,holdPolicyHash:input.holdPolicyHash}):planV13IocEntry(planInput);
   const cashRisk:V13EntryCashProof|undefined=plan.ok&&"cashRisk" in plan?plan.cashRisk as V13EntryCashProof:undefined;
   if (!plan.ok) {
