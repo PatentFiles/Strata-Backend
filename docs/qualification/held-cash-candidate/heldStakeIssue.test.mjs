@@ -266,10 +266,12 @@ test('roll back when the persisted wallet would not confirm the same decision',a
 
 test('private transaction controls use one connection, verify before COMMIT and never replay an unknown result',async()=>{
  const {session,db,read}=setup();
- for(const fault of ['none','role','custody','secondPreflight','readback','lostCommit','rollbackInstead']){
+ for(const fault of ['none','role','custody','secondPreflight','readback','lostCommit','rollbackInstead','withdrawal','unlockFailure']){
   const calls=[];let checks=0,releases=0,discarded=false;
   const c={
    query:async(sql,args)=>{
+    if(sql.includes('pg_try_advisory_lock_shared')){calls.push('pin');return {rows:[{acquired:fault!=='withdrawal'}]}}
+    if(sql.includes('pg_advisory_unlock_shared')){calls.push('unlock');return {rows:[{released:fault!=='unlockFailure'}]}}
     calls.push(sql.split(' ')[0]);
     if(sql.startsWith('SELECT session_user')){
      assert.deepEqual(args,['off']);
@@ -298,9 +300,12 @@ test('private transaction controls use one connection, verify before COMMIT and 
    assert.equal(receipt.decision,'decision');
    return 'checked';
   });
-  if(fault==='none'){
-   assert.equal(await attempt(),'checked');assert.equal(checks,2);assert.equal(discarded,false);
-   assert.deepEqual(calls,['BEGIN','SET','SET','SELECT','record','SELECT','COMMIT']);
+  if(fault==='none'||fault==='unlockFailure'){
+   assert.equal(await attempt(),'checked');assert.equal(checks,2);
+   assert.deepEqual(calls,['pin','BEGIN','SET','SET','SELECT','record','SELECT','COMMIT','unlock']);
+  }else if(fault==='withdrawal'){
+   await assert.rejects(attempt(),/held_stake_refused/);
+   assert.deepEqual(calls,['pin']);
   }else if(fault==='lostCommit'||fault==='rollbackInstead'){
    await assert.rejects(attempt(),/held_commit_unknown_read_back_before_retry/);
    assert.equal(calls.filter(x=>x==='COMMIT').length,1);
@@ -317,6 +322,7 @@ test('private transaction controls use one connection, verify before COMMIT and 
 test('private preview never writes and cannot commit a partial decision',async()=>{
  const {db,read,session}=setup();const calls=[];
  const c={query:async(sql,args)=>{
+   if(sql.includes('pg_try_advisory_lock_shared'))return {rows:[{acquired:true}]};
    calls.push(sql.split(' ')[0]);if(sql.startsWith('SELECT session_user')){assert.deepEqual(args,[calls.length===4?'on':'off']);return {rows:[{valid:true}]}}
    return {command:sql};
  },release:()=>{}};

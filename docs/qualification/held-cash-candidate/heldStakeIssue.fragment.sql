@@ -39,6 +39,12 @@ BEGIN
       AND slot.configured_at<=clock_timestamp() AND slot.valid_until>clock_timestamp() AND slot.revoked_at IS NULL);
  END IF;
  IF writing THEN
+   -- A transaction-scoped lock acquired after taking a snapshot is too late.
+   -- The reviewed host pins publication before BEGIN and destroys a connection
+   -- when it cannot prove release. Refuse a missing shared lock here too.
+   IF NOT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()
+     AND classid=1958371201::oid AND objid=1::oid AND objsubid=2 AND granted AND pg_locks.mode='ShareLock')
+   THEN RAISE EXCEPTION 'held_publication_unpinned'; END IF;
    -- STOP, cash writers and the final order check serialize on this account.
    PERFORM 1 FROM public.v13_production_account acct JOIN private.strata_direct_review_custody_v1 slot
       ON slot.account_id=acct.id AND slot.owner_user_id=acct.owner_user_id
@@ -62,6 +68,12 @@ BEGIN
    PERFORM 1 FROM public.v13_live_money_policy WHERE execution_account_id=p_account AND state='APPROVED' FOR UPDATE;
    PERFORM pg_advisory_xact_lock_shared(1958371201,1);
  END IF;
+ IF c.account_id IS DISTINCT FROM 'strata-account-'||left(encode(sha256(convert_to(
+     'strata:v13:'||c.provider_connection_id::text||':1:2','UTF8')),'hex'),24)
+   OR (SELECT count(*) FROM private.kalshi_connection_credentials k WHERE k.owner_user_id=p_subject
+     AND k.financial_account_id=c.financial_account_id AND k.revoked_at IS NULL
+     AND k.role IN ('restricted_execution','verification'))<>2
+ THEN RAISE EXCEPTION 'held_credential_ambiguous'; END IF;
  SELECT e.id::text AS exec_id,v.id::text AS verify_id,e.key_fingerprint AS execution,v.key_fingerprint AS verification,
     extract(epoch FROM e.verified_at)::text AS exec_at,extract(epoch FROM v.verified_at)::text AS verify_at
    INTO STRICT pair FROM private.strata_runtime_auth_user_v1 u
@@ -156,6 +168,45 @@ BEGIN
   JOIN private.strata_durable_historical_baseline b ON b.baseline_id=m.historical_baseline_id
   WHERE m.execution_account_id=p_account AND m.owner_user_id=p_subject AND m.approved_policy_hash=p.policy_hash
    AND p.fee_source_url='strata-durable-owner-fee://'||m.model_id::text AND m.official_source_digest=state_row.fee;
+ -- Confirm the active receipt was issued under the same custody or the
+ -- directly renewed, identical route and historical fee lineage.
+ PERFORM 1
+ FROM private.strata_direct_review_custody_v1 origin
+ JOIN public.v13_live_money_policy predecessor ON predecessor.id=prev.predecessor
+  AND predecessor.execution_account_id=p_account AND predecessor.policy_hash=prev.previous_hash
+  AND predecessor.state='REVOKED' AND predecessor.approved_by=p_subject::text
+ JOIN private.strata_durable_owner_fee_model old_fee
+  ON old_fee.model_id::text=prev.evidence->>'previousModel' AND old_fee.owner_user_id=p_subject
+  AND old_fee.execution_account_id=p_account AND old_fee.approved_policy_hash=predecessor.policy_hash
+  AND predecessor.fee_source_url='strata-durable-owner-fee://'||old_fee.model_id::text
+ JOIN private.strata_durable_owner_fee_state retired ON retired.model_id=old_fee.model_id AND retired.entry_revoked
+ JOIN private.strata_durable_owner_fee_model active_fee
+  ON active_fee.model_id=source_model AND active_fee.model_id<>old_fee.model_id
+  AND active_fee.model_id::text=prev.evidence->>'successorModel'
+  AND active_fee.release_commit_sha=prev.evidence->>'modelOrigin'
+  AND active_fee.historical_baseline_id=prev.evidence->>'baseline'
+  AND old_fee.release_commit_sha=active_fee.release_commit_sha AND old_fee.approved_at<=prev.confirmed_at
+  AND old_fee.source_capture_id IS NULL AND NOT old_fee.genuine_source_verified
+  AND old_fee.source_kind=active_fee.source_kind AND old_fee.confirmation=active_fee.confirmation
+  AND old_fee.policy_version=active_fee.policy_version AND old_fee.formula_version=active_fee.formula_version
+  AND old_fee.effective_date=active_fee.effective_date AND old_fee.historical_baseline_id=active_fee.historical_baseline_id
+  AND old_fee.official_source_digest=active_fee.official_source_digest
+ WHERE origin.id::text=prev.evidence->>'custody' AND origin.account_id=p_account AND origin.owner_user_id=p_subject
+  AND origin.execution_fingerprint=c.execution_fingerprint AND origin.verification_fingerprint=c.verification_fingerprint
+  AND origin.financial_account_id=c.financial_account_id AND origin.provider_connection_id=c.provider_connection_id
+  AND origin.configured_at<=prev.confirmed_at AND prev.confirmed_at<origin.valid_until
+  AND (origin.id=c.id OR (origin.valid_until<=origin.revoked_at AND origin.revoked_at=c.configured_at))
+  AND origin.service_binding->>'issuerRevision'=prev.release_sha
+  AND origin.service_binding->>'issuerSourceDigest'=prev.evidence->>'source'
+  AND origin.service_binding-ARRAY['issuerRevision','issuerSourceDigest']=c.service_binding-ARRAY['issuerRevision','issuerSourceDigest']
+  AND prev.evidence @> routing AND prev.evidence->>'execution'=pair.execution
+  AND prev.evidence->>'documentation'=p_binding->>'documentationPolicyDigest'
+  AND prev.evidence->>'diagnostic'=diagnostic->>'receiptDigest'
+  AND prev.evidence->>'feeDigest'=state_row.fee AND prev.evidence->>'feeVersion'=p.fee_policy_version
+  AND prev.evidence->>'formula'=p.fee_formula_version
+  AND prev.evidence->>'rules'=encode(sha256(convert_to('DIRECT_OWNER_RUN_V2:1:2:CHAMPION:NATIVE_ZERO:'||
+         (p_binding->>'documentationPolicyDigest'),'UTF8')),'hex');
+ IF NOT FOUND THEN RAISE EXCEPTION 'held_prior_chain_unverified'; END IF;
  snapshot_ms:=floor(extract(epoch FROM clock_timestamp())*1000)::bigint;
  expiry_ms:=floor(extract(epoch FROM c.valid_until)*1000)::bigint;
  IF mode IN ('snapshot','locked') THEN
@@ -256,6 +307,7 @@ BEGIN
      AND key_fingerprint=proof->>'execution' AND commissioned AND subaccount=1 AND exchange_index=2
      AND blocked_reason IS NULL AND cash_precision_verified AND reserved_micros=0
      AND cash_micros>=amount::bigint*10000 AND evidence_digest=proof->>'cashDigest'
+     AND revision::text=state_row.revision AND cash_micros::text=state_row.cash
      AND reconciled_at=state_row.reconciled_at AND reconciled_at+interval '5 seconds'>clock_timestamp()
      AND owner_held_policy=jsonb_build_object('name','HOLD_TO_SETTLEMENT_V1','ownerId',p_subject,
        'accountId',p_account,'policyId',p.id,'policyHash',p.policy_hash) FOR UPDATE;

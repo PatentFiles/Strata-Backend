@@ -51,6 +51,30 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
       AND p.proname IN ('strata_class_intent_guard','strata_native_zero_source_guard',
         'strata_native_zero_registered','strata_review_policy_guard')`);
    assert.equal(guard.rows[0].n,4);
+   // A publisher already holding the exclusive lock must exclude the save
+   // before its serializable snapshot. Rollback/disconnect releases every lock.
+   const peer=new Client({connectionString:process.env.V13_DISPOSABLE_DATABASE_URL});
+   await peer.connect();
+   try{
+    await peer.query("BEGIN");
+    const left=await peer.query("SELECT pg_try_advisory_xact_lock(1958371201,1) AS held");
+    assert.equal(left.rows[0].held,true);
+    const refused=await db.query("SELECT pg_try_advisory_lock_shared(1958371201,1) AS held");
+    assert.equal(refused.rows[0].held,false);
+    await peer.query("ROLLBACK");
+    const pinned=await peer.query("SELECT pg_try_advisory_lock_shared(1958371201,1) AS held");
+    assert.equal(pinned.rows[0].held,true);
+    await peer.query("BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE");
+    const visible=await peer.query(`SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()
+      AND classid=1958371201::oid AND objid=1::oid AND objsubid=2 AND granted AND pg_locks.mode='ShareLock') AS held`);
+    assert.equal(visible.rows[0].held,true);
+    const withdraw=await db.query("SELECT pg_try_advisory_xact_lock(1958371201,1) AS held");
+    assert.equal(withdraw.rows[0].held,false);
+    await peer.query("ROLLBACK");
+    const released=await peer.query("SELECT pg_advisory_unlock_shared(1958371201,1) AS done");
+    assert.equal(released.rows[0].done,true);
+   }finally{await peer.end()}
+   console.log("HELD_PUBLICATION_PG17: publisher and pre-snapshot save exclude each other on separate sessions");
    // Rehearse only the SAVE audit section on a temporary history table.
    // No grant or signed evidence is synthesized for a real account.
    const fragment=read("heldStakeIssue.fragment.sql");

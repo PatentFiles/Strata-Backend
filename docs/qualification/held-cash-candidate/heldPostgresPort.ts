@@ -37,9 +37,19 @@ async function privateSession(c:PoolClient,s:Session,write:boolean,gate:Gate){
 // A lost reply must prompt an independent authenticated read, never a replay.
 export function heldPostgresPort(pool:Pick<Pool,'connect'>,gate:Gate):Port {
  async function run<T>(s:Session,write:boolean,work:(c:PoolClient,deadline:(until:number)=>void)=>Promise<T>):Promise<T>{
-  let c:PoolClient|undefined,open=false,committing=false,discard=false,until=0;
+  let c:PoolClient|undefined,open=false,committing=false,discard=false,publication=false,until=0;
   try{
    c=await pool.connect();
+   // Pin the publication BEFORE the first serializable snapshot. Acquiring
+   // this lock after BEGIN could allow a concurrent withdrawal to commit
+   // while the save continues reading a pre-withdrawal snapshot.
+   if(write){
+    const locked=await c.query(`SELECT CASE WHEN session_user='strata_direct_review_service'
+     AND current_user=session_user THEN pg_try_advisory_lock_shared(1958371201,1)
+     ELSE false END AS acquired`);
+    requireValid(locked.rows.length===1&&locked.rows[0].acquired===true);
+    publication=true;
+   }
    await c.query('BEGIN ISOLATION LEVEL SERIALIZABLE '+(write?'READ WRITE':'READ ONLY'));
    open=true;
    await c.query("SET LOCAL lock_timeout='1500ms'");
@@ -67,6 +77,11 @@ export function heldPostgresPort(pool:Pick<Pool,'connect'>,gate:Gate):Port {
   }finally{
    if(c){
     if(open&&!committing)try{await c.query('ROLLBACK')}catch{discard=true}
+    // Never return a pooled session with a retained or uncertain lock.
+    if(publication&&!discard)try{
+     const unlocked=await c.query('SELECT pg_advisory_unlock_shared(1958371201,1) AS released');
+     if(unlocked.rows.length!==1||unlocked.rows[0].released!==true)discard=true;
+    }catch{discard=true}
     c.release(discard);
    }
   }

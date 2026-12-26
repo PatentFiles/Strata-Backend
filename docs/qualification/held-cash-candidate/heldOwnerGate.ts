@@ -20,7 +20,7 @@ type Host=Readonly<{
  refreshPreview:(s:Session)=>Promise<void>;
  refresh:Gate['refresh'];
 }>;
-const heldSource='27e9535b833797daf02f187c9680eabeb51c47a3a6f0331b766af2b8af4d3994';
+const heldSource='796b0bc4e7a0fd2fc1b5a4a46955e10a076bc5420605e52430647c67ec74277a';
 const runSource='e8524fabf22f0684936d5867990d5b140746f806d611a15865b5dffc32973d3b';
 function requireTrue(ok:unknown):asserts ok {if(ok!==true)throw Error('held_stake_refused')}
 
