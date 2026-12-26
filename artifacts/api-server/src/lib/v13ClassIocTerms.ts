@@ -11,6 +11,7 @@ export const CLASS_IOC_V2 = "DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:
 export const CLASS_SET = "v13-champion-2-c52-confirm53";
 export const CLASS_HASH = "314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161";
 export type ClassExecutionCeiling = Readonly<{
+  approvedCashCents?:number;
   version: typeof CLASS_IOC_V2;
   signal: V13ExecutionSignal;
   observedOffer: number;
@@ -47,6 +48,15 @@ export function matchesClassTerms(c: ClassExecutionCeiling, signal: V13Execution
   return c.executionCeilingMicros === cap && offer <= cap / 1e6;
 }
 
+export function championCashTerms(cents:number,capital:number,allIn:number){
+ return Number.isSafeInteger(cents)&&cents>=500&&cents<=2500000&&capital===cents&&allIn===cents;
+}
+export function championBudget(c:ClassExecutionCeiling|undefined){
+ if(c?.approvedCashCents===undefined)return 1500;
+ const x=c.approvedCashCents;
+ if(!championCashTerms(x,x,x))throw Error("invalid_champion_cash_budget");
+ return x;
+}
 export function matchesClassPolicy(c: ClassExecutionCeiling | undefined, p: V13ApprovedLiveMoneyPolicy): boolean {
   return !!c && matchesClassTerms(c, c.signal, c.observedOffer) && p.state === "APPROVED" &&
     p.version >= 2 && !!p.supersedesPolicyId && p.supersedesPolicyId !== p.id &&
@@ -59,7 +69,9 @@ export function matchesClassPolicy(c: ClassExecutionCeiling | undefined, p: V13A
     p.strategyParameterHash === c.parameterHash && p.entryTimeInForce === "IOC" && p.requireFullDepth &&
     p.createdBy === c.ownerId && p.approvedBy === c.ownerId && p.championSelectedBy === c.ownerId &&
     p.id === c.policyId && !!p.policyHash && p.policyHash === c.policyHash &&
-    p.capitalLimitCents === 4500 && p.maxEntryStakeCents === 1500 && p.maxEntryAllInCents === 1500 &&
+    (c.approvedCashCents===undefined
+      ? p.capitalLimitCents===4500 && p.maxEntryStakeCents===1500 && p.maxEntryAllInCents===1500
+      : c.approvedCashCents===p.maxEntryStakeCents && championCashTerms(c.approvedCashCents,p.capitalLimitCents,p.maxEntryAllInCents)) &&
     p.maxOpenPositions === 1 && p.maxQuoteAgeMs > 0 && p.maxQuoteAgeMs <= 5000 &&
     p.maxFeeEvidenceAgeMs > 0 && p.maxFeeEvidenceAgeMs <= 5000;
 }
