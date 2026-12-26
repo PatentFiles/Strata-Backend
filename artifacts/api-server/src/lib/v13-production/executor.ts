@@ -1,3 +1,4 @@
+import {championBudget} from '../v13ClassIocTerms';
 import {inspectionBudget,type CommittedInspection} from "../strata/committedRecrossInspection";
 import {refusedAskMicros} from "./championPriceRefusal";
 import {flexShadowRequested,readFlexShadowEntry,refuseUnpinnedShadow,rejectUnapprovedFlex} from "../strata/flexShadow";
@@ -948,7 +949,7 @@ export class ProductionExecutor {
          source.brti&&isCurrentDecisionBrti(source.brti)&&validEntryCashRisk(book.fee)&&
          book.fee.cashRisk.marketTicker===source.market_ticker&&book.fee.cashRisk.side===side&&
          book.fee.cashRisk.policyHash===p.policyHash&&money(a.reserved_micros)===0n&&
-         Number(b.open)===0&&money(b.basis)===0n&&capital>=15000000n&&stake.cents===1500){
+         Number(b.open)===0&&money(b.basis)===0n&&capital>=BigInt(stake.cents)*10000n&&stake.cents===championBudget(executionCeiling)){
         const ask=refusedAskMicros(book,executionCeiling,p,this.now());
         if(ask!==null){
           // Nothing has been reserved or submitted. Speculative public metadata
@@ -970,8 +971,8 @@ export class ProductionExecutor {
         book.fee.cashRisk.policyHash===p.policyHash,"production_cash_risk_identity_invalid");
       if(pending){
         requireProof(this.#nativeZero&&direct&&this.authorizeFinalEntry&&invocationActive?.()&&
-          holdPolicyHash===p.policyHash&&p.capitalLimitCents===4500&&p.maxEntryAllInCents===1500&&
-          p.maxEntryStakeCents===1500&&stake.cents===1500&&pf.plannedAllInCents<=1500&&
+          holdPolicyHash===p.policyHash&&!!executionCeiling&&p.maxEntryAllInCents===stake.cents&&
+          p.maxEntryStakeCents===stake.cents&&stake.cents===championBudget(executionCeiling)&&pf.plannedAllInCents<=stake.cents&&
           pf.cashRisk?.holdPolicyHash===p.policyHash&&pf.cashRisk?.reservedExitFeeCents===0,
           "native_recross_risk_or_activation_changed");
         await this.#nativeZero.assertLocked(tx,a,pending,p.policyHash!,this.now(),undefined,executionCeiling);
@@ -1439,8 +1440,8 @@ export class ProductionExecutor {
             requireProof(!!a.owner_user_id&&a.owner_user_id===this.accountOwnerUserId&&i.account_id===a.id&&
               pinnedCash?.version===DIRECT_ENTRY_CASH_RISK_VERSION&&pinnedCash.holdPolicyHash===p.policyHash,
               "direct_class_owner_changed");
-            requireProof(i.decision.noLossCap===true&&i.decision.configuredStakeCents===1500&&
-              i.decision.riskPresetId===FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID&&
+            requireProof(i.decision.noLossCap===true&&i.decision.configuredStakeCents===championBudget(terms)&&
+              i.decision.riskPresetId===(terms.approvedCashCents===undefined?FIXED_FIFTEEN_NO_LOSS_CAP_PRESET_ID:CASH_ALL_IN_NO_LOSS_CAP_PRESET_ID)&&
               i.request.limitMicros===terms.executionCeilingMicros,"direct_class_plan_changed");
             requireProof(canonical(bindClassCeiling(p,a.id,a.owner_user_id,origin,stored.fee.cashRisk))===canonical(terms),
               "direct_class_scope_changed");
@@ -1449,7 +1450,7 @@ export class ProductionExecutor {
               requireProof(typeof n==="number"&&n===pinnedCash.contracts&&
                 canonical(bindClassCeiling(p,a.id,a.owner_user_id,origin,book.fee.cashRisk))===canonical(terms)&&
                 i.capability_digest===digest({id:i.id,request:i.request,decision:i.decision,policyHash:i.policy_hash,fee:i.fee_fingerprint})&&
-                ProductionExecutor.#wireCashAndDepth(stored,book,n,pinnedCash,i.reserved_micros,i.request.limitMicros,1500),
+                ProductionExecutor.#wireCashAndDepth(stored,book,n,pinnedCash,i.reserved_micros,i.request.limitMicros,championBudget(terms)),
                 "direct_class_wire_terms_changed");
             }
           };
