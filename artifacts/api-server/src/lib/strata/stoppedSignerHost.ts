@@ -3,8 +3,9 @@
 import {createHash, generateKeyPairSync} from 'node:crypto';
 import type {Pool,PoolClient} from 'pg';
 import {BUILD_PROVENANCE} from '../buildProvenance';
-import {collectStoppedEvidence, type SignerChallenge} from './stoppedSignerEvidence';
+import {prepareStoppedEvidence, type SignerPreparation, type SignerChallenge} from './stoppedSignerEvidence';
 
+const prepChannel='strata_stopped_prepare_v1';
 const channel='strata_stopped_signer_v1';
 const ttl=30*60_000;
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -26,6 +27,12 @@ function authority(){
  return {revision:b!.revision!,deployment:e.RAILWAY_DEPLOYMENT_ID!};
 }
 
+const readPreparation=`SELECT plan,revision,deployment::text,account,owner_id::text AS owner,
+ epoch::text,policy,stake_revision::text AS "stakeRevision",stake_cents::text AS "stakeCents",
+ scope,created_ms::text AS "createdMs" FROM private.stopped_prepare_v1
+ WHERE deployment=$1::uuid AND revision=$2 AND spki=$3
+ AND floor(extract(epoch FROM clock_timestamp())*1000)-created_ms BETWEEN 0 AND 19999 LIMIT 2`;
+
 const readRequest=`SELECT nonce::text,plan,revision,deployment::text,account,owner_id::text AS owner,
  epoch::text,policy,stake_revision::text AS "stakeRevision",stake_cents::text AS "stakeCents",
  scope,created_ms::text AS "createdMs" FROM private.stopped_signer_request_v1
@@ -39,7 +46,8 @@ async function serve(pool:Pool){
  const db:PoolClient=await pool.connect();
  let timer:ReturnType<typeof setTimeout>|undefined,failed=false,signal:()=>void=()=>{};
  const failure=()=>{failed=true;signal()};
- const wake=(m:{channel:string})=>{if(m.channel===channel)signal()};
+ let waiting=prepChannel;
+ const wake=(m:{channel:string})=>{if(m.channel===waiting)signal()};
  db.on('error',failure);
  try{
    const label='strata-api:'+deployment;
@@ -53,6 +61,9 @@ async function serve(pool:Pool){
      AND NOT has_any_column_privilege(session_user,'private.stopped_signer_request_v1','INSERT,UPDATE')
      AND NOT has_any_column_privilege(session_user,'private.stopped_signer_claim_v1','INSERT,UPDATE')
      AND NOT has_any_column_privilege(session_user,'private.stopped_signer_consumed_v1','INSERT,UPDATE')
+     AND NOT has_any_column_privilege(session_user,'private.stopped_prepare_v1','INSERT,UPDATE')
+     AND has_column_privilege(session_user,'private.stopped_prepare_ready_v1','plan','INSERT')
+     AND NOT has_any_column_privilege(session_user,'private.stopped_prepare_ready_v1','UPDATE')
      AS ready`);
    check(ready.rowCount===1&&ready.rows[0]?.ready===true);
    // A connection label scopes wakeups. It is never an authentication factor.
@@ -62,6 +73,7 @@ async function serve(pool:Pool){
    const publicDigest=createHash('sha256').update(spki,'hex').digest('hex');
    const notified=new Promise<void>(resolve=>{signal=resolve;timer=setTimeout(failure,ttl);timer.unref()});
    db.on('notification',wake);
+   await db.query('LISTEN strata_stopped_prepare_v1');
    await db.query('LISTEN strata_stopped_signer_v1');
    const boot=await db.query(`INSERT INTO private.stopped_signer_boot_v1(deployment,revision,spki)
      VALUES($1::uuid,$2,$3)`,[deployment,revision,spki]);
@@ -70,10 +82,32 @@ async function serve(pool:Pool){
    await notified;
    check(!failed);
    authority();
+   const pre=await db.query<SignerPreparation>(readPreparation,[deployment,revision,spki]);
+   const p=pre.rows[0];
+   check(pre.rowCount===1&&p?.deployment===deployment&&p.revision===revision&&!failed);
+   const finish=await prepareStoppedEvidence(p,db);
+   authority();
+   check(!failed&&db.getTransactionStatus()==='I');
+   waiting=channel;
+   const issued=new Promise<void>(resolve=>{signal=resolve});
+   const expires=setTimeout(failure,Math.max(1,Number(p.createdMs)+20000-Date.now()));
+   expires.unref();
+   try{
+     const marked=await db.query(`INSERT INTO private.stopped_prepare_ready_v1(deployment,plan,scope)
+       SELECT deployment,plan,scope FROM private.stopped_prepare_v1
+        WHERE deployment=$1::uuid AND revision=$2 AND spki=$3 AND plan=$4 AND scope=$5
+        AND floor(extract(epoch FROM clock_timestamp())*1000)-created_ms BETWEEN 0 AND 19999`,
+        [deployment,revision,spki,p.plan,p.scope]);
+     check(marked.rowCount===1&&!failed);
+     console.info(JSON.stringify({event:'stopped_signer_prepared',revision,deployment,execution:'NONE'}));
+     await issued;
+     check(!failed);
+   }finally{clearTimeout(expires)}
+   authority();
    const request=await db.query<SignerChallenge>(readRequest,[deployment,revision,spki]);
    check(request.rowCount===1&&request.rows[0]?.revision===revision&&request.rows[0].deployment===deployment);
    const c=request.rows[0]!;
-   const evidence=await collectStoppedEvidence(c,db,key.privateKey);
+   const evidence=await finish(c,key.privateKey);
    authority();
    check(!failed&&db.getTransactionStatus()==='I');
    const saved=await db.query(`INSERT INTO private.stopped_signer_observation_v1(nonce,observed_ms,history,snapshot,signature)
@@ -91,7 +125,12 @@ async function serve(pool:Pool){
  }
 }
 
-export function startStoppedSigner(pool:Pool){
+async function once(open:()=>Pool){
+ authority();
+ const pool=open();
+ try{await serve(pool)}finally{await pool.end()}
+}
+export function startStoppedSigner(open:()=>Pool){
  if(!process.env.STRATA_STOPPED_SIGNER_SHA)return;
- void serve(pool).catch(()=>console.error(JSON.stringify({event:'stopped_signer_unavailable',execution:'NONE'})));
+ void once(open).catch(()=>console.error(JSON.stringify({event:'stopped_signer_unavailable',execution:'NONE'})));
 }

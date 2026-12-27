@@ -4,7 +4,7 @@ import {sign,type KeyObject} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 import type {PoolClient} from 'pg';
 import {BUILD_PROVENANCE} from '../buildProvenance';
-import {inspectOwnerSignedExchangeReleaseProof,OWNER_SIGNED_PROOF_ACCOUNT_SQL,
+import {prepareStoppedSignerProof,inspectOwnerSignedExchangeReleaseProof,OWNER_SIGNED_PROOF_ACCOUNT_SQL,
   type MaintenanceFlatEvidence} from './ownerSignedExchangeReleaseProof';
 import {readNeverPostedReleaseHistory} from './neverPostedReleaseHistory';
 
@@ -19,7 +19,7 @@ const positive=(s:string)=>/^[1-9][0-9]*$/.test(s)&&Number.isSafeInteger(Number(
 const refused='stopped_signer_evidence_unavailable';
 function requireTrue(ok:unknown):asserts ok {if(ok!==true)throw Error(refused)}
 
-function runtime(c:SignerChallenge){
+function runtime(c:Pick<SignerChallenge,'deployment'|'revision'>){
   const env=process.env,b=BUILD_PROVENANCE;
   requireTrue(env.NODE_ENV==='production'&&env.STRATA_EXECUTION_RUNTIME_ROLE==='CHAMPION'&&
     env.RAILWAY_PROJECT_ID==='e254aec8-5b93-4938-b344-1020d5f854b4'&&
@@ -64,7 +64,52 @@ const projection=`SELECT a.key_fingerprint AS fingerprint,a.cash_micros::text AS
  AND pg_has_role(session_user,'strata_api_runtime','USAGE') AND session_user ~ '^strata_api_login_[0-9]{8}$'
  AND EXISTS(SELECT FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl) LIMIT 2`;
 
+export type SignerPreparation=Omit<SignerChallenge,'nonce'>;
+type Prepared=Readonly<{fingerprint:string;cash:string;fence:string;
+  inspect:Awaited<ReturnType<typeof prepareStoppedSignerProof>>}>;
+
+// One in-memory handle for one immutable proposal on this particular login.
+// Preparation never acquires signing material or samples an exchange balance.
+export async function prepareStoppedEvidence(input:SignerPreparation,db:PoolClient){
+  const p=Object.freeze({...input});
+  const fields=['deployment','revision','account','owner','epoch','policy','stakeRevision','stakeCents','plan','scope'] as const;
+  requireTrue(fields.every(k=>typeof p[k]==='string')&&uuid.test(p.deployment)&&uuid.test(p.owner)&&
+    git.test(p.revision)&&/^strata-account-[0-9a-f]{24}$/.test(p.account)&&
+    [p.plan,p.policy,p.scope].every(s=>digest.test(s))&&typeof p.createdMs==='string'&&
+    [p.createdMs,p.epoch,p.stakeRevision,p.stakeCents].every(positive)&&db.getTransactionStatus()==='I');
+  const created=Number(p.createdMs),start=Date.now(),mono=performance.now();
+  const current=()=>{
+    runtime(p);
+    const now=Date.now();
+    requireTrue(start>=created&&now>=start&&now-created<20000&&performance.now()-mono<20000-(start-created));
+  };
+  current();
+  const prior=await db.query(projection,[p.account,p.owner,p.epoch,p.policy,p.stakeRevision,p.stakeCents]);
+  const row=prior.rows[0];
+  requireTrue(prior.rows.length===1&&row&&typeof row.fingerprint==='string'&&digest.test(row.fingerprint)&&
+    typeof row.cash==='string'&&/^(0|[1-9][0-9]*)$/.test(row.cash)&&typeof row.fence==='string'&&!!row.fence&&
+    Number.isSafeInteger(Number(row.db_ms))&&Number(row.db_ms)>=created&&Number(row.db_ms)<created+20000);
+  const {fingerprint,cash,fence}=row;
+  const inspect=await prepareStoppedSignerProof(p.owner,db,{account:p.account,fingerprint,cash});
+  const prepared=Object.freeze({fingerprint,cash,fence,inspect});
+  current();
+  requireTrue(db.getTransactionStatus()==='I');
+  const finished=Date.now();
+  let used=false;
+  return async (c:SignerChallenge,key:KeyObject)=>{
+    requireTrue(!used);
+    used=true;
+    current();
+    requireTrue(fields.every(k=>c[k]===p[k])&&Number(c.createdMs)>=finished);
+    return await collect(c,db,key,prepared);
+  };
+}
+
 export async function collectStoppedEvidence(input:SignerChallenge,db:PoolClient,key:KeyObject){
+  return collect(input,db,key);
+}
+
+async function collect(input:SignerChallenge,db:PoolClient,key:KeyObject,prepared?:Prepared){
   let transaction=false;
   try{
     const c=Object.freeze({...input});
@@ -91,6 +136,7 @@ export async function collectStoppedEvidence(input:SignerChallenge,db:PoolClient
       return row;
     }
     const prior=await read();
+    if(prepared)requireTrue(prior.fingerprint===prepared.fingerprint&&prior.cash===prepared.cash&&prior.fence===prepared.fence);
     // The normal diagnostic resolves by owner. Fail before material selection
     // if its resolved execution account changed or the signer was replaced.
     const scoped={async query(sql:string,params?:unknown[]){
@@ -104,7 +150,7 @@ export async function collectStoppedEvidence(input:SignerChallenge,db:PoolClient
       return r;
     }};
     const captured:MaintenanceFlatEvidence[]=[];
-    const proof=await inspectOwnerSignedExchangeReleaseProof(c.owner,{db:scoped,
+    const proof=prepared?await prepared.inspect(c.owner,db,row=>{captured.push(row)}):await inspectOwnerSignedExchangeReleaseProof(c.owner,{db:scoped,
       captureMaintenanceFlat:row=>captured.push(row)});
     const e=captured[0];
     requireTrue(proof.ok&&proof.signedExchangeReadAttempted===true&&proof.authenticatedExchangeFlat===true&&
