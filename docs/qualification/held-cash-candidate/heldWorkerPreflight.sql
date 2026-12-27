@@ -1,8 +1,120 @@
 -- PG17 only. Execute as the ordinary worker in a READ ONLY transaction.
--- Require one row and all eight values true. Any error or missing object fails.
--- Also run direct-native-worker-preflight.sql and the recross preflight separately.
+-- Require one row and all fifteen values true. Any error or missing object fails.
+-- Includes the native and retry checks with the four paired guard digests.
 -- This statement only reads catalogs and never calls an approval function.
+WITH native_profile AS (
 WITH reachable AS (
+  SELECT oid,rolname,rolsuper,rolcreaterole,rolbypassrls,rolreplication
+  FROM pg_catalog.pg_roles WHERE pg_has_role(session_user,oid,'SET')
+), protected(relation) AS (VALUES
+  ('private.strata_direct_rounding_authority'::regclass),
+  ('private.strata_direct_rounding_review_audit'::regclass),
+  ('private.strata_direct_review_custody_v1'::regclass)
+), gate AS (
+  SELECT * FROM pg_catalog.pg_proc
+  WHERE oid='private.strata_direct_review_gate_v1(uuid,jsonb,uuid,text,text)'::regprocedure
+), expected(relation,name,fn,kind,deferred,body) AS (VALUES
+  ('private.strata_direct_rounding_authority'::regclass,'serialize_direct_rounding_authority',
+   'private.serialize_direct_rounding_authority()'::regprocedure,31,false,
+   '3f205fbd55a308a0f23970ec688e8cc9449e98b9aadfcd378a3925ffa616e01a'),
+  ('private.strata_direct_rounding_authority'::regclass,'reject_direct_rounding_truncate',
+   'private.reject_direct_rounding_truncate()'::regprocedure,34,false,
+   '8ac57501aaf472eb21585ad7fb812b6de67a09bbcecb5c742986edfff529fd30'),
+  ('public.strata_direct_entry_source'::regclass,'strata_native_zero_source_guard',
+   'private.strata_native_zero_source_guard()'::regprocedure,7,false,
+   '835c4d7cda2ff25f83708369f40cf030a9170996c8ee1b71d802729464a42cf5'),
+  ('public.strata_direct_entry_source'::regclass,'strata_native_zero_registered',
+   'private.strata_native_zero_registered()'::regprocedure,5,true,
+   '939a63fe1837dc8d471abf4a60db37f010babb10ee4ca18100c4792ce2397275')
+)
+SELECT current_setting('transaction_read_only')='on' AND current_user=session_user
+  AND current_setting('session_replication_role')='origin' AND current_setting('row_security')='on'
+  AND pg_has_role(session_user,'strata_api_runtime','USAGE')
+  AND EXISTS(SELECT 1 FROM reachable WHERE rolname=session_user)
+  AND NOT EXISTS(SELECT 1 FROM reachable WHERE rolsuper OR rolcreaterole OR rolbypassrls OR rolreplication
+    OR rolname IN ('strata_direct_review_writer','strata_direct_review_service'))
+  AS restricted_login,
+  has_table_privilege(session_user,'private.strata_direct_rounding_authority','SELECT')
+  AND NOT EXISTS(SELECT 1 FROM reachable r CROSS JOIN protected t
+    JOIN pg_catalog.pg_class c ON c.oid=t.relation
+    WHERE NOT c.relrowsecurity OR c.relowner=r.oid
+      OR has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE')
+      OR has_table_privilege(r.oid,c.oid,'TRIGGER,TRUNCATE,DELETE')
+      OR (c.oid<>'private.strata_direct_rounding_authority'::regclass
+          AND has_any_column_privilege(r.oid,c.oid,'SELECT')))
+  AND NOT EXISTS(SELECT 1 FROM reachable r,gate g WHERE has_function_privilege(r.oid,g.oid,'EXECUTE'))
+  AS registry_read_only,
+  EXISTS(SELECT 1 FROM gate g WHERE g.prosecdef AND g.proowner='strata_direct_review_writer'::regrole
+    AND g.proconfig @> ARRAY['search_path=pg_catalog','row_security=on'] AND cardinality(g.proconfig)=2
+    AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='4a4eb5808e9e9e1997181b0d92852b935db5f7acbce990b29a39ea550028427a')
+  AND EXISTS(SELECT 1 FROM pg_catalog.pg_constraint
+    WHERE conrelid='private.strata_direct_review_custody_v1'::regclass
+      AND convalidated AND conname='direct_review_evidence_v1'
+      AND strpos(pg_get_constraintdef(oid),'6afb18765c65cef4513072f5cbb929e607850b56d8f889c1e831c21429f75e33')>0
+      AND strpos(pg_get_constraintdef(oid),'95b4cb9a320bff1799deef0f14b629b99568b960e0500c0111297ada20736d21')>0)
+  AS issuer_pins,
+  (SELECT count(*)=4 FROM expected e JOIN pg_catalog.pg_trigger t
+    ON t.tgrelid=e.relation AND t.tgname=e.name AND t.tgfoid=e.fn
+    JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+    WHERE t.tgenabled IN ('O','A') AND t.tgtype=e.kind AND NOT p.prosecdef
+      AND t.tgdeferrable=e.deferred AND t.tginitdeferred=e.deferred
+      AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')=e.body)
+  AND EXISTS(SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='public.strata_direct_entry_source'::regclass
+    AND tgname='strata_direct_price_source_guard' AND tgenabled IN ('A','O'))
+  AND EXISTS(SELECT 1 FROM pg_catalog.pg_index WHERE indrelid='public.strata_direct_entry_source'::regclass
+    AND indexrelid='public.strata_one_native_zero_per_market'::regclass AND indisunique AND indisvalid AND indisready)
+  AS registration_guards
+), refusal_profile AS (
+WITH expected(name,body) AS (VALUES
+ ('strata_class_refusal_scope','6538f918a5dc1d8e5d773f71ce0bf062a09da8f84c43385c68ac8a976eeebce6'),
+ ('strata_class_source_valid','ad294edeeb47cd1aaf6b24e10690ab0bdfb2c631fa20281a9c73073630c6e72e'),
+ ('strata_class_source_guard','2ff99f442c8377922218b73a88cffb0a8eff95e0915a4a7cbd59f2d9d8c56c7f'),
+ ('strata_class_terms_valid','4f235257f1cde124b0f2acd3db012d97ca0e3e311e65b18088645ae1747eab32'),
+ ('strata_class_refusal_guard','a0153ebdbe9a82763391cedeaea1f0444560572ca8782697c1923fe6a6f86328'),
+ ('strata_class_legacy_guard','241822ed45b336d81655d48ab1add1e7fc270288aaa71ef7c2ae6b49c628c863'),
+ ('strata_class_intent_guard','d59c127cd2eb00bbb5fd1d5e3c27957cb81455ba202ddb8e0a4d058f94a51a3d')
+), installed AS (
+ SELECT p.oid,p.proname FROM expected e JOIN pg_proc p ON p.proname=e.name
+ WHERE p.pronamespace='private'::regnamespace AND p.proconfig=ARRAY['search_path=pg_catalog']
+ AND NOT p.prosecdef AND p.provolatile='v'
+ AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')=e.body
+ AND (p.prorettype='trigger'::regtype OR has_function_privilege(session_user,p.oid,'EXECUTE'))
+), binding(tab,fn,kind) AS (VALUES
+ ('public.strata_direct_entry_source'::regclass,'strata_class_source_guard',7),
+ ('private.strata_champion_price_refusal'::regclass,'strata_class_refusal_guard',7),
+ ('private.strata_direct_price_refusal'::regclass,'strata_class_legacy_guard',7),
+ ('public.v13_production_intent'::regclass,'strata_class_intent_guard',7)
+), rel AS (SELECT 'private.strata_champion_price_refusal'::regclass AS r)
+SELECT current_setting('transaction_read_only')='on' AND current_user=session_user
+ AND current_setting('session_replication_role')='origin' AND current_setting('row_security')='on'
+ AND pg_has_role(session_user,'strata_api_runtime','USAGE')
+ AND row_security_active(r) AND has_table_privilege(session_user,r,'SELECT')
+ AND NOT has_any_column_privilege(session_user,r,'UPDATE')
+ AND NOT has_column_privilege(session_user,r,'recorded_at','INSERT')
+ AND NOT has_table_privilege(session_user,r,'TRUNCATE,DELETE,TRIGGER')
+ AND NOT EXISTS(SELECT FROM unnest(ARRAY['source_id','account_id','crossing_key','owner_user_id','source_sha256',
+        'release_sha','policy_hash','class_ceiling','best_ask_micros']) t(k)
+    WHERE NOT has_column_privilege(session_user,r,k,'INSERT'))
+ AND NOT EXISTS(SELECT FROM unnest(ARRAY['anon','authenticated','service_role']) t(k)
+    WHERE has_any_column_privilege(k,r,'SELECT,INSERT,UPDATE') OR has_table_privilege(k,r,'DELETE,TRUNCATE,TRIGGER'))
+ AS class_refusal_access,
+ (SELECT count(*)=7 AND count(DISTINCT proname)=7 FROM installed)
+ AND (SELECT count(*)=4 FROM binding b JOIN installed i ON i.proname=b.fn
+   JOIN pg_trigger t ON t.tgfoid=i.oid AND t.tgrelid=b.tab AND t.tgname=b.fn
+   WHERE t.tgenabled='O' AND t.tgtype=b.kind AND t.tgnargs=0 AND
+   ((b.fn='strata_class_intent_guard')=(t.tgqual IS NOT NULL)))
+ AND EXISTS(SELECT FROM pg_trigger t WHERE t.tgrelid=r AND t.tgname='champion_refusal_immutable'
+    AND t.tgenabled='O' AND t.tgtype=27 AND t.tgfoid='public.strata_direct_source_immutable()'::regprocedure)
+ AS class_refusal_guards,
+ (SELECT count(*)=3 FROM pg_index i WHERE i.indisunique AND i.indisvalid AND i.indisready AND
+    ((i.indexrelid='public.strata_direct_entry_source_generation_unique'::regclass AND i.indnkeyatts=4
+      AND pg_get_indexdef(i.indexrelid,4,true)='class_generation' AND i.indpred IS NULL)
+    OR i.indexrelid='public.strata_class_one_fresh_per_refusal'::regclass
+    OR (i.indexrelid='public.v13_production_crossing_unique'::regclass AND i.indnkeyatts=2
+      AND pg_get_indexdef(i.indexrelid,1,true)='account_id' AND pg_get_indexdef(i.indexrelid,2,true)='crossing_key')))
+ AS class_refusal_uniqueness
+FROM rel
+), reachable AS (
  SELECT * FROM pg_catalog.pg_roles WHERE pg_has_role(session_user,oid,'SET')
 ), expected(fn,writer,service_exec) AS (VALUES
  ('private.strata_direct_review_gate_v1(uuid,jsonb,uuid,text,text)'::regprocedure,
@@ -95,5 +207,6 @@ SELECT worker.isolated
     AND contype='c' AND convalidated AND conislocal AND NOT connoinherit AND coninhcount=0
     AND encode(sha256(convert_to(pg_get_constraintdef(oid,false),'UTF8')),'hex')=
       '80681cfa190eb9dddd95b10e4cc9b95064920ce1187fc56ff1046a8882c9c01e')
- AS held_policy_guarded
-FROM worker;
+ AS held_policy_guarded,
+ native_profile.*,refusal_profile.*
+FROM worker CROSS JOIN native_profile CROSS JOIN refusal_profile;

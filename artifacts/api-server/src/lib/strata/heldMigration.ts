@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 
 const reviewed = {
+ 'heldRecross.fragment.sql':'b523b224e146fc45e7c78a9cb386286013ec9e2936daeb7a1f780b140354c0d7',
  'heldTarget.fragment.sql':'c154fccbae81177d6701f6eff308bb0dc3d0cbb7bcb5363a98bcc0694f90c21d',
  'heldPolicy.fragment.sql':'aba2f1fa643e395773f71b84dc0ed49b2c05ca15430a2df2ec12a0164b4bdfe5',
  'heldWriters.fragment.sql':'a67bdeb78d51a3676f7dd55ec9e82037952b9386b7b779204999e3824e5bc0e8',
@@ -82,6 +83,7 @@ export function heldMigration(read:(file:string)=>string):string {
            (('ddf87e5c00dece1eb8d3935c318f6ed64000bfb300418b8a5cd99108405c8ac3','27b621e70399b2881630961edc0a397441c1e8bd9bceb59742b6849224beb39a'),
             ('5452061ee7d6ff89670ca33f5834ea88ef4e5fd2c22a8f86e7408d9d5eec3f35','aaf959daaede5b07a2142a6c079e3ffdadf074a515de1e278d40eceea0250729')))
      THEN RAISE EXCEPTION 'held_gate_verification_failed'; END IF;
-    END $verify$;`
+    END $verify$;`,
+   checked('heldRecross.fragment.sql')
  ].join('\n');
 }

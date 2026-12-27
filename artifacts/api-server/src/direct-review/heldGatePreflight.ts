@@ -111,6 +111,20 @@ export async function checkHeldGatePair(c:PoolClient){
    AND current_setting('server_version_num')::int/10000=17
    AND (SELECT count(*) FROM roles)=3 AND (SELECT count(DISTINCT oid) FROM gates)=2
    AND (SELECT count(*) FROM expected_columns)=38
+   AND EXISTS(SELECT FROM pg_constraint k JOIN pg_class r ON k.conrelid=r.oid
+    JOIN pg_namespace ns ON ns.oid=r.relnamespace
+    WHERE ns.nspname='public' AND r.relname='v13_live_money_policy'
+      AND k.conname='v13_live_money_policy_entry_mode_check' AND k.convalidated AND k.contype='c'
+      AND encode(sha256(convert_to(pg_get_constraintdef(k.oid,false),'UTF8')),'hex')=
+        '80681cfa190eb9dddd95b10e4cc9b95064920ce1187fc56ff1046a8882c9c01e')
+   AND (SELECT count(*)=4 FROM (VALUES
+    ('private.strata_class_intent_guard()'::regprocedure,'d59c127cd2eb00bbb5fd1d5e3c27957cb81455ba202ddb8e0a4d058f94a51a3d'),
+    ('private.strata_class_refusal_scope(text,text,jsonb,jsonb)'::regprocedure,'6538f918a5dc1d8e5d773f71ce0bf062a09da8f84c43385c68ac8a976eeebce6'),
+    ('private.strata_native_zero_registered()'::regprocedure,'939a63fe1837dc8d471abf4a60db37f010babb10ee4ca18100c4792ce2397275'),
+    ('private.strata_native_zero_source_guard()'::regprocedure,'835c4d7cda2ff25f83708369f40cf030a9170996c8ee1b71d802729464a42cf5')
+    ) pin(id,digest) JOIN pg_proc f ON f.oid=pin.id
+    WHERE NOT f.prosecdef AND f.proconfig=ARRAY['search_path=pg_catalog']
+     AND encode(sha256(convert_to(f.prosrc,'UTF8')),'hex')=pin.digest)
    AND NOT EXISTS (SELECT FROM expected_columns e WHERE
       e.relowner=e.principal OR NOT has_schema_privilege(e.principal,e.relnamespace,'USAGE')
       OR CASE WHEN e.rel IN ('private.strata_runtime_auth_user_v1','private.strata_champion_clear_v2','private.strata_current_class_v2')

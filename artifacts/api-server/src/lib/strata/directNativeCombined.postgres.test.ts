@@ -41,7 +41,7 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
    assert.equal(current.rows[0].major,17);
    const {heldMigration}=await import("./heldMigration");
    const paired=heldMigration(read);
-   for(const input of ["heldPolicy.fragment.sql","heldTarget.fragment.sql","heldWriters.fragment.sql","heldStakeIssue.fragment.sql","run-binding.fragment.sql"]){
+   for(const input of ["heldPolicy.fragment.sql","heldTarget.fragment.sql","heldRecross.fragment.sql","heldWriters.fragment.sql","heldStakeIssue.fragment.sql","run-binding.fragment.sql"]){
      assert.throws(()=>heldMigration(name=>read(name)+(name===input?" ":"")),/unreviewed_held_migration_input/);
    }
    await db.query("BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE");
@@ -64,10 +64,13 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
    await db.query(read("heldPolicy.pg17.test.sql"));
    const restricted=await db.query(read("heldWorkerPreflight.sql"));
    assert.equal(restricted.rows.length,1);
-   assert.equal(Object.keys(restricted.rows[0]).length,8);
+   assert.equal(Object.keys(restricted.rows[0]).length,15);
    assert.equal(restricted.rows[0].worker_isolated,false,"installer cannot be a worker");
    assert.equal(restricted.rows[0].held_gate_pinned,true);
    assert.equal(restricted.rows[0].held_policy_guarded,true);
+   assert.equal(restricted.rows[0].policy_gate_pinned,true);
+   assert.equal(restricted.rows[0].class_refusal_guards,true);
+   assert.equal(restricted.rows[0].class_refusal_uniqueness,true);
    await db.query("SAVEPOINT ordinary_wallet");
    await assert.rejects(db.query("SELECT private.strata_held_stake_gate_v1(NULL,'{}',NULL,NULL,'{}')"),/held_scope_refused/);
    await db.query("ROLLBACK TO SAVEPOINT ordinary_wallet");
