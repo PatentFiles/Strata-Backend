@@ -1,3 +1,5 @@
+import {performance} from 'node:perf_hooks';
+import {isDeepStrictEqual} from 'node:util';
 import {createDecisionBrtiReader} from './brtiDecisionFeed';
 import {liveBrtiMode} from './liveBrtiRelease';
 import {deployedGitSha} from './deployedGitSha';
@@ -119,6 +121,60 @@ export const OWNER_SIGNED_PROOF_INTENTS_SQL=[
  "SELECT request FROM public.v13_production_intent",
  "WHERE account_id=$1 ORDER BY created_at,id"
 ].join(" ");
+// Stopped Champion only. The host independently checks its deployment,
+// approved stake/policy, released lease and final locked history digest. No
+// caller can pass history, inject a reader, or derive a reusable capability.
+const preparedStopped=new WeakMap<ProofDeps,{
+ account:Row;history:Awaited<ReturnType<typeof readNeverPostedReleaseHistory>>;live:()=>boolean;
+}>();
+export async function prepareStoppedSignerProof(ownerId:string,db:Db,
+ expected:Readonly<{account:string;fingerprint:string;cash:string}>){
+ const refused='stopped_signer_preparation_unavailable';
+ const wall=Date.now(),mono=performance.now();
+ const live=()=>{
+  const elapsed=Date.now()-wall,ticks=performance.now()-mono;
+  return elapsed>=0&&elapsed<20000&&ticks>=0&&ticks<20000&&
+   process.env.NODE_ENV==='production'&&process.env.STRATA_EXECUTION_RUNTIME_ROLE==='CHAMPION'&&
+   ['LIVE_EXECUTION_ENABLED','V13_PRODUCTION_EXECUTION_ENABLED','FORWARD_TEST_PRODUCTION_WORKER_ENABLED']
+    .every(key=>process.env[key]==='false');
+ };
+ // Check both clocks around every query, including all history subqueries.
+ const bounded:Db={async query(sql,params){
+  if(!live())throw Error(refused);
+  const result=await db.query(sql,params);
+  if(!live())throw Error(refused);
+  return result;
+ }};
+ try{
+  const {account:id,fingerprint,cash}=expected;
+  if(typeof ownerId!=='string'||!UUID.test(ownerId)||typeof id!=='string'||!/^strata-account-[0-9a-f]{24}$/.test(id)||
+    typeof fingerprint!=='string'||!/^[0-9a-f]{64}$/.test(fingerprint)||!digits(cash))throw Error(refused);
+  const {rows}=await bounded.query(OWNER_SIGNED_PROOF_ACCOUNT_SQL,[ownerId]);
+  if(rows.length!==1)throw Error(refused);
+  const account=structuredClone(rows[0]!);
+  const revision=account.hold_revision as Row|undefined;
+  if(account.owner_id!==ownerId||account.id!==id||account.key_fingerprint!==fingerprint||
+    String(account.cash_micros)!==cash||String(account.reserved_micros)!=='0'||account.cash_precision_verified!==true||
+    account.commissioned!==true||account.diagnostic_held!==true||account.blocked_reason!==null||
+    account.policy_state!=='APPROVED'||typeof account.policy_id!=='string'||!account.policy_id||
+    typeof account.kalshi_connection_id!=='string'||!UUID.test(account.kalshi_connection_id)||
+    !revision||revision.key!==fingerprint||typeof revision.vault!=='string'||!UUID.test(revision.vault)||
+    !['account','policy','credential','financial','provider','lease','fence'].every(k=>digits(revision[k])))
+   throw Error(refused);
+  const history=structuredClone(await readNeverPostedReleaseHistory(bounded,id,false,
+   {expiredExitOwnerId:ownerId,batchDischargeEvidence:true}));
+  if(!live()||!/^[0-9a-f]{64}$/.test(history.historyDigest))throw Error(refused);
+  let used=false;
+  return Object.freeze(async(subject:string,client:Db,captureMaintenanceFlat:(e:MaintenanceFlatEvidence)=>void):Promise<SignedReleaseProof>=>{
+   if(used)return no(refused);
+   used=true;
+   if(subject!==ownerId||client!==db||typeof captureMaintenanceFlat!=='function'||!live())return no(refused);
+   const deps=Object.freeze({db:bounded,captureMaintenanceFlat});
+   preparedStopped.set(deps,{account,history,live});
+   return inspectOwnerSignedExchangeReleaseProof(ownerId,deps);
+  });
+ }catch{throw Error(refused)}
+}
 /**
  * Bounded explicit action. A failing first signed Kalshi balance GET stops
  * further history reads in the existing reader. No provider PDF/cooldown.
@@ -126,6 +182,8 @@ export const OWNER_SIGNED_PROOF_INTENTS_SQL=[
 export async function inspectOwnerSignedExchangeReleaseProof(
  ownerId:string,deps:ProofDeps={},
 ):Promise<SignedReleaseProof>{
+ const prepared=preparedStopped.get(deps);
+ if(prepared)preparedStopped.delete(deps);
  if(!UUID.test(ownerId))return no("authenticated_execution_owner_required");
  const db=deps.db??pool as unknown as Db;
  const clock=deps.now??Date.now;
@@ -163,7 +221,9 @@ export async function inspectOwnerSignedExchangeReleaseProof(
    return no("ledger_cash_or_reservation_unverified");
   if(String(account.reserved_micros)!=="0")
    return no("ledger_reservations_must_be_zero");
-  history=await readNeverPostedReleaseHistory(db,String(account.id),false,{expiredExitOwnerId:ownerId});
+  if(prepared&&(!prepared.live()||!isDeepStrictEqual(account,prepared.account)))
+   return no("account_changed_during_signed_diagnostic");
+  history=prepared?prepared.history:await readNeverPostedReleaseHistory(db,String(account.id),false,{expiredExitOwnerId:ownerId});
   requests.push(...history.requests);
  }catch{return no("owner_read_only_database_unavailable");}
  let creds:Awaited<ReturnType<typeof loadedMaterial>>=null;
@@ -280,6 +340,7 @@ export async function inspectOwnerSignedExchangeReleaseProof(
   const final=await db.query(accountSql,[ownerId]);
   if(final.rows.length!==1||final.rows[0]!.id!==account.id||
     (audit&&(final.rows[0]!.owner_id!==ownerId||final.rows[0]!.key_fingerprint!==account.key_fingerprint))||
+   (prepared&&(!prepared.live()||!isDeepStrictEqual(final.rows[0],prepared.account)))||
    final.rows[0]!.diagnostic_held!==true||!sameRevision(account.hold_revision,final.rows[0]!.hold_revision))
    return no("account_changed_during_signed_diagnostic",true);
  }catch{return no("signed_diagnostic_final_hold_unavailable",true);}

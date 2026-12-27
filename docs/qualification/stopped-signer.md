@@ -12,12 +12,12 @@ remains read-only and cannot trigger renewal.
    revision and source digest, the held policy, released leases and empty
    reservations. Keep all three execution flags false. Run the rollback fixture
    on disposable PG17 and check the results before applying
-   `stopped-signer.review.sql` as a managed migration. The migration installs
+   `stopped-signer.review.sql` and then `stopped-prepare.review.sql` as separate managed migrations. Skip an already installed migration only after confirming its tables, roles, policies and triggers. These migrations install
    only the evidence channel. It requires the existing, authorized API login
    and grants only the listed columns. No role creation, new Vault access,
    custody writes, stake edits or changes to workers are included.
 2. On Strata-Backend only, enable `STRATA_STOPPED_SIGNER_SHA` for the exact
-   approved SHA using an orders-off deployment. Check the new deployment ID,
+   approved SHA using an orders-off deployment. Only the one-use signer opens a dedicated direct TLS connection with the existing project login and CA. The normal API pool stays unchanged. The direct client is destroyed on success or failure. Check the new deployment ID,
    service, repository, SHA and serving process independently on Railway.
    Compare its public key digest with SHA-256 of the DER public key in
    `private.stopped_signer_boot_v1` under the managed operator login. Never
@@ -45,8 +45,21 @@ and the private build digest `source` and `issuerSource`.
   technical decision on this exact plan. A PR review grants no such decision.
   Preserve the reviewed inputs, `plan`, `scope` and explicit
   `RENEW STOPPED <plan>` confirmation in the private operator workspace.
-* Prepare the whole exchange before calling `issueSql(p)` once. Submit its
-  SQL as one batch. It commits the challenge before waiting for one observation.
+* Precompute `prepareSql(p)` and `timedIssueSql(p)` from
+  `stopped-prepare-operator.mjs`. Prepare the original signature verification,
+  journal and redemption code before issuing either batch. Submit the preparation
+  once. It rechecks the approved inventory and asks for a bounded, account-only
+  history read. There is no signing key lookup, exchange sample or trading
+  approval during this step. Require one READY receipt for the same plan, scope,
+  deployment and revision. Both timestamps must be ordered and within 20 seconds.
+  A lost reply permits only `prepareReadbackSql(p)`. Stop on ambiguity.
+* Immediately submit the timed batch once for this same verified preparation.
+  It rechecks the live inventory, inserts the challenge, commits and waits for
+  one observation. This starts a new five-second window at the database clock.
+  All exchange reads, the final locked history comparison, signature validation
+  and stopped-account change must finish in that window. Never accept a
+  preparation receipt as exchange evidence or try to reuse the preparation.
+  If acknowledgement is lost use `timedIssueReadbackSql(p)` for inspection only.
   Require a single matching observation. In the same automated attempt pass
   it to `redemption(p, observation)`. That helper verifies the Ed25519
   signature and binds it to the precise request. Save the unique claimant

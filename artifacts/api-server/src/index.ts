@@ -1,3 +1,5 @@
+import {Pool as StoppedSignerPool} from 'pg';
+import {stoppedSignerConnection} from './lib/strata/stoppedSignerRoute';
 import {startStoppedSigner} from './lib/strata/stoppedSignerHost';
 import {executionRuntimeRole} from './lib/strata/warrenRuntimeBoundary';
 import {startHeldLifecycleShadowProbe} from './lib/strata/heldLifecycleShadowProbe';
@@ -86,7 +88,7 @@ const server=app.listen(port, "0.0.0.0", (err) => {
     });
     return;
   }
-  startStoppedSigner(pool);
+  startStoppedSigner(()=>new StoppedSignerPool(stoppedSignerConnection(process.env)));
   startFeeArtifactMonitor();
   // Opt-in single-account source observer; no account trading state changes.
   startOwnerIndependentFeeV5Collector();
