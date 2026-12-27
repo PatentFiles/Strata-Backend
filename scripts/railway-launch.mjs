@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {heldWorkerSelected} from './held-worker-preflight.mjs';
 import {routeEnvironment} from './railway-api-routing.mjs';
 import {launchFailureReason} from './railway-preflight-connect.mjs';
 import {readFileSync} from 'node:fs';
@@ -40,6 +41,10 @@ export function releaseEnvironment(env,build){
   // Missing/false never inherits a stale hash as implicit feature consent.
   delete next[legacy];
   if(env[enabled]==='true')next[legacy]=build.revision;
+ }
+ if(heldWorkerSelected(next,'CHAMPION')){
+  assert.equal(build.executionAuthority,'NONE');
+  next.STRATA_DIRECT_HELD_CASH_SHA=build.revision;
  }
  return next;
 }

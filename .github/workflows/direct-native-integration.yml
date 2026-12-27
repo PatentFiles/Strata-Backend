@@ -46,6 +46,19 @@ jobs:
             artifacts/api-server/src/lib/strata/ownerSignedExchangeReleaseProof.stopped.test.ts \
             docs/qualification/stopped-signer.test.mjs docs/qualification/stopped-prepare-operator.test.mjs
           node docs/qualification/stopped-signer.pg17.test.mjs /usr/lib/postgresql/17/bin
+      - name: Private C52/53 stake review, cash receipt and release checks
+        if: matrix.fee == 'reviewed'
+        run: |
+          node docs/qualification/held-cash-candidate/installHeldCash.mjs --rollback > /dev/null
+          node --experimental-strip-types --test \
+            scripts/railway-review-launch.test.mjs \
+            scripts/held-worker-preflight.test.mjs \
+            artifacts/api-server/src/lib/strata/ownerArmFeeSuccessor.test.mjs \
+            docs/qualification/held-cash-candidate/heldPrivateApp.test.mjs \
+            docs/qualification/held-cash-candidate/heldOwnerPanel.test.mjs \
+            docs/qualification/held-cash-candidate/heldOwnerAction.test.mjs \
+            docs/qualification/held-cash-candidate/heldGatePreflight.test.mjs \
+            docs/qualification/held-cash-candidate/heldCashQueue.test.mjs
       - name: Restricted native recovery
         working-directory: artifacts/api-server
         run: node scripts/run-v13-disposable-postgres.mjs src/lib/strata/nativeTerminalZero.postgres.test.ts ${{ matrix.fee }}

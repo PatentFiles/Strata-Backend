@@ -54,7 +54,7 @@ test('legacy preflight keeps existing isolation, source, table count and gate ch
  assert.ok(!guards.some(g=>price.q.includes(g)));
  assert.ok(!run.v.includes(heldGate)&&!price.v.includes(heldGate));
 });
-test('two gated SQL profiles, current guard pins and restriction checks are joined',async t=>{
+test('queue and both gated SQL profiles, current guard pins and restriction checks are joined',async t=>{
  scope(t);
  const db=setup();
  assert.equal(await checkIssuerRoles(db,true,true),true);
@@ -64,9 +64,12 @@ test('two gated SQL profiles, current guard pins and restriction checks are join
  assert.equal(run.v.at(-1),heldGate);assert.equal(price.v.at(-1),heldGate);
  assert.ok(guards.every(g=>price.q.includes(g)));
  const all=JSON.parse(pair.v[4]),direct=JSON.parse(run.v[2]),policy=JSON.parse(price.v[0]);
- assert.deepEqual(all,[...direct,...policy]);assert.equal(direct.length,11);assert.equal(policy.length,27);
+ assert.deepEqual(all,[...direct,...policy]);assert.equal(direct.length,13);assert.equal(policy.length,27);
  for(const key of ['proargnames','proisstrict','provolatile','proconfig','prosecdef','proowner','prosrc','is_grantable','rolbypassrls','polwithcheck','has_column_privilege'])
    assert.ok(pair.q.includes(key));
+ assert.equal(direct.find(x=>x.rel==='private.strata_held_cash_request_v1').upd,'');
+ assert.equal(direct.find(x=>x.rel==='private.strata_held_cash_reply_v1').ins,'');
+ assert.ok(pair.q.includes('private.strata_held_cash_queue_v1(uuid,jsonb,uuid,text,jsonb)'));
  assert.equal(direct.find(x=>x.rel==='private.strata_owner_arm_attempt').lock_only,true);
  assert.equal(policy.find(x=>x.rel==='private.kalshi_account_worker_lease').lock_only,true);
 });
@@ -83,4 +86,21 @@ test('missing or mismatched release, invalid mode, and any denied stage fail clo
    assert.equal(await checkIssuerRoles(setup(stage),true,true),false);
    assert.equal(await checkIssuerRoles(setup(stage,true),true,true),false);
  }
+});
+
+test('the private service readiness path derives its installed profile from the exact held SHA',async t=>{
+ scope(t);
+ const key='STRATA_DIRECT_HELD_CASH_SHA';
+ const previousPin=process.env[key];
+ t.after(()=>{if(previousPin===undefined)delete process.env[key];else process.env[key]=previousPin});
+ process.env[key]=marker;
+ const db=setup();
+ assert.equal(await checkIssuerRoles(db,true),true);
+ assert.deepEqual(db.calls.map(x=>x.name),['permitted','paired','ok']);
+ assert.equal(await checkIssuerRoles(setup(),true,false),false);
+ assert.equal(await checkIssuerRoles(setup(),false),false);
+ process.env[key]='b'.repeat(40);
+ const stale=setup();
+ assert.equal(await checkIssuerRoles(stale,true),false);
+ assert.equal(stale.calls.length,0);
 });

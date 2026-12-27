@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';import tls from 'node:tls';import {creat
 import {createRequire} from 'node:module';import {readFileSync} from 'node:fs';import {fileURLToPath} from 'node:url';import {resolve} from 'node:path';
 import {poolConfig} from '../lib/db/src/poolConfig.ts';
 import {championIdleSql} from './railway-replacement-guard.mjs';
+import {heldWorkerSelected,checkHeldWorker,verifiedWorkerManifest,heldSchemaInstalled} from './held-worker-preflight.mjs';
 const root=resolve(fileURLToPath(new URL('..',import.meta.url)));
 const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 /** No application or signer imports, no owner token, no mutation endpoint. */
 export function qualificationConfiguration(env,requireProviderIds=true){
  assert.equal(env.NODE_ENV,'production');assert.equal(env.STRATA_CHAMPION_HOSTED_QUALIFICATION,'true');
  assert.equal(env.STRATA_EXECUTION_RUNTIME_ROLE,'QUALIFICATION');assert.equal(env.STRATA_OFFLINE_ORDERS_DISABLED,'true');
+ heldWorkerSelected(env,'QUALIFICATION');
  for(const k of ['LIVE_EXECUTION_ENABLED','V13_PRODUCTION_EXECUTION_ENABLED','FORWARD_TEST_PRODUCTION_WORKER_ENABLED'])assert.equal(env[k],'false');
  for(const k of ['STRATA_RAILWAY_ROUTED_CUTOVER','STRATA_CHAMPION_RECROSS_READ_BATCH_ENABLED','STRATA_CHAMPION_FRESH_AFTER_REFUSAL_ENABLED'])assert.notEqual(env[k],'true');
  assert.ok(!Object.keys(env).some(k=>/^(?:KALSHI_.*(?:PRIVATE_KEY|API_KEY_ID)|SUPABASE_SERVICE_ROLE_KEY)$/.test(k)&&env[k]));
@@ -24,9 +26,8 @@ export function qualificationHttp(proof){return (req,res)=>{
  res.writeHead(200);res.end(JSON.stringify(proof));
 };}
 export async function qualify(env){
- const identity=qualificationConfiguration(env),manifest=JSON.parse(readFileSync(resolve(root,'artifacts/api-server/dist/build-manifest.json'),'utf8'));
- assert.equal(manifest.revision,identity.revision);assert.equal(manifest.dirty,false);assert.equal(manifest.provenance,'git-at-build');
- assert.match(manifest.tree,/^[a-f0-9]{40}$/);assert.match(manifest.sourceSha256,/^[a-f0-9]{64}$/);
+ const identity=qualificationConfiguration(env),manifest=verifiedWorkerManifest(identity.revision);
+ const held=env.STRATA_DIRECT_HELD_CASH_ENABLED==='true';
  const {Client}=createRequire(new URL('../artifacts/api-server/package.json',import.meta.url))('pg');
  const config=poolConfig(env.DATABASE_URL,env);
  const c=new Client({...config,application_name:'strata_champion_qualification',options:'-c default_transaction_read_only=on',statement_timeout:7000,connectionTimeoutMillis:10000});
@@ -42,7 +43,11 @@ export async function qualify(env){
   const fleet=await c.query(championIdleSql,[env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED==='true']);assert.equal(fleet.rows.length,1);assert.equal(fleet.rows[0].visible,true);
   const installed=await c.query("SELECT to_regclass('private.strata_champion_price_refusal') IS NOT NULL AS installed");
   let schema=null;
-  if(installed.rows[0].installed){const r=await c.query(readFileSync(resolve(root,'docs/qualification/champion-fresh-after-refusal-worker-preflight.sql'),'utf8'));schema=r.rows[0];assert.ok(schema&&Object.values(schema).every(v=>v===true));}
+  assert.equal(await heldSchemaInstalled(c),held);
+  if(held){
+   assert.deepEqual(installed.rows,[{installed:true}]);
+   schema=await checkHeldWorker(c);
+  }else if(installed.rows[0].installed){const r=await c.query(readFileSync(resolve(root,'docs/qualification/champion-fresh-after-refusal-worker-preflight.sql'),'utf8'));schema=r.rows[0];assert.ok(schema&&Object.values(schema).every(v=>v===true));}
   await c.query('ROLLBACK');
   return {version:'CHAMPION_HOSTED_QUALIFICATION_V1',ok:true,identity,tree:manifest.tree,sourceDigest:manifest.sourceSha256,
    checks:{...role.rows[0],directHostNoPooler:true,databaseTlsAuthorized:true,databaseHostnameVerified:true},championStoppedReadback:fleet.rows[0],

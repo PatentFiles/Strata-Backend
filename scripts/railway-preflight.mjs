@@ -1,4 +1,5 @@
 import {checkReplacement} from './railway-replacement-guard.mjs';
+import {heldWorkerSelected,checkHeldWorker,verifiedWorkerManifest,heldSchemaInstalled} from './held-worker-preflight.mjs';
 import {checkOwnerActivationReadbackSchema} from './owner-activation-readback-preflight.mjs';
 import assert from 'node:assert/strict';
 import {admitRoute,routingEnabled} from './railway-api-routing.mjs';
@@ -14,6 +15,11 @@ const {Client}=require('pg');let client,stage='database_connect';
  * Normal runtime account/lease/risk/one-use order checks remain authoritative.
  */
 try{
+ const championRuntime=!['WARREN','ROUTER'].includes(process.env.STRATA_EXECUTION_RUNTIME_ROLE??'COMBINED');
+ stage='held_worker_identity';
+ const selected=heldWorkerSelected(process.env,'CHAMPION');
+ if(selected)assert.equal(process.env.STRATA_DIRECT_HELD_CASH_SHA,process.env.RAILWAY_GIT_COMMIT_SHA);
+ stage='database_connect';
  const config=poolConfig(process.env.DATABASE_URL);assert.equal(config.ssl?.rejectUnauthorized,true);
  const applicationName=routingEnabled(process.env)?process.env.PGAPPNAME:'strata_release_readiness';
  client=await connectReadinessClient(()=>{
@@ -32,24 +38,35 @@ try{
   current_setting('row_security')='on' AS row_security
   FROM pg_roles WHERE rolname=session_user`);
  assert.equal(role.rows.length,1);assert.ok(Object.values(role.rows[0]).every(v=>v===true));
- // Reuse the existing native privilege proofs without granting privileges.
- await client.query('ROLLBACK');
  const checks={...role.rows[0]};
+ stage='held_worker_schema';
+ const held=await heldSchemaInstalled(client);
+ // Warren and the no-worker router see this same database. Require the
+ // installed profile without activating any Champion features for them.
+ if(championRuntime)assert.equal(held,selected);
+ if(held){
+  stage='held_worker_identity';
+  verifiedWorkerManifest(process.env.RAILWAY_GIT_COMMIT_SHA);
+  stage='held_worker_readiness';
+  Object.assign(checks,await checkHeldWorker(client));
+ }
+ await client.query('ROLLBACK');
  if(process.env.STRATA_EXECUTION_RUNTIME_ROLE==='WARREN'){
   stage='owner_activation_readback_schema';
   Object.assign(checks,await checkOwnerActivationReadbackSchema(client));
  }
- for(const file of ['direct-native','direct-run','champion-v2']){
-  stage=file;
-  if(file==='direct-native')await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-  const sql=readFileSync(new URL('../docs/qualification/'+file+'-worker-preflight.sql',import.meta.url),'utf8');
-  const raw=await client.query(sql),selects=(Array.isArray(raw)?raw:[raw]).filter(r=>r.command==='SELECT');
-  assert.equal(selects.length,1);assert.equal(selects[0].rows.length,1);
-  assert.ok(Object.values(selects[0].rows[0]).every(v=>v===true));Object.assign(checks,selects[0].rows[0]);
-  if(file==='direct-run')await client.query('ROLLBACK');
+ if(!held){
+  for(const file of ['direct-native','direct-run','champion-v2']){
+   stage=file;
+   if(file==='direct-native')await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+   const sql=readFileSync(new URL('../docs/qualification/'+file+'-worker-preflight.sql',import.meta.url),'utf8');
+   const raw=await client.query(sql),selects=(Array.isArray(raw)?raw:[raw]).filter(r=>r.command==='SELECT');
+   assert.equal(selects.length,1);assert.equal(selects[0].rows.length,1);
+   assert.ok(Object.values(selects[0].rows[0]).every(v=>v===true));Object.assign(checks,selects[0].rows[0]);
+   if(file==='direct-run')await client.query('ROLLBACK');
+  }
+  await client.query('ROLLBACK');
  }
- await client.query('ROLLBACK');
- const championRuntime=!['WARREN','ROUTER'].includes(process.env.STRATA_EXECUTION_RUNTIME_ROLE??'COMBINED');
  if(championRuntime){
  stage='class_refusal_readiness';
  for(const flag of ['STRATA_CHAMPION_FRESH_AFTER_REFUSAL_ENABLED','STRATA_CHAMPION_RECROSS_READ_BATCH_ENABLED']){
@@ -63,7 +80,7 @@ try{
     assert.equal(process.env[key],sha);
   }
  }
- if(process.env.STRATA_CHAMPION_FRESH_AFTER_REFUSAL_ENABLED==='true'){
+ if(!held&&process.env.STRATA_CHAMPION_FRESH_AFTER_REFUSAL_ENABLED==='true'){
   await client.query('BEGIN READ ONLY');
   const {rows}=await client.query(readFileSync(new URL('../docs/qualification/champion-fresh-after-refusal-worker-preflight.sql',import.meta.url),'utf8'));
   assert.deepEqual(rows,[{class_refusal_access:true,class_refusal_guards:true,class_refusal_uniqueness:true}]);

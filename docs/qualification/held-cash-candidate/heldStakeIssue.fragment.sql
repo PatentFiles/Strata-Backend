@@ -206,7 +206,28 @@ BEGIN
   AND origin.execution_fingerprint=c.execution_fingerprint AND origin.verification_fingerprint=c.verification_fingerprint
   AND origin.financial_account_id=c.financial_account_id AND origin.provider_connection_id=c.provider_connection_id
   AND origin.configured_at<=prev.confirmed_at AND prev.confirmed_at<origin.valid_until
-  AND (origin.id=c.id OR (origin.valid_until<=origin.revoked_at AND origin.revoked_at=c.configured_at))
+  AND (origin.id=c.id OR (origin.valid_until<=origin.revoked_at AND (
+    origin.revoked_at=c.configured_at OR
+    -- Exactly one unchanged-deadline build rebind after the stopped renewal.
+    -- A gap, another hop, a changed route or a different owner is invalid.
+    (SELECT count(*)=1 AND bool_and(
+        bridge.configured_at=origin.revoked_at AND bridge.revoked_at=c.configured_at
+        AND bridge.configured_at<bridge.revoked_at AND bridge.valid_until=c.valid_until
+        AND bridge.owner_user_id=c.owner_user_id AND bridge.financial_account_id=c.financial_account_id
+        AND bridge.provider_connection_id=c.provider_connection_id
+        AND bridge.execution_fingerprint=c.execution_fingerprint
+        AND bridge.verification_fingerprint=c.verification_fingerprint
+        AND bridge.service_binding-ARRAY['issuerRevision','issuerSourceDigest']=
+            c.service_binding-ARRAY['issuerRevision','issuerSourceDigest']
+        AND bridge.service_binding->>'issuerRevision' ~ '^[0-9a-f]{40}$'
+        AND bridge.service_binding->>'issuerSourceDigest' ~ '^[0-9a-f]{64}$'
+        AND bridge.service_binding->>'issuerRevision' NOT IN (prev.release_sha,sha)
+        AND bridge.service_binding->>'issuerSourceDigest' NOT IN
+           (prev.evidence->>'source',p_binding->>'issuerSourceDigest'))
+     FROM private.strata_direct_review_custody_v1 bridge
+     WHERE bridge.account_id=p_account AND bridge.id NOT IN (origin.id,c.id)
+       AND (bridge.configured_at=origin.revoked_at OR bridge.revoked_at=c.configured_at))
+  )))
   AND origin.service_binding->>'issuerRevision'=prev.release_sha
   AND origin.service_binding->>'issuerSourceDigest'=prev.evidence->>'source'
   AND origin.service_binding-ARRAY['issuerRevision','issuerSourceDigest']=c.service_binding-ARRAY['issuerRevision','issuerSourceDigest']

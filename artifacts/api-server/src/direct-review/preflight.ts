@@ -112,7 +112,7 @@ SELECT session_user=$1 AND current_user=session_user
  AND NOT EXISTS(SELECT 1 FROM principals p JOIN pg_catalog.pg_proc f ON f.prosecdef
     JOIN pg_catalog.pg_namespace n ON n.oid=f.pronamespace
     WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND f.oid<>(SELECT oid FROM gate) AND NOT EXISTS(SELECT 1 FROM second_gate g WHERE g.oid=f.oid)
-      ${held?"AND NOT (p.rolname=$1 AND f.oid IS NOT DISTINCT FROM to_regprocedure($10))":""}
+      ${held?"AND NOT (p.rolname=$1 AND f.oid IS NOT DISTINCT FROM to_regprocedure($10)) AND f.oid IS DISTINCT FROM to_regprocedure('private.strata_held_cash_queue_v1(uuid,jsonb,uuid,text,jsonb)')":""}
       AND NOT ($8::boolean AND p.rolname=$1 AND f.oid IS NOT DISTINCT FROM to_regprocedure($9))
       AND has_schema_privilege(p.oid,n.oid,'USAGE') AND has_function_privilege(p.oid,f.oid,'EXECUTE'))
  AND NOT EXISTS(SELECT 1 FROM runtime r,objects o
@@ -124,7 +124,7 @@ SELECT session_user=$1 AND current_user=session_user
     WHERE o.relowner=p.oid OR (has_schema_privilege(p.oid,o.relnamespace,'USAGE') AND (
       has_table_privilege(p.oid,o.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES') OR
       ((p.rolname=$1 OR o.id IS NULL) AND has_any_column_privilege(p.oid,o.oid,'SELECT,INSERT,UPDATE,REFERENCES')))))
- AND (SELECT count(*) FROM objects WHERE id IS NOT NULL)=CASE WHEN $6 THEN ${held?11:7} ELSE 6 END
+ AND (SELECT count(*) FROM objects WHERE id IS NOT NULL)=CASE WHEN $6 THEN ${held?13:7} ELSE 6 END
  AND NOT EXISTS(SELECT 1 FROM objects o
     WHERE o.id IS NOT NULL AND (NOT has_schema_privilege($2,o.relnamespace,'USAGE')
       OR CASE WHEN o.relation='private.strata_runtime_auth_user_v1' THEN

@@ -29,7 +29,7 @@ const hooks=registerHooks({load(url,ctx,next){
  const source=doubles[url.split('/').at(-1)];
  return source?{format:'module',shortCircuit:true,source}:next(url,ctx);
 }});
-const {createHeldReviewApp}=await import('./heldPrivateApp.ts');
+const {createHeldReviewApp,createQueuedReviewApp}=await import('./heldPrivateApp.ts');
 hooks.deregister();
 
 const previous=process.env;
@@ -49,6 +49,7 @@ function setup(fault){
  if(fault==='signer')evidence.executionFingerprint='0'.repeat(64);
  if(fault==='verification')evidence.verificationFingerprint='0'.repeat(64);
  if(fault==='binding')evidence.serviceBinding.issuerSourceDigest='1'.repeat(64);
+ if(fault==='expired')evidence.evidenceValidUntilMs=Date.now()-1;
  if(fault==='window')evidence.evidenceValidUntilMs--;
  const c={claims:0,rolesChecked:0,sockets:0,rollbacks:0,
   roles(){this.rolesChecked++;return fault!=='permissions'},
@@ -58,6 +59,10 @@ function setup(fault){
     assert.equal(isolation,null);assert.match(sql,/READ ONLY$/);isolation=sql;return;
    }
    if(sql==='ROLLBACK'){assert.ok(isolation);isolation=null;this.rollbacks++;return}
+   if(sql.includes('strata_held_cash_queue_v1(')){
+    assert.match(sql,/pg_stat_ssl/);assert.match(sql,/has_function_privilege/);
+    c.claims++;return {rows:[{ready:fault!=='queue'}]};
+   }
    if(sql.startsWith('SELECT session_user'))return {rows:[{valid:true}]};
    if(sql.startsWith('SELECT private.strata_direct_run_gate_v2(')){
     assert.match(isolation,/READ COMMITTED/);assert.match(sql,/NULL::uuid,NULL::text,NULL::text/);
@@ -91,4 +96,35 @@ test('refuses an order-enabled host before opening the issuer pool',async()=>{
  process.env.LIVE_EXECUTION_ENABLED='true';
  try{await assert.rejects(run(),/private_held_host_unavailable/);assert.equal(c.claims,0);assert.equal(c.rolesChecked,0)}
  finally{delete process.env.LIVE_EXECUTION_ENABLED}
+});
+
+const queuedEnv={STRATA_DIRECT_HELD_CASH_ENABLED:'true',STRATA_DIRECT_OWNER_RUN_SHA:sha,
+ STRATA_DIRECT_CHAMPION_IOC_V2_SHA:sha};
+async function queued(c,settings={},bound=scope){
+ const saved=process.env;
+ process.env={...saved,...queuedEnv,...settings};
+ try{return await createQueuedReviewApp({connect:async()=>c},bound,'synthetic')}
+ finally{process.env=saved}
+}
+test('queue host checks the restricted TLS role in both transactions before mounting',async()=>{
+ const {c}=setup();
+ assert.deepEqual(await queued(c),['current','preview','confirm']);
+ assert.equal(c.claims,2);assert.equal(c.rolesChecked,2);assert.equal(c.discard,false);
+ assert.equal(c.rollbacks,2);assert.equal(c.sockets,0);
+});
+for(const fault of ['permissions','queue','account','binding','expired','signer','verification','resolution']){
+ test('queued owner editor rejects '+fault,async()=>{
+  const {c}=setup(fault);
+  await assert.rejects(queued(c));assert.equal(c.discard,true);assert.equal(c.sockets,0);
+ });
+}
+test('queued editor requires immutable scope, matching release pins and orders off',async()=>{
+ const {c}=setup();
+ for(const k of [...Object.keys(queuedEnv),'STRATA_DIRECT_HELD_CASH_SHA','RAILWAY_GIT_COMMIT_SHA',
+   'STRATA_DIRECT_REVIEW_CUSTODY_ID','LIVE_EXECUTION_ENABLED','V13_PRODUCTION_EXECUTION_ENABLED',
+   'FORWARD_TEST_PRODUCTION_WORKER_ENABLED','DATABASE_URL']){
+  await assert.rejects(queued(c,{[k]:k==='STRATA_DIRECT_HELD_CASH_ENABLED'?'false':'true'}));
+ }
+ await assert.rejects(queued(c,{},{...scope}));
+ assert.equal(c.claims,0);assert.equal(c.rolesChecked,0);
 });

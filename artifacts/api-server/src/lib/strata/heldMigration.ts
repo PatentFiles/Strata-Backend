@@ -3,11 +3,11 @@
 import { createHash } from 'node:crypto';
 
 const reviewed = {
- 'heldRecross.fragment.sql':'b523b224e146fc45e7c78a9cb386286013ec9e2936daeb7a1f780b140354c0d7',
+ 'heldRecross.fragment.sql':'81dc8755d7e6d30e1c99135159538f30474bb0ecad69c2321e259edde0bde0e0',
  'heldTarget.fragment.sql':'c154fccbae81177d6701f6eff308bb0dc3d0cbb7bcb5363a98bcc0694f90c21d',
  'heldPolicy.fragment.sql':'aba2f1fa643e395773f71b84dc0ed49b2c05ca15430a2df2ec12a0164b4bdfe5',
  'heldWriters.fragment.sql':'a67bdeb78d51a3676f7dd55ec9e82037952b9386b7b779204999e3824e5bc0e8',
- 'heldStakeIssue.fragment.sql':'393f8abf8480dfdc4b1451336484c556dad736d51d4a95c5b00fa9d00f2018b0',
+ 'heldStakeIssue.fragment.sql':'58077280fa6bf2f1cbaa639f0ce37ae026b5bb9ecda94873b2e30bef63025377',
  'run-binding.fragment.sql':'481a74359c4a67ee9dc27106c8cf75dbc32bf13b5ded860bcc47a774d231236f',
 } as const;
 

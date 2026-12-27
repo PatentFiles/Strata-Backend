@@ -10,8 +10,8 @@ const privateBuild=process.argv[2]==="--private-owner";
 if(process.argv.length!==(privateBuild?3:2))throw Error("unknown_direct_build_target");
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const heldRoot="docs/qualification/held-cash-candidate/";
-const heldInputs=["heldCashHost.ts","heldOwnerAction.ts","heldOwnerGate.ts","heldPrivateApp.ts","heldPostgresPort.ts","heldStakeIssue.ts"].map(p=>heldRoot+p);
-const paths = [...heldInputs,heldRoot+"heldStakeIssue.fragment.sql",heldRoot+"run-binding.fragment.sql","artifacts/api-server/src/lib/strata/heldMigration.ts",
+const heldInputs=["heldCashQueueHost.ts","heldCashHost.ts","heldOwnerAction.ts","heldOwnerGate.ts","heldPrivateApp.ts","heldPostgresPort.ts","heldStakeIssue.ts"].map(p=>heldRoot+p);
+const paths = [...heldInputs,heldRoot+"heldCashQueue.review.sql",heldRoot+"heldStakeIssue.fragment.sql",heldRoot+"run-binding.fragment.sql","artifacts/api-server/src/lib/strata/heldMigration.ts",
   heldRoot+"heldPolicy.fragment.sql",heldRoot+"heldWriters.fragment.sql",heldRoot+"heldTarget.fragment.sql",
   heldRoot+"heldWorkerPreflight.sql",heldRoot+"heldRecross.fragment.sql","artifacts/api-server/src/direct-review","artifacts/api-server/src/lib/buildProvenance.ts",
   "artifacts/api-server/src/direct-review/flexOwnerConnection.ts",
@@ -25,7 +25,7 @@ const paths = [...heldInputs,heldRoot+"heldStakeIssue.fragment.sql",heldRoot+"ru
   "artifacts/api-server/railway.direct-review.json"];
 const metadata = captureBuildMetadata(root,paths);
 const result = await build({absWorkingDir:root,entryPoints:["artifacts/api-server/src/direct-review/main.ts"],
-  bundle:true,platform:"node",format:"cjs",target:"node22",metafile:true,write:false,external:["pg-native"],
+  bundle:true,platform:"node",format:"cjs",target:"node22",metafile:true,write:false,external:["pg-native","./direct-held-private.cjs"],
   define:{__STRATA_BUILD__:JSON.stringify(metadata),__STRATA_PRIVATE_OWNER_BUILD__:JSON.stringify(privateBuild)},
   outfile:resolve(root,privateBuild?"artifacts/api-server/dist/direct-owner-private.cjs":"artifacts/api-server/dist/direct-review.cjs")});
 const inputs = Object.keys(result.metafile.inputs).filter(p=>p!=="<define:__STRATA_BUILD__>" && !p.includes("node_modules/"));

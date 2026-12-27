@@ -8,7 +8,7 @@ import {type ArmDatabase,armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,
   ownerArmProgress,finishOwnerArm,blockOwnerArm,beginPreparedStart,finishPreparedStart,readCurrentOwnerArm} from './ownerArmStore';
 import {readOwnerArmScope,holdForOwnerArm,unchangedArmMoney,OWNER_ARM_CONFIRM,OWNER_START_CONFIRM,type OwnerArmScope} from './ownerArmScope';
 import {refreshOwnerCommissioningCash} from './ownerCommissioningCashTransition';
-import {durableFeeReauthorizationPreview,reauthorizeDurableFeeRelease,durableFeeReauthorizationOutcome} from './durableFeeReauthorization';
+import {DURABLE_REAUTH_CONFIRM,durableFeeReauthorizationPreview,reauthorizeDurableFeeRelease,durableFeeReauthorizationOutcome} from './durableFeeReauthorization';
 import {parseDurableFeeSource} from './durableFeeConsumers';
 import {durableReleaseMatch} from './durableFeeReleaseBinding';
 import {HISTORICAL_RISK_ACCEPTANCE} from './historicalOwnerFeeBaseline';
@@ -40,8 +40,20 @@ async function ensureArmFee(scope:OwnerArmScope,fence:OwnerArmFence) {
   if(bound.rows.length===1)return; // Runtime verification still checks publication/revocation/market freshness.
   requireArm(bound.rows.length===0,'owner_arm_fee_binding_ambiguous');
   const authorizationId=derivedUuid(`owner-arm-fee-v1:${fence.requestId}`);
+  // Outcome lookup uses the request, owner and release. A stake edit creates
+  // a different model and policy, even when the fee document stays identical.
+  // Verify both a recovered outcome and the acknowledgement after a write.
+  const checkReceipt=(r:Awaited<ReturnType<typeof durableFeeReauthorizationOutcome>>,originalSha?:unknown)=>{
+    requireArm(r.outcome==='RECORDED'&&r.authorizationId===authorizationId&&
+      r.ownerId===scope.ownerId&&r.accountId===scope.accountId&&r.sha===scope.releaseSha&&
+      r.modelId===modelId&&r.policyHash===scope.policyHash&&r.sourceDigest===scope.feeDigest&&
+      typeof r.originalSha==='string'&&/^[a-f0-9]{40}$/.test(r.originalSha)&&r.originalSha!==scope.releaseSha&&
+      (originalSha===undefined||r.originalSha===originalSha)&&
+      r.confirmation===DURABLE_REAUTH_CONFIRM&&r.riskAcceptance===HISTORICAL_RISK_ACCEPTANCE,
+      'owner_arm_fee_receipt_scope_changed');
+  };
   const previous=await durableFeeReauthorizationOutcome(scope.ownerId,authorizationId,scope.releaseSha);
-  if(previous.outcome==='RECORDED')return;
+  if(previous.outcome==='RECORDED')return checkReceipt(previous);
   requireArm(previous.outcome!=='REJECTED','owner_arm_fee_attempt_rejected');
   const preview=await durableFeeReauthorizationPreview(scope.ownerId);
   requireArm(preview.ok&&'modelId' in preview,'reason' in preview?preview.reason:'owner_arm_fee_review_unavailable');
@@ -54,6 +66,7 @@ async function ensureArmFee(scope:OwnerArmScope,fence:OwnerArmFence) {
   });
   const readback=await durableFeeReauthorizationOutcome(scope.ownerId,authorizationId,scope.releaseSha);
   requireArm(readback.outcome==='RECORDED',result.reason);
+  checkReceipt(readback,preview.originalSha);
 }
 
 /** Explicit dependency surface makes orchestration testable without production

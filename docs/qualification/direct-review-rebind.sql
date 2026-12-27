@@ -18,7 +18,7 @@
     -- Refuse hidden rows. The common binder already holds the owner, account
     -- and credential rows. Serialize even inserts into initially empty tables.
     SET LOCAL row_security=off;
-    LOCK TABLE public.v13_production_account,private.kalshi_account_worker_lease,private.strata_owner_arm_attempt,
+    LOCK TABLE public.v13_production_account,public.strata_configured_stake,private.kalshi_account_worker_lease,private.strata_owner_arm_attempt,
       public.v13_production_intent,public.v13_production_position,public.v13_live_money_policy,
       private.strata_emergency_exit_reservations,private.strata_protective_exit_local_no_send,
       private.strata_economic_exit_discharge,private.strata_economic_settlement_receipt,
@@ -66,7 +66,50 @@
        AND previous.service_binding-ARRAY['issuerRevision','issuerSourceDigest']
           =binding-ARRAY['issuerRevision','issuerSourceDigest']) IS NOT TRUE
     THEN RAISE EXCEPTION 'custody_predecessor_drift'; END IF;
-    IF EXISTS(SELECT FROM private.strata_class_review_v2) OR EXISTS(SELECT FROM private.strata_class_revocation_v2)
+    -- A signed stopped renewal can follow the existing, immutable C52/53
+    -- class decision. Accept only that exact predecessor. It must be from
+    -- a different, retired custody and cannot authorize the replacement.
+    -- No review, mandate, policy, account or expiry is mutated here.
+    IF EXISTS(SELECT FROM private.strata_class_review_v2) THEN
+      IF NOT EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure(
+            'private.strata_held_stake_gate_v1(uuid,jsonb,uuid,text,jsonb)')
+            AND p.proowner='strata_champion_policy_writer'::regrole AND p.prosecdef
+            AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='58077280fa6bf2f1cbaa639f0ce37ae026b5bb9ecda94873b2e30bef63025377')
+        OR (SELECT count(*) FROM private.strata_class_review_v2)<>1
+        OR NOT EXISTS(
+         SELECT FROM private.strata_class_review_v2 r
+          JOIN public.v13_production_account a ON a.id=r.account_id AND a.owner_user_id=r.owner_id
+          JOIN public.v13_live_money_policy p ON p.execution_account_id=a.id AND p.id=a.policy_id
+          JOIN public.strata_configured_stake s ON s.execution_account_id=a.id
+          JOIN private.strata_direct_review_custody_v1 prior ON prior.id::text=r.evidence->>'custody'
+           AND prior.owner_user_id=r.owner_id AND prior.account_id=r.account_id
+          JOIN private.stopped_signer_request_v1 q ON q.next_id=previous.id AND q.account=a.id AND q.owner_id=r.owner_id
+          JOIN private.stopped_signer_consumed_v1 z ON z.nonce=q.nonce
+          JOIN private.stopped_signer_claim_v1 claim ON claim.nonce=q.nonce
+          JOIN private.stopped_signer_observation_v1 o ON o.nonce=q.nonce
+         WHERE r.account_id=target AND r.owner_id=row_data.owner AND r.policy_id=p.id
+           AND r.policy_hash=p.policy_hash AND p.state='APPROVED'
+           AND p.entry_limit_source='DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1'
+           AND a.owner_held_policy->>'name'='HOLD_TO_SETTLEMENT_V1'
+           AND a.owner_held_policy->>'policyHash'=p.policy_hash
+           AND q.epoch+1=a.owner_control_epoch AND q.policy=r.policy_hash
+           AND q.stake_revision=s.revision AND q.stake_cents=s.configured_stake_cents
+           AND q.revision=previous.service_binding->>'issuerRevision' AND q.valid_until=previous.valid_until
+           AND o.observed_ms BETWEEN q.created_ms AND claim.claimed_ms
+           AND z.decided_ms BETWEEN claim.claimed_ms AND q.created_ms+5000
+           AND prior.id=q.old_id AND prior.id NOT IN(old_slot,slot) AND prior.revoked_at=previous.configured_at
+           AND prior.valid_until<=prior.revoked_at AND r.confirmed_at>=prior.configured_at
+           AND r.confirmed_at<prior.valid_until AND r.confirmed_at<previous.configured_at
+           AND r.release_sha=prior.service_binding->>'issuerRevision'
+           AND r.release_sha NOT IN(previous.service_binding->>'issuerRevision',binding->>'issuerRevision')
+           AND r.decision=encode(sha256(convert_to(r.evidence::text,'UTF8')),'hex')
+           AND r.evidence->>'epoch' ~ '^[1-9][0-9]*$' AND (r.evidence->>'epoch')::numeric<q.epoch
+           AND r.evidence @> jsonb_build_object('owner',r.owner_id,'account',r.account_id,'aal','aal2',
+             'action','approve','sha',r.release_sha,'hash',r.previous_hash,'previous',r.predecessor,
+             'hold','HOLD_TO_SETTLEMENT_V1','version',p.entry_limit_source))
+      THEN RAISE EXCEPTION 'custody_rebind_unverified_class_history'; END IF;
+    END IF;
+    IF EXISTS(SELECT FROM private.strata_class_revocation_v2)
        OR EXISTS(SELECT FROM private.strata_direct_rounding_authority d JOIN public.v13_production_account a
           ON d.account_id=a.id WHERE (d.account_id=target AND d.issued_at>=date_trunc('milliseconds',previous.configured_at))
           OR (d.state='APPROVED' AND d.revoked_at IS NULL
