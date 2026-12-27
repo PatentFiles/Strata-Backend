@@ -125,10 +125,10 @@ export const OWNER_SIGNED_PROOF_INTENTS_SQL=[
 // approved stake/policy, released lease and final locked history digest. No
 // caller can pass history, inject a reader, or derive a reusable capability.
 const preparedStopped=new WeakMap<ProofDeps,{
- account:Row;history:Awaited<ReturnType<typeof readNeverPostedReleaseHistory>>;live:()=>boolean;
+ account:Row;history:Awaited<ReturnType<typeof readNeverPostedReleaseHistory>>;live:()=>boolean;heldIntentScope?:object;
 }>();
 export async function prepareStoppedSignerProof(ownerId:string,db:Db,
- expected:Readonly<{account:string;fingerprint:string;cash:string}>){
+ expected:Readonly<{account:string;fingerprint:string;cash:string}>,heldIntentScope?:object){
  const refused='stopped_signer_preparation_unavailable';
  const wall=Date.now(),mono=performance.now();
  const live=()=>{
@@ -162,7 +162,7 @@ export async function prepareStoppedSignerProof(ownerId:string,db:Db,
     !['account','policy','credential','financial','provider','lease','fence'].every(k=>digits(revision[k])))
    throw Error(refused);
   const history=structuredClone(await readNeverPostedReleaseHistory(bounded,id,false,
-   {expiredExitOwnerId:ownerId,batchDischargeEvidence:true}));
+   {expiredExitOwnerId:ownerId,batchDischargeEvidence:true,...(heldIntentScope?{heldIntentScope}:{})}));
   if(!live()||!/^[0-9a-f]{64}$/.test(history.historyDigest))throw Error(refused);
   let used=false;
   return Object.freeze(async(subject:string,client:Db,captureMaintenanceFlat:(e:MaintenanceFlatEvidence)=>void,
@@ -176,7 +176,7 @@ export async function prepareStoppedSignerProof(ownerId:string,db:Db,
      (typeof captureCommissioningEvidence!=='function'||account.execution_enabled!==false||account.kill_switch!==true))
      return no(refused);
    const deps=Object.freeze({db:bounded,captureMaintenanceFlat,...(captureCommissioningEvidence?{captureCommissioningEvidence}:{})});
-   preparedStopped.set(deps,{account,history,live});
+   preparedStopped.set(deps,{account,history,live,...(heldIntentScope?{heldIntentScope}:{})});
    return inspectOwnerSignedExchangeReleaseProof(ownerId,deps);
   });
  }catch{throw Error(refused)}
@@ -245,7 +245,11 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  let marketRecheck:Awaited<ReturnType<typeof checkMissingOrderMarkets>>|undefined;
  try{
   const reader=deps.read??readOwnedKalshiFeeds;
-  read=collecting&&history.economicDischarges?.length
+  // Reserve each history GET when its lane is ready. A delayed fill phase
+  // cannot consume the dispatch window for the subsequent order reads.
+  read=prepared?.heldIntentScope&&deps.captureCommissioningEvidence
+   ?await readOwnerDischargeFeeds(ownerId,creds,started,reader,"per_request_recovery_v1")
+   :collecting&&history.economicDischarges?.length
    ?await readOwnerDischargeFeeds(ownerId,creds,started,reader)
    :audit?await reader(creds,started,async (...args)=>{
      const response=await getOwnedProductionKalshiJson(...args);
@@ -340,7 +344,8 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  try{
   if(history!.neverPosted.length>0||collecting||audit){
    const finalHistory=await readNeverPostedReleaseHistory(db,String(account.id),false,{expiredExitOwnerId:ownerId,
-    batchDischargeEvidence:Boolean(collecting&&history!.economicDischarges?.length)});
+    batchDischargeEvidence:Boolean(collecting&&history!.economicDischarges?.length),
+    ...(prepared?.heldIntentScope?{heldIntentScope:prepared.heldIntentScope}:{})});
    if(finalHistory.historyDigest!==history!.historyDigest)return no("financial_history_changed_during_signed_diagnostic",true);
   }
   const final=await db.query(accountSql,[ownerId]);

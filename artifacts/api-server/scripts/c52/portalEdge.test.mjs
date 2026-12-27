@@ -238,7 +238,9 @@ if(process.env.STRATA_TEST_PORTAL_BROWSER==='1')for(const engine of ['chromium',
   await page.click('#signin');await page.fill('#code','123456');await page.click('#verify');
   await page.waitForSelector('#heldAmount');
   assert.match(await page.textContent('#heldSaved'),/\$15\.00/);
+  assert.ok(await page.isHidden('#preview'));
   await page.fill('#heldAmount','20');assert.ok(await page.isEnabled('#heldPreview'));
+  assert.ok(await page.isHidden('#runPanel'));
   assert.equal(f.calls.length,1);
   assert.equal(requests.length,beforeLogin+1);
   assert.equal(wire.length,3);
@@ -250,6 +252,13 @@ if(process.env.STRATA_TEST_PORTAL_BROWSER==='1')for(const engine of ['chromium',
   assert.match(await page.textContent('#heldSaved'),/\$20\.00/);
   assert.deepEqual(f.calls.map(c=>c.options.path.split('/').at(-1)),['current','preview','confirm','current']);
   assert.equal(row.stakeRevision,4);
+  assert.ok(await page.isVisible('#heldAmount'));
+  assert.ok(await page.isHidden('#preview'));
+  await page.fill('#heldAmount','25');
+  assert.ok(await page.isEnabled('#heldPreview'));
+  assert.ok(await page.isHidden('#runPanel'));
+  assert.ok(await page.isDisabled('#heldSave'));
+  assert.equal(row.configuredStakeCents,2000);
   assert.equal(wire.length,6);
   for(const row of [wire[0],...wire.slice(2)]){
    assert.equal(row.status,200);assert.equal(row.origin,local);

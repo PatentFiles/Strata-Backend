@@ -82,6 +82,7 @@ async function portal(fault={}){
     const accountId=row.executionAccountId;
     if(path==="preview"){
       assert.deepEqual(body,{accountId});
+      if(fault.noRun)return {status:403,data:{...inactive,ok:false,reviewRecorded:false}};
       return ok({...inactive,accountId,owner:row.ownerUserId,subaccount:1,exchangeIndex:2,previousGeneration:4,
         reason:"owner_decision_required",reviewRecorded:false,previewUntilMs:now+40000,evidenceValidUntilMs:now+90000,
         previewDigest:digest,documentationPolicyDigest:digest,diagnosticDigest:digest,
@@ -126,6 +127,7 @@ async function portal(fault={}){
   await new Promise(resolve=>setImmediate(resolve));
   const submit=id=>c[id].onsubmit({preventDefault(){}});
   const click=id=>{c[id].captureclick?.();return c[id].onclick();};
+  const toggleRun=open=>{c.runPanel.open=open;c.runPanel.ontoggle();};
   let read;
   c.heldLoad.click=()=>{read=click("heldLoad");};
   const signin=async()=>{
@@ -137,7 +139,7 @@ async function portal(fault={}){
   const edit=value=>{c.heldAmount.value=value;c.heldAmount.oninput();};
   const check=id=>{c[id].checked=true;c[id].onchange();};
   const offer=async(value="20")=>{if(c.heldEditor.hidden)await click("heldLoad");edit(value);await click("heldPreview");};
-  return {calls,c,row,auth,click,signin,edit,check,offer,closed:()=>closed,
+  return {calls,c,row,auth,click,signin,edit,check,offer,toggleRun,closed:()=>closed,
     hide:()=>listeners.pagehide.forEach(fn=>fn()),expire:()=>{now+=121000;for(const fn of timers)fn();}};
 }
 
@@ -174,7 +176,11 @@ test("each new amount requires review, explicit confirmation and an independent 
     assert.deepEqual(p.calls.slice(-4),["held-stake/current","held-stake/preview","held-stake/confirm","held-stake/current"]);
     assert.match(p.c.heldStatus.textContent,/Saved .* at 100%/);
   }
-  assert.equal(p.calls.length,12);
+  assert.equal(p.calls.length,10);
+  assert.equal(p.c.heldEditor.hidden,false);
+  assert.equal(p.c.heldAmount.value,"");
+  assert.equal(p.c.heldAck.checked,false);
+  assert.equal(p.c.heldSave.disabled,true);
 });
 test("edits, page exit, altered terms, expired offers and ambiguous saves fail closed",async()=>{
   for(const fault of [{terms:{allocationPercent:80}},{edit:true},{expired:true},{hide:true}]){
@@ -195,20 +201,55 @@ test("edits, page exit, altered terms, expired offers and ambiguous saves fail c
   refused.check("heldAck");await refused.click("heldSave");await refused.click("heldLoad");
   assert.equal(refused.c.heldEditor.hidden,false);
 });
+test("a stopped owner sees only the stake editor and a missing run leaves the saved settings intact",async()=>{
+  const p=await portal({noRun:true});await p.signin();
+  assert.match(html,/<details class="card" id="runPanel" hidden>\s*<summary>Only after ARM/);
+  assert.equal(p.c.runPanel.hidden,false);assert.ok(!p.c.runPanel.open);
+  await p.click("preview");assert.deepEqual(p.calls,["held-stake/current"]);
+  p.toggleRun(true);await p.click("preview");
+  assert.equal(p.c.heldEditor.hidden,false);assert.match(p.c.heldSaved.textContent,/\$15\.00/);
+  assert.match(p.c.runStatus.textContent,/could not verify a READY run/);
+  assert.equal(p.c.review.hidden,true);assert.equal(p.c.approve.disabled,true);
+  p.edit("20");assert.equal(p.c.runPanel.hidden,true);assert.equal(p.c.runPanel.open,false);
+  await p.click("preview");await p.click("heldPreview");p.check("heldAck");await p.click("preview");
+  assert.deepEqual(p.calls,["held-stake/current","preview","held-stake/preview"]);
+  assert.equal(p.c.heldAmount.value,"20");assert.equal(p.c.heldReview.hidden,false);
+  assert.equal(p.c.heldSave.disabled,false);assert.equal(p.row.configuredStakeCents,1500);
+});
+test("an unsuccessful stake preview keeps the draft but never retains a previous offer or acknowledgment",async()=>{
+  const fault={};const p=await portal(fault);await p.signin();await p.offer("25");p.check("heldAck");
+  fault.terms={allocationPercent:80};await p.click("heldPreview");
+  assert.equal(p.c.heldEditor.hidden,false);assert.equal(p.c.heldAmount.value,"25");
+  assert.equal(p.c.heldReview.hidden,true);assert.equal(p.c.heldAck.checked,false);
+  assert.match(p.c.heldStatus.textContent,/still a draft/);assert.match(p.c.heldSaved.textContent,/\$15\.00/);
+  assert.equal(p.c.heldSave.disabled,true);await p.click("heldSave");
+  assert.deepEqual(p.calls,["held-stake/current","held-stake/preview","held-stake/preview"]);
+  delete fault.terms;await p.click("heldPreview");
+  assert.equal(p.c.heldReview.hidden,false);assert.equal(p.c.heldSave.disabled,true);
+});
+test("a stake edit or closing the run panel invalidates the run review",async()=>{
+  for(const change of [p=>p.edit("20"),p=>p.toggleRun(false)]){
+    const p=await portal();await p.signin();p.toggleRun(true);await p.click("preview");p.check("ack");
+    assert.equal(p.c.approve.disabled,false);change(p);await p.click("approve");
+    assert.equal(p.c.review.hidden,true);assert.equal(p.c.approve.disabled,true);
+    assert.deepEqual(p.calls,["held-stake/current","preview"]);
+  }
+});
 test("Direct approval is a separate, user-confirmed action bound to the saved amount, ARM and exact release",async()=>{
   const p=await portal();await p.signin();await p.offer();p.check("heldAck");await p.click("heldSave");
-  await p.click("preview");assert.equal(p.c.review.hidden,false);
+  p.toggleRun(true);await p.click("preview");assert.equal(p.c.review.hidden,false);
   assert.match(p.c.evidence.textContent,/\$20\.00/);assert.ok(p.c.evidence.textContent.includes(revision));
   await p.click("approve");assert.equal(p.calls.at(-1),"preview");
   p.check("ack");await Promise.all([p.click("approve"),p.click("approve")]);
   assert.equal(p.calls.filter(s=>s==="confirm").length,1);assert.match(p.c.runStatus.textContent,/approved/);
   for(const fault of [{run:{releaseSha:"1".repeat(40)}},{run:{stakeCents:2000}},{expired:true}]){
-    const x=await portal(fault);await x.signin();await x.click("heldLoad");await x.click("preview");
+    const x=await portal(fault);await x.signin();await x.click("heldLoad");x.toggleRun(true);await x.click("preview");
     x.check("ack");if(fault.expired)x.expire();await x.click("approve");
     assert.equal(x.calls.at(-1),"preview");
   }
   const x=await portal({result:{requestId:randomUUID()}});await x.signin();
-  await x.click("heldLoad");await x.click("preview");x.check("ack");await x.click("approve");await x.click("preview");
+  await x.click("heldLoad");x.toggleRun(true);await x.click("preview");x.check("ack");await x.click("approve");await x.click("preview");
+  x.toggleRun(false);x.toggleRun(true);
   assert.equal(x.calls.at(-1),"confirm");assert.match(x.c.runStatus.textContent,/unknown/);
 });
 

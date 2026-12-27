@@ -40,6 +40,9 @@ input[type=checkbox]{vertical-align:middle;accent-color:var(--accent);width:1.18
 button{font:inherit;font-weight:650;cursor:pointer;min-height:2.9rem;border:0;border-radius:.55rem;background:var(--accent);color:white;padding:.72rem 1.3rem;margin-top:1rem}
 button:enabled:hover{background:#004e40}
 button:disabled{cursor:default;background:#e5ebe7;color:#526b62}
+#heldLoad{background:transparent;color:var(--accent);text-decoration:underline;padding:0;min-height:2rem}
+#runPanel>summary{margin:0}
+#runPanel[open]>summary{margin-bottom:.65rem}
 #logout{margin:0 0 0 auto;background:none;border:1px solid #98c3b8;min-height:2.4rem;padding:.38rem .75rem;font-size:.88rem}
 #logout:hover{background:#215856}
 #status,#heldStatus,#runStatus{font-weight:550;margin-top:1rem;color:var(--deep)}
@@ -61,8 +64,8 @@ footer{color:var(--muted);margin-top:1.4rem}
 <strong>STRATA</strong><span>Owner access</span><button type="button" id="logout" hidden>Sign out</button></div></header>
 <main>
 <small>CHAMPION · C52/53</small>
-<h1>Stake and run review</h1>
-<p>Change your stake while trading is stopped. After you press ARM in Strata, return here to review that run.</p>
+<h1>C52/53 stake</h1>
+<p>Your saved stake loads after sign-in. To change it, enter an amount, select Review change and confirm the terms.</p>
 <p role="status" aria-live="polite" id="status">Connecting to the approval service…</p>
 <noscript>This page needs JavaScript to verify your account and display your settings.</noscript>
 <form class="card" id="login" method="post" hidden>
@@ -79,9 +82,9 @@ footer{color:var(--muted);margin-top:1.4rem}
 <div id="lookup" hidden>
 <input type="hidden" id="account" autocomplete="off">
 ${heldOwnerMarkup}
-<section class="card" aria-labelledby="runTitle">
-<h2 id="runTitle">Direct rounding for an armed run</h2>
-<p>Read your saved stake above first. Once you have armed C52/53, check the exact run, build and stake here.</p>
+<details class="card" id="runPanel" hidden>
+<summary>Only after ARM is ready · Direct rounding</summary>
+<p>Use this step only when the Strata dashboard shows READY for C52/53. It cannot save your stake or arm your account.</p>
 <button type="button" id="preview" disabled>Review armed run</button>
 <div id="review" hidden>
 <p id="evidence"></p>
@@ -94,7 +97,7 @@ I approve Direct rounding for this run only.</label>
 <button type="button" id="approve" disabled>Approve Direct rounding</button>
 </div></div>
 <p id="runStatus" role="status" aria-live="polite"></p>
-</section></div>
+</details></div>
 <footer>This page cannot place orders. ARM and START are separate actions in Strata.</footer>
 </main></body></html>`;
 }
