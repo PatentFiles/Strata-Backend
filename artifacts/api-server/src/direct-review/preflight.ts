@@ -1,3 +1,4 @@
+import {heldColumns,heldGate,heldRunSource,heldReleaseSelected} from "./heldGatePreflight";
 import type {PoolClient} from "pg";
 import {policyDigest,retainedDiagnostic} from "../lib/strata/directRoundingReviewEvidence";
 import {priceGate,checkPriceIssuer} from "./pricePreflight";
@@ -25,7 +26,7 @@ const armPermission={relation:"private.strata_owner_arm_attempt",
   rd:"request_id,owner_user_id,execution_account_id,control_epoch,release_commit_sha,state,final_key_fingerprint,final_policy_hash,final_fee_digest,final_stake_cents,expires_at",
   upd:"",ins:""};
 
-const CHECK = `
+const checkSql = (held:boolean) => `
 WITH expected AS (
  -- Catalog lookup does not require exposing the public account schema
  -- to the EXECUTE-only service when PUBLIC schema usage is revoked.
@@ -63,7 +64,7 @@ WITH expected AS (
        AND NOT m.inherit_option AND NOT m.set_option))
 )
 SELECT session_user=$1 AND current_user=session_user
- AND current_setting('transaction_isolation')='read committed'
+ AND current_setting('transaction_isolation') ${held?"IN ('read committed','serializable')":"='read committed'"}
  AND current_setting('session_replication_role')='origin' AND current_setting('row_security')='on'
  AND (SELECT count(*) FROM principals WHERE rolcanlogin=(rolname=$1))=2
  -- PG17 creates an ADMIN-only edge for a non-superuser CREATEROLE
@@ -91,7 +92,7 @@ SELECT session_user=$1 AND current_user=session_user
  AND (NOT $6 OR (
    EXISTS(SELECT 1 FROM second_gate g WHERE g.proowner=$2::regrole AND g.prosecdef
     AND g.proconfig @> ARRAY['search_path=pg_catalog','row_security=on'] AND cardinality(g.proconfig)=2
-    AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='aefcc9cc91ff4ba059b781fa16fcfce35ccdef88cbe61bfbc13e537bf2f03bd1'
+    AND encode(sha256(convert_to(g.prosrc,'UTF8')),'hex')='${held?heldRunSource:'aefcc9cc91ff4ba059b781fa16fcfce35ccdef88cbe61bfbc13e537bf2f03bd1'}'
     AND has_function_privilege($1,g.oid,'EXECUTE'))
    AND NOT EXISTS(SELECT 1 FROM second_gate g,
      LATERAL pg_catalog.aclexplode(coalesce(g.proacl,acldefault('f',g.proowner))) a
@@ -111,6 +112,7 @@ SELECT session_user=$1 AND current_user=session_user
  AND NOT EXISTS(SELECT 1 FROM principals p JOIN pg_catalog.pg_proc f ON f.prosecdef
     JOIN pg_catalog.pg_namespace n ON n.oid=f.pronamespace
     WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND f.oid<>(SELECT oid FROM gate) AND NOT EXISTS(SELECT 1 FROM second_gate g WHERE g.oid=f.oid)
+      ${held?"AND NOT (p.rolname=$1 AND f.oid IS NOT DISTINCT FROM to_regprocedure($10))":""}
       AND NOT ($8::boolean AND p.rolname=$1 AND f.oid IS NOT DISTINCT FROM to_regprocedure($9))
       AND has_schema_privilege(p.oid,n.oid,'USAGE') AND has_function_privilege(p.oid,f.oid,'EXECUTE'))
  AND NOT EXISTS(SELECT 1 FROM runtime r,objects o
@@ -122,13 +124,14 @@ SELECT session_user=$1 AND current_user=session_user
     WHERE o.relowner=p.oid OR (has_schema_privilege(p.oid,o.relnamespace,'USAGE') AND (
       has_table_privilege(p.oid,o.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES') OR
       ((p.rolname=$1 OR o.id IS NULL) AND has_any_column_privilege(p.oid,o.oid,'SELECT,INSERT,UPDATE,REFERENCES')))))
- AND (SELECT count(*) FROM objects WHERE id IS NOT NULL)=CASE WHEN $6 THEN 7 ELSE 6 END
+ AND (SELECT count(*) FROM objects WHERE id IS NOT NULL)=CASE WHEN $6 THEN ${held?11:7} ELSE 6 END
  AND NOT EXISTS(SELECT 1 FROM objects o
     WHERE o.id IS NOT NULL AND (NOT has_schema_privilege($2,o.relnamespace,'USAGE')
       OR CASE WHEN o.relation='private.strata_runtime_auth_user_v1' THEN
         o.relkind<>'v' OR NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger t
           WHERE t.tgrelid=o.id AND t.tgname='strata_runtime_auth_user_no_mutation_v1'
             AND t.tgenabled IN ('A','O') AND (t.tgtype::int & 81)=81)
+      ${held?"WHEN o.relation='private.strata_current_class_v2' THEN o.relkind<>'v' OR NOT (SELECT v.reloptions @> ARRAY['security_barrier=true'] FROM pg_catalog.pg_class v WHERE v.oid=o.id)":""}
       ELSE o.relkind<>'r' OR NOT o.relrowsecurity OR
         (o.upd IN ('id','email') AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_policy pol
           WHERE pol.polrelid=o.id AND NOT pol.polpermissive AND pol.polcmd='w'
@@ -150,11 +153,13 @@ SELECT session_user=$1 AND current_user=session_user
    AND tgname='serialize_direct_rounding_authority' AND tgenabled IN ('A','O'))
  AS permitted`;
 
-export async function checkIssuerRoles(c: PoolClient,runMode=false) {
-  const columns=runMode?[...runPermissions,armPermission]:
+export async function checkIssuerRoles(c: PoolClient,runMode=false,held=process.env.STRATA_DIRECT_HELD_CASH_SHA!==undefined) {
+  if(process.env.STRATA_DIRECT_HELD_CASH_SHA!==undefined&&(!held||process.env.STRATA_DIRECT_HELD_CASH_SHA!==process.env.RAILWAY_GIT_COMMIT_SHA))return false;
+  if(typeof held!=="boolean"||(held&&(runMode!==true||!heldReleaseSelected())))return false;
+  const columns=held?heldColumns("run"):runMode?[...runPermissions,armPermission]:
     permissions.map(([relation,rd,upd,ins])=>({relation,rd,upd,ins}));
   const price=runMode&&process.env.STRATA_DIRECT_CHAMPION_IOC_V2_SHA!==undefined;
-  const result = await c.query(CHECK,[login,writer,JSON.stringify(columns),
-    retainedDiagnostic.receiptDigest,policyDigest,runMode,runGate,price,priceGate]);
-  return result.rows.length===1 && result.rows[0]?.permitted===true && (!price||await checkPriceIssuer(c));
+  const result = await c.query(checkSql(held),[login,writer,JSON.stringify(columns),
+    retainedDiagnostic.receiptDigest,policyDigest,runMode,runGate,price,priceGate,...(held?[heldGate]:[])]);
+  return result.rows.length===1 && result.rows[0]?.permitted===true && (!price||await checkPriceIssuer(c,held));
 }

@@ -11,7 +11,9 @@ if(process.argv.length!==(privateBuild?3:2))throw Error("unknown_direct_build_ta
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const heldRoot="docs/qualification/held-cash-candidate/";
 const heldInputs=["heldOwnerAction.ts","heldOwnerGate.ts","heldPrivateApp.ts","heldPostgresPort.ts","heldStakeIssue.ts"].map(p=>heldRoot+p);
-const paths = [...heldInputs,heldRoot+"heldStakeIssue.fragment.sql",heldRoot+"run-binding.fragment.sql","artifacts/api-server/src/direct-review","artifacts/api-server/src/lib/buildProvenance.ts",
+const paths = [...heldInputs,heldRoot+"heldStakeIssue.fragment.sql",heldRoot+"run-binding.fragment.sql","artifacts/api-server/src/lib/strata/heldMigration.ts",
+  heldRoot+"heldPolicy.fragment.sql",heldRoot+"heldWriters.fragment.sql",heldRoot+"heldTarget.fragment.sql",
+  heldRoot+"heldWorkerPreflight.sql",heldRoot+"heldRecross.fragment.sql","artifacts/api-server/src/direct-review","artifacts/api-server/src/lib/buildProvenance.ts",
   "artifacts/api-server/src/direct-review/flexOwnerConnection.ts",
   "artifacts/api-server/src/direct-review/market-reader/pg17RoleIsolation.ts",
   "artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts","artifacts/api-server/src/lib/strata/supabaseAuth.ts",
@@ -27,7 +29,7 @@ const result = await build({absWorkingDir:root,entryPoints:["artifacts/api-serve
   define:{__STRATA_BUILD__:JSON.stringify(metadata),__STRATA_PRIVATE_OWNER_BUILD__:JSON.stringify(privateBuild)},
   outfile:resolve(root,privateBuild?"artifacts/api-server/dist/direct-owner-private.cjs":"artifacts/api-server/dist/direct-review.cjs")});
 const inputs = Object.keys(result.metafile.inputs).filter(p=>p!=="<define:__STRATA_BUILD__>" && !p.includes("node_modules/"));
-if (inputs.some(p=>!paths.includes(p) && !/^artifacts\/api-server\/src\/direct-review\/(config|decision|main|preflight|service|stagedService|ownerApp|ownerClient|heldOwnerPanel|priceReview|pricePreflight|readiness)\.ts$/.test(p)))
+if (inputs.some(p=>!paths.includes(p) && !/^artifacts\/api-server\/src\/direct-review\/(config|decision|main|preflight|service|stagedService|ownerApp|ownerClient|heldOwnerPanel|priceReview|pricePreflight|heldGatePreflight|readiness)\.ts$/.test(p)))
   throw Error("unexpected_direct_review_dependency");
 await mkdir(resolve(root,"artifacts/api-server/dist"),{recursive:true});
 await writeFile(result.outputFiles[0].path,result.outputFiles[0].contents);

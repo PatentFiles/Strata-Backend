@@ -1,6 +1,6 @@
 # C52/53 held cash approval qualification
 
-This is a private host integration under qualification. No production migration or runtime enrollment is included. The application must continue to decline changes until it verifies independent PostgreSQL authority and a current restricted approval service.
+This is a private host integration under qualification. The reviewed SQL assembly is separate from runtime enrollment. Deploying the API does not execute it. The application must continue to decline changes until it verifies independent PostgreSQL authority and a current restricted approval service.
 
 Run Node 24 with `node --experimental-strip-types --test docs/qualification/held-cash-candidate/*.test.mjs`. This uses synthetic owners and a transaction double. The source binding preserves attested historical terms, including the absence of an official capture, and rejects changed or conflicting publications. The market fee check remains independent. It imports the production policy codec. Run recross.cash.test.sql as a read-only PostgreSQL SELECT. The expected result is 80 of 80. The trigger fixture requires a disposable PostgreSQL 17 clone and the original pinned guards. It is intentionally restricted to that environment.
 
@@ -21,6 +21,16 @@ The owner screen uses `held-stake/current` to resolve the stored amount, capital
 `heldStakeIssue.fragment.sql` contains the complete candidate body for the separate serializable save gate. The service sends the exact PostgreSQL JSONB encoding through the production policy hash codec. The gate verifies the prior custody interval and retired fee model, rejects ambiguous credentials, derives the execution account from the provider, and independently checks each credential, the reviewed account, evidence, policy, lease and fee terms. It checks the class receipt and the bound wallet view under lock. A save grants no permission to trade.
 
 `run-binding.fragment.sql` contains the run gate body for the existing READ COMMITTED protocol. It binds the saved revision and amount to a READY attempt, checks the current receipt and both credential incarnations, and keeps revocation tied to the original immutable grant. The prepared statement digests cover the complete UTF-8 function bodies, including final newlines. The disposable PG17 job creates temporary invoker functions to check syntax, digest identity and unauthorized refusal. This test cannot establish an authorized production write.
+
+## Paired policy and writer change
+
+The database previously rejected a second Champion policy at the immutable class trigger and required the legacy stake in the entry mode constraint. The new path binds each amount in integer cents to its own owner approval, prior decision, fresh signed cash observation, current custody, wallet revision, fee model and protected policy. The ordinary wallet cannot issue these receipts. Historical legacy terms remain valid for reading the predecessor.
+
+`artifacts/api-server/src/lib/strata/heldMigration.ts` verifies the complete inputs and returns SQL without opening a connection, starting or committing a transaction, changing account flags or enabling any worker. Use it only in independently approved stopped maintenance with a SERIALIZABLE transaction. Run the complete assembly or roll back. Never install individual fragments or disposable fixtures. The builder refuses an unknown predecessor and the server checks the paired gate bodies and ACLs before returning. Treat a failed or ambiguous transaction as unverified until the catalogs are read back.
+
+After installation, the private host must match `STRATA_DIRECT_HELD_CASH_SHA`, the owner-run and Champion flags and the serving revision. A stale or partial selection must fail. Verify all fifteen columns from `heldWorkerPreflight.sql` as the real restricted worker in a read-only transaction. This profile includes the native and recross checks with their new exact source digests. Keep the separate legacy checks for the prior installation. The migration changes only pinned functions and keeps their privileges, source conditions and timing checks intact. The installer session cannot certify the worker. A private owner save still requires the commissioned signed reader and an authenticated owner review. Saving invalidates earlier release approvals.
+
+The PG17 loopback test rehearses the pair, evaluates the database predicate with typed values and checks refusal and rollback. It does not establish live authorization, service renewal, an approved fee authority or a successful signed production save.
 
 ## Release dependencies
 

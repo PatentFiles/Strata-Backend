@@ -773,6 +773,12 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
       return void res.status(400).json({error:"risk_preset_selection_invalid"});
     const result = await port.stake(userId, cents,
       typeof revision === "number" ? revision : null, consent, presetSelection);
+    if (!result.ok && result.reason==="c52_53_owner_stake_review_required") {
+      // Existing clients display the safe reason. Never forward MFA, bearer,
+      // owner, amount or a guessed local URL to the separate approval page.
+      return void res.status(409).json(sanitizePublic({...result,code:result.reason,
+        reason:"C52/53 stake unchanged. Use Read saved stake and Review change on the private owner page after MFA. If unavailable, keep trading stopped until the approval service is connected."}));
+    }
     res.status(result.ok ? 200 : 409).json(sanitizePublic(result));
   });
   router.get("/presets", async (_req, res) => {

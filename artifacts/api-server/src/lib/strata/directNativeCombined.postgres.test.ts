@@ -39,6 +39,47 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
    assert.deepEqual(result.rows,[{cases:"80",passed:"80"}]);
    const current=await db.query("SELECT current_setting('server_version_num')::integer/10000 AS major");
    assert.equal(current.rows[0].major,17);
+   const {heldMigration}=await import("./heldMigration");
+   const paired=heldMigration(read);
+   for(const input of ["heldPolicy.fragment.sql","heldTarget.fragment.sql","heldRecross.fragment.sql","heldWriters.fragment.sql","heldStakeIssue.fragment.sql","run-binding.fragment.sql"]){
+     assert.throws(()=>heldMigration(name=>read(name)+(name===input?" ":"")),/unreviewed_held_migration_input/);
+   }
+   await db.query("BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE");
+   // The full-recovery fixture owns tables as a distinct NOLOGIN backend.
+   // First prove this drift is rejected. Only the disposable transaction
+   // may model the production layout with a common table and guard owner.
+   const target=await db.query(`SELECT current_user=session_user AND session_user='v13_test'
+    AND current_database() ~ '^v13_disposable_[0-9]+$' AND host(inet_server_addr())='127.0.0.1'
+    AND host(inet_client_addr())='127.0.0.1' AND c.relowner='unknown_recovery_backend'::regrole
+    AND c.relrowsecurity AND p.proowner=current_user::regrole AS allowed
+    FROM pg_class c CROSS JOIN pg_proc p WHERE c.oid='public.v13_live_money_policy'::regclass
+    AND p.oid='private.strata_review_policy_guard()'::regprocedure`);
+   assert.deepEqual(target.rows,[{allowed:true}]);
+   await db.query("SAVEPOINT drift");
+   await assert.rejects(db.query(paired),/held_policy_table_or_principal_drift/);
+   await db.query("ROLLBACK TO SAVEPOINT drift");
+   await db.query("ALTER TABLE public.v13_live_money_policy OWNER TO v13_test");
+   await db.query(paired);
+   await db.query(read("heldPolicy.fragment.sql"));
+   await db.query(read("heldPolicy.pg17.test.sql"));
+   const restricted=await db.query(read("heldWorkerPreflight.sql"));
+   assert.equal(restricted.rows.length,1);
+   assert.equal(Object.keys(restricted.rows[0]).length,15);
+   assert.equal(restricted.rows[0].worker_isolated,false,"installer cannot be a worker");
+   assert.equal(restricted.rows[0].held_gate_pinned,true);
+   assert.equal(restricted.rows[0].held_policy_guarded,true);
+   assert.equal(restricted.rows[0].policy_gate_pinned,true);
+   assert.equal(restricted.rows[0].class_refusal_guards,true);
+   assert.equal(restricted.rows[0].class_refusal_uniqueness,true);
+   await db.query("SAVEPOINT ordinary_wallet");
+   await assert.rejects(db.query("SELECT private.strata_held_stake_gate_v1(NULL,'{}',NULL,NULL,'{}')"),/held_scope_refused/);
+   await db.query("ROLLBACK TO SAVEPOINT ordinary_wallet");
+   await db.query("ROLLBACK");
+   const old=await db.query(`SELECT (SELECT relowner='unknown_recovery_backend'::regrole FROM pg_class WHERE oid='public.v13_live_money_policy'::regclass) AND to_regprocedure('private.strata_held_stake_gate_v1(uuid,jsonb,uuid,text,jsonb)') IS NULL
+     AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='aefcc9cc91ff4ba059b781fa16fcfce35ccdef88cbe61bfbc13e537bf2f03bd1'
+     AS intact FROM pg_proc WHERE oid='private.strata_direct_run_gate_v2(uuid,jsonb,uuid,text,text)'::regprocedure`);
+   assert.deepEqual(old.rows,[{intact:true}]);
+   console.log("HELD_MIGRATION_PG17: both restricted gates, typed policy cases, denial and paired rollback passed");
    await db.query("BEGIN");
    for(const name of ["policy.pg17.fixture.sql","recross.pg17.fixture.sql"]){
      const src=read(name);
