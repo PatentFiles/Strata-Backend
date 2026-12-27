@@ -61,6 +61,10 @@ async function start(){
       try{await fn();message("status","");}
       catch{if(!closed)message("status",onError,true);}
       finally{busy=el(button).disabled=false;}
+      if(id==="mfa"&&!closed&&access&&!el("lookup").hidden){
+        // Read the current policy once. Never preview or confirm on login.
+        el("heldLoad").click();
+      }
     };
   }
   form("login","signin",async()=>{
@@ -214,4 +218,4 @@ async function start(){
   check(el("heldLoad").onclick&&el("heldSave").onclick);
   el("login").hidden=false;message("status","");
 }
-void start().catch(()=>message("status","Approval service unavailable. Keep trading stopped and reload this page later.",true));
+void start().catch(()=>message("status","The secure connection check failed before sign-in. No account was accessed. Keep trading stopped.",true));

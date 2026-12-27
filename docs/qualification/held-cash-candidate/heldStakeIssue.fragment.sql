@@ -208,11 +208,10 @@ BEGIN
   AND origin.configured_at<=prev.confirmed_at AND prev.confirmed_at<origin.valid_until
   AND (origin.id=c.id OR (origin.valid_until<=origin.revoked_at AND (
     origin.revoked_at=c.configured_at OR
-    -- A stopped renewal may be rebound at most twice before use. Read
-    -- every interval on this account, including malformed overlaps. The
-    -- rebind transaction verifies the consumed signer receipt and that
-    -- neither intermediate slot issued a decision. Never extend expiry.
-    (SELECT count(*) BETWEEN 1 AND 2
+    -- Check every unused interval back to the signed stopped renewal.
+    -- The binder verifies the consumed receipt. A rebuild cannot reset
+    -- the deadline, skip an overlap, reuse an image or inherit a decision.
+    (SELECT count(*)>0
        AND count(DISTINCT hop.id)=count(*)
        AND count(DISTINCT (hop.service_binding->>'issuerRevision'))=count(*)
        AND count(DISTINCT (hop.service_binding->>'issuerSourceDigest'))=count(*)

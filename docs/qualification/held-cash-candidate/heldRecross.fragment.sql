@@ -15,7 +15,7 @@ BEGIN
                       'public.v13_production_intent'::regclass))
    AND (SELECT count(*)=2 FROM pg_proc p WHERE p.prosecdef
       AND (p.oid,encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')) IN
-       (('private.strata_held_stake_gate_v1(uuid,jsonb,uuid,text,jsonb)'::regprocedure,'0b0bc1a74e4f9fbcb6ae2e0b5667789e35b6c510b0ac49b0dd9ea9e1588395c8'),
+       (('private.strata_held_stake_gate_v1(uuid,jsonb,uuid,text,jsonb)'::regprocedure,'e03636fbe2a8f07344040820f09af2531dd5ef3b14cfddb59c6f7e01a1b09d9d'),
         ('private.strata_direct_run_gate_v2(uuid,jsonb,uuid,text,text)'::regprocedure,'481a74359c4a67ee9dc27106c8cf75dbc32bf13b5ded860bcc47a774d231236f'))))
  IS NOT TRUE THEN RAISE EXCEPTION 'held_recross_prerequisite_missing'; END IF;
  LOCK TABLE public.strata_direct_entry_source,private.strata_champion_price_refusal IN ACCESS EXCLUSIVE MODE NOWAIT;

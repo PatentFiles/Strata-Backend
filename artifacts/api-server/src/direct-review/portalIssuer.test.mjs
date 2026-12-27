@@ -197,3 +197,19 @@ test('denies foreign transports, unverified subjects, replay, malformed JOSE and
  }
  assert.equal(f.calls.length,0);
 });
+
+test('the encrypted channel check takes no token or account and never dispatches a command',async t=>{
+ const f=await fixture(),server=await f.open();t.after(server.close);
+ const {value,sealed,open}=await clientFor(f);
+ const empty={token:'',path:'channel/check'};
+ const message=value(empty),wire=await sealed(message);
+ const r=await open(await f.send(wire),message);
+ assert.equal(r.status,200);
+ assert.deepEqual(r.data,{ok:true,executionAuthority:'NONE',tradingAuthorized:false,releaseAuthorized:false});
+ assert.equal((await f.send(wire)).status,403);
+ for(const bad of [value({path:'channel/check'}),value({...empty,body:{account:'other'}}),
+  value({...empty,revision:'d'.repeat(40)}),value({...empty,issuedAt:Date.now()-31000}),
+  value({...empty,path:'held-stake/current'}),value({...empty,path:'confirm'})])
+   assert.equal((await f.send(await sealed(bad))).status,403);
+ assert.equal(f.calls.length,0);
+});

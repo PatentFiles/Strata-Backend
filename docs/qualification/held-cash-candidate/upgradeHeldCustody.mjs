@@ -1,4 +1,4 @@
-// Offline operator plan for the already-installed e69aa026 profile.
+// Offline operator plan for the already-installed 6dd533f7 profile.
 // Arguments after the mode are exactly direct-review-plan.mjs rebind's.
 // No URL, login, account selector or credentials are accepted here.
 import {createHash} from 'node:crypto';
@@ -9,15 +9,15 @@ import {fileURLToPath} from 'node:url';
 const root=new URL('../../../',import.meta.url);
 const at=file=>fileURLToPath(new URL(file,root));
 const hash=s=>createHash('sha256').update(s).digest('hex');
-const prior='58077280fa6bf2f1cbaa639f0ce37ae026b5bb9ecda94873b2e30bef63025377';
-const next='0b0bc1a74e4f9fbcb6ae2e0b5667789e35b6c510b0ac49b0dd9ea9e1588395c8';
-const previousBuild='e69aa026770fca6f8bf401ddd2351e61360e87e5';
+const prior='0b0bc1a74e4f9fbcb6ae2e0b5667789e35b6c510b0ac49b0dd9ea9e1588395c8';
+const next='e03636fbe2a8f07344040820f09af2531dd5ef3b14cfddb59c6f7e01a1b09d9d';
+const previousBuild='6dd533f7fffec973d24716d1a709f54f54d31bc8';
 const planner='artifacts/api-server/scripts/direct-review-plan.mjs';
 const dir='docs/qualification/';
 const stake=dir+'held-cash-candidate/heldStakeIssue.fragment.sql';
 const pins={
  [planner]:'00110b222313255e341900ad2bd08af3a904168f488b5b5d8aab450d5c17062c',
- [dir+'direct-review-rebind.sql']:'4e22e54a4703a17d268a5cde74f2290be518c7cfc465bfa3d7a80ad4a7c6e4c9',
+ [dir+'direct-review-rebind.sql']:'60c28bcddfd07db5cd1ada58c1e71fe2b549c0f9e75105136049587ff0151754',
  [dir+'direct-review-bind.sql']:'72e294d150e0f6f6d3f4c12c55be2ce9b8e052395faff1c2e4954e019d28c09a',
  [dir+'direct-review-install.sql']:'ec0195ebbb1911fd4b67482430c553cc1c6ab0fe969568e553a55895dd09588f',
  [dir+'direct-rounding-custody.sql']:'ba264a5cfcca6e18347d033d851350c3f305eee2d9476486f5b9ffeb26a1e078',

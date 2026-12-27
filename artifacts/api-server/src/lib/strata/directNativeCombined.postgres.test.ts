@@ -133,7 +133,8 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
     .replace("private.strata_class_review_v2 used","classes used")
     .replace("private.strata_direct_rounding_authority issued_run","runs issued_run");
    const lineageResult=await db.query(`WITH scenarios(k,n) AS (VALUES ('same-slot',0),('renewed',0),('one',1),('two',2),
-     ('third',3),('gap',2),('overlap',2),('route',2),('owner',2),('extended',2),
+     ('third',3),('many',40),('middle-gap',40),('middle-source',40),('middle-expiry',40),('middle-image',40),
+     ('middle-run',40),('middle-class',40),('gap',2),('overlap',2),('route',2),('owner',2),('extended',2),
      ('duplicate',2),('old-build',2),('missing',2),('in-use',2),('reused-image',2),
      ('reused-source',2),('source-change',2),('run-used',2),('class-used',2),
      ('fingerprint',2),('not-retired',2),('end-gap',2),('unrelated',2))
@@ -142,28 +143,29 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
       SELECT i AS id,1 AS account_id,CASE WHEN k='owner' AND i=1 THEN 2 ELSE 1 END AS owner_user_id,
        1 AS financial_account_id,CASE WHEN k='route' AND i=2 THEN 3 ELSE 2 END AS provider_connection_id,
        'execution' AS execution_fingerprint,CASE WHEN k='fingerprint' AND i=2 THEN 'changed' ELSE 'reader' END AS verification_fingerprint,
-       i*10 + CASE WHEN k='gap' AND i=2 THEN 1 WHEN k='overlap' AND i=2 THEN -1 ELSE 0 END AS configured_at,
+       i*10 + CASE WHEN k='middle-gap' AND i=20 THEN 1 WHEN k='gap' AND i=2 THEN 1 WHEN k='overlap' AND i=2 THEN -1 ELSE 0 END AS configured_at,
        CASE WHEN k='in-use' AND i=2 THEN NULL WHEN k='end-gap' AND i=2 THEN 29 ELSE (i+1)*10 END AS revoked_at,
-       CASE WHEN k='extended' AND i=1 THEN 51 ELSE 50 END AS valid_until,
-       jsonb_build_object('issuerRevision',repeat(CASE WHEN k='old-build' THEN 'a'
-         WHEN k='reused-image' THEN 'b' ELSE chr(97+i) END,40),
-        'issuerSourceDigest',repeat(CASE WHEN k='reused-source' THEN 'f' ELSE chr(97+i) END,64),
+       CASE WHEN k='middle-expiry' AND i=20 THEN 999 WHEN k='extended' AND i=1 THEN 1001 ELSE 1000 END AS valid_until,
+       jsonb_build_object('issuerRevision',CASE WHEN k='old-build' THEN repeat('a',40)
+         WHEN k='reused-image' THEN repeat('b',40) ELSE lpad(to_hex(CASE WHEN k='middle-image' AND i=20 THEN 3 ELSE i END),40,'0') END,
+        'issuerSourceDigest',CASE WHEN k='reused-source' THEN repeat('f',64)
+           ELSE lpad(to_hex(CASE WHEN k='middle-source' AND i=20 THEN 3 ELSE i END),64,'0') END,
         'route',CASE WHEN k='source-change' AND i=1 THEN 'other' ELSE 'same' END) AS service_binding
       FROM generate_series(1,n) i WHERE NOT (k='missing' AND i=1)
       UNION ALL SELECT 7,CASE WHEN k='unrelated' THEN 2 ELSE 1 END,1,1,2,'execution','reader',11,19,50,'{}'::jsonb
         WHERE k IN ('duplicate','unrelated')
-     ), classes AS (SELECT 1 AS account_id,jsonb_build_object('custody',1) AS evidence WHERE k='class-used'),
-        runs AS (SELECT 1 AS account_id,jsonb_build_object('releaseSha',repeat('c',40)) AS run_binding WHERE k='run-used')
+     ), classes AS (SELECT 1 AS account_id,jsonb_build_object('custody',CASE WHEN k='middle-class' THEN 20 ELSE 1 END) AS evidence WHERE k IN ('class-used','middle-class')),
+        runs AS (SELECT 1 AS account_id,jsonb_build_object('releaseSha',lpad(to_hex(CASE WHEN k='middle-run' THEN 20 ELSE 2 END),40,'0')) AS run_binding WHERE k IN ('run-used','middle-run'))
      SELECT FROM (SELECT 0 AS id,CASE WHEN k='not-retired' THEN 11 ELSE 8 END AS valid_until,10 AS revoked_at) origin,
-      (SELECT CASE WHEN k='same-slot' THEN 0 ELSE 9 END AS id,(n+1)*10 AS configured_at,1 AS owner_user_id,
+      (SELECT CASE WHEN k='same-slot' THEN 0 ELSE 99 END AS id,(n+1)*10 AS configured_at,1 AS owner_user_id,
         1 AS financial_account_id,2 AS provider_connection_id,'execution' AS execution_fingerprint,
-        'reader' AS verification_fingerprint,50 AS valid_until,jsonb_build_object('route','same') AS service_binding) c,
+        'reader' AS verification_fingerprint,1000 AS valid_until,jsonb_build_object('route','same') AS service_binding) c,
       (SELECT repeat('a',40) AS release_sha,jsonb_build_object('source',repeat('e',64)) AS evidence) prev,
       (SELECT 1 AS p_account,repeat('f',40) AS sha,jsonb_build_object('issuerSourceDigest',repeat('a',64)) AS p_binding) args
      WHERE true ${lineage}) AS accepted FROM scenarios ORDER BY k`);
    assert.deepEqual(lineageResult.rows.filter((row:{accepted:boolean})=>row.accepted).map((row:{k:string})=>row.k),
-     ["one","renewed","same-slot","two","unrelated"]);
-   assert.equal(lineageResult.rows.length,23);
+     ["many","one","renewed","same-slot","third","two","unrelated"]);
+   assert.equal(lineageResult.rows.length,30);
    // Exercise the operator's signer receipt join with synthetic, read-only
    // rows only. Do not invoke the administrative binder on a test login.
    const rebind=read("../direct-review-rebind.sql");
@@ -174,24 +176,35 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
    assert.doesNotMatch(witness,/;|\b(?:update|delete|insert|execute|alter|grant|create)\b/i);
    const signedChain=await db.query(`WITH scenarios(k) AS (VALUES ('first'),('second'),('gap'),('route'),('owner'),('newdeadline'),
  ('overlap'),('expired'),('source'),('unclaimed'),('unsigned'),('epoch'),('revision'),('model'),
- ('digest'),('stale'),('retry'),('extra-slot'),('foreign-slot'),('used-source'),('reused-build'),('credential'))
+ ('digest'),('stale'),('retry'),('extra-slot'),('foreign-slot'),('used-source'),('reused-build'),('credential'),
+ ('third'),('many'),('mid-gap'),('mid-overlap'),('mid-credential'),('mid-owner'),('mid-route'),('mid-expiry'),
+ ('mid-binding'),('mid-build'),('mid-source'),('mid-orphan'),('mid-open'),('mid-request'),('mid-run'))
 SELECT k,EXISTS(
- WITH args AS (SELECT 4 AS slot,CASE WHEN k='first' THEN 1 ELSE 2 END AS old_slot,1 AS target,
+ WITH args AS (SELECT 99 AS slot,CASE WHEN k='first' THEN 1 WHEN k='third' THEN 3
+     WHEN k='many' OR k LIKE 'mid-%' THEN 40 ELSE 2 END AS old_slot,1 AS target,
         jsonb_build_object('mode','OWNER_ONLY','issuerRevision',repeat('d',40),'issuerSourceDigest',repeat('d',64)) AS binding),
  row_data AS (SELECT 1 AS owner,10 AS financial,11 AS provider,'exec' AS execution,'verify' AS verification),
  strata_direct_review_custody_v1 AS (
   SELECT i AS id,CASE WHEN k='foreign-slot' AND i=3 THEN 2 ELSE 1 END AS account_id,
-    CASE WHEN k='owner' AND i=1 THEN 2 ELSE 1 END AS owner_user_id,10 AS financial_account_id,11 AS provider_connection_id,
-    CASE WHEN k='credential' AND i=1 THEN 'new' ELSE 'exec' END AS execution_fingerprint,'verify' AS verification_fingerprint,
-    CASE i WHEN 0 THEN 1 WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 16 END AS configured_at,
-    CASE i WHEN 0 THEN 10 WHEN 1 THEN CASE k WHEN 'first' THEN NULL WHEN 'gap' THEN 19 WHEN 'overlap' THEN 21 ELSE 20 END
-      WHEN 2 THEN NULL ELSE 17 END AS revoked_at,
-    CASE WHEN i=0 THEN 8 WHEN k='newdeadline' AND i=1 THEN 29 ELSE 30 END AS valid_until,
-    jsonb_build_object('mode',CASE WHEN k='route' AND i=1 THEN 'other' ELSE 'OWNER_ONLY' END,
-     'issuerRevision',repeat(CASE WHEN k='reused-build' AND i=2 THEN 'b' ELSE chr(97+i) END,40),
-     'issuerSourceDigest',repeat(CASE WHEN k='used-source' AND i=1 THEN 'd' ELSE chr(97+i) END,64)) AS service_binding
-  FROM generate_series(0,CASE WHEN k='first' THEN 1 WHEN k IN ('extra-slot','foreign-slot') THEN 3 ELSE 2 END) i
+    CASE WHEN (k='owner' AND i=1) OR (k='mid-owner' AND i=20) THEN 2 ELSE 1 END AS owner_user_id,
+    10 AS financial_account_id,CASE WHEN k='mid-route' AND i=20 THEN 12 ELSE 11 END AS provider_connection_id,
+    CASE WHEN (k='credential' AND i=1) OR (k='mid-credential' AND i=20) THEN 'new' ELSE 'exec' END AS execution_fingerprint,
+    'verify' AS verification_fingerprint,
+    CASE WHEN i=0 THEN 1 WHEN i=3 AND k IN ('extra-slot','foreign-slot') THEN 16
+      WHEN i=20 AND k='mid-gap' THEN 201 WHEN i=20 AND k='mid-overlap' THEN 199 ELSE i*10 END AS configured_at,
+    CASE WHEN i=old_slot OR (i=20 AND k='mid-open') THEN NULL WHEN i=3 AND k IN ('extra-slot','foreign-slot') THEN 17
+      WHEN i=1 AND k='gap' THEN 19 WHEN i=1 AND k='overlap' THEN 21 ELSE (i+1)*10 END AS revoked_at,
+    CASE WHEN i=0 THEN 8 WHEN (k='newdeadline' AND i=1) OR (k='mid-expiry' AND i=20) THEN 999 ELSE 1000 END AS valid_until,
+    jsonb_build_object('mode',CASE WHEN (k='route' AND i=1) OR (k='mid-binding' AND i=20) THEN 'other' ELSE 'OWNER_ONLY' END,
+     'issuerRevision',CASE WHEN i=0 THEN repeat('a',40) WHEN i=1 OR (k='reused-build' AND i=2) THEN repeat('b',40)
+       ELSE lpad(to_hex(CASE WHEN k='mid-build' AND i=20 THEN 4 ELSE i END),40,'0') END,
+     'issuerSourceDigest',CASE WHEN i=0 THEN repeat('a',64) WHEN k='used-source' AND i=1 THEN repeat('d',64)
+       ELSE lpad(to_hex(CASE WHEN k='mid-source' AND i=20 THEN 4 ELSE i END),64,'0') END) AS service_binding
+  FROM args,generate_series(0,CASE WHEN k IN ('extra-slot','foreign-slot') THEN 3 ELSE old_slot END) i
+  WHERE NOT(k='mid-orphan' AND i=20)
  ),
+ strata_direct_rounding_authority AS (
+   SELECT 1 AS account_id,jsonb_build_object('releaseSha',lpad(to_hex(20),40,'0')) AS run_binding WHERE k='mid-run'),
  v13_live_money_policy AS (SELECT 1 AS execution_account_id,5 AS id,'fee' AS policy_hash,'APPROVED' AS state,
   'DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1' AS entry_limit_source),
  receipt AS (SELECT jsonb_build_object('custody','0','epoch','1','owner',1,'account',1,'aal','aal2','sha',repeat('a',40),
@@ -205,17 +218,18 @@ SELECT k,EXISTS(
  strata_configured_stake AS (SELECT 1 AS execution_account_id,7 AS revision,2000 AS configured_stake_cents),
  stopped_signer_request_v1 AS (SELECT 1 AS next_id,0 AS old_id,1 AS account,1 AS owner_id,100 AS nonce,
   CASE WHEN k='epoch' THEN 1 ELSE 2 END AS epoch,CASE WHEN k='model' THEN 'changed' ELSE 'fee' END AS policy,
-  CASE WHEN k='revision' THEN 6 ELSE 7 END AS stake_revision,2000 AS stake_cents,30 AS valid_until,
-  repeat('b',40) AS revision,1000 AS created_ms),
+  CASE WHEN k='revision' THEN 6 ELSE 7 END AS stake_revision,2000 AS stake_cents,1000 AS valid_until,
+  repeat('b',40) AS revision,1000 AS created_ms
+  UNION ALL SELECT 20,19,1,1,200,2,'fee',7,2000,1000,lpad(to_hex(20),40,'0'),1000 WHERE k='mid-request'),
  stopped_signer_claim_v1 AS (SELECT 100 AS nonce,1400 AS claimed_ms WHERE k<>'unclaimed'),
  stopped_signer_observation_v1 AS (SELECT 100 AS nonce,CASE WHEN k='retry' THEN 1401 ELSE 1300 END AS observed_ms WHERE k<>'unsigned'),
  stopped_signer_consumed_v1 AS (SELECT 100 AS nonce,CASE WHEN k='stale' THEN 6001 ELSE 1500 END AS decided_ms)
  SELECT FROM args,row_data,strata_direct_review_custody_v1 previous WHERE previous.id=old_slot
  AND (SELECT count(*) FROM (SELECT renewed.id,renewed.configured_at
  ${witness}) proof)=1) AS accepted FROM scenarios ORDER BY k`);
-   assert.equal(signedChain.rows.length,22);
+   assert.equal(signedChain.rows.length,37);
    assert.deepEqual(signedChain.rows.filter((row:{accepted:boolean})=>row.accepted).map((row:{k:string})=>row.k),
-    ["first","foreign-slot","second"]);
+    ["first","foreign-slot","many","second","third"]);
    // Compile the queue procedure against its real table shapes, without
    // installing the private privileges or modifying any provider role.
    await db.query("SAVEPOINT queue_shapes");

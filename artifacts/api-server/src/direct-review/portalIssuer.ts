@@ -185,6 +185,8 @@ export async function startPortalIssuer(scope:IssuerScope,port:number,publishabl
  const address=ips[0]!;
  const {issuerRevision:revision,authIssuer:auth}=scope.binding;
  const origin=new URL(auth).origin,keys=remoteJwks(origin),consume=rememberOnce();
+ // Isolate the public handshake budget from authenticated account requests.
+ const consumeProbe=rememberOnce();
  const pair=await generateKeyPair('RSA-OAEP-256',{modulusLength:3072,extractable:false});
  const {kty,n,e}=await exportJWK(pair.publicKey);
  check(kty==='RSA'&&typeof n==='string'&&base64url.decode(n).length===384&&e==='AQAB');
@@ -206,10 +208,20 @@ export async function startPortalIssuer(scope:IssuerScope,port:number,publishabl
   exact(q,'revision nonce issuedAt path token body replyKey');
   const {nonce,issuedAt,path,token,body,replyKey}=q;
   check(q.revision===revision&&typeof nonce==='string'&&uuid4.test(nonce)&&recent(issuedAt)&&
-    typeof token==='string'&&token.length<=8192&&/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)&&
+    typeof token==='string'&&token.length<=8192&&
     typeof replyKey==='string'&&/^[\w-]{43}$/.test(replyKey));
   const secret=base64url.decode(replyKey);
   check(secret.length===32&&base64url.encode(secret)===replyKey);
+  // Prove the exact browser POST, private transport and sealed reply before
+  // presenting a login. This branch has no identity or application handler.
+  if(path==='channel/check'){
+   exact(body,'');
+   check(token===''&&recent(issuedAt)&&!res.destroyed&&!req.aborted);
+   active();
+   consumeProbe(nonce,replyKey,issuedAt);
+   return reply({status:200,data:{ok:true,executionAuthority:'NONE',tradingAuthorized:false,releaseAuthorized:false}});
+  }
+  check(/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token));
   command(path,body);
   let result:Result;
   try{

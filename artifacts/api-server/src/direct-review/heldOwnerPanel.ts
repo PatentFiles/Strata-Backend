@@ -74,7 +74,10 @@ export const heldOwnerClient=String.raw`
         busy=true;clear();account.disabled=amount.disabled=true;update();
         try{await task();}
         catch{
-          forget();tell(unresolved?done:"Unable to verify the change. Read the saved stake and request a new preview.");
+          forget();tell(unresolved?done:id==="heldLoad"?
+            "Strata could not read your saved stake. Nothing was changed. Keep trading stopped.":
+            id==="heldPreview"?"The policy and signed cash checks did not produce a valid preview. Nothing was saved.":
+            "Strata declined the save. Your previous settings remain in effect.");
         }finally{
           busy=false;account.disabled=amount.disabled=false;update();
         }

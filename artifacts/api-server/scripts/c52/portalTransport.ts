@@ -28,13 +28,20 @@ export async function ownerChannel(){
  const recipient=await importJWK(publicKey,'RSA-OAEP-256');
  const request=async(path:string,token:string,body:unknown)=>{
   checkPage();
-  requireTrue(operations.has(path)&&typeof token==='string'&&token.length>0&&token.length<=6144);
+  if(path==='channel/check'){
+   requireTrue(token===''&&!!body&&typeof body==='object'&&Object.getPrototypeOf(body)===Object.prototype&&
+    Reflect.ownKeys(body).length===0);
+  }else{
+   requireTrue(operations.has(path)&&typeof token==='string'&&token.length>0&&token.length<=6144);
+  }
   const nonce=crypto.randomUUID(),secret=crypto.getRandomValues(new Uint8Array(32));
   try{
    const payload=codec.encode(JSON.stringify({revision,nonce,issuedAt:Date.now(),path,token,body,replyKey:base64url.encode(secret)}));
    const compact=await new CompactEncrypt(payload).setProtectedHeader({alg:'RSA-OAEP-256',enc:'A256GCM'}).encrypt(recipient);
    requireTrue(compact.length<=16384);
-   const response=await fetch('/c52/action',{...options,method:'POST',headers:{'Content-Type':'application/jose'},
+   // Fetch can serialize Origin as null for same-origin POST with no-referrer.
+   // Disclose only this site's origin. No referrer path, credentials or redirects.
+   const response=await fetch('/c52/action',{...options,method:'POST',referrerPolicy:'origin',headers:{'Content-Type':'application/jose'},
     signal:AbortSignal.timeout(32000),body:compact});
    requireTrue(response.status===200&&response.headers.get('content-type')?.split(';')[0]==='application/jose');
    const result=await response.text();
@@ -48,5 +55,9 @@ export async function ownerChannel(){
    return {status:reply.status as number,data:reply.data};
   }finally{secret.fill(0)}
  };
+ // A readable public configuration alone does not prove POST connectivity.
+ const {status,data}=await request('channel/check','',{});
+ requireTrue(status===200&&data.ok===true&&data.executionAuthority==='NONE'&&
+  data.tradingAuthorized===false&&data.releaseAuthorized===false);
  return Object.freeze({auth:issuer,key,revision,request});
 }

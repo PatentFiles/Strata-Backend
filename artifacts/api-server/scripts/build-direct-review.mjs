@@ -23,7 +23,12 @@ const paths = [...heldInputs,heldRoot+"heldCashQueue.review.sql",heldRoot+"heldS
   "docs/qualification/champion-v2-successor.sql",
   "artifacts/api-server/src/lib/v13MoneyPolicyCodec.ts",
   "artifacts/api-server/railway.direct-review.json"];
-const metadata = captureBuildMetadata(root,paths);
+// Bind the browser protocol to the same release, without including browser
+// modules in the issuer dependency allowlist or the private server bundle.
+const metadata = captureBuildMetadata(root,[...paths,
+  "artifacts/api-server/src/ownerPortal.ts",
+  ...["portalTransport.ts","portalClient.ts","portalPage.ts","buildPortal.mjs"]
+    .map(p=>"artifacts/api-server/scripts/c52/"+p)]);
 const result = await build({absWorkingDir:root,entryPoints:["artifacts/api-server/src/direct-review/main.ts"],
   bundle:true,platform:"node",format:"cjs",target:"node22",metafile:true,write:false,external:["pg-native","./direct-held-private.cjs"],
   define:{__STRATA_BUILD__:JSON.stringify(metadata),__STRATA_PRIVATE_OWNER_BUILD__:JSON.stringify(privateBuild)},

@@ -52,6 +52,7 @@ async function portal(fault={}){
     calls.push(path);
     const ok=data=>({status:200,data});
     if(path==="held-stake/current"){
+      if(fault.readFailure)throw Error("transport unavailable");
       assert.deepEqual(body,{});
       return ok({...held,...row,...(calls.at(-2)==="held-stake/confirm"?fault.readback:{})});
     }
@@ -125,15 +126,17 @@ async function portal(fault={}){
   await new Promise(resolve=>setImmediate(resolve));
   const submit=id=>c[id].onsubmit({preventDefault(){}});
   const click=id=>{c[id].captureclick?.();return c[id].onclick();};
+  let read;
+  c.heldLoad.click=()=>{read=click("heldLoad");};
   const signin=async()=>{
     c.email.value="owner@example.invalid";c.password.value="synthetic";await submit("login");
     assert.equal(c.password.value,"");assert.equal(c.mfa.hidden,false);assert.equal(c.lookup.hidden,true);
     await click("heldLoad");assert.deepEqual(calls,[]);
-    c.code.value="123456";await submit("mfa");assert.equal(c.code.value,"");
+    c.code.value="123456";await submit("mfa");await read;assert.equal(c.code.value,"");
   };
   const edit=value=>{c.heldAmount.value=value;c.heldAmount.oninput();};
   const check=id=>{c[id].checked=true;c[id].onchange();};
-  const offer=async(value="20")=>{await click("heldLoad");edit(value);await click("heldPreview");};
+  const offer=async(value="20")=>{if(c.heldEditor.hidden)await click("heldLoad");edit(value);await click("heldPreview");};
   return {calls,c,row,auth,click,signin,edit,check,offer,closed:()=>closed,
     hide:()=>listeners.pagehide.forEach(fn=>fn()),expire:()=>{now+=121000;for(const fn of timers)fn();}};
 }
@@ -153,7 +156,9 @@ test("fresh login and MFA are required, the session is never imported or reused"
   const bad=await portal({sameToken:true});await bad.signin();
   assert.equal(bad.c.lookup.hidden,true);await bad.click("heldLoad");assert.deepEqual(bad.calls,[]);
   const p=await portal();await p.signin();
-  assert.equal(p.c.lookup.hidden,false);assert.deepEqual(p.calls,[]);
+  assert.equal(p.c.lookup.hidden,false);assert.deepEqual(p.calls,["held-stake/current"]);
+  assert.equal(p.c.heldEditor.hidden,false);assert.match(p.c.heldSaved.textContent,/\$15\.00/);
+  assert.equal(p.c.heldReview.hidden,true);assert.equal(p.c.heldSave.disabled,true);
   await p.click("logout");assert.equal(p.closed(),true);assert.equal(p.c.lookup.hidden,true);
   assert.equal(p.auth.at(-1),"/logout?scope=local");
 });
@@ -205,4 +210,11 @@ test("Direct approval is a separate, user-confirmed action bound to the saved am
   const x=await portal({result:{requestId:randomUUID()}});await x.signin();
   await x.click("heldLoad");await x.click("preview");x.check("ack");await x.click("approve");await x.click("preview");
   assert.equal(x.calls.at(-1),"confirm");assert.match(x.c.runStatus.textContent,/unknown/);
+});
+
+test("a failed initial read is not described as a failed change and cannot reach preview or save",async()=>{
+  const p=await portal({readFailure:true});await p.signin();
+  assert.match(p.c.heldStatus.textContent,/could not read your saved stake/);
+  assert.equal(p.c.heldEditor.hidden,true);assert.equal(p.c.heldSave.disabled,true);
+  assert.deepEqual(p.calls,["held-stake/current"]);
 });
