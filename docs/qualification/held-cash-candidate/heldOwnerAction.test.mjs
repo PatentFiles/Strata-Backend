@@ -14,7 +14,7 @@ const request=()=>({configuredStakeCents:2000,revision:3,policyConfirmation:'I_A
 const consent=({confirmation,modelConsent,stakeConsent,previewDigest})=>({confirmation,modelConsent,stakeConsent,previewDigest});
 const host='127.0.0.1:8080';
 const sample='synthetic-opaque-bearer';
-function setup(build){
+function setup(build,waitForQueue){
   const subject=randomUUID(),account='strata-account-'+'c'.repeat(24);
   const binding={authIssuer:'https://'+'x'.repeat(20)+'.supabase.co/auth/v1',mode:'OWNER_ONLY',
     documentationPolicyDigest:policyDigest,diagnostic:retainedDiagnostic,issuerRevision:'a'.repeat(40),issuerSourceDigest:'b'.repeat(64)};
@@ -82,7 +82,7 @@ function setup(build){
           policyHash:'9'.repeat(64),approvedMaxEntryStakeCents:2000,approvedMaxEntryAllInCents:2000,raw:sample,...flags.view}};
     },
   };
-  const routes=build?build({scope,keys,auth,account}):privateHeldOwnerActions(scope,keys,resolve,issuer,auth);
+  const routes=build?build({scope,keys,auth,account}):privateHeldOwnerActions(scope,keys,resolve,issuer,auth,waitForQueue);
   async function dispatch(action,body,mutate=()=>{}){
     const {path,handlers}=routes[action];
     const headersDistinct={host:[host],origin:['http://'+host],authorization:['Bearer '+sample],'content-type':['application/json']};
@@ -168,6 +168,31 @@ test('uncertain commit, lost session or wrong readback never returns success or 
     assert.equal(c.data.reason,'read_back_before_retry');assert.equal(counts.confirm,1);
   }
 });
+test('queue wait precedes signing for both actions, never blocks readback and rechecks session and disconnect',async()=>{
+ for(const fault of ['ok','expired','replaced','disconnect','queue']){
+  let waits=0,req;
+  const x=setup(undefined,async s=>{
+   assert.equal(s.subject,x.subject);assert.equal(s.account,x.account);
+   assert.equal(x.counts.confirm,0);
+   if(++waits===2){
+    if(fault==='expired')x.live.expires=Date.now()-1;
+    if(fault==='replaced')x.live.digest='3'.repeat(64);
+    if(fault==='disconnect')req.aborted=true;
+    if(fault==='queue')throw Error('held_cash_queue_unavailable');
+   }
+  });
+  assert.equal((await x.dispatch('current',{})).code,200);
+  assert.equal(waits,0);
+  const p=await x.dispatch('preview',request());assert.equal(p.code,200);
+  assert.equal(waits,1);
+  const result=await x.dispatch('confirm',consent(p.data),r=>{req=r});
+  assert.equal(waits,2);
+  assert.equal(result.code,fault==='ok'?200:403);
+  assert.equal(result.data.recorded,fault==='ok');
+  assert.equal(x.counts.confirm,fault==='ok'?1:0);
+ }
+});
+
 test('production issuer rejects confirmation without a matching preview before accessing the database',async()=>{
   const x=setup();
   const unavailable=()=>{throw Error('unexpected database call')};

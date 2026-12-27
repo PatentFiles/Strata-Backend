@@ -198,8 +198,16 @@ test("edits, page exit, altered terms, expired offers and ambiguous saves fail c
     assert.equal(p.c.heldEditor.hidden,true);assert.ok(!p.calls.includes("preview"));
   }
   const refused=await portal({refuse:true});await refused.signin();await refused.offer();
-  refused.check("heldAck");await refused.click("heldSave");await refused.click("heldLoad");
-  assert.equal(refused.c.heldEditor.hidden,false);
+  refused.check("heldAck");await refused.click("heldSave");
+  assert.deepEqual(refused.calls,["held-stake/current","held-stake/preview","held-stake/confirm","held-stake/current"]);
+  assert.equal(refused.c.heldEditor.hidden,false);assert.equal(refused.c.heldAmount.value,"20");
+  assert.equal(refused.c.heldAck.checked,false);assert.equal(refused.c.heldSave.disabled,true);
+  assert.match(refused.c.heldStatus.textContent,/still \$15\.00/);
+  assert.equal(refused.c.heldPreview.disabled,false);assert.equal(refused.c.runPanel.hidden,true);
+  await refused.click("heldSave");assert.equal(refused.calls.length,4);
+  const changed=await portal({refuse:true,readback:{stakeRevision:6}});
+  await changed.signin();await changed.offer();changed.check("heldAck");await changed.click("heldSave");
+  assert.equal(changed.c.heldEditor.hidden,true);assert.doesNotMatch(changed.c.heldStatus.textContent,/still \$15/);
 });
 test("a stopped owner sees only the stake editor and a missing run leaves the saved settings intact",async()=>{
   const p=await portal({noRun:true});await p.signin();

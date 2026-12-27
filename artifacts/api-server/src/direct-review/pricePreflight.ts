@@ -31,7 +31,10 @@ export async function checkPriceIssuer(c:PoolClient,held=false) {
  const originalGuard=held?'27b621e70399b2881630961edc0a397441c1e8bd9bceb59742b6849224beb39a':'594e25a237d8901b70cf052985899e89bdecb3e2475fe437298b8f9d54fe2c52';
  const successorGuard=held?'aaf959daaede5b07a2142a6c079e3ffdadf074a515de1e278d40eceea0250729':'e626c471992fb168d72c17f0d529b625b5557bc69066655d25d4f124919ad3fc';
  const previous=(await c.query("SELECT current_setting('search_path') AS path")).rows[0].path;
- await c.query("SET LOCAL search_path=pg_catalog");
+ // The restricted issuer already connects with this exact search path.
+ // Set and restore it only when necessary. Always run the ACL checks.
+ const changePath=!held||previous!=="pg_catalog";
+ if(changePath)await c.query("SET LOCAL search_path=pg_catalog");
  try {
  if(held&&!await checkHeldGatePair(c))return false;
  const {rows}=await c.query(`WITH w AS (
@@ -146,6 +149,6 @@ export async function checkPriceIssuer(c:PoolClient,held=false) {
  [JSON.stringify(held?heldColumns("policy"):permissions.map(([rel,rd,upd,ins])=>({rel,rd,upd,ins}))),priceGate,...(held?[heldGate]:[])]);
  return rows.length===1&&rows[0]?.ok===true;
  } finally {
-   await c.query("SELECT pg_catalog.set_config('search_path',$1,true)",[previous]);
+   if(changePath)await c.query("SELECT pg_catalog.set_config('search_path',$1,true)",[previous]);
  }
 }

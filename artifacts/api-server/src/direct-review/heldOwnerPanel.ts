@@ -83,6 +83,24 @@ export const heldOwnerClient=String.raw`
             tell("Strata could not verify the policy or signed cash. Your amount is still a draft. Nothing was saved.");
             return;
           }
+          if(id==="heldSave"&&runPanel&&saved&&!uncertain&&!unresolved&&access&&!el("lookup").hidden){
+            // Only a verified no-write response reaches this branch. Read
+            // the saved revision independently without replaying the save.
+            const prior=saved;
+            invalidate();const checkStep=serial;
+            try{
+              const row=await request("held-stake/current",{});
+              if(access&&serial===checkStep&&inactive(row)&&row.recorded===false&&
+                 row.ownerUserId===prior.ownerUserId&&row.executionAccountId===prior.executionAccountId&&
+                 row.executionAccountId===account.value.trim()&&row.stakeRevision===prior.stakeRevision&&
+                 row.configuredStakeCents===prior.configuredStakeCents&&row.riskCapitalCents===prior.riskCapitalCents){
+                saved=Object.freeze({...row});show(row);el("heldEditor").hidden=false;
+                tell("The save was declined. Your saved stake is still "+usd(row.configuredStakeCents)+
+                  ". Your draft is here for a new review.");
+                return;
+              }
+            }catch{/* A failed read cannot establish the current revision. */}
+          }
           forget();tell(unresolved?done:id==="heldLoad"?
             "Strata could not read your saved stake. Nothing was changed. Keep trading stopped.":
             id==="heldPreview"?"The policy and signed cash checks did not produce a valid preview. Nothing was saved.":
@@ -156,7 +174,7 @@ export const heldOwnerClient=String.raw`
          p.executionAccountId!==row.executionAccountId)throw Error();
       invalidate();const step=serial;
       unresolved=uncertain=true;el("heldEditor").hidden=true;
-      tell("Verifying fresh cash and checking the saved policy…");
+      tell("Waiting for the preview check to finish, then verifying fresh cash. Your save is in progress…");
       try{
         const result=await request("held-stake/confirm",{previewDigest:p.previewDigest,confirmation:p.confirmation,
           modelConsent:p.modelConsent,stakeConsent:p.stakeConsent});

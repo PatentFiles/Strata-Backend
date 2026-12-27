@@ -77,6 +77,7 @@ async function mount(db:Pool,scope:IssuerScope,publishableKey:string,make:()=>Ho
  const guarded:Host=Object.freeze({
   approved:async(c:Parameters<Host["approved"]>[0],s:Parameters<Host["approved"]>[1])=>
    b.issuerRevision===process.env.STRATA_DIRECT_HELD_CASH_SHA&&await checkIssuerRoles(c,true,true)&&await host.approved(c,s),
+  ...(host.waitForQueue?{waitForQueue:host.waitForQueue.bind(host)}:{}),
   refresh:host.refresh.bind(host),refreshPreview:host.refreshPreview.bind(host),
  });
  const conn=await db.connect();

@@ -19,6 +19,10 @@ const gate='SELECT private.strata_held_cash_queue_v1($1::uuid,$2::jsonb,$3::uuid
 
 export function heldCashQueueHost(db:Pick<Pool,'connect'>,scope:IssuerScope):Host{
  const b=scope.binding;
+ // One owner per immutable custody scope. The queue can see a request for
+ // 15s, but its reply is only visible for the first 5s after observation.
+ // Keep only the dispatch boundary, never cash, consent or a session.
+ let availableAt=0;
  const checkHost=()=>{
   check(Object.isFrozen(scope)&&Object.isFrozen(b)&&scope.runMode===true&&b.mode==='OWNER_ONLY'&&
    isUser(scope.custodyId)&&isDigest(b.issuerSourceDigest)&&/^[a-f0-9]{40}$/.test(b.issuerRevision)&&
@@ -39,6 +43,19 @@ export function heldCashQueueHost(db:Pick<Pool,'connect'>,scope:IssuerScope):Hos
        AND has_function_privilege(session_user,oid,'EXECUTE')) AS ready`);
   return rows.length===1&&rows[0]?.ready===true;
  };
+ // Wait before issuing a nonce or starting a new 3s admission window.
+ // Never hold a connection, transaction or a signed snapshot while waiting.
+ async function waitForQueue(s:Session){
+  checkHost();
+  // A short margin absorbs clock differences and early timer wakeups.
+  const start=Date.now(),until=availableAt+100;
+  check(s.custody===scope.custodyId&&s.sha===b.issuerRevision&&s.aal==='aal2'&&
+    Number.isSafeInteger(s.expiresMs)&&s.expiresMs>Math.max(start,until)&&until-start<=15100);
+  if(until>start)await wait(until-start);
+  checkHost();
+  const now=Date.now();
+  check(now>=start&&now>=availableAt&&now<s.expiresMs);
+ }
  async function collect(s:Session,r?:CashRequest){
   checkHost();
   const start=Date.now(),mono=performance.now(),at=r?.requestedAt??start;
@@ -70,12 +87,17 @@ export function heldCashQueueHost(db:Pick<Pool,'connect'>,scope:IssuerScope):Hos
    check(await approved(c,scope));
    // Every invocation autocommits independently. There is no open transaction
    // during the provider read and the request cannot be submitted twice.
+   // Include uncertain submissions. A missing acknowledgement is not
+   // permission to send another request while the first could be active.
+   check(live()>=availableAt);
+   availableAt=deadline;
    const ack=await run({action:r?'confirm':'preview',sessionDigest,nonce,requestedAt:at,deadline,
        priorRevision:r?.priorRevision??null,priorDigest:r?.priorDigest??null});
    exact(ack,'nonce pending deadline');
    check(ack.pending===true&&ack.nonce===nonce&&typeof ack.deadline==='number'&&
      Number.isSafeInteger(ack.deadline)&&ack.deadline<=deadline);
    deadline=ack.deadline;
+   availableAt=deadline;
    for(;;){
     await wait(Math.max(1,Math.min(80,deadline-live())));
     const result=await run({action:'read',nonce,sessionDigest});
@@ -94,7 +116,7 @@ export function heldCashQueueHost(db:Pick<Pool,'connect'>,scope:IssuerScope):Hos
   finally{c.release(!clean)}
  }
  return Object.freeze({
-  approved,refreshPreview:async(s:Session)=>{await collect(s)},
+  approved,waitForQueue,refreshPreview:async(s:Session)=>{await collect(s)},
   refresh:async(s:Session,r:CashRequest)=>{check(!!r);return collect(s,r)}
  });
 }

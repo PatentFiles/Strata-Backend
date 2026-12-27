@@ -54,6 +54,23 @@ test('legacy preflight keeps existing isolation, source, table count and gate ch
  assert.ok(!guards.some(g=>price.q.includes(g)));
  assert.ok(!run.v.includes(heldGate)&&!price.v.includes(heldGate));
 });
+test('an already pinned catalog avoids only path changes and retains all privilege checks',async t=>{
+ scope(t);
+ for(const path of ['pg_catalog','old']){
+  for(const failed of [undefined,'paired','ok']){
+   const db=setup(failed),changes=[];
+   const client={async query(q,v){
+    if(q.startsWith("SELECT current_setting('search_path')"))return {rows:[{path}]};
+    if(q.startsWith('SET LOCAL')||q.startsWith('SELECT pg_catalog.set_config'))changes.push([q,v]);
+    return db.query(q,v);
+   }};
+   assert.equal(await checkIssuerRoles(client,true,true),!failed);
+   assert.deepEqual(db.calls.map(x=>x.name),failed==='paired'?['permitted','paired']:['permitted','paired','ok']);
+   assert.equal(changes.length,path==='pg_catalog'?0:2);
+   if(changes.length)assert.deepEqual(changes.at(-1)[1],[path]);
+  }
+ }
+});
 test('queue and both gated SQL profiles, current guard pins and restriction checks are joined',async t=>{
  scope(t);
  const db=setup();
