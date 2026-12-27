@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {stoppedSignerConnection} from './stoppedSignerRoute.ts';
+// Node's native test runner requires the source extension at runtime.
+const route = new URL('./stoppedSignerRoute.ts', import.meta.url);
+const {stoppedSignerConnection}: typeof import('./stoppedSignerRoute') = await import(route.href);
 
 const ca='-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----';
 const user='strata_api_login_20261125',project='wqsmfbzfbiilhtzpqbrb';
