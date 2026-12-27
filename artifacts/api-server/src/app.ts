@@ -1,3 +1,4 @@
+import {mountOwnerPortal} from './ownerPortal';
 import {executionRouterSurface} from './lib/strata/executionRouterSurface';
 import {createStrataAccess,verifySupabaseAccessToken,remoteJwks} from './lib/strata/supabaseAuth';
 import {pool} from '@workspace/db';
@@ -31,6 +32,7 @@ import {
 const app: Express = express();
 app.get("/internal/strike-brti", strikeBrtiExportHandler());
 app.use(isolatedWarrenSurface(executionRuntimeRole()));
+mountOwnerPortal(app);
 if(executionRuntimeRole()==='ROUTER'){
  const origins=(process.env.STRATA_WEB_ORIGIN??'').split(',').map(x=>x.trim());
  app.use(cors({credentials:true,origin:(value,callback)=>callback(null,!value||origins.includes(value))}));

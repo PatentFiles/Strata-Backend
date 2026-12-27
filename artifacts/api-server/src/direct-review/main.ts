@@ -1,3 +1,4 @@
+import {startPortalIssuer} from './portalIssuer';
 import {planFlexOwnerConnection,readFlexOwnerConnection} from './flexOwnerConnection';
 import {serviceReadiness,mountPrivateReadiness} from './readiness';
 import {Pool} from "pg";
@@ -57,7 +58,13 @@ async function main() {
     await once(server,"listening");
     serving=true;
 
-    const close=()=>server.close(()=>void db.end());
+    let portal:Awaited<ReturnType<typeof startPortalIssuer>>|undefined;
+    let closing=false;
+    const close=()=>{
+      if(closing)return;
+      closing=true;
+      void (portal?.close()??Promise.resolve()).finally(()=>server.close(()=>void db.end()));
+    };
     process.once("SIGINT",close);
     process.once("SIGTERM",close);
     if(managed){
@@ -68,7 +75,13 @@ async function main() {
         const health=await response.json() as Record<string,unknown>;
         if(response.status!==200||health.ok!==true||health.revision!==BUILD_PROVENANCE?.revision||
            health.reviewRecorded!==false||health.tradingAuthorized!==false)throw Error('private_health_refused');
-        console.info(JSON.stringify({event:'direct_review_listening',revision:BUILD_PROVENANCE?.revision,
+        if(process.env.STRATA_C52_OWNER_PORTAL_ENABLED==='true'){
+          if(!privateBuild||!held||health.ownerReviewReady!==true||health.sourceDigest!==b.issuerSourceDigest||closing)
+            throw Error('private_portal_not_ready');
+          portal=await startPortalIssuer(config.scope,config.port,publishable);
+          if(closing){await portal.close();return}
+        }
+        console.info(JSON.stringify({event:'direct_review_listening',portalReady:!!portal,revision:BUILD_PROVENANCE?.revision,
          privateLoopback:true,privateHealthVerified:true,heldEditorReady:held,ownerReviewReady:health.ownerReviewReady,
          ownerReviewReason:health.ownerReviewReason,executionAuthority:'NONE',workerStarted:false}));
       }catch(error){close();throw error;}

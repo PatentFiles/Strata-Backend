@@ -28,3 +28,35 @@ Use `node artifacts/api-server/scripts/run-v13-disposable-postgres.mjs` with the
 * `src/direct-review/provision.postgres.test.ts "$REVISION"` tests the installer and binding twice, management-only and forbidden memberships, withdrawal and the actual one-shot entry with a test-only diagnostic and local DB transport.
 * `src/direct-review/ownerClient.test.ts` uses an isolated Playwright Chromium context, intercepted Auth endpoints, signed test tokens and the real restricted SQL gate. Provide installed Playwright modules and Chromium via `STRATA_TEST_PLAYWRIGHT_MODULES` and `STRATA_TEST_CHROME` if they are outside the default search paths.
 * `src/lib/strata/directNativeCombined.postgres.test.ts reviewed "$REVISION"` and the same invocation with `durable` exercise the actual owner-issued registry through native worker FINAL. The earlier simulated projection is removed.
+
+## Strata C52/53 owner access with MFA
+
+The managed, held-cash issuer can also serve an isolated review at
+https://strata-backend-production-e38b.up.railway.app/c52/ without an SSH tunnel.
+Only the first-party Champion API serves the page. Never add a domain, TCP proxy,
+or general forwarding rule to Direct-Review. Its owner app stays on loopback.
+An opt-in adapter accepts encrypted requests on one private IPv6 interface at
+port 18453. It accepts only the six named owner operations, independently verifies
+AAL2 and passes validated inputs to the original handlers. No ARM, START,
+account selection by URL, or order route is available. Use one issuer instance
+so each tab's public key and one-use nonce checks stay together. A restart
+requires a new login. Check saved state before retrying any uncertain result.
+
+1. Keep execution off. Verify the clean protected-main build, stopped account,
+   source manifest and existing unused custody. For the installed predecessor,
+   run `node docs/qualification/held-cash-candidate/upgradeHeldCustody.mjs --rollback`
+   with the seven exact rebind arguments from the private deployment plan.
+   Review and rehearse that SQL on PG17. Only after success use the identical
+   arguments with `--commit`. This updates the stake gate and replaces unused
+   technical custody atomically. It cannot extend the deadline, move a decision
+   or approve new terms. Verify the old slot is revoked and the policy unchanged.
+2. Set the replacement custody ID on Direct-Review. Enable
+   `STRATA_C52_OWNER_PORTAL_ENABLED=true` only on the managed private issuer and
+   matching Champion API. Check the issuer listener, stopped signed reader,
+   qualification, HTTPS page and same-revision config. Disable both switches
+   to remove this access. Do not roll an old worker across a new SQL digest.
+3. The owner signs in directly to Supabase with an enrolled authenticator.
+   Select **Read saved stake**, enter the fee-inclusive amount, then **Review
+   change**. Verify the capital change, full allocation and fee terms before
+   confirming. A second read checks the saved revision. This is separate from
+   owner ARM, the Direct decision for the matching armed run, and owner START.

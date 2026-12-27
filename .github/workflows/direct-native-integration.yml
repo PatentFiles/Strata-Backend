@@ -53,6 +53,7 @@ jobs:
           node --experimental-strip-types --test \
             scripts/railway-review-launch.test.mjs \
             scripts/held-worker-preflight.test.mjs \
+            docs/qualification/held-cash-candidate/upgradeHeldCustody.test.mjs \
             artifacts/api-server/src/lib/strata/ownerArmFeeSuccessor.test.mjs \
             docs/qualification/held-cash-candidate/heldPrivateApp.test.mjs \
             docs/qualification/held-cash-candidate/heldOwnerPanel.test.mjs \
@@ -86,6 +87,12 @@ jobs:
       - name: Install isolated private owner browser test
         working-directory: artifacts/api-server
         run: pnpm exec playwright install --with-deps chromium
+      - name: Verify isolated Strata MFA page, private issuer and encrypted browser round trip
+        if: matrix.fee == 'reviewed'
+        working-directory: artifacts/api-server
+        env:
+          STRATA_TEST_PORTAL_BROWSER: '1'
+        run: node --test scripts/c52/portalPage.test.mjs scripts/c52/portalEdge.test.mjs
       - name: Qualify exact issuer upgrade and authenticated owner browser
         if: matrix.fee == 'reviewed'
         working-directory: artifacts/api-server

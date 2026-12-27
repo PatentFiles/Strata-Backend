@@ -29,7 +29,7 @@ const result = await build({absWorkingDir:root,entryPoints:["artifacts/api-serve
   define:{__STRATA_BUILD__:JSON.stringify(metadata),__STRATA_PRIVATE_OWNER_BUILD__:JSON.stringify(privateBuild)},
   outfile:resolve(root,privateBuild?"artifacts/api-server/dist/direct-owner-private.cjs":"artifacts/api-server/dist/direct-review.cjs")});
 const inputs = Object.keys(result.metafile.inputs).filter(p=>p!=="<define:__STRATA_BUILD__>" && !p.includes("node_modules/"));
-if (inputs.some(p=>!paths.includes(p) && !/^artifacts\/api-server\/src\/direct-review\/(config|decision|main|preflight|service|stagedService|ownerApp|ownerClient|heldOwnerPanel|priceReview|pricePreflight|heldGatePreflight|readiness)\.ts$/.test(p)))
+if (inputs.some(p=>!paths.includes(p) && !/^artifacts\/api-server\/src\/direct-review\/(config|decision|main|preflight|service|stagedService|ownerApp|ownerClient|heldOwnerPanel|portalIssuer|priceReview|pricePreflight|heldGatePreflight|readiness)\.ts$/.test(p)))
   throw Error("unexpected_direct_review_dependency");
 await mkdir(resolve(root,"artifacts/api-server/dist"),{recursive:true});
 await writeFile(result.outputFiles[0].path,result.outputFiles[0].contents);
