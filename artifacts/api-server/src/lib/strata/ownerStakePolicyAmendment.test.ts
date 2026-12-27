@@ -6,6 +6,8 @@ import {HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256,HISTORICAL_MODEL_CONFI
 import assert from "node:assert/strict";
 import {computeV13LiveMoneyPolicyHash,type V13ApprovedLiveMoneyPolicy} from "../v13LiveMoneyRisk";
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET,V13_ENTRY_POLICY_VERSION} from "@workspace/v13-strategy";
+import {CLASS_HASH,CLASS_IOC_V2,CLASS_SET} from "../v13ClassIocTerms";
+import {approvedFromRow} from "./approvedPolicyRow";
 import {amendOwnedStakePolicy,fixedStakeExposureFilter,OWNER_STAKE_POLICY_CONFIRM} from "./ownerStakePolicyAmendment";
 import {FULL_BALANCE_ALL_IN_PRESET,STANDARD_PROPORTIONAL_PRESET,TEST_TWENTY_PERCENT_PRESET,FIXED_FIFTEEN_DOLLAR_PRESET,FIXED_FIFTEEN_NO_LOSS_CAP_PRESET,PROPORTIONAL_TWENTY_NO_LOSS_CAP_PRESET,CASH_ALL_IN_NO_LOSS_CAP_PRESET,makeCashAllInAllocationPreset} from "./sharedPresets";
 import {DYNAMIC_FEE_POLICY_VERSION_V4} from "./dynamicFeeOrderRiskV4";
@@ -585,5 +587,58 @@ test("owner amends $100 selected stake at 6%: fee-inclusive max $6, not $100 or 
  }finally{
   if(prior===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
   else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=prior;
+ }
+});
+
+test("held Champion changes require private owner review before any public writes",async()=>{
+ const prev=process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+ process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED="true";
+ try{
+  const id="class-v2-"+"b".repeat(40)+"-"+"c".repeat(64);
+  const feeSourceUrl="strata-durable-owner-fee://22222222-2222-4222-8222-222222222222";
+  const row={...policyRow,id,entry_limit_source:CLASS_IOC_V2,strategy_parameter_set_id:CLASS_SET,
+    strategy_parameter_hash:CLASS_HASH,fee_policy_version:"owner_attested_historical_terms_v1",fee_source_url:feeSourceUrl,
+    capital_limit_cents:4500,max_entry_stake_cents:1500,max_entry_all_in_cents:1500,
+    max_daily_loss_cents:4500,max_total_loss_cents:4500};
+  row.policy_hash=computeV13LiveMoneyPolicyHash(approvedFromRow(row)!);
+  const binding={name:"HOLD_TO_SETTLEMENT_V1",ownerId:OWNER,accountId:ACCOUNT,policyId:id,policyHash:row.policy_hash};
+  async function run(amount:number,bot:string=CLASS_SET,hold=binding,revision=1){
+   const h=mock("50000000","released",false,false,true,new Date().toISOString(),
+     {durableFee:true,validDurable:true,storedStakeCents:1500});
+   const base=await h.db.connect();
+   const db={connect:async()=>({release(){},async query(sql:string,args:unknown[]=[]){
+    if(sql.includes("SELECT a.id,s.bot_id")){
+     assert.deepEqual(args,[ACCOUNT,OWNER]);
+     return {rows:[{id:ACCOUNT,bot_id:bot,position_bots:[]}]};
+    }
+    const q=await base.query(sql,args);
+    if(sql.includes("SELECT * FROM public.v13_production_account"))
+      return {rows:[{...q.rows[0],owner_held_policy:hold,policy_id:id}]};
+    if(sql.includes("SELECT configured_stake_cents,revision,"))return {rows:[{
+      configured_stake_cents:1500,revision:1,risk_preset_id:CASH_ALL_IN_NO_LOSS_CAP_PRESET.id,
+      risk_preset_revision:1,risk_capital_cents:1500}]};
+    if(sql.includes("SELECT * FROM public.v13_live_money_policy"))return {rows:[row]};
+    if(sql.includes("SELECT m.*"))return {rows:[{...q.rows[0],approved_policy_hash:row.policy_hash}]};
+    return q;
+   }})};
+   const result=await amendOwnedStakePolicy(db,OWNER,ACCOUNT,amount,revision,OWNER_STAKE_POLICY_CONFIRM,
+      {presetId:CASH_ALL_IN_NO_LOSS_CAP_PRESET.id,presetRevision:1,capitalBudgetCents:amount});
+   return {result,sqls:h.sqls};
+  }
+  for(const amount of [2000,2500,3000,3333]){
+   const {result,sqls}=await run(amount);
+   assert.deepEqual(result,{ok:false,reason:"c52_53_owner_stake_review_required"});
+   assert.ok(sqls.includes("ROLLBACK"));assert.ok(!sqls.some(s=>/^\s*(?:INSERT|UPDATE|DELETE|COMMIT)/i.test(s)));
+  }
+  const replay=await run(1500);
+  assert.ok(replay.result.ok&&replay.result.unchanged);
+  assert.deepEqual((await run(2000,CLASS_SET,binding,2)).result,{ok:false,reason:"stake_revision_conflict"});
+  assert.deepEqual((await run(2000,CLASS_SET,{...binding,ownerId:"other"})).result,{ok:false,reason:"held_policy_binding_invalid"});
+  assert.deepEqual((await run(2000,"ambiguous")).result,{ok:false,reason:"stake_bot_selection_unverified"});
+  const warren=await run(2000,"warren-buffett-delayed-cross-v1");
+  assert.ok(warren.sqls.some(s=>s.includes("INSERT INTO public.v13_live_money_policy")));
+ }finally{
+  if(prev===undefined)delete process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED;
+  else process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED=prev;
  }
 });

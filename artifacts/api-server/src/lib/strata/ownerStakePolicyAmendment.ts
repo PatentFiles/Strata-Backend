@@ -2,6 +2,8 @@ declare const __STRATA_OFFLINE_OWNER_CHAIN__:boolean;
 declare const __STRATA_OFFLINE_SAVE_PROOF__:boolean;
 import {beginOwnerSavedTerms} from "./ownerSavedTermsEvidence";
 import {approvedFromRow} from './approvedPolicyRow';
+import {CLASS_HASH,CLASS_IOC_V2,CLASS_SET} from '../v13ClassIocTerms';
+import {ownedRuntimeBot} from './ownedRuntimeScope';
 export {approvedFromRow} from './approvedPolicyRow';
 import {unresolvedEconomicExposureSQL} from "./economicExitDischargeScope";
 import {isRetiredLegacyOperatorFee,LEGACY_OPERATOR_FEE_ACTIVATION_RETIRED} from "./retiredLegacyOperatorFee";
@@ -301,6 +303,22 @@ export async function amendOwnedStakePolicy(
     let revisedCommissioningDigest:string|null=null;
     if (revisesPolicy) {
     if (policyConfirmation !== OWNER_STAKE_POLICY_CONFIRM) return reject("explicit_owner_risk_policy_consent_required");
+    // A held Champion revision must be signed by the restricted owner service.
+    // Detect it under the same locks before attempting an ordinary policy write.
+    // The public request cannot supply the binding, select a bot or act as consent
+    // for the private service. Preserve the authenticated no-op replay above.
+    if (!original && durable && old.entryLimitSource===CLASS_IOC_V2 &&
+        old.strategyParameterSetId===CLASS_SET && old.strategyParameterHash===CLASS_HASH &&
+        /^class-v2-[a-f0-9]{40}-[a-f0-9]{64}$/.test(old.id) && a.owner_held_policy!=null) {
+      const hold=a.owner_held_policy as Row;
+      if(hold.name!=="HOLD_TO_SETTLEMENT_V1" || hold.ownerId!==ownerId || hold.accountId!==accountId ||
+         hold.policyId!==old.id || hold.policyHash!==old.policyHash)
+        return reject("held_policy_binding_invalid");
+      let bot;
+      try { bot=await ownedRuntimeBot(tx,ownerId,accountId); }
+      catch { return reject("stake_bot_selection_unverified"); }
+      if (bot===CLASS_SET) return reject("c52_53_owner_stake_review_required");
+    }
     // Existing drafts can occupy the next version: never overwrite or reuse
     // their revision numbers when increasing a commissioned policy.
     const versions=await tx.query(`SELECT COALESCE(MAX(version),0)::int AS last_version

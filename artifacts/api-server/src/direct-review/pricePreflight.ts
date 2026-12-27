@@ -1,3 +1,4 @@
+import {heldColumns,heldGate,checkHeldGatePair} from "./heldGatePreflight";
 import type {PoolClient} from "pg";
 
 export const priceGate="private.strata_champion_policy_gate_v2(uuid,jsonb,uuid,text,jsonb)";
@@ -25,10 +26,14 @@ const permissions=[
 
 // A third definer is accepted only with an exact independently restricted
 // NOLOGIN writer. The service authenticates the owner but owns no relation.
-export async function checkPriceIssuer(c:PoolClient) {
+export async function checkPriceIssuer(c:PoolClient,held=false) {
+ if(typeof held!=="boolean")return false;
+ const originalGuard=held?'27b621e70399b2881630961edc0a397441c1e8bd9bceb59742b6849224beb39a':'594e25a237d8901b70cf052985899e89bdecb3e2475fe437298b8f9d54fe2c52';
+ const successorGuard=held?'aaf959daaede5b07a2142a6c079e3ffdadf074a515de1e278d40eceea0250729':'e626c471992fb168d72c17f0d529b625b5557bc69066655d25d4f124919ad3fc';
  const previous=(await c.query("SELECT current_setting('search_path') AS path")).rows[0].path;
  await c.query("SET LOCAL search_path=pg_catalog");
  try {
+ if(held&&!await checkHeldGatePair(c))return false;
  const {rows}=await c.query(`WITH w AS (
  SELECT oid FROM pg_roles WHERE rolname='strata_champion_policy_writer'
  AND NOT (rolcanlogin OR rolinherit OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
@@ -43,8 +48,8 @@ export async function checkPriceIssuer(c:PoolClient) {
  AND (encode(sha256(convert_to(prosrc,'UTF8')),'hex'),
        (SELECT encode(sha256(convert_to(q.prosrc,'UTF8')),'hex') FROM pg_proc q
           WHERE q.oid='private.strata_review_policy_guard()'::regprocedure AND NOT q.prosecdef)) IN
-    (('ddf87e5c00dece1eb8d3935c318f6ed64000bfb300418b8a5cd99108405c8ac3','594e25a237d8901b70cf052985899e89bdecb3e2475fe437298b8f9d54fe2c52'),
-     ('5452061ee7d6ff89670ca33f5834ea88ef4e5fd2c22a8f86e7408d9d5eec3f35','e626c471992fb168d72c17f0d529b625b5557bc69066655d25d4f124919ad3fc'))
+    (('ddf87e5c00dece1eb8d3935c318f6ed64000bfb300418b8a5cd99108405c8ac3','${originalGuard}'),
+     ('5452061ee7d6ff89670ca33f5834ea88ef4e5fd2c22a8f86e7408d9d5eec3f35','${successorGuard}'))
  ), receipts AS (
  SELECT oid FROM pg_class WHERE oid IN ('private.strata_class_review_v2'::regclass,
    'private.strata_class_revocation_v2'::regclass) AND relrowsecurity
@@ -90,7 +95,7 @@ export async function checkPriceIssuer(c:PoolClient) {
  AND NOT EXISTS(SELECT FROM w,pg_namespace n WHERE n.nspname !~ '^pg_' AND
    (has_schema_privilege(w.oid,n.oid,'CREATE') OR n.nspowner=w.oid OR has_database_privilege(w.oid,current_database(),'CREATE')))
  AND NOT EXISTS(SELECT FROM w,pg_proc f JOIN pg_namespace n ON n.oid=f.pronamespace
-   WHERE f.oid<>to_regprocedure($2) AND (f.proowner=w.oid OR (f.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema')
+   WHERE f.oid<>to_regprocedure($2) ${held?"AND f.oid IS DISTINCT FROM to_regprocedure($3)":""} AND (f.proowner=w.oid OR (f.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema')
      AND has_schema_privilege(w.oid,n.oid,'USAGE') AND has_function_privilege(w.oid,f.oid,'EXECUTE'))))
  AND (SELECT count(*) FROM receipts)=2
  AND EXISTS(SELECT 1 FROM pg_class v WHERE v.oid='private.strata_current_class_v2'::regclass AND v.relkind='v'
@@ -134,12 +139,12 @@ export async function checkPriceIssuer(c:PoolClient) {
     (f.proname<>'strata_review_policy_guard' OR (f.oid='private.strata_review_policy_guard()'::regprocedure AND t.tgtype=23 AND t.tgqual IS NULL)) AND
     (n.nspname,c.relname,f.proname,encode(sha256(convert_to(f.prosrc,'UTF8')),'hex')) IN
     (('public','v13_production_account','strata_check_owner_held_policy','bbb7c5349ac8827414f19a5c4329415b3bc41b5bf5d4dbbc7413561491511264'),
-     ('public','v13_live_money_policy','strata_review_policy_guard','594e25a237d8901b70cf052985899e89bdecb3e2475fe437298b8f9d54fe2c52'),
-     ('public','v13_live_money_policy','strata_review_policy_guard','e626c471992fb168d72c17f0d529b625b5557bc69066655d25d4f124919ad3fc'),
+     ('public','v13_live_money_policy','strata_review_policy_guard','${originalGuard}'),
+     ('public','v13_live_money_policy','strata_review_policy_guard','${successorGuard}'),
      ('private','strata_class_review_v2','strata_immutable_class_receipt','3e468b675d2ddb58b45eff20c2f7e681418ee174f4a36a2dd4fc7f9e1b7f3caa'),
      ('private','strata_class_revocation_v2','strata_immutable_class_receipt','3e468b675d2ddb58b45eff20c2f7e681418ee174f4a36a2dd4fc7f9e1b7f3caa')))=5 AS ok`,
- [JSON.stringify(permissions.map(([rel,rd,upd,ins])=>({rel,rd,upd,ins}))),priceGate]);
- return rows[0]?.ok===true;
+ [JSON.stringify(held?heldColumns("policy"):permissions.map(([rel,rd,upd,ins])=>({rel,rd,upd,ins}))),priceGate,...(held?[heldGate]:[])]);
+ return rows.length===1&&rows[0]?.ok===true;
  } finally {
    await c.query("SELECT pg_catalog.set_config('search_path',$1,true)",[previous]);
  }
