@@ -48,12 +48,12 @@ export {waitForChallenge};
 export function restrictedHandoff(){
  const collector=createRestrictedCollector();
  let used=false;
- return Object.freeze({spki:collector.spki, async observe(db:Link,proof:Link,input:Pin,approvedPlan:string){
+ return Object.freeze({spki:collector.spki, async observe(db:Link,proof:Link,input:Pin,approvedPlan:string,signalReady?:()=>Promise<void>){
    must(!used,'observer_spent');used=true;
    const pin=Object.freeze({...input});
    must(pin.spki===collector.spki&&digest(approvedPlan),'observer_pin_refused');
    await verifyPair(db,proof,pin);
-   const nonce=await waitForChallenge(db,pin,approvedPlan);
+   const nonce=await waitForChallenge(db,pin,approvedPlan,signalReady);
    return collector.publish(db,proof,pin,approvedPlan,nonce);
  }});
 }
@@ -75,10 +75,10 @@ async function prepareBoundConnections(proof:Link,input:Omit<Pin,'spki'>,
    return Object.freeze({
      spki:pin.spki,
      async close(){used=true;await delivery.close()},
-     async observe(approvedPlan:string){
+     async observe(approvedPlan:string,signalReady?:()=>Promise<void>){
        must(!used,'observer_spent');
        used=true;
-       try{return await handoff.observe(delivery.db,proof,pin,approvedPlan)}
+       try{return await handoff.observe(delivery.db,proof,pin,approvedPlan,signalReady)}
        finally{await delivery.close()}
      }
    });

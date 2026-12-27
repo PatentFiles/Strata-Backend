@@ -23,7 +23,7 @@ export async function prepareRenewalProofHost(proof:Link,input:Omit<Pin,'spki'>)
      // The host receives only the independently verified public key and
      // reviewed digest. The original delivery adapter obtains the challenge
      // directly from the scoped inbox and enforces its five-second deadline.
-     async observe(verifiedSpki:string,reviewedDigest:string){
+     async observe(verifiedSpki:string,reviewedDigest:string,signalReady?:()=>Promise<void>){
        if(spent)throw Error('renewal_observer_spent');
        if(verifiedSpki!==key||typeof reviewedDigest!=='string'||!/^[0-9a-f]{64}$/.test(reviewedDigest)){
          await close();
@@ -32,7 +32,7 @@ export async function prepareRenewalProofHost(proof:Link,input:Omit<Pin,'spki'>)
        spent=true;
        try{
          // The protected handoff closes its own delivery client in finally.
-         const receipt=await handoff.observe(reviewedDigest);
+         const receipt=signalReady?await handoff.observe(reviewedDigest,signalReady):await handoff.observe(reviewedDigest);
          if(receipt.status!=='OBSERVATION_ONLY'||receipt.authority!=='NONE')
            throw Error('renewal_observation_refused');
          return Object.freeze({status:'OBSERVATION_ONLY',authority:'NONE'} as const);

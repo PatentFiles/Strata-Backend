@@ -82,7 +82,9 @@ const compile=async (name,roleBinding)=>{
 const observer=await compile('renewal-observer',{role:'observer'});
 const observerBundle=hash(observer);
 const operator=await compile('renew-reconcile',{role:'operator',observerBundle,templates});
-const manifest={version:'STRATA_STOPPED_RENEWAL_BUILD_V2',...release,observerBundle,operatorBundle:hash(operator),
+const hosts=Object.fromEntries(['renewal-host.mjs','renewal-manage.mjs','renewal-observe.mjs']
+ .map(name=>[name,hash(readFileSync(resolve(root,base+name)))]));
+const manifest={hosts,version:'STRATA_STOPPED_RENEWAL_BUILD_V2',...release,observerBundle,operatorBundle:hash(operator),
  templates,schema:hash(readFileSync(resolve(root,base+'renewal-inbox.review.sql'))),executionAuthority:'NONE',activated:false};
 check(JSON.stringify(verifiedRelease(root))===JSON.stringify(release));
 function save(rel,bytes){
@@ -95,4 +97,4 @@ save('restricted/observer.mjs',observer);
 save('managed/'+base+'operator.mjs',operator);
 for(const [p,b] of Object.entries(files))save('managed/'+p,b);
 save('release.json',JSON.stringify(manifest,null,2)+'\n');
-console.log(JSON.stringify({revision:release.revision,tree:release.tree,observerBundle,operatorBundle:manifest.operatorBundle,activated:false}));
+console.log(JSON.stringify({revision:release.revision,tree:release.tree,observerBundle,operatorBundle:manifest.operatorBundle,manifestSha256:hash(readFileSync(resolve(output,"release.json"))),activated:false}));
