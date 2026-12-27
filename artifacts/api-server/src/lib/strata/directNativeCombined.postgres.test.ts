@@ -39,7 +39,7 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
    assert.deepEqual(result.rows,[{cases:"80",passed:"80"}]);
    const current=await db.query("SELECT current_setting('server_version_num')::integer/10000 AS major");
    assert.equal(current.rows[0].major,17);
-   const {heldMigration}=await import("../../../../../docs/qualification/held-cash-candidate/heldMigration");
+   const {heldMigration}=await import("./heldMigration");
    const paired=heldMigration(read);
    for(const input of ["heldPolicy.fragment.sql","heldTarget.fragment.sql","heldWriters.fragment.sql","heldStakeIssue.fragment.sql","run-binding.fragment.sql"]){
      assert.throws(()=>heldMigration(name=>read(name)+(name===input?" ":"")),/unreviewed_held_migration_input/);
