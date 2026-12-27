@@ -37,6 +37,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y postgresql-17
           echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
+      - name: Check the stopped account signer and isolate PostgreSQL permissions
+        if: matrix.fee == 'reviewed'
+        run: |
+          node --experimental-strip-types --test artifacts/api-server/src/lib/strata/stoppedSignerEvidence.test.ts docs/qualification/stopped-signer.test.mjs
+          node docs/qualification/stopped-signer.pg17.test.mjs /usr/lib/postgresql/17/bin
       - name: Restricted native recovery
         working-directory: artifacts/api-server
         run: node scripts/run-v13-disposable-postgres.mjs src/lib/strata/nativeTerminalZero.postgres.test.ts ${{ matrix.fee }}

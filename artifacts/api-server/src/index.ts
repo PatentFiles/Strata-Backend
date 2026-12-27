@@ -1,3 +1,4 @@
+import {startStoppedSigner} from './lib/strata/stoppedSignerHost';
 import {executionRuntimeRole} from './lib/strata/warrenRuntimeBoundary';
 import {startHeldLifecycleShadowProbe} from './lib/strata/heldLifecycleShadowProbe';
 import {startHeldPrimaryBalanceProbe} from "./lib/strata/heldPrimaryBalanceProbe";
@@ -85,6 +86,7 @@ const server=app.listen(port, "0.0.0.0", (err) => {
     });
     return;
   }
+  startStoppedSigner(pool);
   startFeeArtifactMonitor();
   // Opt-in single-account source observer; no account trading state changes.
   startOwnerIndependentFeeV5Collector();
