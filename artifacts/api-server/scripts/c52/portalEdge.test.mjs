@@ -219,16 +219,28 @@ if(process.env.STRATA_TEST_PORTAL_BROWSER==='1')for(const engine of ['chromium',
    await fetch('/c52/action',{credentials:'omit',mode:'same-origin',referrerPolicy:'no-referrer',
     redirect:'error',method:'POST',headers:{'Content-Type':'application/jose'},body:'a.b.c.d.e'})
   ).status);
-  assert.equal(denied,403);
-  assert.ok(wire[1].origin===undefined||wire[1].origin==='null');
-  assert.equal(requests.length,2);
+  // WebKit reproduces the incident. Chromium can retain the exact origin
+  // under the old policy, so the issuer then rejects this malformed envelope.
+  // Check the actual boundary that rejected it. Neither may call an account.
+  if(engine==='webkit'||wire[1].origin!==local){
+   assert.ok(wire[1].origin===undefined||wire[1].origin==='null');
+   assert.equal(denied,403);
+   assert.equal(requests.length,2);
+  }else{
+   assert.equal(wire[1].origin,local);
+   assert.equal(denied,503);
+   assert.equal(requests.length,3);
+   assert.equal(requests.at(-1).value,'a.b.c.d.e');
+  }
+  assert.equal(f.calls.length,0);
+  const beforeLogin=requests.length;
   await page.fill('#email','fixture@example.invalid');await page.fill('#password','fixture');
   await page.click('#signin');await page.fill('#code','123456');await page.click('#verify');
   await page.waitForSelector('#heldAmount');
   assert.match(await page.textContent('#heldSaved'),/\$15\.00/);
   await page.fill('#heldAmount','20');assert.ok(await page.isEnabled('#heldPreview'));
   assert.equal(f.calls.length,1);
-  assert.equal(requests.length,3);
+  assert.equal(requests.length,beforeLogin+1);
   assert.equal(wire.length,3);
   await page.click('#heldPreview');await page.waitForSelector('#heldReview');
   assert.match(await page.textContent('#heldTerms'),/100%/);
