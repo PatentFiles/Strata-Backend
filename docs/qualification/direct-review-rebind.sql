@@ -8,7 +8,6 @@
     old_digest CONSTANT text:='@@OLD_DIGEST@@';
     cutover timestamptz;
     first_install boolean;
-    renewal_slot uuid:=old_slot;
     renewal_started timestamptz;
   BEGIN
     IF current_setting('server_version_num')::int/10000<>17 OR current_database()<>'postgres'
@@ -78,13 +77,14 @@
       IF NOT EXISTS(SELECT FROM pg_proc p WHERE p.oid=to_regprocedure(
             'private.strata_held_stake_gate_v1(uuid,jsonb,uuid,text,jsonb)')
             AND p.proowner='strata_champion_policy_writer'::regrole AND p.prosecdef
-            AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='0b0bc1a74e4f9fbcb6ae2e0b5667789e35b6c510b0ac49b0dd9ea9e1588395c8')
+            AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='e03636fbe2a8f07344040820f09af2531dd5ef3b14cfddb59c6f7e01a1b09d9d')
         OR (SELECT count(*) FROM private.strata_class_review_v2 WHERE account_id=target)<>1
       THEN RAISE EXCEPTION 'custody_rebind_unverified_class_history'; END IF;
-      -- Reconstruct a single consumed signer receipt, even when the
-      -- unused renewed custody has already changed images exactly once.
+      -- The signed stopped renewal is the one root. Account rows are
+      -- locked above. Inspect all intervals from the root to the unused
+      -- current slot, rather than trusting the immediately prior image.
       BEGIN
-         SELECT renewed.id,renewed.configured_at INTO STRICT renewal_slot,renewal_started
+         SELECT renewed.configured_at INTO STRICT renewal_started
          FROM private.strata_class_review_v2 r
           JOIN public.v13_production_account a ON a.id=r.account_id AND a.owner_user_id=r.owner_id
           JOIN public.v13_live_money_policy p ON p.execution_account_id=a.id AND p.id=a.policy_id
@@ -110,23 +110,42 @@
            AND q.revision NOT IN (r.release_sha,binding->>'issuerRevision')
            AND renewed.service_binding->>'issuerSourceDigest' NOT IN
              (r.evidence->>'source',binding->>'issuerSourceDigest')
-           AND (renewed.id=old_slot OR (
-              renewed.configured_at<previous.configured_at AND renewed.revoked_at=previous.configured_at
-              AND q.revision<>previous.service_binding->>'issuerRevision'
-              AND renewed.service_binding->>'issuerSourceDigest'<>previous.service_binding->>'issuerSourceDigest'))
-           AND to_jsonb(renewed)-ARRAY['id','service_binding','configured_at','revoked_at']=
-               to_jsonb(previous)-ARRAY['id','service_binding','configured_at','revoked_at']
-           AND renewed.service_binding-ARRAY['issuerRevision','issuerSourceDigest']=
-               binding-ARRAY['issuerRevision','issuerSourceDigest']
+           AND (SELECT count(*) FILTER(WHERE hop.id=renewed.id)=1
+                AND count(*) FILTER(WHERE hop.id=old_slot)=1
+                AND count(DISTINCT hop.id)=count(*)
+                AND count(DISTINCT (hop.service_binding->>'issuerRevision'))=count(*)
+                AND count(DISTINCT (hop.service_binding->>'issuerSourceDigest'))=count(*)
+                AND max(hop.configured_at)=previous.configured_at
+                AND bool_and((hop.configured_at=hop.previous_end
+                 AND hop.configured_at<hop.valid_until
+                 AND (hop.id=old_slot OR (hop.configured_at<hop.revoked_at
+                   AND hop.revoked_at<=previous.configured_at))
+                 AND to_jsonb(hop)-ARRAY['id','service_binding','configured_at','revoked_at','previous_end']=
+                     to_jsonb(previous)-ARRAY['id','service_binding','configured_at','revoked_at']
+                 AND hop.service_binding-ARRAY['issuerRevision','issuerSourceDigest']=
+                     binding-ARRAY['issuerRevision','issuerSourceDigest']
+                 AND hop.service_binding->>'issuerRevision' ~ '^[0-9a-f]{40}$'
+                 AND hop.service_binding->>'issuerSourceDigest' ~ '^[0-9a-f]{64}$'
+                 AND hop.service_binding->>'issuerRevision' NOT IN (r.release_sha,binding->>'issuerRevision')
+                 AND hop.service_binding->>'issuerSourceDigest' NOT IN
+                     (r.evidence->>'source',binding->>'issuerSourceDigest')
+                 AND NOT EXISTS(SELECT FROM private.stopped_signer_request_v1 other_request
+                    WHERE other_request.next_id=hop.id AND other_request.nonce<>q.nonce)
+                 AND NOT EXISTS(SELECT FROM private.strata_direct_rounding_authority used
+                    WHERE used.account_id=target
+                      AND used.run_binding->>'releaseSha'=hop.service_binding->>'issuerRevision')) IS TRUE)
+              FROM (SELECT bridge.*,lag(bridge.revoked_at,1,prior.revoked_at)
+                 OVER (ORDER BY bridge.configured_at,bridge.id) AS previous_end
+               FROM private.strata_direct_review_custody_v1 bridge
+               WHERE bridge.account_id=target AND bridge.id NOT IN (prior.id,slot)
+                AND (bridge.configured_at>=prior.revoked_at OR bridge.revoked_at IS NULL
+                     OR bridge.revoked_at>prior.revoked_at)) hop)
            AND prior.financial_account_id=row_data.financial AND prior.provider_connection_id=row_data.provider
            AND prior.execution_fingerprint=row_data.execution AND prior.verification_fingerprint=row_data.verification
            AND prior.service_binding-ARRAY['issuerRevision','issuerSourceDigest']=
                binding-ARRAY['issuerRevision','issuerSourceDigest']
            AND prior.service_binding->>'issuerSourceDigest'=r.evidence->>'source'
            AND r.evidence->>'source' NOT IN (previous.service_binding->>'issuerSourceDigest',binding->>'issuerSourceDigest')
-           AND NOT EXISTS(SELECT FROM private.strata_direct_review_custody_v1 other
-              WHERE other.account_id=target AND other.id NOT IN (prior.id,renewed.id,old_slot,slot)
-                AND (other.configured_at>=prior.revoked_at OR other.revoked_at IS NULL OR other.revoked_at>prior.revoked_at))
            AND o.observed_ms BETWEEN q.created_ms AND claim.claimed_ms
            AND z.decided_ms BETWEEN claim.claimed_ms AND q.created_ms+5000
            AND prior.id=q.old_id AND prior.id NOT IN(old_slot,slot) AND prior.revoked_at=renewed.configured_at
@@ -146,7 +165,7 @@
                   AND confirmed_at>=date_trunc('milliseconds',renewal_started))
       THEN RAISE EXCEPTION 'custody_rebind_decision_exists'; END IF;
       IF EXISTS(SELECT FROM private.strata_held_cash_request_v1 request
-         WHERE request.account=target AND request.custody IN (renewal_slot,old_slot,slot)
+         WHERE request.account=target
            AND request.deadline_ms>floor(extract(epoch FROM clock_timestamp())*1000))
       THEN RAISE EXCEPTION 'custody_rebind_inflight_request'; END IF;
     END IF;
@@ -159,7 +178,10 @@
           OR (d.state='APPROVED' AND d.revoked_at IS NULL
             AND (d.run_binding->>'epoch' IS NULL OR (d.run_binding->>'epoch')::numeric>=a.owner_control_epoch))))
        OR EXISTS(SELECT FROM private.strata_direct_rounding_review_audit WHERE account_id=target
-          AND review_bytes::jsonb#>>'{evidence,custodyId}' IN (renewal_slot::text,old_slot::text,slot::text))
+          AND review_bytes::jsonb#>>'{evidence,custodyId}' IN (
+           SELECT id::text FROM private.strata_direct_review_custody_v1
+             WHERE account_id=target AND configured_at>=renewal_started
+           UNION ALL SELECT slot::text))
     THEN RAISE EXCEPTION 'custody_rebind_decision_exists'; END IF;
 
     -- An ambiguous commit may be read back only as the identical linked pair.

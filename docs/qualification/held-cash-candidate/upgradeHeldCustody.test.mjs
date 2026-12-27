@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 const path=name=>fileURLToPath(new URL(name,import.meta.url));
 const read=name=>readFileSync(path(name),'utf8');
 const hash=text=>createHash('sha256').update(text).digest('hex');
-const oldPin='58077280fa6bf2f1cbaa639f0ce37ae026b5bb9ecda94873b2e30bef63025377';
+const oldPin='0b0bc1a74e4f9fbcb6ae2e0b5667789e35b6c510b0ac49b0dd9ea9e1588395c8';
 const newPin=hash(read('heldStakeIssue.fragment.sql'));
 const until='2030-01-01T00:00:00.000Z';
 const args=['b'.repeat(40),'c'.repeat(64),'00000000-1111-2222-3333-444444444444',
@@ -32,7 +32,12 @@ test('one atomic stopped plan preserves the owner binder and changes only the ap
  const block=binder.slice(binder.indexOf('DO $bind$'),binder.lastIndexOf('COMMIT;'));
  assert.ok(sql.includes(block));
  assert.doesNotMatch(block,/UPDATE public\.|INSERT INTO public\.|UPDATE private\.(?!strata_direct_review_custody_v1)/);
- assert.ok(block.includes('renewed.revoked_at=previous.configured_at'));
+ assert.ok(block.includes('hop.configured_at=hop.previous_end'));
+ assert.ok(block.includes('lag(bridge.revoked_at,1,prior.revoked_at)'));
+ assert.ok(block.includes('max(hop.configured_at)=previous.configured_at'));
+ assert.ok(block.includes('other_request.next_id=hop.id AND other_request.nonce<>q.nonce'));
+ assert.ok(block.includes("used.run_binding->>'releaseSha'=hop.service_binding->>'issuerRevision'"));
+ assert.doesNotMatch(sql,/count\(\*\) BETWEEN 1 AND 2/);
  assert.ok(block.includes('renewed.valid_until=previous.valid_until'));
  assert.ok(block.includes('q.next_id=renewed.id'));
  assert.ok(block.includes('o.observed_ms BETWEEN q.created_ms AND claim.claimed_ms'));
@@ -41,7 +46,12 @@ test('one atomic stopped plan preserves the owner binder and changes only the ap
  assert.ok(block.includes('custody_rebind_decision_exists'));
  assert.ok(block.includes('custody_rebind_inflight_request'));
  assert.ok(block.includes('issued_at>=date_trunc(\'milliseconds\',renewal_started)'));
- assert.ok(block.includes('renewal_slot::text,old_slot::text,slot::text'));
+ // A first-install rebind must still reject a review of the old slot.
+ assert.match(block,/previous\.configured_at<clock_timestamp\(\)[\s\S]+?IS NOT TRUE[\s\S]+?custody_predecessor_drift/);
+ assert.match(block,/renewal_started:=previous\.configured_at;\s*IF NOT first_install THEN/);
+ assert.ok(block.includes('WHERE account_id=target AND configured_at>=renewal_started'));
+ assert.ok(block.includes('UNION ALL SELECT slot::text'));
+ assert.doesNotMatch(block,/WHERE request.account=target AND request.custody IN/);
 });
 
 test('installer has no persistent writer role, duplicate entry point, or rebind on an unverified source',()=>{
@@ -74,7 +84,7 @@ test('installer has no persistent writer role, duplicate entry point, or rebind 
 test('invalid plan, substitution, deadline change and input injection fail before any SQL is emitted',()=>{
  const bad=(mode,a)=>assert.throws(()=>emit(mode,a),error=>error.status!==0&&error.stdout==='');
  bad('commit',args);bad('--commit',args.slice(0,-1));bad('--rollback',[...args,'x']);
- for(const [i,v] of [[0,'e69aa026770fca6f8bf401ddd2351e61360e87e5'],[0,'B'.repeat(40)],[1,'x'.repeat(64)],
+ for(const [i,v] of [[0,'6dd533f7fffec973d24716d1a709f54f54d31bc8'],[0,'B'.repeat(40)],[1,'x'.repeat(64)],
   [2,args[4]],[3,'2030-01-01T00:00:00.001Z'],[4,"x'"],[5,'a'.repeat(63)],[6,'2030-01-01T00:00:00.001Z']]){
   bad('--commit',args.map((x,j)=>i===j?v:x));
  }

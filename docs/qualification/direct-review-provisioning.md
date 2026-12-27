@@ -36,8 +36,11 @@ https://strata-backend-production-e38b.up.railway.app/c52/ without an SSH tunnel
 Only the first-party Champion API serves the page. Never add a domain, TCP proxy,
 or general forwarding rule to Direct-Review. Its owner app stays on loopback.
 An opt-in adapter accepts encrypted requests on one private IPv6 interface at
-port 18453. It accepts only the six named owner operations, independently verifies
-AAL2 and passes validated inputs to the original handlers. No ARM, START,
+port 18453. Before displaying sign-in, the tab checks the encrypted POST and
+reply path using an empty message without a token. That check has no access to
+owner handlers or the database. The browser sends only its origin on same-site
+encrypted requests. An absent or null Origin still fails. The six named owner
+operations independently require AAL2 and validated inputs. No ARM, START,
 account selection by URL, or order route is available. Use one issuer instance
 so each tab's public key and one-use nonce checks stay together. A restart
 requires a new login. Check saved state before retrying any uncertain result.
@@ -56,7 +59,7 @@ requires a new login. Check saved state before retrying any uncertain result.
    qualification, HTTPS page and same-revision config. Disable both switches
    to remove this access. Do not roll an old worker across a new SQL digest.
 3. The owner signs in directly to Supabase with an enrolled authenticator.
-   Select **Read saved stake**, enter the fee-inclusive amount, then **Review
-   change**. Verify the capital change, full allocation and fee terms before
+   The saved stake loads automatically. Enter the fee-inclusive amount, then
+   select **Review change**. Verify the capital change, full allocation and fee terms before
    confirming. A second read checks the saved revision. This is separate from
    owner ARM, the Direct decision for the matching armed run, and owner START.

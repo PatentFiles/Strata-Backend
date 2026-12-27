@@ -19,7 +19,7 @@ BEGIN
    AND NOT has_schema_privilege('strata_direct_review_writer','private','CREATE')
    AND EXISTS(SELECT FROM pg_proc WHERE oid='private.strata_held_stake_gate_v1(uuid,jsonb,uuid,text,jsonb)'::regprocedure
      AND proowner='strata_champion_policy_writer'::regrole AND prosecdef
-     AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='0b0bc1a74e4f9fbcb6ae2e0b5667789e35b6c510b0ac49b0dd9ea9e1588395c8')
+     AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='e03636fbe2a8f07344040820f09af2531dd5ef3b14cfddb59c6f7e01a1b09d9d')
    AND EXISTS(SELECT FROM pg_proc WHERE oid='private.strata_direct_run_gate_v2(uuid,jsonb,uuid,text,text)'::regprocedure
      AND proowner='strata_direct_review_writer'::regrole AND prosecdef
      AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='481a74359c4a67ee9dc27106c8cf75dbc32bf13b5ded860bcc47a774d231236f')
