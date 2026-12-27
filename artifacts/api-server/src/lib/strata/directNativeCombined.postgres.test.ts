@@ -123,6 +123,48 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
    // This is a syntax and refusal test only. No grants or owner impersonation.
    const {createHash}=await import("node:crypto");
    const hostSource=read("heldOwnerGate.ts");
+   // Exercise the exact lineage predicate in PG17. These rows have no live
+   // identity, login, grants, private custody writes or financial state.
+   const lineageStart=fragment.indexOf("  AND (origin.id=c.id OR");
+   const lineageEnd=fragment.indexOf("\n  AND origin.service_binding->>'issuerRevision'",lineageStart);
+   assert.ok(lineageStart>0&&lineageEnd>lineageStart);
+   const lineage=fragment.slice(lineageStart,lineageEnd)
+    .replace("private.strata_direct_review_custody_v1 bridge","bridges bridge");
+   const lineageResult=await db.query(`WITH fixture AS (
+     SELECT 1 AS id,1 AS account_id,1 AS owner_user_id,1 AS financial_account_id,2 AS provider_connection_id,
+      'execution' AS execution_fingerprint,'reader' AS verification_fingerprint,10 AS configured_at,20 AS revoked_at,
+      30 AS valid_until,jsonb_build_object('issuerRevision',repeat('b',40),'issuerSourceDigest',repeat('e',64)) AS service_binding
+    ), scenarios(k) AS (VALUES ('exact'),('gap'),('route'),('owner'),('extended'),('duplicate'),('old-build'),('missing'))
+    SELECT k,EXISTS(
+     WITH bridges AS (SELECT f.id,f.account_id,CASE WHEN k='owner' THEN 2 ELSE 1 END AS owner_user_id,
+      f.financial_account_id,CASE WHEN k='route' THEN 3 ELSE 2 END AS provider_connection_id,
+      f.execution_fingerprint,f.verification_fingerprint,CASE WHEN k='gap' THEN 11 ELSE 10 END AS configured_at,
+      f.revoked_at,CASE WHEN k='extended' THEN 31 ELSE 30 END AS valid_until,
+      CASE WHEN k='old-build' THEN jsonb_set(f.service_binding,'{issuerRevision}',to_jsonb(repeat('a',40)))
+           ELSE f.service_binding END AS service_binding
+      FROM fixture f,generate_series(1,CASE k WHEN 'duplicate' THEN 2 WHEN 'missing' THEN 0 ELSE 1 END))
+     SELECT FROM (SELECT 0 AS id,8 AS valid_until,10 AS revoked_at) origin,
+      (SELECT 2 AS id,20 AS configured_at,owner_user_id,financial_account_id,provider_connection_id,
+        execution_fingerprint,verification_fingerprint,valid_until,service_binding FROM fixture) c,
+      (SELECT repeat('a',40) AS release_sha,jsonb_build_object('source',repeat('d',64)) AS evidence) prev,
+      (SELECT 1 AS p_account,repeat('c',40) AS sha,jsonb_build_object('issuerSourceDigest',repeat('f',64)) AS p_binding) args
+     WHERE true ${lineage}) AS accepted FROM scenarios ORDER BY k`);
+   assert.deepEqual(lineageResult.rows.filter((row:{accepted:boolean})=>row.accepted).map((row:{k:string})=>row.k),["exact"]);
+   assert.equal(lineageResult.rows.length,8);
+   // Compile the queue procedure against its real table shapes, without
+   // installing the private privileges or modifying any provider role.
+   await db.query("SAVEPOINT queue_shapes");
+   const migration=read("heldCashQueue.review.sql");
+   const queueTables=migration.slice(migration.indexOf("CREATE TABLE private.strata_held_cash_request_v1"),
+     migration.indexOf("CREATE FUNCTION private.strata_retain_held_cash_v1"));
+   const queueBody=migration.split("$cash$");
+   assert.equal(queueBody.length,3);
+   assert.ok(migration.includes(createHash("sha256").update(queueBody[1]!).digest("hex")));
+   await db.query(queueTables);
+   await db.query(`CREATE FUNCTION pg_temp.held_queue(p_custody uuid,p_binding jsonb,p_subject uuid,p_account text,p_input jsonb)
+     RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $cash$${queueBody[1]}$cash$`);
+   await assert.rejects(db.query("SELECT pg_temp.held_queue(NULL,'{}',NULL,NULL,'{}')"),/cash_queue_scope_refused/);
+   await db.query("ROLLBACK TO SAVEPOINT queue_shapes");
    const bodies=[["save",fragment,"p_input jsonb"],["run",read("run-binding.fragment.sql"),"p_decision text"]] as const;
    for(const [label,body,last] of bodies){
     assert.ok(!body.includes("$candidate$")&&body.trimEnd().endsWith("END;"));

@@ -201,7 +201,7 @@ SELECT worker.isolated
      ('5452061ee7d6ff89670ca33f5834ea88ef4e5fd2c22a8f86e7408d9d5eec3f35','aaf959daaede5b07a2142a6c079e3ffdadf074a515de1e278d40eceea0250729')))
  AS policy_gate_pinned,
  EXISTS(SELECT FROM gates g WHERE g.proname='strata_held_stake_gate_v1' AND g.scoped
-   AND g.digest='393f8abf8480dfdc4b1451336484c556dad736d51d4a95c5b00fa9d00f2018b0') AS held_gate_pinned,
+   AND g.digest='58077280fa6bf2f1cbaa639f0ce37ae026b5bb9ecda94873b2e30bef63025377') AS held_gate_pinned,
  EXISTS(SELECT FROM pg_catalog.pg_constraint
    WHERE conrelid='public.v13_live_money_policy'::regclass AND conname='v13_live_money_policy_entry_mode_check'
     AND contype='c' AND convalidated AND conislocal AND NOT connoinherit AND coninhcount=0

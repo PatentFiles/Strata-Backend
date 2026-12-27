@@ -5,12 +5,14 @@ import type {PoolClient} from "pg";
 
 export const heldGate="private.strata_held_stake_gate_v1(uuid,jsonb,uuid,text,jsonb)";
 export const heldRunSource="481a74359c4a67ee9dc27106c8cf75dbc32bf13b5ded860bcc47a774d231236f";
-const heldSource="393f8abf8480dfdc4b1451336484c556dad736d51d4a95c5b00fa9d00f2018b0";
+const heldSource="58077280fa6bf2f1cbaa639f0ce37ae026b5bb9ecda94873b2e30bef63025377";
 const controlled="private.strata_direct_run_gate_v2(uuid,jsonb,uuid,text,text)";
 
 // [relation, read, update, insert, lock only]. Wildcards preserve the reviewed
 // predecessor profile. Every new column is explicit and both roles remain separate.
 const directColumns = [
+  ["private.strata_held_cash_request_v1","nonce,custody,subject,account,issuer_sha,issuer_source,fingerprint,session_digest,phase,prior_revision,prior_digest,request_ms,deadline_ms","","nonce,custody,subject,account,issuer_sha,issuer_source,fingerprint,session_digest,phase,prior_revision,prior_digest,request_ms,deadline_ms",false],
+  ["private.strata_held_cash_reply_v1","nonce,prior_revision,account_revision,observed_ms,cash_digest,cash_micros","","",false],
   ["private.strata_runtime_auth_user_v1","id,email_confirmed_at,banned_until","id","",true],
   ["public.v13_production_account","blocked_reason,commissioned,exchange_index,execution_enabled,fee_artifact_digest,id,kalshi_connection_id,key_fingerprint,kill_switch,owner_control_epoch,owner_held_policy,owner_user_id,policy_id,subaccount","id","",true],
   ["private.kalshi_connection_credentials","financial_account_id,id,key_fingerprint,owner_user_id,provider_connection_id,revoked_at,role,verification_reason,verified_at","id","",true],
@@ -71,6 +73,7 @@ export function heldReleaseSelected(){
 export async function checkHeldGatePair(c:PoolClient){
   if(!heldReleaseSelected())return false;
   const {rows}=await c.query(`WITH expected(signature,writer,source,arguments) AS (VALUES
+    ('private.strata_held_cash_queue_v1(uuid,jsonb,uuid,text,jsonb)','strata_direct_review_writer','7147cc7aad17402eb5c772a1457f60c69d95a5e085098188ef5a1cbd8dd1c059',ARRAY['p_custody','p_binding','p_subject','p_account','p_input']),
     ($1::text,'strata_champion_policy_writer',$2::text,ARRAY['p_custody','p_binding','p_subject','p_account','p_input']),
     ($3::text,'strata_direct_review_writer',$4::text,ARRAY['p_custody','p_binding','p_subject','p_account','p_decision'])
   ), roles AS (
@@ -109,8 +112,8 @@ export async function checkHeldGatePair(c:PoolClient){
    AND current_setting('row_security')='on' AND current_setting('role')='none'
    AND current_setting('session_replication_role')='origin' AND NOT pg_is_in_recovery()
    AND current_setting('server_version_num')::int/10000=17
-   AND (SELECT count(*) FROM roles)=3 AND (SELECT count(DISTINCT oid) FROM gates)=2
-   AND (SELECT count(*) FROM expected_columns)=38
+   AND (SELECT count(*) FROM roles)=3 AND (SELECT count(DISTINCT oid) FROM gates)=3
+   AND (SELECT count(*) FROM expected_columns)=40
    AND EXISTS(SELECT FROM pg_constraint k JOIN pg_class r ON k.conrelid=r.oid
     JOIN pg_namespace ns ON ns.oid=r.relnamespace
     WHERE ns.nspname='public' AND r.relname='v13_live_money_policy'

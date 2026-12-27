@@ -43,7 +43,15 @@ async function main() {
     if (mode!=="--serve"&&mode!=="--serve-managed") return;
     const publishable=process.env.STRATA_DIRECT_OWNER_PUBLISHABLE_KEY;
     if(!publishable)throw Error("owner_client_configuration_required");
-    const app=reviewApp(db,config.scope,remoteJwks(config.origin),publishable);
+    const held=process.env.STRATA_DIRECT_HELD_CASH_SHA!==undefined;
+    if(held&&(!managed||!privateBuild||!check.ok||!("ownerReviewReady" in check)||check.ownerReviewReady!==true||
+      process.env.STRATA_DIRECT_HELD_CASH_ENABLED!=="true"||process.env.STRATA_DIRECT_HELD_CASH_SHA!==b.issuerRevision))
+      throw Error("private_held_service_not_ready");
+    // The launcher's separate manifest check covers this fixed sibling artifact.
+    // The one-shot and ordinary owner service never load the stake writer.
+    const app:ReturnType<typeof reviewApp>=held?
+      await require("./direct-held-private.cjs").createQueuedReviewApp(db,config.scope,publishable):
+      reviewApp(db,config.scope,remoteJwks(config.origin),publishable);
     if(managed)mountPrivateReadiness(app,db,config.scope);
     const server=app.listen(config.port,"127.0.0.1");
     await once(server,"listening");
@@ -61,7 +69,7 @@ async function main() {
         if(response.status!==200||health.ok!==true||health.revision!==BUILD_PROVENANCE?.revision||
            health.reviewRecorded!==false||health.tradingAuthorized!==false)throw Error('private_health_refused');
         console.info(JSON.stringify({event:'direct_review_listening',revision:BUILD_PROVENANCE?.revision,
-         privateLoopback:true,privateHealthVerified:true,ownerReviewReady:health.ownerReviewReady,
+         privateLoopback:true,privateHealthVerified:true,heldEditorReady:held,ownerReviewReady:health.ownerReviewReady,
          ownerReviewReason:health.ownerReviewReason,executionAuthority:'NONE',workerStarted:false}));
       }catch(error){close();throw error;}
     }

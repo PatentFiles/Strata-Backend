@@ -27,7 +27,27 @@ export function reviewEnvironment(env,manifest,bundle,target){
   delete next[legacy];if(env[enabled]==='true')next[legacy]=b.revision;
  }
  assert.ok(env.STRATA_DIRECT_CHAMPION_IOC_V2_ENABLED!=='true'||env.STRATA_DIRECT_OWNER_RUN_ENABLED==='true');
+ const held=env.STRATA_DIRECT_HELD_CASH_ENABLED;
+ assert.ok(held===undefined||held==='false'||held==='true','invalid_held_selection');
+ const supplied=env.STRATA_DIRECT_HELD_CASH_SHA;
+ assert.ok(supplied===undefined||(held==='true'&&supplied===b.revision),'conflicting_held_revision');
+ if(held==='true'){
+  assert.equal(next.STRATA_DIRECT_OWNER_RUN_SHA,b.revision);
+  assert.equal(next.STRATA_DIRECT_CHAMPION_IOC_V2_SHA,b.revision);
+  assert.equal(env.STRATA_DIRECT_OWNER_REVIEW_ENABLED,'true');
+  next.STRATA_DIRECT_HELD_CASH_SHA=b.revision;
+ }
  return next;
+}
+// Check the companion owner module before loading the private listener.
+export function verifyHeldModule(owner,held,bytes){
+ assert.equal(owner.target,'private-owner');
+ assert.equal(held.version,'STRATA_HELD_PRIVATE_V1');
+ assert.equal(held.target,'private-held-owner');
+ assert.equal(held.executionAuthority,'NONE');
+ assert.equal(held.activated,false);
+ assert.deepEqual(held.build,owner.build);
+ assert.equal(held.bundleSha256,createHash('sha256').update(bytes).digest('hex'));
 }
 export async function runReview(mode,env=process.env){
  assert.ok(mode==='check'||mode==='serve');
@@ -35,7 +55,15 @@ export async function runReview(mode,env=process.env){
  const file=resolve(root,'artifacts/api-server/dist',stem+'.cjs');
  const manifest=JSON.parse(readFileSync(resolve(root,'artifacts/api-server/dist',stem+'-manifest.json'),'utf8'));
  const derived=reviewEnvironment(env,manifest,readFileSync(file),target);
- if(mode==='serve')assert.equal(env.STRATA_DIRECT_OWNER_REVIEW_ENABLED,'true');
+ if(mode==='serve'){
+  assert.equal(env.STRATA_DIRECT_OWNER_REVIEW_ENABLED,'true');
+  if(derived.STRATA_DIRECT_HELD_CASH_SHA){
+   const dir=resolve(root,'artifacts/api-server/dist');
+   verifyHeldModule(manifest,
+    JSON.parse(readFileSync(resolve(dir,'direct-held-private-manifest.json'),'utf8')),
+    readFileSync(resolve(dir,'direct-held-private.cjs')));
+  }
+ }
  console.log(JSON.stringify({event:'direct_review_runtime_source',revision:manifest.build.revision,tree:manifest.build.tree,
   sourceDigest:manifest.build.sourceSha256,target,fixedCommitPin:false,executionAuthority:'NONE',workerStarted:false}));
  const child=spawn(process.execPath,[file,mode==='serve'?'--serve-managed':'--service-preflight'],{cwd:root,env:derived,stdio:'inherit'});

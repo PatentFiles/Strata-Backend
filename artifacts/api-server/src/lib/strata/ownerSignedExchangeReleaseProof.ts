@@ -165,11 +165,17 @@ export async function prepareStoppedSignerProof(ownerId:string,db:Db,
    {expiredExitOwnerId:ownerId,batchDischargeEvidence:true}));
   if(!live()||!/^[0-9a-f]{64}$/.test(history.historyDigest))throw Error(refused);
   let used=false;
-  return Object.freeze(async(subject:string,client:Db,captureMaintenanceFlat:(e:MaintenanceFlatEvidence)=>void):Promise<SignedReleaseProof>=>{
+  return Object.freeze(async(subject:string,client:Db,captureMaintenanceFlat:(e:MaintenanceFlatEvidence)=>void,
+    captureCommissioningEvidence?: (e:MatchingCommissioningEvidence)=>void):Promise<SignedReleaseProof>=>{
    if(used)return no(refused);
    used=true;
    if(subject!==ownerId||client!==db||typeof captureMaintenanceFlat!=='function'||!live())return no(refused);
-   const deps=Object.freeze({db:bounded,captureMaintenanceFlat});
+   // Both captures come from this one authenticated read. The cash collector
+   // receives the matching evidence only while execution is explicitly disabled.
+   if(captureCommissioningEvidence!==undefined&&
+     (typeof captureCommissioningEvidence!=='function'||account.execution_enabled!==false||account.kill_switch!==true))
+     return no(refused);
+   const deps=Object.freeze({db:bounded,captureMaintenanceFlat,...(captureCommissioningEvidence?{captureCommissioningEvidence}:{})});
    preparedStopped.set(deps,{account,history,live});
    return inspectOwnerSignedExchangeReleaseProof(ownerId,deps);
   });

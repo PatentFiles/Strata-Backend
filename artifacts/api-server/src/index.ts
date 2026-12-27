@@ -1,3 +1,4 @@
+import {startHeldCashQueue} from './lib/strata/heldCashQueueReader';
 import {Pool as StoppedSignerPool} from 'pg';
 import {stoppedSignerConnection} from './lib/strata/stoppedSignerRoute';
 import {startStoppedSigner} from './lib/strata/stoppedSignerHost';
@@ -50,6 +51,7 @@ if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
 
+let heldReader:Promise<{close:()=>Promise<void>}|null>|undefined;
 const app=routeListener(application,pool,process.env);
 const server=app.listen(port, "0.0.0.0", (err) => {
   if (err) {
@@ -89,6 +91,19 @@ const server=app.listen(port, "0.0.0.0", (err) => {
     return;
   }
   startStoppedSigner(()=>new StoppedSignerPool(stoppedSignerConnection(process.env)));
+  if(process.env.STRATA_DIRECT_HELD_CASH_SHA!==undefined){
+    if(process.env.STRATA_STOPPED_SIGNER_SHA)throw Error("conflicting_stopped_signers");
+    heldReader=startHeldCashQueue(()=>new StoppedSignerPool({...stoppedSignerConnection(process.env),
+      max:3,application_name:"strata-held-reader",statement_timeout:4500,query_timeout:4900,
+      options:"-c search_path=pg_catalog,public -c join_collapse_limit=3 -c from_collapse_limit=3"
+    })).then(reader=>{
+      console.info(JSON.stringify({event:"held_cash_reader_ready",revision:process.env.RAILWAY_GIT_COMMIT_SHA,execution:"NONE"}));
+      return reader;
+    }).catch(()=>{
+      console.error(JSON.stringify({event:"held_cash_reader_unavailable",execution:"NONE"}));
+      return null;
+    });
+  }
   startFeeArtifactMonitor();
   // Opt-in single-account source observer; no account trading state changes.
   startOwnerIndependentFeeV5Collector();
@@ -157,7 +172,7 @@ const shutdown=createRuntimeShutdown({
  closeHttp:()=>new Promise<void>((resolve,reject)=>{server.close(error=>error?reject(error):resolve());server.closeIdleConnections();}),
  quiesce:()=>personalTradingSession.quiesce?.()??Promise.resolve({stopped:false,managingExposure:false}),
  flush:()=>flushLiveDecisionAnalytics(5000),
- closePool:async()=>{await telemetryCaptureHeartbeat.stop();await pool.end();},
+ closePool:async()=>{try{await (await heldReader)?.close();}finally{await telemetryCaptureHeartbeat.stop();await pool.end();}},
  report:reason=>logger.info({reason},'Backend process drain'),exit:code=>process.exit(code),
 });
 process.once('SIGTERM',()=>{void shutdown();});
