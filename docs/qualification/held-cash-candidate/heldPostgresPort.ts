@@ -52,8 +52,9 @@ export function heldPostgresPort(pool:Pick<Pool,'connect'>,gate:Gate):Port {
    }
    await c.query('BEGIN ISOLATION LEVEL SERIALIZABLE '+(write?'READ WRITE':'READ ONLY'));
    open=true;
-   await c.query("SET LOCAL lock_timeout='1500ms'");
-   await c.query("SET LOCAL statement_timeout='4s'");
+   // No values in this fixed transaction setup. Keep both timeouts and
+   // save a round trip from the five-second signed-cash window.
+   await c.query("SET LOCAL lock_timeout='1500ms'; SET LOCAL statement_timeout='4s'");
    await privateSession(c,s,write,gate);
    const result=await work(c,expires=>{
     requireValid(until===0&&Number.isSafeInteger(expires)&&expires<=s.expiresMs&&expires>Date.now());

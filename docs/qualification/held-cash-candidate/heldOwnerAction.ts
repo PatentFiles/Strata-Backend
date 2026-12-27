@@ -102,7 +102,8 @@ function publicReceipt(r:Awaited<ReturnType<Issuer['confirm']>>,s:Session){
   return Object.freeze({ok:true,...closed,recorded:true,view});
 }
 
-export function privateHeldOwnerActions(scope:IssuerScope,keys:JWTVerifyGetKey,resolveAccount:Resolve,issuer:Issuer,auth:Auth){
+export function privateHeldOwnerActions(scope:IssuerScope,keys:JWTVerifyGetKey,resolveAccount:Resolve,issuer:Issuer,auth:Auth,
+  waitForQueue?:(s:Session)=>Promise<void>){
   const {authIssuer,issuerRevision:sha,issuerSourceDigest:issuerDigest}=scope.binding;
   const custody=scope.custodyId;
   check(scope.runMode===true&&scope.binding.mode==='OWNER_ONLY'&&uuid(custody)&&
@@ -153,6 +154,13 @@ export function privateHeldOwnerActions(scope:IssuerScope,keys:JWTVerifyGetKey,r
         const s:Session=Object.freeze({subject,aal:'aal2',sessionDigest:current.digest,expiresMs:current.expires,
           account,sha,custody,issuerDigest});
         verifyScope();assertHeldOwnerSession(auth,s);
+        if(action!=='current'&&waitForQueue){
+          // The offer, session and submitted body remain unchanged. The
+          // issuer checks the original expiry after this wait, before signing.
+          await waitForQueue(s);
+          verifyScope();assertHeldOwnerSession(auth,s);
+          check(!req.aborted&&!res.destroyed&&!res.writableEnded&&!res.headersSent);
+        }
         confirming=action==='confirm';
         const result=action==='current'?publicCurrent(row,s):action==='preview'?publicPreview(await issuer.preview(s,input),s):publicReceipt(await issuer.confirm(s,input),s);
         verifyScope();assertHeldOwnerSession(auth,s);

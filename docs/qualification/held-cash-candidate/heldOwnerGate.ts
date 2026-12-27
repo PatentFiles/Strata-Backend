@@ -17,6 +17,7 @@ export type Host=Readonly<{
  approved:(c:PoolClient,scope:Scope)=>Promise<boolean>;
  // Both operations belong on the authenticated signed reader. The service
  // gets only scoped evidence and never has exchange signing credentials.
+ waitForQueue?:(s:Session)=>Promise<void>;
  refreshPreview:(s:Session)=>Promise<void>;
  refresh:Gate['refresh'];
 }>;
@@ -67,10 +68,14 @@ export function connectHeldOwnerActions(db:Db,scope:Scope,keys:OwnerArgs[1],auth
    return true;
   },
   refresh:async(s,request)=>{
-   session(s);
-   const reply=await host.refresh(s,request);
-   session(s);
-   return reply;
+   // A signed cash failure here precedes any policy transaction. Never
+   // classify COMMIT or wallet readback errors through this boundary.
+   try{
+    session(s);
+    const reply=await host.refresh(s,request);
+    session(s);
+    return reply;
+   }catch{throw Error('held_stake_refused')}
   },
   inspect:async(c,s,lock)=>{
    session(s);
@@ -117,5 +122,5 @@ export function connectHeldOwnerActions(db:Db,scope:Scope,keys:OwnerArgs[1],auth
     c.release(failed);
    }
  };
- return privateHeldOwnerActions(scope,keys,resolve,issuer,auth);
+ return privateHeldOwnerActions(scope,keys,resolve,issuer,auth,host.waitForQueue);
 }

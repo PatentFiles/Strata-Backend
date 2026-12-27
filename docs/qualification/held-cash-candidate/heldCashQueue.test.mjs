@@ -4,7 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID,createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
-import {registerHooks} from 'node:module';
+import {registerHooks,syncBuiltinESMExports} from 'node:module';
+import {performance} from 'node:perf_hooks';
 import {readFileSync} from 'node:fs';
 import {digest} from '../../../artifacts/api-server/src/lib/v13-production/types.ts';
 import {heldCashQueueHost} from './heldCashQueueHost.ts';
@@ -174,8 +175,10 @@ test('no reply on invalid context, stale or changed evidence, race, unsafe accou
 function issuer(change={},ambiguous=false){
  process.env.RAILWAY_SERVICE_ID=scope.binding.serviceId;
  const submissions=[];
+ let connections=0,active=0;
  const db={async connect(){
-  return {release(){},async query(sql,args){
+  connections++;active++;
+  return {release(){active--},async query(sql,args){
    if(sql.includes('pg_stat_ssl'))return {rows:[{ready:true}]};
    assert.match(sql,/^SELECT private.strata_held_cash_queue_v1/);
    const input=JSON.parse(args[4]);
@@ -191,12 +194,78 @@ function issuer(change={},ambiguous=false){
     signedCashDigest:'b'.repeat(64),signedAt:Date.now(),cashMicros:'30000000',reservedMicros:'0',flat:true,...change}}]};
   }};
  }};
- return {submissions,host:heldCashQueueHost(db,scope)};
+ return {submissions,host:heldCashQueueHost(db,scope),pool:()=>({connections,active})};
 }
-test('private issuer uses a fresh request per session-bound preview and confirmation',async()=>{
- const {host,submissions}=issuer();
- await host.refreshPreview(session);
- const q=issue(),response=await host.refresh(session,q);
+function queueClock(t){
+ const origin=Date.now(),mono=performance.now();
+ t.mock.timers.enable({apis:['Date','setTimeout'],now:origin});
+ // The host imports the named promise timer. Keep both its clocks in step.
+ syncBuiltinESMExports();
+ t.mock.method(performance,'now',()=>mono+(Date.now()-origin));
+ t.after(()=>{t.mock.timers.reset();syncBuiltinESMExports()});
+ return async ms=>{await turn();t.mock.timers.tick(ms);await turn()};
+}
+test('a six-second confirm waits out the preview queue without aging or replaying its cash request',async t=>{
+ const advance=queueClock(t),{host,submissions,pool}=issuer();
+ await host.waitForQueue(session);
+ const preview=host.refreshPreview(session);
+ await advance(80);await preview;
+ const first=submissions[0];
+ assert.equal(first.deadline,first.requestedAt+15000);
+ await advance(6000); // Preview reply is no longer visible, but its request is.
+ const click=Date.now();
+ let created;
+ const confirm=host.waitForQueue(session).then(()=>{
+  created=issue();
+  return host.refresh(session,created);
+ });
+ await advance(first.deadline+99-click);
+ assert.equal(created,undefined);assert.equal(submissions.length,1);
+ assert.deepEqual(pool(),{connections:1,active:0});
+ await advance(1);
+ assert.equal(created.requestedAt,first.deadline+100);
+ assert.equal(submissions[1].requestedAt,created.requestedAt);
+ assert.ok(created.requestedAt-click>3000);
+ assert.notEqual(created.nonce,first.nonce);
+ assert.equal(submissions[1].nonce,created.nonce);
+ await advance(80);
+ const result=await confirm;
+ assert.equal(result.nonce,created.nonce);assert.ok(result.signedAt>=created.requestedAt);
+ assert.deepEqual(submissions.map(q=>q.action),['preview','confirm']);
+ assert.deepEqual(pool(),{connections:2,active:0});
+ await advance(16000);
+ const late=Date.now();
+ await host.waitForQueue(session);
+ assert.equal(Date.now(),late);assert.equal(submissions.length,2);
+});
+test('ambiguous submission reserves its queue window, refuses expiry and never resubmits',async t=>{
+ const advance=queueClock(t),{host,submissions,pool}=issuer({},true);
+ await assert.rejects(host.refreshPreview(session));
+ const end=submissions[0].deadline+100;
+ const expiring=Object.freeze({...session,expiresMs:Date.now()+3000});
+ const denied=assert.rejects(host.waitForQueue(expiring));
+ let ready=false;
+ const waiting=host.waitForQueue(session).then(()=>{ready=true});
+ await advance(end-Date.now()-1);
+ assert.equal(ready,false);assert.equal(submissions.length,1);
+ assert.deepEqual(pool(),{connections:1,active:0});
+ await advance(1);await denied;await waiting;
+ assert.equal(ready,true);assert.equal(submissions.length,1);
+ assert.deepEqual(pool(),{connections:1,active:0});
+});
+test('private issuer uses a fresh request per session-bound preview and confirmation',async t=>{
+ const advance=queueClock(t),{host,submissions}=issuer();
+ const preview=host.refreshPreview(session);
+ await advance(80);await preview;
+ const premature=issue();
+ await assert.rejects(host.refresh(session,premature),/held_cash_queue_unavailable/);
+ assert.equal(submissions.length,1);
+ await advance(16000);
+ await host.waitForQueue(session);
+ const q=issue(),pending=host.refresh(session,q);
+ await advance(80);const response=await pending;
+ assert.equal(submissions.length,2);
+ assert.notEqual(q.nonce,premature.nonce);
  assert.equal(response.nonce,q.nonce);assert.equal(response.signedCashDigest,'b'.repeat(64));
  assert.equal(submissions[0].action,'preview');assert.equal(submissions[1].action,'confirm');
  assert.notEqual(submissions[0].nonce,submissions[1].nonce);
