@@ -10,7 +10,7 @@ const privateBuild=process.argv[2]==="--private-owner";
 if(process.argv.length!==(privateBuild?3:2))throw Error("unknown_direct_build_target");
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const heldRoot="docs/qualification/held-cash-candidate/";
-const heldInputs=["heldOwnerAction.ts","heldOwnerGate.ts","heldPrivateApp.ts","heldPostgresPort.ts","heldStakeIssue.ts"].map(p=>heldRoot+p);
+const heldInputs=["heldCashHost.ts","heldOwnerAction.ts","heldOwnerGate.ts","heldPrivateApp.ts","heldPostgresPort.ts","heldStakeIssue.ts"].map(p=>heldRoot+p);
 const paths = [...heldInputs,heldRoot+"heldStakeIssue.fragment.sql",heldRoot+"run-binding.fragment.sql","artifacts/api-server/src/lib/strata/heldMigration.ts",
   heldRoot+"heldPolicy.fragment.sql",heldRoot+"heldWriters.fragment.sql",heldRoot+"heldTarget.fragment.sql",
   heldRoot+"heldWorkerPreflight.sql",heldRoot+"heldRecross.fragment.sql","artifacts/api-server/src/direct-review","artifacts/api-server/src/lib/buildProvenance.ts",

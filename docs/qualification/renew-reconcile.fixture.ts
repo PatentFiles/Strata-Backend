@@ -54,8 +54,21 @@ const view=maint.slice(maint.indexOf('CREATE VIEW private.strata_maintenance_fla
 await c.query(view);
 await c.query(sql.slice(sql.indexOf('CREATE TABLE private.strata_direct_review_custody_v1'),sql.indexOf('ALTER TABLE private.strata_direct_review_custody_v1')));
 await c.query(`ALTER TABLE private.kalshi_account_worker_lease ADD released_at timestamptz DEFAULT now();
- ALTER TABLE public.v13_live_money_policy ADD entry_limit_source text DEFAULT 'DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1';
- CREATE TABLE private.strata_class_review_v2(account_id text,owner_id uuid,policy_id text,policy_hash text,decision text);
+ ALTER TABLE public.v13_live_money_policy
+   ADD entry_limit_source text DEFAULT 'DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1',
+   ADD capital_limit_cents int DEFAULT 4500, ADD max_daily_loss_cents int DEFAULT 4500,
+   ADD max_total_loss_cents int DEFAULT 4500, ADD approved_at timestamptz, ADD supersedes_policy_id text,
+   ADD version int DEFAULT 2, ADD strategy_version text DEFAULT 'V1.3', ADD champion_selected_by text,
+   ADD strategy_parameter_set_id text DEFAULT 'v13-champion-2-c52-confirm53',
+   ADD strategy_parameter_hash text DEFAULT '314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161',
+   ADD entry_policy_version text DEFAULT 'v13-first-qualifying-cross-v2', ADD entry_time_in_force text DEFAULT 'IOC',
+   ADD max_open_positions int DEFAULT 1, ADD require_full_depth boolean DEFAULT true,
+   ADD max_quote_age_ms int DEFAULT 5000, ADD max_fee_evidence_age_ms int DEFAULT 5000,
+   ADD fee_formula_version text DEFAULT 'standard-quadratic-0.07-v1', ADD fee_source_url text;
+ ALTER TABLE public.strata_configured_stake ADD risk_preset_id text DEFAULT 'strata-fixed-15-no-loss-cap-v1',
+   ADD risk_preset_revision int DEFAULT 1, ADD risk_capital_cents int DEFAULT 4500, ADD revision int DEFAULT 1;
+ CREATE TABLE private.strata_class_review_v2(account_id text,owner_id uuid,policy_id text,policy_hash text,decision text,
+   evidence jsonb DEFAULT '{}'::jsonb, confirmed_at timestamptz, predecessor text, previous_hash text, release_sha text);
  CREATE TABLE private.strata_class_revocation_v2(policy_id text);
  CREATE VIEW private.strata_current_class_v2 AS SELECT policy_id,decision FROM private.strata_class_review_v2 c WHERE NOT EXISTS(SELECT FROM private.strata_class_revocation_v2 r WHERE r.policy_id=c.policy_id);
  CREATE TABLE private.strata_direct_rounding_authority(account_id text,state text,revoked_at timestamptz,run_binding jsonb);
@@ -124,7 +137,7 @@ const snapshot=async()=>(await c.query(`SELECT
   (SELECT jsonb_agg(to_jsonb(a)) FROM private.strata_direct_rounding_authority a) decisions,
   (SELECT jsonb_agg(to_jsonb(a)) FROM private.strata_class_review_v2 a) terms,
   (SELECT jsonb_agg(to_jsonb(a)) FROM public.v13_live_money_policy a) policy`)).rows[0];
-const before=await snapshot();
+let before=await snapshot();
 const b=__STRATA_RENEWAL_BUILD__;
 const observerBundle=h(readFileSync(workerPath));
 const pinBuilder=async()=>({revision:b.revision,tree:b.tree,login:'strata_renewal_delivery_v1',loginOid,proofLogin:'maintenance_fixture',proofOid,source:p.source,issuerBundle:h('synthetic-issuer'),observerBundle,
@@ -142,6 +155,80 @@ const consume=(r:any,conn=c)=>reviewStoppedRenewal(conn,p,r.pin,'consume',r.nonc
 const readback=(r:any,conn=c)=>reviewStoppedRenewal(conn,p,r.pin,'readback',r.nonce);
 const trial=async()=>{const t=await issue();assert.equal((await ask(t)).status,'OBSERVATION_ONLY');return t};
 const initial=await pinBuilder();
+// The integration and delivery harnesses exercise the original released
+// fixed path above. Here exercise the same consume/readback while fenced,
+// with the active all-in receipt and its predecessor on this disposable DB.
+assert.equal((await reviewStoppedRenewal(c,p,initial)).kind,'PREVIEW');
+results.push('released-fixed-legacy');
+await c.query('UPDATE public.v13_production_account SET execution_enabled=false,kill_switch=true WHERE id=$1',[account]);
+assert.equal((await reviewStoppedRenewal(c,p,initial)).kind,'PREVIEW');
+results.push('already-fenced-legacy');
+const release=oldBinding.issuerRevision,priorId='class-v2-'+release+'-'+h('{}'),priorModel=uuid(),successorModel=uuid();
+const priorTime=new Date(Date.parse(expired)-30000),approvedAt=new Date(Date.parse(expired)-10000);
+const cashPreset='strata-cash-all-in-no-loss-v1',cashHash=h('cash-policy');
+const fee='c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601';
+const priorFee='strata-durable-owner-fee://'+priorModel;
+await c.query("UPDATE public.v13_live_money_policy SET id=$1,state='REVOKED',approved_at=$2,fee_source_url=$3 WHERE id='policy'",
+ [priorId,priorTime,priorFee]);
+await c.query("UPDATE private.strata_class_review_v2 SET policy_id=$1,decision=$2,confirmed_at=$3,release_sha=$4 WHERE policy_id='policy'",
+ [priorId,h('{}'),priorTime,release]);
+const terms=(amount:number)=>({
+ owner,account,sha:release,custody:old,source:oldBinding.issuerSourceDigest,previous:priorId,hash:h('policy'),
+ previousDecision:h('{}'),previousModel:priorModel,successorModel,nonce:successorModel,execution:fp,verification:vf,
+ action:'approve',aal:'aal2',confirmation:'APPROVE_CHAMPION_CEILING_V2_WITH_HOLD',hold:'HOLD_TO_SETTLEMENT_V1',
+ version:'DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1',champion:'v13-champion-2-c52-confirm53',
+ parameters:'314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161',quoteMs:5000,feeMs:5000,
+ scoutMicros:520000,confirmMicros:530000,brtiMs:3000,stakeConsent:'APPROVE_HELD_CHAMPION_CASH_ALL_IN_V1',
+ policyConfirmation:'I_APPROVE_MY_OWN_STAKE_RISK_POLICY_REVISION',modelConsent:'BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1',
+ entryCents:amount,allInCents:amount,capitalCents:amount,presetId:cashPreset,selectedPresetId:cashPreset,
+ allocationPercent:100,presetRevision:1,stakeRevision:2,feeVersion:'owner_attested_historical_terms_v1',
+ feeDigest:fee,formula:'standard-quadratic-0.07-v1',marketFeeCheckRequired:true,genuineSourceVerified:false,
+ sourceCaptureId:null,cashDigest:h('cash'),sessionDigest:h('session'),previewDigest:h('preview')});
+const choose=async(amount:number,change:Record<string,unknown>={})=>{
+ const evidence={...terms(amount),...change};
+ const decision=(await c.query("SELECT encode(sha256(convert_to($1::jsonb::text,'UTF8')),'hex') AS d",[evidence])).rows[0].d;
+ const id='class-v2-'+release+'-'+decision;
+ await c.query("DELETE FROM public.v13_live_money_policy WHERE version=3");
+ await c.query("DELETE FROM private.strata_class_review_v2 WHERE predecessor IS NOT NULL");
+ await c.query(`INSERT INTO public.v13_live_money_policy
+  (id,execution_account_id,state,created_by,approved_by,champion_selected_by,approved_at,version,supersedes_policy_id,
+   policy_hash,fee_policy_version,fee_source_url,max_entry_stake_cents,max_entry_all_in_cents,capital_limit_cents,
+   max_daily_loss_cents,max_total_loss_cents)
+  VALUES($1,$2,'APPROVED',$3,$3,$3,$4,3,$5,$6,$7,$8,$9,$9,$9,$9,$9)`,
+ [id,account,owner,approvedAt,priorId,cashHash,terms(amount).feeVersion,'strata-durable-owner-fee://'+successorModel,amount]);
+ await c.query("INSERT INTO private.strata_class_review_v2 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+  [account,owner,id,cashHash,decision,evidence,approvedAt,priorId,h('policy'),release]);
+ await c.query(`UPDATE public.strata_configured_stake SET configured_stake_cents=$1,risk_capital_cents=$1,
+  risk_preset_id=$2,revision=2 WHERE execution_account_id=$3`,[amount,cashPreset,account]);
+ await c.query("UPDATE public.v13_production_account SET policy_id=$1,owner_held_policy=$2,fee_artifact_digest=$3 WHERE id=$4",
+   [id,{name:'HOLD_TO_SETTLEMENT_V1',ownerId:owner,accountId:account,policyId:id,policyHash:cashHash},fee,account]);
+};
+for(const amount of [500,1500,2000,2500,3000,3327,2500000]){
+ await choose(amount);
+ assert.equal((await reviewStoppedRenewal(c,p,initial)).kind,'PREVIEW');
+ results.push('cash-renew-preview-'+amount);
+}
+for(const [name,amount,patch] of [
+ ['too-small',499,{}],['too-large',2500001,{}],['wrong-revision',2000,{stakeRevision:1}],
+ ['bad-prior',2000,{previousDecision:h('other')}],['wrong-consent',2000,{policyConfirmation:null}],
+ ['partial',2000,{allocationPercent:90}],['old-terms',2000,{entryCents:1500}],
+ ['wrong-owner',2000,{owner:uuid()}],['wrong-slot',2000,{custody:uuid()}],
+ ['unverified-cash',2000,{cashDigest:null}],['wrong-fee',2000,{feeDigest:h('bad-fee')}]
+] as const){
+ await choose(amount,patch);
+ await refuse(name,()=>reviewStoppedRenewal(c,p,initial),/renewal_predecessor_not_eligible/);
+}
+await choose(2000);
+for(const flags of [[true,true],[false,false],[false,null],[null,true]]){
+ await c.query("UPDATE public.v13_production_account SET execution_enabled=$1,kill_switch=$2 WHERE id=$3",[...flags,account]);
+ await refuse('inconsistent-fence',()=>reviewStoppedRenewal(c,p,initial),/renewal_predecessor_not_eligible/);
+}
+await c.query("UPDATE public.v13_production_account SET execution_enabled=false,kill_switch=true WHERE id=$1",[account]);
+await c.query("UPDATE private.strata_class_review_v2 SET evidence=evidence||'{\"tampered\":true}'::jsonb WHERE predecessor IS NOT NULL");
+await refuse('invalid-receipt-digest',()=>reviewStoppedRenewal(c,p,initial),/renewal_predecessor_not_eligible/);
+await choose(2000);
+before=await snapshot();
+
 const {verifyPair}=await import('./renewal-wire.review');
 await refuse('same-session',()=>verifyPair(reader,reader,initial),/separate_sessions_required/);
 const dl=await client(initial.login);
@@ -225,7 +312,7 @@ const stale=await trial();
 await c.query('UPDATE private.kalshi_account_worker_lease SET fencing_token=fencing_token+1');
 await refuse('scope-drift',()=>consume(stale),/explicit_operator/);
 await c.query('UPDATE private.kalshi_account_worker_lease SET fencing_token=fencing_token-1');
-const revoked=await trial();await c.query("INSERT INTO private.strata_class_revocation_v2 VALUES('policy')");
+const revoked=await trial();await c.query("INSERT INTO private.strata_class_revocation_v2 SELECT policy_id FROM private.strata_class_review_v2 WHERE predecessor IS NOT NULL");
 await refuse('revocation',()=>consume(revoked),/predecessor_not_eligible/);
 await c.query("DELETE FROM private.strata_class_revocation_v2");
 const ban=await trial();await c.query("UPDATE auth.users SET banned_until=now()+interval '1 minute'");

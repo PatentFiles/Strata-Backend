@@ -164,3 +164,59 @@ The restricted bundle exports `prepareRenewalProofHost`. The managed bundle sepa
 4. Require `CONFIRMED_STOPPED` from the independent reader. A lost response permits readback only. Recover the reference with `journal.recover` and pass it to `readBackStoppedRenewal` on a separate authenticated connection. Missing or damaged records require investigation. Do not retry an ambiguous attempt.
 
 The owner edit, exact fee acceptance, release approval and ARM remain separate. No step grants trading authority.
+
+## Private terminal entry
+
+The two reviewed launchers use a provider SSH session with host checking
+and no PTY. No HTTP listener or secret exchange is involved. Neither end
+accepts an account, SQL, proof, signature, role choice or nonce over SSH.
+The operator verifies the deployment against Railway before opening the
+channel. Never trust an instance identifier from a request or a log.
+
+Build the private owner artifact and renewal pair from the same clean main
+checkout. Compare the revision, tree, owner source, both bundle digests,
+manifest digest and deployed service IDs with independently reviewed release
+records. The manifest now also binds the launcher files. Use the same
+artifacts on both hosts. Source-only builds and fixture mode are ineligible.
+
+* On the isolated restricted service use `node docs/qualification/renewal-observe.mjs park REVISION MANIFEST_SHA256`.
+  This holds the container available for provider SSH without opening
+  a database connection. The signed reader must be independently authorized
+  on that service. Commission its own `STRATA_RENEWAL_PROOF_LOGIN`,
+  `STRATA_RENEWAL_PROOF_OID` and sealed `STRATA_RENEWAL_PROOF_PASSWORD`.
+  The separate inbox uses `STRATA_RENEWAL_DELIVERY_OID` and the sealed
+  delivery value. Use the approved database CA, member read budget and
+  database-owned binding mode (`STRATA_PUBLIC_SELF_SERVICE_ENABLED=true`).
+  This process serves no public requests. Only enable the restricted host
+  following verification. Never copy the worker DSN or an operator credential.
+* On the managed terminal use a registered Railway SSH identity and an
+  independently verified known-host entry. Provide the dedicated PostgreSQL
+  operator passfile via `PGPASSFILE` on this machine only. The passfile,
+  public database CA file and local review descriptor must be owner-only
+  regular files (0600) with absolute canonical paths. Keep the existing
+  journal directory owner-only (0700) on durable storage. Both machines
+  require production mode, all three execution flags set to false and
+  `STRATA_OFFLINE_ORDERS_DISABLED=true`.
+* The local JSON descriptor contains `account`, `revision`, `manifest`
+  (SHA-256 of release.json), `instance` (the Railway service instance ID,
+  distinct from service ID), `deployment` (the immutable deployment ID),
+  `proofLogin`, numeric `proofOid` and `loginOid` (delivery), `ca` and
+  `journal` paths and a reviewed `until` timestamp in ISO UTC with milliseconds.
+  No URL, secret or approval belongs in that file. Run
+  `node docs/qualification/renewal-manage.mjs renew /absolute/descriptor.json`.
+  Match the account, expiry, release and ephemeral key on the authenticated
+  terminal before approving the exact digest. An observer acknowledges only
+  after checking its two sessions and the empty scoped inbox. The five-second
+  budget stays intact. A stale approval cannot create a replacement challenge.
+* A private .scope record preserves the plan and public pin for independent
+  recovery along with the journal's reservation and challenge records.
+  After an uncertain commit use only
+  `node docs/qualification/renewal-manage.mjs readback /absolute/descriptor.json DIGEST`.
+  It does not start an observer or issue a challenge. Missing records or an
+  unconfirmed readback require investigation. Do not retry the renewal.
+* After CONFIRMED_STOPPED, follow the existing stopped installation procedure
+  in held-cash-candidate/README.md on the same release. Renewal preserves
+  the recorded stake. The original fixed preset may transition through the
+  owner editor. Later cash renewals require an exact active receipt, amount,
+  policy history, account, custody, fee binding and saved revision. A change
+  of stake never follows from technical renewal alone.

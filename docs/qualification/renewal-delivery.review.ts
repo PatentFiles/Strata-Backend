@@ -14,7 +14,8 @@ async function pause(stop:number){
 }
 // Call with the exact independently reviewed plan on the already-authenticated
 // collector session. RLS additionally limits visibility to its own fresh rows.
-export async function waitForChallenge(db:Link,input:Pin,plan:string){
+export async function waitForChallenge(db:Link,input:Pin,plan:string,signalReady?:()=>Promise<void>){
+ let waiting=signalReady;
  const pin=Object.freeze({...input}),stop=performance.now()+5000;
  const hash=await open(db,pin,plan,true);
  while(performance.now()<stop){
@@ -26,6 +27,13 @@ export async function waitForChallenge(db:Link,input:Pin,plan:string){
    AND floor(extract(epoch FROM clock_timestamp())*1000)-created_ms BETWEEN 0 AND 5000 LIMIT 2`,
    [pin.spki,hash]);
   must(performance.now()<stop&&db.getTransactionStatus()==='I','handoff_timeout');
+  if(waiting){
+   // Prove the channel and an empty, scoped inbox before the operator spends
+   // a challenge. A pre-existing row cannot be a response to our signal.
+   must(r.rowCount===0&&r.rows.length===0,'unexpected_preexisting_challenge');
+   await waiting();waiting=undefined;
+   must(performance.now()<stop,'handoff_timeout');
+  }
   if(r.rowCount!==0){
    must(r.rowCount===1&&r.rows.length===1&&r.rows[0]?.plan===plan&&
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(r.rows[0].nonce),'ambiguous_challenge');
