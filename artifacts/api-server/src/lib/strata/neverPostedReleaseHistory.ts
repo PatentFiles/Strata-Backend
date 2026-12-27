@@ -1,3 +1,4 @@
+import {readHeldIntents} from './heldIntentSnapshot';
 import {reviewedDecemberOrders,type ReviewedZero,readRetainedZeroFillOrders,type RetainedZeroFillOrder} from './retainedZeroFillOrderEvidence';
 import {readBlockedDischargeEvidence,type readLockedDischargeHistoryAndMoney} from './economicRecoveryReadBatch';
 import {readEconomicExitDischarges,verifyEconomicExitDischargeRows} from './economicExitDischargeScope';
@@ -16,7 +17,7 @@ const MAX_HISTORY=1000;
  * account's digest-valid no-send receipt identifies that same intent. A reason
  * string or BLOCKED status on its own is never evidence of non-submission. */
 export async function readNeverPostedReleaseHistory(db:Query,accountId:string,lock=false,
- diagnostic?:{expiredExitOwnerId:string;batchDischargeEvidence?:boolean},preloaded?:{intents:Row[];discharges:Row[];downstream:Awaited<ReturnType<typeof readLockedDischargeHistoryAndMoney>>|null}){
+ diagnostic?:{expiredExitOwnerId:string;batchDischargeEvidence?:boolean;heldIntentScope?:object},preloaded?:{intents:Row[];discharges:Row[];downstream:Awaited<ReturnType<typeof readLockedDischargeHistoryAndMoney>>|null}){
  if(preloaded&&!lock)throw Error('release_history_preloaded_rows_require_lock');
  const discharges=preloaded?await verifyEconomicExitDischargeRows(db,accountId,preloaded.discharges):await readEconomicExitDischarges(db,accountId,lock,diagnostic?.batchDischargeEvidence===true);
  const finish=async<T extends {rows:Row[];expectedRequests:Request[];historyDigest:string}>(h:T):Promise<T&{economicDischarges?:Row[];reviewedZeros?:ReviewedZero[];retainedZeroFillOrders?:RetainedZeroFillOrder[]}>=>{
@@ -30,7 +31,9 @@ export async function readNeverPostedReleaseHistory(db:Query,accountId:string,lo
   return {...base,expectedRequests:base.expectedRequests.filter(r=>!clients.has(r.clientOrderId)),economicDischarges:discharges,
    historyDigest:digest({history:base.historyDigest,economicDischarges:discharges})};
  };
- const rows=preloaded?.intents??(await db.query(`SELECT i.*,i.xmin::text AS row_revision FROM public.v13_production_intent i
+ if(diagnostic?.heldIntentScope&&preloaded)throw Error('held_intent_source_conflict');
+ const rows=diagnostic?.heldIntentScope?await readHeldIntents(db,accountId,lock,diagnostic.heldIntentScope):
+  preloaded?.intents??(await db.query(`SELECT i.*,i.xmin::text AS row_revision FROM public.v13_production_intent i
   WHERE account_id=$1 ORDER BY created_at,id LIMIT 1001 ${lock?'FOR SHARE':''}`,[accountId])).rows;
  if(rows.length>MAX_HISTORY)throw Error('release_history_bound_exceeded');
  const requests:Request[]=[];

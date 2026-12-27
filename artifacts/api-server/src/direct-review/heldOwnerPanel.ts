@@ -4,7 +4,7 @@
 export const heldOwnerMarkup=String.raw`
 <section id="heldStake" aria-labelledby="heldTitle">
   <h2 id="heldTitle">C52/53 stake</h2>
-  <p>Keep trading stopped. Read your saved settings before making a change.</p>
+  <p>Keep trading stopped while changing your stake.</p>
   <button type="button" id="heldLoad">Read saved stake</button>
   <p id="heldSaved" role="status" style="overflow-wrap:anywhere"></p>
   <div id="heldEditor" hidden>
@@ -26,7 +26,7 @@ export const heldOwnerMarkup=String.raw`
 
 export const heldOwnerClient=String.raw`
   if(el("heldStake")){
-    const amount=el("heldAmount"), ack=el("heldAck"), account=el("account");
+    const amount=el("heldAmount"), ack=el("heldAck"), account=el("account"), runPanel=el("runPanel");
     const preset="strata-cash-all-in-no-loss-v1";
     const feeSource="c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601";
     const done="The save outcome is unknown. Read your saved stake and check the account audit before any retry. Sign out before another change.";
@@ -61,6 +61,10 @@ export const heldOwnerClient=String.raw`
       el("heldLoad").disabled=busy||!access||uncertain&&!unresolved;
       el("heldPreview").disabled=locked||!valid;
       el("heldSave").disabled=locked||!valid||!offer||!ack.checked||offer.amount!==cents();
+      if(runPanel){
+        runPanel.hidden=locked||el("preview").disabled||!!amount.value||!!offer;
+        if(runPanel.hidden)runPanel.open=false;
+      }
       if(offer)el("heldTime").textContent="Review expires in "+Math.ceil((offer.expires-Date.now())/1000)+" seconds.";
     }
     function show(row){
@@ -74,6 +78,11 @@ export const heldOwnerClient=String.raw`
         busy=true;clear();account.disabled=amount.disabled=true;update();
         try{await task();}
         catch{
+          if(id==="heldPreview"&&saved&&access&&!uncertain&&!el("lookup").hidden&&saved.executionAccountId===account.value.trim()){
+            invalidate();
+            tell("Strata could not verify the policy or signed cash. Your amount is still a draft. Nothing was saved.");
+            return;
+          }
           forget();tell(unresolved?done:id==="heldLoad"?
             "Strata could not read your saved stake. Nothing was changed. Keep trading stopped.":
             id==="heldPreview"?"The policy and signed cash checks did not produce a valid preview. Nothing was saved.":
@@ -84,9 +93,10 @@ export const heldOwnerClient=String.raw`
       };
     }
     account.addEventListener("input",forget);
-    for(const id of ["preview","policy","logout"])el(id)?.addEventListener("click",()=>{if(!busy)forget();},true);
+    // Only the separate portal can show a run alongside an unchanged stake.
+    for(const id of (runPanel?["policy","logout"]:["preview","policy","logout"]))el(id)?.addEventListener("click",()=>{if(!busy)forget();},true);
     addEventListener("pagehide",forget);
-    amount.oninput=()=>{invalidate();update();tell(cents()===null?"Enter $5 to $25,000 in dollars and cents.":"");};
+    amount.oninput=()=>{if(runPanel)clear();invalidate();update();tell(cents()===null?"Enter $5 to $25,000 in dollars and cents.":"");};
     ack.onchange=update;
     run("heldLoad",async()=>{
       forget();const step=serial,prior=account.value.trim();
@@ -158,7 +168,14 @@ export const heldOwnerClient=String.raw`
           v.configuredStakeCents!==p.amount||v.riskCapitalCents!==p.amount||
           v.approvedMaxEntryStakeCents!==p.amount||v.approvedMaxEntryAllInCents!==p.amount)throw Error();
         unresolved=uncertain=false;forget();show(v);
-        tell("Saved "+usd(p.amount)+" at 100%, including fees. No release, ARM, START or orders were authorized.");
+        // The portal has already matched a separate persisted readback.
+        // Reuse its verified revision for the next edit, never its consent.
+        if(runPanel){
+          saved=Object.freeze({...v});
+          el("heldEditor").hidden=false;
+        }
+        tell("Saved "+usd(p.amount)+" at 100%, including fees. No release, ARM, START or orders were authorized."+
+          (runPanel?" Return to the Strata dashboard for ARM.":""));
       }catch(error){
         if(!uncertain)unresolved=false;
         throw error;

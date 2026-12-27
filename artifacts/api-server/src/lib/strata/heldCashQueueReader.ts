@@ -86,15 +86,29 @@ class HeldCashLedger extends ProductionLedger{
  }
 }
 
-async function observe(db:Pool,p:Enrollment,q:Request,live:()=>void){
+type Step=(stage:string)=>void;
+async function observe(db:Pool,p:Enrollment,q:Request,live:()=>void,step:Step){
+ step('account');
  const before=await state(db,p);
  if(q.action==='confirm')check(before.revision===q.priorRevision&&before.prior===q.priorDigest);
  const full:MatchingCommissioningEvidence[]=[],flat:MaintenanceFlatEvidence[]=[];
  live();
- const collect=await prepareStoppedSignerProof(p.owner,db,{account:p.account,fingerprint:p.executionFingerprint,cash:before.cash});
+ step('prepare_history');
+ const heldIntentScope=Object.freeze({});
+ const collect=await prepareStoppedSignerProof(p.owner,db,{account:p.account,fingerprint:p.executionFingerprint,cash:before.cash},heldIntentScope);
  live();
  const start=Date.now(),mono=performance.now();
+ step('signed_read');
  const proof=await collect(q.owner,db,x=>flat.push(x),x=>full.push(x));
+ // Fixed diagnostic labels only. Never log a thrown message, account or payload.
+ if(!proof.ok){
+  const safe=['authenticated_exchange_kalshi_read_failed','authenticated_exchange_kalshi_read_network_unavailable',
+   'authenticated_exchange_kalshi_read_rate_limited','authenticated_exchange_read_unavailable',
+   'personal_exchange_history_unreconciled','financial_history_changed_during_signed_diagnostic',
+   'signed_diagnostic_final_hold_unavailable','account_changed_during_signed_diagnostic'];
+  step(safe.includes(proof.reason)?proof.reason:'proof_declined');
+ }else step(!proof.authenticatedExchangeFlat?'flatness':!proof.exchangeCashMatchesLedger?'cash_mismatch':
+  flat.length!==1||full.length!==1?'capture_missing':'evidence');
  live();
  check(proof.ok&&proof.readOnly&&proof.signedExchangeReadAttempted&&proof.authenticatedExchangeFlat&&
   proof.exchangeCashMatchesLedger&&proof.ordersSubmitted===false&&proof.tradingAuthorized===false&&
@@ -122,21 +136,25 @@ async function observe(db:Pool,p:Enrollment,q:Request,live:()=>void){
   cashMicros:s.cashMicros,reservedMicros:'0',flat:true});
  const ledger=new HeldCashLedger(db,p);
  const history=async(tx:PoolClient)=>{
-  const h=await readNeverPostedReleaseHistory(tx,p.account,true,{expiredExitOwnerId:p.owner,batchDischargeEvidence:true});
+  const h=await readNeverPostedReleaseHistory(tx,p.account,true,{expiredExitOwnerId:p.owner,batchDischargeEvidence:true,heldIntentScope});
   check(h.historyDigest===e.historyDigest);
   return h;
  };
+ step('ledger');
  const receipt=await ledger.reconcileHeld(s,before.revision,{
   deadlineMs:until,now,
   async lock(tx,account){
+   step('lock');
    const locked=await state(tx,p,true);
    check(digest(locked)===digest(before)&&account.id===p.account&&account.owner_user_id===p.owner&&
     account.owner_held_policy!=null&&account.revision===before.revision);
    const source=await tx.query(OWNER_SIGNED_PROOF_ACCOUNT_SQL,[p.owner]);
    check(source.rows.length===1&&source.rows[0].diagnostic_held===true&&source.rows[0].id===p.account&&
      digest(source.rows[0].hold_revision)===digest(a.hold_revision));
+   step('locked_history');
    const h=await history(tx);
    // Accounting-only archival evidence never enters the signed snapshot.
+   step('accounting');
    const settlements=accountingSettlements(h,s);
    const events=[...s.fills.map(v=>['fill:'+v.id,digest(v)]),...settlements.map(v=>['settlement:'+v.id,digest(v)])];
    const stored=await tx.query(`SELECT event_id,kind,digest,payload,cash_delta_micros,pnl_micros FROM public.v13_production_event
@@ -154,15 +172,17 @@ async function observe(db:Pool,p:Enrollment,q:Request,live:()=>void){
    }
    await ledger.assertConservation(tx,account);
    await ledger.finalAccountProof(tx,account,s,now(),Boolean(h.economicDischarges?.length));
+   step('reconcile');
   },
   async beforeCommit(tx,account){
+   step('readback');
    const after=await state(tx,p);
    check(after.revision===expected.accountRevision&&after.prior===expected.signedCashDigest&&
     after.observed?.getTime()===expected.signedAt&&after.cash===before.cash&&account.cash_micros===before.cash&&
     account.reserved_micros==='0'&&account.blocked_reason===null&&after.lease===before.lease&&
     after.basis===before.basis&&after.epoch===before.epoch&&after.policy_id===before.policy_id&&
     after.commissioning_digest===before.commissioning_digest);
-   await history(tx);now();
+   await history(tx);now();step('commit');
   }
  });
  now();
@@ -213,7 +233,7 @@ export async function startHeldCashQueue(open:()=>Pool):Promise<{close:()=>Promi
   const p=authority();
   check(!closed&&p.revision===pin.revision&&p.deployment===pin.deployment);
  };
- const serve=async(c:PoolClient)=>{
+ const serve=async(c:PoolClient,step:Step)=>{
   checkPin();
   const {rows}=await c.query(claim,[pin.revision,pin.deployment]);
   if(rows.length===0)return;
@@ -233,7 +253,8 @@ export async function startHeldCashQueue(open:()=>Pool):Promise<{close:()=>Promi
   live();
   const p:Enrollment={account:row.account,owner:row.subject,executionFingerprint:row.fingerprint,readerLogin:login};
   const result=await observe(pool,p,{action:row.phase,nonce:row.nonce,sha:pin.revision,owner:p.owner,
-     priorRevision:row.prior_revision,priorDigest:row.prior_digest,deadline},live);
+     priorRevision:row.prior_revision,priorDigest:row.prior_digest,deadline},live,step);
+  step('delivery');
   live();
   const out=await c.query(`INSERT INTO private.strata_held_cash_reply_v1
     (nonce,prior_revision,account_revision,observed_ms,cash_digest,cash_micros)
@@ -250,8 +271,11 @@ export async function startHeldCashQueue(open:()=>Pool):Promise<{close:()=>Promi
   active=(async()=>{
    while(pending&&!closed){
     pending=false;
-    try{await serve(c)}
-    catch{console.warn(JSON.stringify({event:'held_cash_request_unavailable',execution:'NONE'}))}
+    let stage='claim';
+    const start=performance.now();
+    try{await serve(c,value=>{stage=value})}
+    catch{console.warn(JSON.stringify({event:'held_cash_request_unavailable',stage,
+      elapsedMs:Math.round(performance.now()-start),execution:'NONE'}))}
    }
   })().finally(()=>{active=undefined});
  };

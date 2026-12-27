@@ -19,6 +19,11 @@ async function start(){
   let run:{accountId:string;requestId:string;expires:number;generation:number;
            previewDigest:string;diagnosticDigest:string;documentationPolicyDigest:string}|null=null;
   let timer=0;
+  const runPanel=document.getElementById("runPanel") as HTMLDetailsElement;
+  function canReviewRun(){
+    return !closed&&!busy&&!uncertain&&!!access&&!!current&&!runPanel.hidden&&runPanel.open&&
+      !el("heldAmount").value&&el("heldReview").hidden&&!el("preview").disabled;
+  }
   function clear(){
     window.clearInterval(timer);
     run=null;
@@ -158,14 +163,16 @@ async function start(){
     el("approve").disabled=busy||uncertain||!el("ack").checked;
   }
   el("ack").onchange=tick;
+  runPanel.ontoggle=()=>{if(!runPanel.open&&!uncertain)clear();};
   el("preview").onclick=async()=>{
-    if(closed||busy||uncertain||!access||!current||el("preview").disabled)return;
-    busy=true;clear();
+    if(!current||!canReviewRun())return;
+    busy=el("heldAmount").disabled=true;clear();
     message("runStatus","Checking the ARM request…");
     try{
       const {account:accountId,amount}=current;
       check(el("account").value===accountId);
       const v=await send("preview",{accountId}),r=v.controlledRun,d=v.documentation;
+      if(!runPanel.open||runPanel.hidden||el("heldAmount").value)return;
       check(v.reviewRecorded===false&&v.reason==="owner_decision_required"&&v.accountId===accountId&&
         v.owner===owner&&v.subaccount===1&&v.exchangeIndex===2&&v.result==="NUMBERED_SUBACCOUNT_AND_BOTH_SIGNERS_MATCH"&&
         Number.isSafeInteger(v.previousGeneration)&&v.previousGeneration>=0&&
@@ -193,14 +200,14 @@ async function start(){
       el("review").hidden=el("decision").hidden=false;
       message("runStatus","Check the run before you approve.");
       timer=window.setInterval(tick,250);
-    }catch{clear();message("runStatus","No matching run available. Check the saved stake and ARM status in Strata.",true);}
-    finally{busy=false;tick();}
+    }catch{clear();message("runStatus","Strata could not verify a READY run. Your stake is unchanged. This step only applies after ARM succeeds on the dashboard.",true);}
+    finally{busy=el("heldAmount").disabled=false;tick();}
   };
   el("approve").onclick=async()=>{
-    if(closed||busy||uncertain||!access||!run||!el("ack").checked||el("approve").disabled)return;
+    if(!canReviewRun()||!run||!el("ack").checked||el("approve").disabled)return;
     const r=run;
     if(r.expires<=Date.now()||el("account").value!==r.accountId){clear();return;}
-    busy=true;clear();uncertain=true;
+    busy=el("heldAmount").disabled=true;clear();uncertain=true;
     message("runStatus","Verifying the run approval…");
     try{
       const out=await send("confirm",{accountId:r.accountId,confirmation:directConsent,previewDigest:r.previewDigest,
@@ -212,7 +219,7 @@ async function start(){
     }catch{
       message("runStatus",uncertain?"Approval outcome unknown. Check the account audit before trying again.":
         "Approval declined. Review a fresh ARM request.",true);
-    }finally{busy=false;}
+    }finally{busy=false;el("heldAmount").disabled=uncertain;}
   };
   /* STRATA_HELD_PANEL */
   check(el("heldLoad").onclick&&el("heldSave").onclick);
