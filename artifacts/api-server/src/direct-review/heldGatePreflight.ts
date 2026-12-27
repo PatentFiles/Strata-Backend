@@ -5,7 +5,7 @@ import type {PoolClient} from "pg";
 
 export const heldGate="private.strata_held_stake_gate_v1(uuid,jsonb,uuid,text,jsonb)";
 export const heldRunSource="481a74359c4a67ee9dc27106c8cf75dbc32bf13b5ded860bcc47a774d231236f";
-const heldSource="58077280fa6bf2f1cbaa639f0ce37ae026b5bb9ecda94873b2e30bef63025377";
+const heldSource="0b0bc1a74e4f9fbcb6ae2e0b5667789e35b6c510b0ac49b0dd9ea9e1588395c8";
 const controlled="private.strata_direct_run_gate_v2(uuid,jsonb,uuid,text,text)";
 
 // [relation, read, update, insert, lock only]. Wildcards preserve the reviewed

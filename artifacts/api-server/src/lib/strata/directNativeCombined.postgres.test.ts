@@ -129,28 +129,93 @@ if(mode==="durable"&&process.env.STRATA_FIXTURE_CLASS_VARIANT==="class-refusal-y
    const lineageEnd=fragment.indexOf("\n  AND origin.service_binding->>'issuerRevision'",lineageStart);
    assert.ok(lineageStart>0&&lineageEnd>lineageStart);
    const lineage=fragment.slice(lineageStart,lineageEnd)
-    .replace("private.strata_direct_review_custody_v1 bridge","bridges bridge");
-   const lineageResult=await db.query(`WITH fixture AS (
-     SELECT 1 AS id,1 AS account_id,1 AS owner_user_id,1 AS financial_account_id,2 AS provider_connection_id,
-      'execution' AS execution_fingerprint,'reader' AS verification_fingerprint,10 AS configured_at,20 AS revoked_at,
-      30 AS valid_until,jsonb_build_object('issuerRevision',repeat('b',40),'issuerSourceDigest',repeat('e',64)) AS service_binding
-    ), scenarios(k) AS (VALUES ('exact'),('gap'),('route'),('owner'),('extended'),('duplicate'),('old-build'),('missing'))
+    .replace("private.strata_direct_review_custody_v1 bridge","bridges bridge")
+    .replace("private.strata_class_review_v2 used","classes used")
+    .replace("private.strata_direct_rounding_authority issued_run","runs issued_run");
+   const lineageResult=await db.query(`WITH scenarios(k,n) AS (VALUES ('same-slot',0),('renewed',0),('one',1),('two',2),
+     ('third',3),('gap',2),('overlap',2),('route',2),('owner',2),('extended',2),
+     ('duplicate',2),('old-build',2),('missing',2),('in-use',2),('reused-image',2),
+     ('reused-source',2),('source-change',2),('run-used',2),('class-used',2),
+     ('fingerprint',2),('not-retired',2),('end-gap',2),('unrelated',2))
     SELECT k,EXISTS(
-     WITH bridges AS (SELECT f.id,f.account_id,CASE WHEN k='owner' THEN 2 ELSE 1 END AS owner_user_id,
-      f.financial_account_id,CASE WHEN k='route' THEN 3 ELSE 2 END AS provider_connection_id,
-      f.execution_fingerprint,f.verification_fingerprint,CASE WHEN k='gap' THEN 11 ELSE 10 END AS configured_at,
-      f.revoked_at,CASE WHEN k='extended' THEN 31 ELSE 30 END AS valid_until,
-      CASE WHEN k='old-build' THEN jsonb_set(f.service_binding,'{issuerRevision}',to_jsonb(repeat('a',40)))
-           ELSE f.service_binding END AS service_binding
-      FROM fixture f,generate_series(1,CASE k WHEN 'duplicate' THEN 2 WHEN 'missing' THEN 0 ELSE 1 END))
-     SELECT FROM (SELECT 0 AS id,8 AS valid_until,10 AS revoked_at) origin,
-      (SELECT 2 AS id,20 AS configured_at,owner_user_id,financial_account_id,provider_connection_id,
-        execution_fingerprint,verification_fingerprint,valid_until,service_binding FROM fixture) c,
-      (SELECT repeat('a',40) AS release_sha,jsonb_build_object('source',repeat('d',64)) AS evidence) prev,
-      (SELECT 1 AS p_account,repeat('c',40) AS sha,jsonb_build_object('issuerSourceDigest',repeat('f',64)) AS p_binding) args
+     WITH bridges AS (
+      SELECT i AS id,1 AS account_id,CASE WHEN k='owner' AND i=1 THEN 2 ELSE 1 END AS owner_user_id,
+       1 AS financial_account_id,CASE WHEN k='route' AND i=2 THEN 3 ELSE 2 END AS provider_connection_id,
+       'execution' AS execution_fingerprint,CASE WHEN k='fingerprint' AND i=2 THEN 'changed' ELSE 'reader' END AS verification_fingerprint,
+       i*10 + CASE WHEN k='gap' AND i=2 THEN 1 WHEN k='overlap' AND i=2 THEN -1 ELSE 0 END AS configured_at,
+       CASE WHEN k='in-use' AND i=2 THEN NULL WHEN k='end-gap' AND i=2 THEN 29 ELSE (i+1)*10 END AS revoked_at,
+       CASE WHEN k='extended' AND i=1 THEN 51 ELSE 50 END AS valid_until,
+       jsonb_build_object('issuerRevision',repeat(CASE WHEN k='old-build' THEN 'a'
+         WHEN k='reused-image' THEN 'b' ELSE chr(97+i) END,40),
+        'issuerSourceDigest',repeat(CASE WHEN k='reused-source' THEN 'f' ELSE chr(97+i) END,64),
+        'route',CASE WHEN k='source-change' AND i=1 THEN 'other' ELSE 'same' END) AS service_binding
+      FROM generate_series(1,n) i WHERE NOT (k='missing' AND i=1)
+      UNION ALL SELECT 7,CASE WHEN k='unrelated' THEN 2 ELSE 1 END,1,1,2,'execution','reader',11,19,50,'{}'::jsonb
+        WHERE k IN ('duplicate','unrelated')
+     ), classes AS (SELECT 1 AS account_id,jsonb_build_object('custody',1) AS evidence WHERE k='class-used'),
+        runs AS (SELECT 1 AS account_id,jsonb_build_object('releaseSha',repeat('c',40)) AS run_binding WHERE k='run-used')
+     SELECT FROM (SELECT 0 AS id,CASE WHEN k='not-retired' THEN 11 ELSE 8 END AS valid_until,10 AS revoked_at) origin,
+      (SELECT CASE WHEN k='same-slot' THEN 0 ELSE 9 END AS id,(n+1)*10 AS configured_at,1 AS owner_user_id,
+        1 AS financial_account_id,2 AS provider_connection_id,'execution' AS execution_fingerprint,
+        'reader' AS verification_fingerprint,50 AS valid_until,jsonb_build_object('route','same') AS service_binding) c,
+      (SELECT repeat('a',40) AS release_sha,jsonb_build_object('source',repeat('e',64)) AS evidence) prev,
+      (SELECT 1 AS p_account,repeat('f',40) AS sha,jsonb_build_object('issuerSourceDigest',repeat('a',64)) AS p_binding) args
      WHERE true ${lineage}) AS accepted FROM scenarios ORDER BY k`);
-   assert.deepEqual(lineageResult.rows.filter((row:{accepted:boolean})=>row.accepted).map((row:{k:string})=>row.k),["exact"]);
-   assert.equal(lineageResult.rows.length,8);
+   assert.deepEqual(lineageResult.rows.filter((row:{accepted:boolean})=>row.accepted).map((row:{k:string})=>row.k),
+     ["one","renewed","same-slot","two","unrelated"]);
+   assert.equal(lineageResult.rows.length,23);
+   // Exercise the operator's signer receipt join with synthetic, read-only
+   // rows only. Do not invoke the administrative binder on a test login.
+   const rebind=read("../direct-review-rebind.sql");
+   const startWitness=rebind.indexOf("FROM private.strata_class_review_v2 r\n");
+   const endWitness=rebind.indexOf(";\n      EXCEPTION WHEN no_data_found",startWitness);
+   assert.ok(startWitness>0&&endWitness>startWitness);
+   const witness=rebind.slice(startWitness,endWitness).replace(/(?:private|public)\./g,'');
+   assert.doesNotMatch(witness,/;|\b(?:update|delete|insert|execute|alter|grant|create)\b/i);
+   const signedChain=await db.query(`WITH scenarios(k) AS (VALUES ('first'),('second'),('gap'),('route'),('owner'),('newdeadline'),
+ ('overlap'),('expired'),('source'),('unclaimed'),('unsigned'),('epoch'),('revision'),('model'),
+ ('digest'),('stale'),('retry'),('extra-slot'),('foreign-slot'),('used-source'),('reused-build'),('credential'))
+SELECT k,EXISTS(
+ WITH args AS (SELECT 4 AS slot,CASE WHEN k='first' THEN 1 ELSE 2 END AS old_slot,1 AS target,
+        jsonb_build_object('mode','OWNER_ONLY','issuerRevision',repeat('d',40),'issuerSourceDigest',repeat('d',64)) AS binding),
+ row_data AS (SELECT 1 AS owner,10 AS financial,11 AS provider,'exec' AS execution,'verify' AS verification),
+ strata_direct_review_custody_v1 AS (
+  SELECT i AS id,CASE WHEN k='foreign-slot' AND i=3 THEN 2 ELSE 1 END AS account_id,
+    CASE WHEN k='owner' AND i=1 THEN 2 ELSE 1 END AS owner_user_id,10 AS financial_account_id,11 AS provider_connection_id,
+    CASE WHEN k='credential' AND i=1 THEN 'new' ELSE 'exec' END AS execution_fingerprint,'verify' AS verification_fingerprint,
+    CASE i WHEN 0 THEN 1 WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 16 END AS configured_at,
+    CASE i WHEN 0 THEN 10 WHEN 1 THEN CASE k WHEN 'first' THEN NULL WHEN 'gap' THEN 19 WHEN 'overlap' THEN 21 ELSE 20 END
+      WHEN 2 THEN NULL ELSE 17 END AS revoked_at,
+    CASE WHEN i=0 THEN 8 WHEN k='newdeadline' AND i=1 THEN 29 ELSE 30 END AS valid_until,
+    jsonb_build_object('mode',CASE WHEN k='route' AND i=1 THEN 'other' ELSE 'OWNER_ONLY' END,
+     'issuerRevision',repeat(CASE WHEN k='reused-build' AND i=2 THEN 'b' ELSE chr(97+i) END,40),
+     'issuerSourceDigest',repeat(CASE WHEN k='used-source' AND i=1 THEN 'd' ELSE chr(97+i) END,64)) AS service_binding
+  FROM generate_series(0,CASE WHEN k='first' THEN 1 WHEN k IN ('extra-slot','foreign-slot') THEN 3 ELSE 2 END) i
+ ),
+ v13_live_money_policy AS (SELECT 1 AS execution_account_id,5 AS id,'fee' AS policy_hash,'APPROVED' AS state,
+  'DIRECT_CHAMPION_IOC_V2:SCOUT=520000:CONFIRM=530000:NATIVE_ZERO=1' AS entry_limit_source),
+ receipt AS (SELECT jsonb_build_object('custody','0','epoch','1','owner',1,'account',1,'aal','aal2','sha',repeat('a',40),
+  'previous',4,'hash','old','action','approve','hold','HOLD_TO_SETTLEMENT_V1','version',entry_limit_source,
+  'source',repeat(CASE WHEN k='source' THEN 'z' ELSE 'a' END,64)) AS evidence FROM v13_live_money_policy),
+ strata_class_review_v2 AS (SELECT 1 AS owner_id,1 AS account_id,5 AS policy_id,'fee' AS policy_hash,4 AS predecessor,
+  'old' AS previous_hash,repeat('a',40) AS release_sha,CASE WHEN k='expired' THEN 8 ELSE 5 END AS confirmed_at,evidence,
+  CASE WHEN k='digest' THEN 'bad' ELSE encode(sha256(convert_to(evidence::text,'UTF8')),'hex') END AS decision FROM receipt),
+ v13_production_account AS (SELECT 1 AS id,1 AS owner_user_id,5 AS policy_id,3 AS owner_control_epoch,
+  jsonb_build_object('name','HOLD_TO_SETTLEMENT_V1','policyHash','fee') AS owner_held_policy),
+ strata_configured_stake AS (SELECT 1 AS execution_account_id,7 AS revision,2000 AS configured_stake_cents),
+ stopped_signer_request_v1 AS (SELECT 1 AS next_id,0 AS old_id,1 AS account,1 AS owner_id,100 AS nonce,
+  CASE WHEN k='epoch' THEN 1 ELSE 2 END AS epoch,CASE WHEN k='model' THEN 'changed' ELSE 'fee' END AS policy,
+  CASE WHEN k='revision' THEN 6 ELSE 7 END AS stake_revision,2000 AS stake_cents,30 AS valid_until,
+  repeat('b',40) AS revision,1000 AS created_ms),
+ stopped_signer_claim_v1 AS (SELECT 100 AS nonce,1400 AS claimed_ms WHERE k<>'unclaimed'),
+ stopped_signer_observation_v1 AS (SELECT 100 AS nonce,CASE WHEN k='retry' THEN 1401 ELSE 1300 END AS observed_ms WHERE k<>'unsigned'),
+ stopped_signer_consumed_v1 AS (SELECT 100 AS nonce,CASE WHEN k='stale' THEN 6001 ELSE 1500 END AS decided_ms)
+ SELECT FROM args,row_data,strata_direct_review_custody_v1 previous WHERE previous.id=old_slot
+ AND (SELECT count(*) FROM (SELECT renewed.id,renewed.configured_at
+ ${witness}) proof)=1) AS accepted FROM scenarios ORDER BY k`);
+   assert.equal(signedChain.rows.length,22);
+   assert.deepEqual(signedChain.rows.filter((row:{accepted:boolean})=>row.accepted).map((row:{k:string})=>row.k),
+    ["first","foreign-slot","second"]);
    // Compile the queue procedure against its real table shapes, without
    // installing the private privileges or modifying any provider role.
    await db.query("SAVEPOINT queue_shapes");

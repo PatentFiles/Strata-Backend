@@ -776,6 +776,11 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
     if (!result.ok && result.reason==="c52_53_owner_stake_review_required") {
       // Existing clients display the safe reason. Never forward MFA, bearer,
       // owner, amount or a guessed local URL to the separate approval page.
+      if(process.env.STRATA_C52_OWNER_PORTAL_ENABLED==="true"&&process.env.STRATA_EXECUTION_RUNTIME_ROLE==="CHAMPION"){
+        const ownerReviewUrl="https://strata-backend-production-e38b.up.railway.app/c52/";
+        return void res.status(409).json(sanitizePublic({...result,code:result.reason,ownerReviewUrl,
+          reason:"C52/53 stake unchanged. Open "+ownerReviewUrl+" and sign in with MFA. Choose Read saved stake, enter your amount, then Review change and Confirm and save. Keep trading stopped."}));
+      }
       return void res.status(409).json(sanitizePublic({...result,code:result.reason,
         reason:"C52/53 stake unchanged. Use Read saved stake and Review change on the private owner page after MFA. If unavailable, keep trading stopped until the approval service is connected."}));
     }
