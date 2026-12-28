@@ -1,7 +1,7 @@
 import {createHash} from "node:crypto";
 import {attributeHistoryPage} from './historyBotAttribution';
 import {pool,type Pool} from "@workspace/db";
-import {parseLiveHistoryQuery,LiveHistoryRequestError,projectHistoryIntentBatchSql} from "./liveHistoryReadModel";
+import {parseLiveHistoryQuery,LiveHistoryRequestError,projectHistoryIntentBatchSql,recordedDecisionOutcomeSql} from "./liveHistoryReadModel";
 
 type Actor={subject:string;role:string|null};
 type Phase="decisions"|"intents";
@@ -29,20 +29,20 @@ function decode(raw:unknown,binding:string):Cursor|null{
 // decisions first, ledger second; timestamps and raw identifiers remain intact.
 const DECISIONS=`SELECT 'decision:'||d.id::text AS row_id,d.observed_at::text AS observed_at,
  d.execution_account_id AS account_id,COALESCE(NULLIF(btrim(p.display_name),''),'Unnamed account') AS account_name,
- d.market_ticker AS market,d.direction,d.signal,d.outcome AS status,d.reason_code,d.reason_detail,d.strategy_version,
+ d.market_ticker AS market,d.direction,d.signal,${recordedDecisionOutcomeSql('d')} AS status,d.reason_code,d.reason_detail,d.strategy_version,
  'LIVE_DECISION'::text AS record_type,0 AS submitted_orders,'0'::text AS fill_count,
  NULL::text AS net_pnl_micros,NULL::text AS fee_micros,
  jsonb_build_object('decisionId',d.id,'stage',d.stage,'directSourceId',d.direct_source_id,
  'releaseSha',d.release_commit_sha,'policyHash',d.policy_hash,'policyRevision',d.policy_revision,
  'configuredStakeCents',d.configured_stake_cents,'allocationPreset',d.allocation_preset,
- 'strategyParameterHash',d.strategy_parameter_hash,'facts',d.facts,'recordedAt',d.recorded_at) AS details
+ 'strategyParameterHash',d.strategy_parameter_hash,'facts',d.facts,'recordedAt',d.recorded_at,'recordedOutcome',d.outcome) AS details
  FROM private.strata_live_decision_log_v1 d
  JOIN public.v13_production_account a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id
  LEFT JOIN public.profiles p ON p.id=a.owner_user_id
  WHERE a.owner_user_id IS NOT NULL AND a.subaccount=1 AND a.exchange_index=2
  AND ($2::boolean OR a.owner_user_id=$1::uuid) AND ($3::text IS NULL OR a.id=$3)
  AND d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz AND d.recorded_at<=$14::timestamptz
- AND ($6::text IS NULL OR d.outcome=$6) AND ($7::text IS NULL OR d.direction=$7)
+ AND ($6::text IS NULL OR ${recordedDecisionOutcomeSql('d')}=$6) AND ($7::text IS NULL OR d.direction=$7)
  AND ($8::text IS NULL OR position(upper($8) in upper(d.market_ticker))>0)
  AND ($9::text IS NULL OR d.strategy_version=$9)
  AND ($10::text IS NULL OR position(lower($10) in lower(coalesce(d.reason_code,'')||' '||coalesce(d.reason_detail,'')))>0)

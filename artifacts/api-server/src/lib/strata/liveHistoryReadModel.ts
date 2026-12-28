@@ -13,6 +13,18 @@ const recordedBotSql=(source:string)=>`CASE WHEN ${source} ? 'bot_strategy_id'
  THEN '${V13_CHAMPION_PARAMETER_SET.id}' END`;
 
 
+// V4.1's original monitor mislabeled two ordinary abstentions as BLOCKED.
+// Project only that exact recorded strategy/configuration and observation shape.
+// Keep the immutable journal outcome in details; never recast execution errors,
+// real budget/data failures, or Champion records. The narrow cohort uses scalar
+// columns so history pagination does not read every row's wide facts payload.
+export const recordedDecisionOutcomeSql=(d:string)=>`CASE WHEN ${d}.outcome='BLOCKED'
+ AND ${d}.stage='OBSERVATION' AND ${d}.signal='PASS' AND ${d}.direction='NONE'
+ AND ${d}.strategy_version='4.1.0'
+ AND ${d}.strategy_parameter_hash='bec882bd6b9f3858d55fa8fff022f5f0b5de5e68331352017001e54f5269fbc6'
+ AND ${d}.reason_code IN ('win_probability_below_target','close_guard')
+ THEN 'PASS' ELSE ${d}.outcome END`;
+
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DAY=86400000;
 const STATUSES=new Set(["PASS","QUALIFIED","BLOCKED","ERROR","PREPARED","SUBMISSION_UNCERTAIN","ORDER_SUBMITTED","PARTIALLY_FILLED","FILLED_OPEN","FILLED_EXIT","CANCELED_UNFILLED","SETTLED_WIN","SETTLED_LOSS","BREAKEVEN","CLOSED_WIN","CLOSED_LOSS"]);
@@ -341,7 +353,7 @@ WITH accounts AS MATERIALIZED (
    NULL::text AS decision_stage,NULL::uuid AS decision_key,direction,market,strategy_version,reason_detail
  FROM ledger_rows
  UNION ALL
- SELECT 'decision:'||d.id::text,d.observed_at,d.outcome,d.reason_code,'LIVE_DECISION',0,0::bigint,NULL::numeric,NULL::numeric,
+ SELECT 'decision:'||d.id::text,d.observed_at,${recordedDecisionOutcomeSql('d')},d.reason_code,'LIVE_DECISION',0,0::bigint,NULL::numeric,NULL::numeric,
    d.stage,d.id,d.direction,d.market_ticker,d.strategy_version,d.reason_detail
  FROM private.strata_live_decision_log_v1 d JOIN accounts a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id
  WHERE d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz
@@ -393,12 +405,12 @@ WITH accounts AS MATERIALIZED (
  FROM page_keys k JOIN ledger_rows l ON l.row_id=k.row_id WHERE k.decision_key IS NULL
  UNION ALL
  SELECT k.row_id,k.observed_at::text,d.execution_account_id,COALESCE(NULLIF(btrim(a.display_name),''),'Unnamed account'),
-   d.market_ticker,d.direction,d.signal,d.outcome,d.reason_code,d.reason_detail,d.strategy_version,
+   d.market_ticker,d.direction,d.signal,${recordedDecisionOutcomeSql('d')},d.reason_code,d.reason_detail,d.strategy_version,
    'LIVE_DECISION',0,'0'::text,NULL::text,NULL::text,
    jsonb_build_object('decisionId',d.id,'stage',d.stage,'directSourceId',d.direct_source_id,
     'releaseSha',d.release_commit_sha,'policyHash',d.policy_hash,'policyRevision',d.policy_revision,
     'configuredStakeCents',d.configured_stake_cents,'allocationPreset',d.allocation_preset,
-    'strategyParameterHash',d.strategy_parameter_hash,'facts',d.facts,'recordedAt',d.recorded_at)
+    'strategyParameterHash',d.strategy_parameter_hash,'facts',d.facts,'recordedAt',d.recorded_at,'recordedOutcome',d.outcome)
  FROM page_keys k JOIN private.strata_live_decision_log_v1 d ON d.id=k.decision_key
  JOIN accounts a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id
 ), reasons AS (

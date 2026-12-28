@@ -992,7 +992,7 @@ async function productionClockFixture(t: TestContext, options: ProductionClockOp
     await Promise.resolve();
     wall += 10;
     publicReads++;
-    const root = "https://external-api.kalshi.com/trade-api/v2";
+    const root = "https://external-api-read.kalshi.com/trade-api/v2";
     if (requested === root + "/markets?series_ticker=KXBTC15M&status=open&limit=5") {
       return new Response(JSON.stringify({ markets: publicMarketOpen ? [{
         ticker, status: "active", open_time: new Date(openMs).toISOString(),
