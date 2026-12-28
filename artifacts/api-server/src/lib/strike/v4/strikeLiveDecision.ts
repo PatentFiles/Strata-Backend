@@ -131,6 +131,36 @@ function velocityUsdPerMin(snapshot: Snapshot | null): number | null {
   return (lastPrice - prevPrice) * (60_000 / elapsedMs);
 }
 
+function reportedMicros(value: unknown): bigint | null {
+  return typeof value === "string" && value.length <= 64 && /^(?:0|[1-9][0-9]*)$/.test(value)
+    ? BigInt(value) : null;
+}
+
+/** Read-only headroom from the same cash, reservation and exposure limits used
+ * by capital(). This is the available entry budget before a proposed order,
+ * not its proposed reservation, and never grants execution authority. */
+function reportedEntryBudget(snapshot: Snapshot | null): string | null {
+  if (!snapshot) return null;
+  const r = snapshot.risk;
+  const cash = reportedMicros(r.cash), reserved = reportedMicros(r.reserved);
+  const stake = reportedMicros(r.stakeLimit), allocation = reportedMicros(r.allocationRemaining);
+  const marketRisk = reportedMicros(r.marketRisk), correlatedRisk = reportedMicros(r.correlatedRisk);
+  if (cash === null || reserved === null || stake === null || allocation === null ||
+      marketRisk === null || correlatedRisk === null) return null;
+  const limits = [cash - reserved, stake, allocation, stake - marketRisk, stake - correlatedRisk];
+  const available = limits.reduce((a, b) => a < b ? a : b);
+  return (available > 0n ? available : 0n).toString();
+}
+
+function reportedStakeCents(snapshot: Snapshot | null | undefined): number | null {
+  const stake = reportedMicros(snapshot?.risk.stakeLimit);
+  // The journal column is a positive PostgreSQL integer. A rejected zero,
+  // fractional-cent or oversized risk limit remains visible in facts, but must
+  // not invalidate the entire observation insert.
+  if (stake === null || stake === 0n || stake % 10_000n !== 0n || stake / 10_000n > 2_147_483_647n) return null;
+  return Number(stake / 10_000n);
+}
+
 export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<string, Fact> {
   const snapshot = input.snapshot ?? null;
   const evaluation = input.evaluation ?? null;
@@ -163,7 +193,9 @@ export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<s
     feeAdjustedExpectedEdgeMicros: numberOrNull(evaluation?.estimate.netEdgeMicros),
     calculatedPositionSize: evaluation?.intent ? evaluation.intent.centicontracts / 100 : null,
     savedStakeLimitMicros: snapshot?.risk.stakeLimit ?? null,
-    remainingStakeBudgetMicros: evaluation?.reserveMicros ?? null,
+    remainingStakeBudgetMicros: reportedEntryBudget(snapshot),
+    proposedOrderReserveMicros: evaluation?.reserveMicros ?? null,
+    targetWinProbability: STRIKE.targetWinProbabilityPpm / 1_000_000,
     yesEntryRejection: evaluation?.sides?.[0]?.rejection ?? null,
     noEntryRejection: evaluation?.sides?.[1]?.rejection ?? null,
     modeledYesWinProbability: numberOrNull(evaluation?.sides?.[0]?.modeledWinProbability),
@@ -224,14 +256,19 @@ export function normalizeStrikeLiveDecision(input: StrikeLiveDecisionInput, env:
     stage: input.stage,
     outcome: input.outcome,
     reason_code: reason,
-    reason_detail: typeof input.reasonDetail === "string" ? input.reasonDetail.slice(0, 512) : input.reason.slice(0, 512),
+    reason_detail: typeof input.reasonDetail === "string" ? input.reasonDetail.slice(0, 512)
+      : input.stage === "OBSERVATION" && input.outcome === "PASS" && reason === "win_probability_below_target"
+        ? `Waiting for a signal: modeled win probability is below the ${STRIKE.targetWinProbabilityPpm / 10_000}% entry target.`
+        : input.stage === "OBSERVATION" && input.outcome === "PASS" && reason === "close_guard"
+          ? "Waiting for the next market: the current market is inside the entry closing guard."
+          : input.reason.slice(0, 512),
     market_ticker: input.market && input.market.length <= 128 ? input.market : null,
     direction: input.direction && ["UP", "DOWN", "NONE"].includes(input.direction) ? input.direction : "NONE",
     signal: input.signal && ["PASS", "WATCH", "SCOUT", "CONFIRM", "EXIT"].includes(input.signal) ? input.signal : "PASS",
     direct_source_id: null,
     policy_hash: input.policyHash && HASH.test(input.policyHash) ? input.policyHash : null,
     policy_revision: null,
-    configured_stake_cents: null,
+    configured_stake_cents: reportedStakeCents(input.snapshot),
     allocation_preset: null,
     strategy_version: STRIKE.version,
     strategy_parameter_hash: PARAMETER_HASH,

@@ -313,10 +313,14 @@ for (const limitedPath of ["listing", "book"] as const) {
     t.mock.method(Date, "now", () => receivedAt);
     const requests: string[] = [];
     let limited = false;
-    const transport = (async (url: Parameters<typeof fetch>[0]) => {
+    const transport = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       const value = String(url);
       requests.push(value);
-      assert.equal(new URL(value).origin, "https://external-api.kalshi.com");
+      assert.equal(new URL(value).origin, "https://external-api-read.kalshi.com");
+      assert.equal(init?.method, "GET");
+      assert.equal(init?.redirect, "error");
+      assert.equal(init?.credentials, "omit");
+      assert.equal(new Headers(init?.headers).has("kalshi-access-key"), false);
       const isBook = value.endsWith("/orderbook");
       if (!limited && (limitedPath === "listing" || isBook)) {
         limited = true;

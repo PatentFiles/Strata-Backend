@@ -2,7 +2,9 @@ import { digest, STRIKE } from "./spec";
 import type { MarketInput } from "./market";
 import { beginPublicKalshiRead, emitReadRateLimitDiagnostic } from "../../readOnlyRateLimit";
 
-const KALSHI = "https://external-api.kalshi.com/trade-api/v2";
+// Public GETs use Kalshi's dedicated production read host. Paths and the
+// shared provider cooldown stay unchanged; never rotate hosts after a 429.
+const KALSHI_READ = "https://external-api-read.kalshi.com/trade-api/v2";
 const TICKER = /^KXBTC15M-\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])(?:00|15|30|45)(?:-(?:00|15|30|45))?$/;
 
 export type BrtiTick = { sourceAtMs: number; receivedAtMs: number; priceUsd: string };
@@ -215,7 +217,7 @@ async function getPublicJson(fetchImpl: typeof fetch, path: string) {
     emitReadRateLimitDiagnostic(attempt.blocked);
     throw Error("public_market_read_cooldown");
   }
-  const response = await fetchImpl(KALSHI + path, {
+  const response = await fetchImpl(KALSHI_READ + path, {
     method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
     headers: { accept: "application/json" },
   });
