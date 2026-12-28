@@ -1,3 +1,4 @@
+import {commissioningCashProofRefusal} from './ownerCommissioningCashFailure';
 import {accountingSettlements} from './retainedZeroFillOrderEvidence';
 import {orderedOwnerReads} from './economicRecoveryReadBatch';
 import {assertOwnerArmFence} from './ownerArmContext';
@@ -182,6 +183,10 @@ export async function refreshOwnerCommissioningCash(owner:string){
  try{
   const {proof,evidence}=await collectCommissioningCashEvidence(owner);
   if(!proof.ok||!evidence){
+   // A successful diagnostic can still contain a failed financial proof.
+   // Do not mask that first divergence with an unrelated EXIT-rollout notice.
+   const signedRefusal=commissioningCashProofRefusal(proof);
+   if(signedRefusal)return refused(signedRefusal);
    // Distinguish an OFF rollout from a genuinely missing exchange fill.
    // This is an owner-scoped, bounded READ only. It neither deactivates a
    // safety check nor treats an UNKNOWN order as canceled.
