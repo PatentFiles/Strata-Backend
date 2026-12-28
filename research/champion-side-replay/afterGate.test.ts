@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {observeOpposite} from '../../artifacts/api-server/src/lib/v13-production/oppositeObservation';
 import {columns} from './replay';
 import {switchedDecisions,switchBeforeSubmission} from './afterGate';
 
@@ -13,7 +14,19 @@ const row=(p:Record<string,unknown>)=>columns.map((k,i)=>Object.hasOwn(p,k)?p[k]
 const book={origin:'FINAL_MARKET_READ',status:'OBSERVED',start:1000200,returned:1000230,
  yesAsk:5200,noAsk:5000,yesLevels:1,noLevels:1,truncated:false,yesBids:[[5000,3700]],noBids:[[4800,3700]]};
 const gate={ticker,evaluatedMs:1000000,gate:'POST_ATTEMPT',admissionMs:1000300,originalAsk:5200,final:book};
-const result=(r={},g={})=>switchedDecisions([row(r)],[{...gate,...g}])[0]!;
+// Standalone planner tests. Bind synthetic frames at creation. The capture
+// integration below tests mismatches without ever recomputing a passed marker.
+const join='4'.repeat(64);
+function linked(r:Record<string,unknown>,g:Record<string,unknown>){
+ const frame=g.final as typeof book|null;
+ if(!frame)return g;
+ const s=r.side==='NO'?'NO':'YES';
+ const observation=observeOpposite(join,ticker,1000000,s,g.admissionMs as number,
+   Number(r.limit??5200),frame as unknown as Parameters<typeof observeOpposite>[6]);
+ return {...g,observation};
+}
+const scoped=(values:unknown[])=>({values,expectedJoin:join});
+const result=(r={},g={})=>switchedDecisions([scoped(row(r))],[linked(r,{...gate,...g})])[0]!;
 test('UP becomes NO and DOWN becomes YES after original local checks',()=>{
  for(const [terms,receipt,observed,paper] of [[{},gate,'UP','NO'],[down,{...gate,originalAsk:5000},'DOWN','YES']] as const){
   const v=result(terms,receipt);
@@ -81,12 +94,12 @@ test('both cash lattices remain distinct in the same reversed decision',()=>{
 
 test('prospective selection does not require or accept an original order attempt',()=>{
  const pass={...gate,gate:'ORIGINAL_PASS'};
- const selected=switchBeforeSubmission([seed],[pass])[0]!;
+ const selected=switchBeforeSubmission([scoped(seed)],[linked({},pass)])[0]!;
  assert.equal(selected.selectedSide,'NO');
  assert.equal(selected.reason,'paper_depth_only');
  assert.equal(selected.phase,'PRE_SUBMISSION');
  assert.equal(selected.executionAuthority,'NONE');
- const flipped=switchBeforeSubmission([row(down)],[{...pass,originalAsk:5000}])[0]!;
+ const flipped=switchBeforeSubmission([scoped(row(down))],[linked(down,{...pass,originalAsk:5000})])[0]!;
  assert.equal(flipped.selectedSide,'YES');
  assert.equal(flipped.reason,'paper_depth_only');
  assert.throws(()=>switchBeforeSubmission([seed],[gate]),/unknown_gate/);
@@ -95,6 +108,6 @@ test('prospective selection does not require or accept an original order attempt
  const skip=switchBeforeSubmission([seed],[{...pass,gate:'ORIGINAL_REFUSAL',admissionMs:null,final:null}])[0]!;
  assert.equal(skip.selectedSide,null);
  for(const final of [{...book,yesBids:[[5000,3699]]},{...book,noBids:[[4800,3699]]}]){
-    assert.equal(switchBeforeSubmission([seed],[{...pass,final}])[0]!.selectedSide,null);
+    assert.equal(switchBeforeSubmission([scoped(seed)],[linked({},{...pass,final})])[0]!.selectedSide,null);
  }
 });

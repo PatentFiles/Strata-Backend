@@ -2,6 +2,7 @@
 // A complete account-scoped export must already be joined by release, source and intent.
 // Keep the source direction: only the chosen PURCHASE side is switched.
 import {planV13IocEntry} from '../../artifacts/api-server/src/lib/v13ExecutionPlanner';
+import {observeOpposite} from '../../artifacts/api-server/src/lib/v13-production/oppositeObservation';
 import {batch, columns, upperCost} from './replay';
 
 type Gate = 'PROVEN_NOT_POSTED'|'POST_ATTEMPT'|'UNKNOWN'|'ORIGINAL_PASS'|'ORIGINAL_REFUSAL';
@@ -15,6 +16,7 @@ type Frame = {
 type Input = {
   ticker:string; evaluatedMs:number; gate:Gate; admissionMs:number|null;
   originalAsk:number|null; final:Frame|null;
+  observation?: NonNullable<ReturnType<typeof observeOpposite>>;
 };
 const valid=(x:unknown):x is number=>Number.isSafeInteger(x)&&Number(x)>0;
 function check(x:unknown,reason:string):asserts x {if(!x)throw Error(reason);}
@@ -23,7 +25,8 @@ function exact(x:unknown,fields:string){
     Object.keys(x).sort().join(' ')===fields.split(' ').sort().join(' '),'extra_or_missing_fields');
 }
 function validateGate(x:unknown,phase:Phase):asserts x is Input {
-  exact(x,'ticker evaluatedMs gate admissionMs originalAsk final');
+  const linked=!!x&&typeof x==='object'&&Object.hasOwn(x,'observation');
+  exact(x,'ticker evaluatedMs gate admissionMs originalAsk final'+(linked?' observation':''));
   const g=x as Input;
   const labels=phase==='PRE_SUBMISSION'?['ORIGINAL_PASS','ORIGINAL_REFUSAL','UNKNOWN']:
     ['PROVEN_NOT_POSTED','POST_ATTEMPT','UNKNOWN'];
@@ -32,7 +35,7 @@ function validateGate(x:unknown,phase:Phase):asserts x is Input {
   check(g.originalAsk===null||(valid(g.originalAsk)&&g.originalAsk<10000),'original_ask');
   if(g.gate==='ORIGINAL_PASS')check(g.final!==null&&valid(g.admissionMs)&&valid(g.originalAsk),'incomplete_check');
   if(g.gate!=='POST_ATTEMPT'&&g.gate!=='ORIGINAL_PASS')check(g.admissionMs===null&&g.final===null,'unexpected_admission');
-  if(g.final===null)return;
+  if(g.final===null){check(!linked,'unexpected_link');return;}
   const f=g.final;
   exact(f,'status origin start returned yesAsk noAsk yesBids noBids yesLevels noLevels truncated');
   check(f.status==='OBSERVED'&&f.origin==='FINAL_MARKET_READ'&&valid(f.start)&&valid(f.returned)&&
@@ -62,15 +65,33 @@ export function switchBeforeSubmission(rows:unknown,checks:unknown){
 }
 
 function evaluate(rows:unknown,gates:unknown,phase:Phase){
-  const prepared=batch(rows);
-  check(Array.isArray(rows)&&Array.isArray(gates)&&gates.length===prepared.length,'gate_count');
+  check(Array.isArray(rows)&&rows.length<=1000,'row_count');
+  const inputs=rows.map(r=>{
+    if(Array.isArray(r))return {values:r,expectedJoin:null};
+    exact(r,'values expectedJoin');
+    check(typeof r.expectedJoin==='string'&&/^[0-9a-f]{64}$/.test(r.expectedJoin),'invalid_join');
+    return {values:r.values,expectedJoin:r.expectedJoin as string};
+  });
+  const prepared=batch(inputs.map(i=>i.values));
+  check(Array.isArray(gates)&&gates.length===prepared.length,'gate_count');
   const seen=new Set<string>();
   return prepared.map((v,i)=>{
     const g:unknown=gates[i];validateGate(g,phase);
     check(g.ticker===v.ticker&&g.evaluatedMs===v.evaluatedMs&&!seen.has(g.ticker),'gate_identity');
     seen.add(g.ticker);
-    const r=rows[i] as unknown[];
+    const r=inputs[i]!.values as unknown[];
     const number=(k:typeof columns[number])=>r[columns.indexOf(k)] as number;
+    // No loose book or local-pass bit can produce an opposite decision. The
+    // retained observer checksum is independent of the prepared export's join.
+    if(g.final!==null){
+      check(g.observation&&g.admissionMs!==null&&inputs[i]!.expectedJoin,'unbound_frame');
+      const actual=g.observation;
+      exact(actual,'kind side admissionMs limitTicks originalAsk checksum executionAuthority');
+      const expected=observeOpposite(inputs[i]!.expectedJoin,v.ticker,v.evaluatedMs,v.original.side,
+        g.admissionMs,number('limit'),g.final);
+      check(expected!==null&&Object.entries(expected).every(([k,value])=>
+        actual[k as keyof typeof actual]===value),'mismatched_frame');
+    }
     const side:Side=v.observedDirection==='UP'?'NO':'YES';
     const reversedDirection=side==='YES'?'UP':'DOWN';
     const rev=v.reversed;
