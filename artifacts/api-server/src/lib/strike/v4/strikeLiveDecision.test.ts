@@ -198,3 +198,23 @@ test("reported entry headroom respects reserved cash and each existing exposure 
     assert.equal(facts.proposedOrderReserveMicros, null);
   }
 });
+
+test("unreportable configured stakes cannot hide a rejected observation", () => {
+  const cases: Array<[string, number | null]> = [
+    ["0", null], ["1", null], ["unknown", null],
+    ["10000", 1], ["21474836470000", 2147483647], ["21474836480000", null],
+  ];
+  for (const [stake, expected] of cases) {
+    const x = snapshot();
+    x.risk.stakeLimit = stake;
+    const row = normalizeStrikeLiveDecision({
+      accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111",
+      observedAtMs: x.market.settlement.nowMs, stage: "OBSERVATION", outcome: "BLOCKED",
+      reason: "BUDGET_UNAVAILABLE", snapshot: x,
+    })!;
+    assert.ok(row);
+    assert.equal(row.configured_stake_cents, expected);
+    assert.equal(row.facts.savedStakeLimitMicros, stake);
+    assert.equal(row.outcome, "BLOCKED");
+  }
+});

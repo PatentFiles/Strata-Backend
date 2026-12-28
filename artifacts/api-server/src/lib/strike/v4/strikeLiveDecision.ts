@@ -154,7 +154,10 @@ function reportedEntryBudget(snapshot: Snapshot | null): string | null {
 
 function reportedStakeCents(snapshot: Snapshot | null | undefined): number | null {
   const stake = reportedMicros(snapshot?.risk.stakeLimit);
-  if (stake === null || stake % 10_000n !== 0n || stake / 10_000n > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  // The journal column is a positive PostgreSQL integer. A rejected zero,
+  // fractional-cent or oversized risk limit remains visible in facts, but must
+  // not invalidate the entire observation insert.
+  if (stake === null || stake === 0n || stake % 10_000n !== 0n || stake / 10_000n > 2_147_483_647n) return null;
   return Number(stake / 10_000n);
 }
 
