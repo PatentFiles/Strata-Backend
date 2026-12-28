@@ -31,7 +31,10 @@ export function strikeDecisionOutcome(reason: string, intent: boolean): StrikeMo
     code.startsWith("strike_")) {
     return "ERROR";
   }
-  if (["no_net_edge_or_size", "hold", "monitor", "pass", "flat"].includes(code)) return "PASS";
+  // A valid evaluation that chooses not to enter is normal operation.
+  // Data, budget, authorization and execution failures keep their own outcomes.
+  if (["no_net_edge_or_size", "win_probability_below_target", "close_guard",
+    "hold", "monitor", "pass", "flat"].includes(code)) return "PASS";
   return "BLOCKED";
 }
 

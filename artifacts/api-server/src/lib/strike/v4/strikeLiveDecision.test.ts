@@ -22,7 +22,7 @@ function snapshot(spot = 100000, yes = "0.4900", no = "0.4900"): Snapshot {
   const fees = { version: "WV3_FEE_EVIDENCE" as const, market: ticker, accountBinding: scope.accountBinding,
     verifiedAtMs: nowMs, validUntilMs: nowMs + 5000, scheduleDigest: digest("schedule"),
     marketMetadataDigest: digest(terms), precision: "DIRECT_0_0001" as const, makerRatePpm: 0,
-    takerRatePpm: 70000, settlementFeeMicrosPerHundredth: "0", termsDigest: digest("fees") };
+    takerRatePpm: 70000, settlementFeeMicrosPerHundredth: "0" };
   const scenario = { fillPpm: 900000, queueHaircutPpm: 0, adverseMicros: 1000, latencyMicros: 1000, cancellationRiskMicros: 0 };
   const friction = { IOC: scenario, POST_ONLY_GTC: { ...scenario, queueHaircutPpm: 500000 } };
   return {
@@ -150,4 +150,51 @@ test("scheduled workers are not reported as evaluating without a successful cycl
     monitor: { accountId: "a", ownerId: "o", phase: "EVALUATING", cycles: 3, lastEvaluationAtMs: 19_500,
       lastSuccessAtMs: 19_500, lastReason: "no_net_edge_or_size", lastOutcome: "PASS", heartbeatAtMs: 19_500 },
   }), "STALE");
+});
+
+test("probability abstentions keep the available stake separate from an unplaced order", () => {
+  const x = snapshot();
+  x.risk.cash = "52304400";
+  const originalRisk = structuredClone(x.risk);
+  const evaluation = evaluate(x, implementation);
+  assert.equal(evaluation.observation.reason, "WIN_PROBABILITY_BELOW_TARGET");
+  assert.equal(evaluation.intent, null);
+  assert.equal(strikeDecisionOutcome(evaluation.observation.reason, false), "PASS");
+  assert.equal(strikeDecisionOutcome("CLOSE_GUARD", false), "PASS");
+  const row = normalizeStrikeLiveDecision({
+    accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111",
+    observedAtMs: x.market.settlement.nowMs, stage: "OBSERVATION", outcome: "PASS",
+    reason: evaluation.observation.reason, snapshot: x, evaluation,
+  })!;
+  assert.equal(row.configured_stake_cents, 2000);
+  assert.equal(row.facts.savedStakeLimitMicros, "20000000");
+  assert.equal(row.facts.remainingStakeBudgetMicros, "20000000");
+  assert.equal(row.facts.proposedOrderReserveMicros, "0");
+  assert.equal(row.facts.targetWinProbability, 0.67);
+  assert.equal(row.facts.decisionStatus, "PASS");
+  assert.match(row.reason_detail, /Waiting for a signal.*67%/);
+  assert.deepEqual(x.risk, originalRisk);
+});
+
+test("reported entry headroom respects reserved cash and each existing exposure limit", () => {
+  const cases: Array<[Partial<Snapshot["risk"]>, string | null]> = [
+    [{cash: "52304400", reserved: "45000000"}, "7304400"],
+    [{allocationRemaining: "3000000"}, "3000000"],
+    [{marketRisk: "19000000"}, "1000000"],
+    [{correlatedRisk: "18000000"}, "2000000"],
+    [{cash: "1000000", reserved: "2000000"}, "0"],
+    [{marketRisk: "21000000"}, "0"],
+    [{cash: "unknown"}, null],
+  ];
+  for (const [patch, expected] of cases) {
+    const x = snapshot();
+    Object.assign(x.risk, patch);
+    const facts = strikeObservationFacts({
+      accountId: "strike-account", ownerId: "11111111-1111-4111-8111-111111111111",
+      observedAtMs: x.market.settlement.nowMs, stage: "OBSERVATION", outcome: "PASS",
+      reason: "NO_NET_EDGE_OR_SIZE", snapshot: x,
+    });
+    assert.equal(facts.remainingStakeBudgetMicros, expected);
+    assert.equal(facts.proposedOrderReserveMicros, null);
+  }
 });

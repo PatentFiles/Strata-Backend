@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {pool} from "@workspace/db";
 import {V13_CHAMPION_PARAMETER_HASH} from '@workspace/v13-strategy';
+import {PARAMETER_HASH as STRIKE_PARAMETER_HASH,STRIKE as STRIKE_CONFIG} from '../strike/v4/spec';
 import {normalizeLiveDecision,writeLiveDecisionBatch,liveAnalyticsFailure,normalizeLinkedLiveDecision,confirmedBatch} from "../v13-production/liveDecisionAnalytics";
 import {readLiveHistory,readLiveHistoryAccounts,parseLiveHistoryQuery,LiveHistoryRequestError} from "./liveHistoryReadModel";
 const url=process.env.V13_DISPOSABLE_DATABASE_URL;
@@ -548,4 +549,40 @@ test('V5 original market DATA remains auditable but never inflates trading perfo
    ...range,strategy:"5.0.0-data",recordType:"LIVE_DECISION"});
  assert.equal(exported.rows.length,1);
  assert.equal(exported.rows[0]?.row_id,"decision:"+original.id);
+});
+
+test("STRIKE V4.1 waiting reports PASS consistently without rewriting history or changing Champion",async()=>{
+ const financialBefore=(await readLiveHistory(owner,{})).summary;
+ const reason="win_probability_below_target";
+ const add=async(input:Partial<Parameters<typeof normalizeLiveDecision>[0]>={},strike=true)=>{
+  const row=normalizeLiveDecision({...base,outcome:"BLOCKED",reasonCode:reason,
+   signal:"PASS",direction:"NONE",...input})!;
+  if(strike){row.strategy_version=STRIKE_CONFIG.version;row.strategy_parameter_hash=STRIKE_PARAMETER_HASH;}
+  assert.equal(await writeLiveDecisionBatch(pool,[row]),1);
+  return row.id;
+ };
+ const waiting=await add();
+ const champion=await add({},false);
+ const actualError=await add({outcome:"ERROR"});
+ const preparation=await add({stage:"PREPARE"});
+ await add({ownerId:B,accountId:"account-b"});
+ const page=await readLiveHistory(owner,{reason});
+ assert.equal(page.rows.length,4);
+ assert.equal(page.summary.passes,1);
+ assert.equal(page.summary.blockedRecords,2);
+ const byId=(id:string)=>page.rows.find(r=>r.row_id==="decision:"+id)!;
+ assert.equal(byId(waiting).status,"PASS");
+ assert.equal(byId(waiting).details.recordedOutcome,"BLOCKED");
+ assert.equal(byId(champion).status,"BLOCKED");
+ assert.equal(byId(actualError).status,"ERROR");
+ assert.equal(byId(preparation).status,"BLOCKED");
+ const pass=await readLiveHistory(owner,{reason,status:"PASS",limit:"1"});
+ assert.equal(pass.rows.length,1);
+ assert.equal(pass.rows[0]!.row_id,"decision:"+waiting);
+ assert.equal(pass.nextCursor,null);
+ assert.equal((await readLiveHistory(owner,{reason,status:"BLOCKED"})).rows.length,2);
+ assert.equal((await pool.query("SELECT outcome FROM private.strata_live_decision_log_v1 WHERE id=$1",[waiting])).rows[0].outcome,"BLOCKED");
+ const financialAfter=(await readLiveHistory(owner,{})).summary;
+ for(const key of ["submittedOrders","fills","netPnlMicros","feeMicros"] as const)
+  assert.equal(financialAfter[key],financialBefore[key]);
 });
