@@ -662,6 +662,10 @@ test("STRIKE V4.1 waiting reports PASS consistently without rewriting history or
  assert.equal(pass.rows.length,1);
  assert.equal(pass.rows[0]!.row_id,"decision:"+waiting);
  assert.equal(pass.nextCursor,null);
+ const exported=await readLiveHistoryExportBatch(owner,{reason,status:"PASS",recordType:"LIVE_DECISION",limit:"1000"});
+ assert.deepEqual(exported.rows,[byId(waiting)]);
+ const exportedBlocked=await readLiveHistoryExportBatch(owner,{reason,status:"BLOCKED",recordType:"LIVE_DECISION",limit:"1000"});
+ assert.deepEqual(new Set(exportedBlocked.rows.map(r=>r.row_id)),new Set([byId(champion).row_id,byId(preparation).row_id]));
  assert.equal((await readLiveHistory(owner,{reason,status:"BLOCKED"})).rows.length,2);
  assert.equal((await pool.query("SELECT outcome FROM private.strata_live_decision_log_v1 WHERE id=$1",[waiting])).rows[0].outcome,"BLOCKED");
  const financialAfter=(await readLiveHistory(owner,{})).summary;

@@ -18,7 +18,7 @@ const recordedBotSql=(source:string)=>`CASE WHEN ${source} ? 'bot_strategy_id'
 // Keep the immutable journal outcome in details; never recast execution errors,
 // real budget/data failures, or Champion records. The narrow cohort uses scalar
 // columns so history pagination does not read every row's wide facts payload.
-const recordedDecisionOutcomeSql=(d:string)=>`CASE WHEN ${d}.outcome='BLOCKED'
+export const recordedDecisionOutcomeSql=(d:string)=>`CASE WHEN ${d}.outcome='BLOCKED'
  AND ${d}.stage='OBSERVATION' AND ${d}.signal='PASS' AND ${d}.direction='NONE'
  AND ${d}.strategy_version='4.1.0'
  AND ${d}.strategy_parameter_hash='bec882bd6b9f3858d55fa8fff022f5f0b5de5e68331352017001e54f5269fbc6'
