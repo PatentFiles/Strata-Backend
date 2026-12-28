@@ -68,7 +68,11 @@ export async function runStrikeReadOnlyEvaluation(nowMs = Date.now()) {
   }
 }
 
-export function startStrikeReadOnlyProbe(intervalMs = 1_000) {
+// Idle diagnostics need occasional fresh valuations, not the live worker's
+// one-second cadence. Each evaluation reads a listing and a book, so keep this
+// background load low while retaining the shared provider cooldown. Active
+// owner sessions already suppress this probe and retain their own cadence.
+export function startStrikeReadOnlyProbe(intervalMs = 15_000) {
   if (started) return;
   started = true;
   const loop = async () => {

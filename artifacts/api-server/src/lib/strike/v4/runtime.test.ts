@@ -15,6 +15,7 @@ import { digest, PARAMETER_HASH } from "./spec";
 import { beginPublicMetadataRead } from "../../strata/publicMetadataReadRateLimit";
 import { createEntryMetadataSnapshot } from "../../strata/entryMetadataSnapshot";
 import { startStrikeRuntimeIfAuthorized, startStrikeWorker, stopStrikeWorker } from "./worker";
+import { ingestStrikeLiveBrti, resetStrikeLiveBrtiBuffer } from "./liveBrtiBuffer";
 
 const closeMs = Date.UTC(2026, 11, 19, 19, 30), openMs = closeMs - 900_000;
 const ticker = "KXBTC15M-26DEC191930-30", implementation = digest("fixture");
@@ -369,4 +370,67 @@ test("ARM metadata 429 pauses the default STRIKE transport without further HTTP"
   clock = 29_999;
   assert.equal((await fetchPublicMarket(undefined, { attempts: 3, retryDelayMs: 0 })).ok, false);
   assert.equal(calls, 1);
+});
+
+test("idle diagnostic probe uses a bounded cadence, fresh data and no orders", async t => {
+  // The owner-session module constructs a pool on import, but this read-only
+  // path must never connect. A closed loopback port keeps the fixture isolated.
+  const previousDbUrl = process.env.DATABASE_URL;
+  const previousNodeEnv = process.env.NODE_ENV;
+  process.env.DATABASE_URL = "postgresql://fixture:fixture@127.0.0.1:1/unused";
+  // Match production logging; bundled development pretty-printer workers are
+  // unrelated to the transport/cadence contract under test.
+  process.env.NODE_ENV = "production";
+  t.after(() => {
+    if (previousDbUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = previousDbUrl;
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+  });
+  const { startStrikeReadOnlyProbe, stopStrikeReadOnlyProbe, strikeReadOnlyProbeState } = await import("./strikeReadOnlyProbe");
+  stopStrikeReadOnlyProbe();
+  resetStrikeLiveBrtiBuffer();
+  let now = closeMs - 300_000;
+  t.mock.method(Date, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+  const sample = (at: number) => assert.equal(ingestStrikeLiveBrti({
+    source: "EXISTING_BRTI_PUBLISHER", indexId: "BRTI", channel: "cfbenchmarks_value",
+    priceUsd: 100100, sourceAtMs: at, receivedAtMs: at,
+    tradingAuthority: false, credentialsStored: false,
+  }, at).ok, true);
+  for (let offset = 120; offset >= 0; offset--) sample(now - offset * 1_000);
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", (async (url, init) => {
+    requests++;
+    assert.equal(init?.method, "GET", "the idle probe must never send an order");
+    return String(url).endsWith("/orderbook")
+      ? Response.json({ orderbook_fp: { yes_dollars: [["0.40", "2"]], no_dollars: [["0.55", "3"]] } })
+      : Response.json({ markets: [{ ticker, status: "active",
+        open_time: new Date(openMs).toISOString(), close_time: new Date(closeMs).toISOString(),
+        floor_strike: "100000.00" }] });
+  }) as typeof fetch);
+  try {
+    startStrikeReadOnlyProbe();
+    await turn();
+    assert.equal(requests, 2, "one fresh listing and book on startup");
+    assert.equal(strikeReadOnlyProbeState().lastReason, "READ_ONLY_PROBABILITY");
+    t.mock.timers.tick(14_999);
+    await turn();
+    assert.equal(requests, 2, "idle polling must not consume the live one-second budget");
+    for (let offset = 1; offset <= 15; offset++) sample(now + offset * 1_000);
+    now += 15_000;
+    t.mock.timers.tick(1);
+    await turn();
+    assert.equal(requests, 4, "the next valuation must fetch a fresh listing and book");
+    assert.equal(strikeReadOnlyProbeState().lastReason, "READ_ONLY_PROBABILITY");
+    assert.equal(strikeReadOnlyProbeState().ordersSubmitted, 0);
+    stopStrikeReadOnlyProbe();
+    t.mock.timers.tick(60_000);
+    await turn();
+    assert.equal(requests, 4, "shutdown must cancel background requests");
+  } finally {
+    stopStrikeReadOnlyProbe();
+    resetStrikeLiveBrtiBuffer();
+  }
 });
