@@ -58,3 +58,32 @@ test('changed economics, below-limit ask, stale clocks and missing evidence are 
  const same=input();same.fresh=book(.38);assert.equal(finalAskAboveSealedLimit(captureFinalComparison(same)),false);
  const stale=input();stale.sampledAtMs=40000;assert.equal(finalAskAboveSealedLimit(captureFinalComparison(stale)),false);
 });
+
+import {directAccountRoundingIdentity} from '../strata/directAccountRoundingEvidence';
+import {ownedMarketEvidence} from '../strata/personalExchangeRead';
+test('a permitted lower Direct debit is not attributed as a failed bound after clock refusal',()=>{
+ const now=Date.parse('2026-11-11T00:00:00Z');
+ const evidence={version:'KALSHI_DIRECT_NUMBERED_SUBACCOUNT_V1',accountId:'12345678-1234-1234-1234-123456789abc',
+  subaccount:1,exchangeIndex:2,executionCredentialFingerprint:'a'.repeat(64),verificationCredentialFingerprint:'b'.repeat(64),
+  documentationPolicyDigest:'c'.repeat(64),scopeGeneration:1,authorityIssuedAtMs:now-1000,authorityExpiresAtMs:now+100000,
+  observedAtMs:now,expiresAtMs:now+15000,balanceResponseDigest:'d'.repeat(64),keyMetadataDigest:'e'.repeat(64)};
+ const cutoff=new Date(now+960000).toISOString();
+ const direct=(bid:string)=>ownedMarketEvidence({
+  directRounding:{evidence,currentScope:directAccountRoundingIdentity(evidence)!},
+  market:'KXBTC15M-TEST',side:'YES',bookPayload:{orderbook_fp:{yes_dollars:[['0.4500','100']],no_dollars:[[bid,'100']]}},
+  seriesPayload:{series:{ticker:'KXBTC15M',exchange_index:2,fee_type:'quadratic',fee_multiplier:'1'}},
+  marketPayload:{market:{ticker:'KXBTC15M-TEST',event_ticker:'KXBTC15M-TEST-EVENT',exchange_index:2,status:'active',
+   price_level_structure:'deci_cent',price_ranges:[{start:'0.0000',end:'1.0000',step:'0.0010'}],
+   close_time:new Date(now+900000).toISOString(),expiration_time:cutoff,latest_expiration_time:cutoff,expected_expiration_time:cutoff}},
+  eventPayload:{event:{event_ticker:'KXBTC15M-TEST-EVENT',series_ticker:'KXBTC15M',exchange_index:2,fee_type_override:null,fee_multiplier_override:null}},
+  seriesChangesPayload:{series_fee_change_arr:[],cursor:''},eventChangesPayload:{event_fee_changes:[],cursor:''},
+  observedAtMs:now,nowMs:now,configuredStakeCents:500,policyVersion:'test',sourceUrl:'https://invalid.test/fees',
+  formulaVersion:'quadratic',artifactDigest:'ab'.repeat(32),policyHash:'cd'.repeat(32),verifiedAtMs:now});
+ const stored=direct('0.4800'),fresh=direct('0.5000');
+ const d=captureFinalComparison({...input(),stored,fresh,pinnedFingerprint:stored.fee.fingerprint,
+  pinnedLimitMicros:520000,sampledAtMs:now+5001})!;
+ assert.equal(d.flags.samePinnedCashModel,true);
+ assert.equal(d.flags.cashBoundEqual,false);
+ assert.deepEqual(d.categories,['quote_age_outside_limit_at_sample']);
+ assert.equal(finalAskAboveSealedLimit(d),false);
+});
