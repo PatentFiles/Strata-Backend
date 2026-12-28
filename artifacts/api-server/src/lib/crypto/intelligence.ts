@@ -79,7 +79,16 @@ async function gasFor(chainId: number, now: number): Promise<GasObservation> {
   };
 }
 
-export async function collectIntelligence(opts?: { fetchImpl?: typeof fetch; now?: number }): Promise<IntelligenceSnapshot> {
+let inFlight: Promise<IntelligenceSnapshot> | null = null;
+
+// Share one public data collection across concurrent production callers.
+export function collectIntelligence(opts?: { fetchImpl?: typeof fetch; now?: number }): Promise<IntelligenceSnapshot> {
+  if (opts) return collectIntelligenceOnce(opts);
+  if (inFlight) return inFlight;
+  inFlight = collectIntelligenceOnce().finally(() => { inFlight = null; });
+  return inFlight;
+}
+async function collectIntelligenceOnce(opts?: { fetchImpl?: typeof fetch; now?: number }): Promise<IntelligenceSnapshot> {
   const now = opts?.now ?? Date.now();
   const fetchImpl = opts?.fetchImpl ?? fetch;
   const prices = await Promise.all([
@@ -91,7 +100,7 @@ export async function collectIntelligence(opts?: { fetchImpl?: typeof fetch; now
   const quotes = await collectExecutableQuotes(now);
   const whales = await collectWhaleEvents(now);
   const social = await collectSocialObservation({ fetchImpl, now });
-  const eth = prices.find((row) => row.asset === 'ETH-USD' && row.priceUsdMicros !== null);
+  const eth = prices.find((row) => row.asset === 'ETH-USD' && row.priceUsdMicros !== null && row.priceUsdMicros > 0n && !row.stale);
   if (eth?.priceUsdMicros) {
     ethHistory.push(eth.priceUsdMicros);
     if (ethHistory.length > HISTORY_LIMIT) ethHistory.shift();
@@ -121,10 +130,14 @@ export function currentIntelligence(now = Date.now()): IntelligenceSnapshot {
   if (!latest) {
     return { observedAt: 0, prices: [], gas: [], quotes: [], whales: [], social: null, history: ethHistory.map((value) => value.toString()), health: 'unavailable', missing: ['not_collected'] };
   }
-  const stale = now - latest.observedAt > STALE_MS;
+  const stale = now < latest.observedAt || now - latest.observedAt > STALE_MS;
   return stale ? {
     ...latest,
     health: 'degraded',
+    missing: [...new Set([...latest.missing, 'snapshot_stale'])],
+    gas: latest.gas.map((row) => ({ ...row, stale: true })),
+    whales: [],
+    social: null,
     prices: latest.prices.map((row) => ({ ...row, stale: true, executable: false })),
     quotes: latest.quotes.map((row) => ({ ...row, stale: true, executable: false })),
   } : latest;
