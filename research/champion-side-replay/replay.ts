@@ -33,7 +33,7 @@ function read(input:unknown):Row {
   requireEvidence(models.includes(r.model)&&r.formula==='standard-quadratic-0.07-v1','unverified_fee');
   return r;
 }
-function upperCost(price:number, contracts:number, direct:boolean) {
+export function upperCost(price:number, contracts:number, direct:boolean) {
   // One aggregate synthetic fill. Round the combined debit up on the recorded
   // lattice, with no rebate credit. No claims about fragmented fills.
   const n=BigInt(contracts),p=BigInt(price),quantum=direct?100n:10000n;
