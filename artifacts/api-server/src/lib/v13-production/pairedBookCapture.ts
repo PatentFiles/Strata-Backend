@@ -1,11 +1,12 @@
 // Passive only. No transport, credentials, SQL, timers or financial authority.
 // Prices are 1/10000 USD. Sizes are 1/100 contract. Persist only copied scalars.
+import {observationJoin,observeOpposite,type ObservationFrame,type ObservationScope} from "./oppositeObservation";
 import type { ReadonlyResearchBook } from "../forwardTestOrderbookDepth";
 import type { SequencedKalshiBook } from "../strataResearchMarketStreams";
 
 type Point = [number, number];
 type Side = "YES" | "NO";
-type Scope = {accountId:string; ownerId:string; releaseSha:string};
+type Scope = {accountId:string; ownerId:string; releaseSha:string; policyHash?:string};
 type Level = {priceDollars:string; availableContracts:string};
 type Final = {observedAtMs:number; bestBidDollars:string; bestAskDollars:string;
  bids:Level[]; asks:Level[]; fee:{cashRisk?:{side:Side;marketTicker:string}}};
@@ -14,8 +15,10 @@ type Mark = [seq:number, clock:number, sent:number, received:number];
 type Change = [...Mark, number, number];
 type Tail = {stream:SequencedKalshiBook; sid:number; before:Mark; changes:Change[]};
 type Window = {ticker:string; at:number; side:Side; tail?:Tail; gap?:string;
- final?:object; seen?:boolean};
-type Row = {execution_account_id:string;owner_user_id:string;release_commit_sha:string;
+ final?:object; seen?:boolean; link?:ObservationScope; invalid?:boolean;
+ outer?:{admitted:number;limit:number}; feeBoundary?:boolean;
+ comparison?:NonNullable<ReturnType<typeof observeOpposite>>};
+type Row = {policy_hash?:string|null;execution_account_id:string;owner_user_id:string;release_commit_sha:string;
  direct_source_id:string|null;stage:string;outcome:string;reason_code:string;
  market_ticker:string|null;direction:string|null;observed_at:string;facts:Record<string,unknown>};
 
@@ -172,19 +175,74 @@ function finish(w:Window,now:number){
   yesEndCount:end.YES.length,noEndCount:end.NO.length,observedThrough:last[3]};
 }
 
-/** Observe only a previously scoped Champion read. Do not keep the result, fee or scope. */
+/** Observe only a previously scoped Champion read. Keep only the scoped join fields until DISPATCH or eviction. */
 export function pairedFinalRead(source:{evaluationId:string;marketTicker:string;evaluatedAtMs:number},
- scope:()=>Scope, value:unknown) {
+ scope:()=>Scope, value:unknown, context?:{intentId:string;policyHash?:string}) {
  try{
   if(!windows.size||!enabled())return;
-  const {ownerId,accountId,releaseSha}=scope();
+  const {ownerId,accountId,releaseSha,policyHash}=scope();
   const w=windows.get(key(ownerId,accountId,releaseSha,source.evaluationId));
   if(!w)return;
-  if(w.seen){w.final=gap("multiple_final_reads");return;}
+  if(w.seen){delete w.comparison;w.final=gap("multiple_final_reads");return;}
   w.seen=true;
   if(w.ticker!==source.marketTicker||w.at!==source.evaluatedAtMs){w.final=gap("final_identity");return;}
+  if(context&&policyHash&&context.policyHash===policyHash){
+   w.link={ownerId,accountId,releaseSha,policyHash,evaluationId:source.evaluationId,intentId:context.intentId};
+  }
   try{w.final=finalBook(w,value as Final,Date.now());}catch{w.final=gap("invalid_final");}
  }catch{/* Optional reporting cannot replace the result or error of a real read. */}
+}
+
+// At most 64 pending sources. Match the exact account, release, evaluation and
+// intent in the already queued timing observer. No call to a venue or ledger.
+export function observePairedAdmission(e:Readonly<{
+ mode:string;stage:string;outcome:string;accountId:string;releaseCommitSha:string;
+ evaluationId?:string|null;intentId?:string|null;sourceAgeMs?:number;
+ finalBookAgeMs?:number;finalAskMicros?:number;pinnedLimitMicros?:number;
+}>){
+ if(!windows.size||!enabled()||e.mode!=="LIVE")return;
+ const boundary=e.stage==="final_fee_and_authorization";
+ if(!boundary&&e.stage!=="wire_source_admission")return;
+ const refuse=(w:Window)=>{w.invalid=true;delete w.comparison;};
+ let match:Window|undefined,ambiguous=false;
+ for(const w of windows.values()){
+  const s=w.link;
+  if(!s||s.accountId!==e.accountId||s.releaseSha!==e.releaseCommitSha||
+     s.intentId!==e.intentId)continue;
+  if(match||w.invalid||w.comparison||ambiguous){
+   if(match)refuse(match);
+   refuse(w);
+   ambiguous=true;continue;
+  }
+  match=w;
+ }
+ if(ambiguous||!match?.link)return;
+ // Direct Champion checks the clock twice. The completed fee wrapper
+ // separates the outer check from the one-use permit's final clock.
+ // Never infer readiness from either a lone check or an HTTP response.
+ if(boundary){
+  if(!match.outer||match.feeBoundary||e.outcome!=="completed"||
+     (e.evaluationId!=null&&e.evaluationId!==match.link.evaluationId))return refuse(match);
+  match.feeBoundary=true;
+  return;
+ }
+ if(e.evaluationId!==match.link.evaluationId||e.outcome!=="eligible"||
+    !integer(e.sourceAgeMs)||!integer(e.finalBookAgeMs)||
+    !integer(e.pinnedLimitMicros)||!integer(e.finalAskMicros))return refuse(match);
+ const f=match.final as ObservationFrame|undefined;
+ const admitted=match.at+e.sourceAgeMs;
+ if(f?.status!=="OBSERVED"||admitted>Date.now()||admitted-f.start!==e.finalBookAgeMs||
+    (match.side==="YES"?f.yesAsk:f.noAsk)*100!==e.finalAskMicros||
+    e.finalAskMicros>e.pinnedLimitMicros||e.pinnedLimitMicros%100!==0)return refuse(match);
+ if(!match.outer){
+  match.outer={admitted,limit:e.pinnedLimitMicros};
+  return;
+ }
+ if(!match.feeBoundary||match.outer.admitted>admitted||
+    match.outer.limit!==e.pinnedLimitMicros)return refuse(match);
+ const result=observeOpposite(observationJoin(match.link),match.ticker,match.at,match.side,admitted,e.pinnedLimitMicros/100,f);
+ if(!result)return refuse(match);
+ match.comparison=result;
 }
 
 function withCapture<T extends Row>(row:T,details:object):T{
@@ -220,7 +278,7 @@ export function withPairedBooks<T extends Row>(row:T,book?:ReadonlyResearchBook)
    }
    if(linked&&k&&(row.direction==="UP"||row.direction==="DOWN")&&at<=now&&now-at<=MAX_MS){
     const prior=windows.get(k);
-    if(prior){lose(prior,"duplicate_source");prior.final=gap("duplicate_source");prior.seen=true;}
+    if(prior){lose(prior,"duplicate_source");delete prior.comparison;prior.final=gap("duplicate_source");prior.seen=true;}
     else{
      const w:Window={ticker,at,side:row.direction==="UP"?"YES":"NO"};
      if(windows.size>=64)windows.delete(windows.keys().next().value!);
@@ -239,7 +297,9 @@ export function withPairedBooks<T extends Row>(row:T,book?:ReadonlyResearchBook)
       (w.side==="YES"?"UP":"DOWN")!==row.direction)return withCapture(row,gap("no_matching_source"));
    let tape:object;
    try{tape=finish(w,now);}catch{tape=gap("invalid_stream");}
-   return withCapture(row,{final:w.final??gap("no_final_read"),tape});
+   const comparison=w.comparison&&w.comparison.admissionMs<=at&&
+     row.policy_hash===w.link?.policyHash?w.comparison:undefined;
+   return withCapture(row,{final:w.final??gap("no_final_read"),tape,...(comparison?{comparison}:{})});
   }
   if(k&&(row.stage==="ENTRY_GATE"||row.stage==="PREPARE")&&row.outcome!=="QUALIFIED")windows.delete(k);
  }catch{/* Preserve the existing telemetry row. */}
