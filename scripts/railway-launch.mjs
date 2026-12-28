@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {heldWorkerSelected} from './held-worker-preflight.mjs';
+import {stoppedRenewalPort} from './railway-stopped-renewal.mjs';
 import {routeEnvironment} from './railway-api-routing.mjs';
 import {launchFailureReason} from './railway-preflight-connect.mjs';
 import {readFileSync} from 'node:fs';
@@ -58,7 +59,7 @@ export async function runChild(file,args,env){
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try{
-  const mode=process.argv[2];assert.ok(['api','check','feed-proof','market-reader-preflight','crypto'].includes(mode)&&process.argv.length===3);
+  const mode=process.argv[2];assert.ok(['api','check','stopped-renewal','feed-proof','market-reader-preflight','crypto'].includes(mode)&&process.argv.length===3);
   const build=JSON.parse(readFileSync(resolve(root,'artifacts/api-server/dist/build-manifest.json'),'utf8'));
   if(mode==='market-reader-preflight'){
    const {marketReaderPreflight}=await import('./railway-market-reader-preflight.mjs');
@@ -68,11 +69,22 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   }
   else {
   const verified=releaseEnvironment(process.env,build);
-  const env=mode==='feed-proof'?verified:routeEnvironment(verified,build);
-  const file=mode==='api'?'artifacts/api-server/dist/index.mjs':mode==='crypto'?'artifacts/api-server/dist/cryptoMain.mjs':mode==='check'?'scripts/railway-preflight.mjs':'artifacts/api-server/dist/operatorBrtiWorkerProofMain.mjs';
-  const args=mode==='feed-proof'?['--orders-disabled-worker-proof','--expected-sha',build.revision]:[];
-  console.log(JSON.stringify({event:'railway_runtime_source',revision:build.revision,fixedCommitPin:false,mode,workerStarted:false}));
-  process.exitCode=await runChild(file,args,env);
+  if(mode==='stopped-renewal'||(verified.STRATA_DIRECT_HELD_CASH_SHA&&verified.STRATA_STOPPED_SIGNER_SHA)){
+   assert.ok(mode==='check'||mode==='stopped-renewal');
+   stoppedRenewalPort(verified,build);
+  }
+  if(mode==='stopped-renewal'){
+   // Run the unchanged restricted, read-only replacement checks before boot.
+   // A failed preflight must never open either reader or fall back to the API.
+   assert.equal(await runChild('scripts/railway-preflight.mjs',[],verified),0);
+   process.exitCode=await runChild('artifacts/api-server/dist/stoppedRenewalMain.mjs',[],verified);
+  }else{
+   const env=mode==='feed-proof'?verified:routeEnvironment(verified,build);
+   const file=mode==='api'?'artifacts/api-server/dist/index.mjs':mode==='crypto'?'artifacts/api-server/dist/cryptoMain.mjs':mode==='check'?'scripts/railway-preflight.mjs':'artifacts/api-server/dist/operatorBrtiWorkerProofMain.mjs';
+   const args=mode==='feed-proof'?['--orders-disabled-worker-proof','--expected-sha',build.revision]:[];
+   console.log(JSON.stringify({event:'railway_runtime_source',revision:build.revision,fixedCommitPin:false,mode,workerStarted:false}));
+   process.exitCode=await runChild(file,args,env);
+  }
   }
  }catch(error){console.error(JSON.stringify({event:'railway_image_identity_or_runtime_failed',reason:launchFailureReason(error)}));process.exitCode=1;}
 }
