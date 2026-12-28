@@ -84,8 +84,12 @@ export function readKalshiBrtiShadowStatus(now=Date.now()):ReferenceState {
 export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{stop:()=>void}{
   if(started||!enabled(env))return {stop:()=>{}};
   started=true;stopped=false;
-  const wantFast=env.STRATA_CF_BRTI_5HZ_SHADOW_ENABLED==="true";
-  fastState=wantFast?"SUBSCRIBING":"DISABLED";
+  const requestedFast=env.STRATA_CF_BRTI_5HZ_SHADOW_ENABLED==="true";
+  // A later settlement reconnect must not retry a refused fast subscription.
+  let fastDenied=false;
+  // Unlike the display state, this latch survives queued frames during close.
+  let settlementDenied=false;
+  fastState=requestedFast?"SUBSCRIBING":"DISABLED";
   const apiKey=env.KALSHI_INDEX2_API_KEY_ID?.trim();
   const pem=env.KALSHI_INDEX2_PRIVATE_KEY?.trim().replaceAll("\\n","\n");
   if(!apiKey||!pem||!/^[-\w]{8,128}$/.test(apiKey)){
@@ -96,11 +100,12 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
   // The Node >=22 native Undici WebSocket accepts a headers-only init object.
   let closeDecisions:(()=>void)|undefined;
   const connect=()=>{
-    if(stopped)return;
+    if(stopped||settlementDenied)return;
+    const wantFast=requestedFast&&!fastDenied;
     state="CONNECTING";lastFrame=null;lastIndex=null;
     lastReceivedAtMs=null;
     lastFast=null;fastSid=null;lastFastSeq=null;
-    fastState=wantFast?"SUBSCRIBING":"DISABLED";
+    fastState=fastDenied?"UNAVAILABLE":wantFast?"SUBSCRIBING":"DISABLED";
     lastError=null;connectionEstablishedAtMs=null;
     try{
       const key=createPrivateKey(pem);
@@ -122,19 +127,47 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
       }});
       socket=ws;
       let decisions:ReturnType<typeof openDecisionBrtiConnection>|undefined;
+      let retiring=false;
+      const denySettlement=(reason:string)=>{
+        settlementDenied=true;
+        retiring=true;
+        decisions?.close();
+        state="NO_ENTITLEMENT";lastFrame=null;lastIndex=null;lastReceivedAtMs=null;
+        lastFast=null;fastState=fastDenied?"UNAVAILABLE":wantFast?"DEGRADED":"DISABLED";
+        genericError(reason);
+        try{ws.close();}catch{/* retry close on the watchdog */}
+      };
+      const corruptFrame=()=>{
+        if(!decisions||fastDenied||retiring)return;
+        // Closing only the publisher would leave it permanently detached on
+        // a healthy-looking socket. Invalidate immediately, then use the same
+        // authenticated reconnect/backoff as any other transport failure.
+        retiring=true;
+        decisions.close();
+        fastState="DEGRADED";lastFast=null;fastLastError="fast_brti_invalid_envelope";
+        try{ws.close();}catch{/* retry close on the watchdog */}
+      };
       const startedAt=Date.now();
       const watchdog=setInterval(()=>{
         if(stopped||socket!==ws)return;
-        if(brtiStreamTimedOut(lastReceivedAtMs,startedAt,Date.now())){
+        if(retiring){try{ws.close();}catch{}return;}
+        const now=Date.now();
+        if(brtiStreamTimedOut(lastReceivedAtMs,startedAt,now)){
           decisions?.close();
           genericError("brti_verified_tick_timeout");
           try{ws.close()}catch{/* reconnect remains fail closed */}
+        }else if(decisions&&!fastDenied&&fastState!=="UNAVAILABLE"&&fastState!=="DEGRADED"&&
+          brtiStreamTimedOut(decisions.lastVerifiedAtMs,startedAt,now)){
+          // Never recycle a healthy 1 Hz settlement connection for isolated
+          // 5 Hz silence. Require new, continuous publisher proof to recover.
+          fastState="DEGRADED";lastFast=null;fastLastError="fast_brti_verified_tick_timeout";
+          console.warn("[brti-shadow] fast_brti_verified_tick_timeout");
         }
       },3000);
       activeWatchdog=watchdog;
       watchdog.unref?.();
       ws.addEventListener("open",()=>{
-        if(stopped||socket!==ws)return;
+        if(stopped||socket!==ws||settlementDenied||retiring)return;
         state="CONNECTED";connectionEstablishedAtMs=Date.now();
         try{
           ws.send(JSON.stringify({id:1,cmd:"subscribe",params:{
@@ -154,24 +187,42 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
         }
       });
       ws.addEventListener("message",(event)=>{
-        if(stopped||socket!==ws)return;
+        if(stopped||socket!==ws||settlementDenied)return;
         const receivedAtMs=Date.now();
-        if(typeof event.data!=="string"||event.data.length>32_768){decisions?.close();return;}
+        if(typeof event.data!=="string"||event.data.length>32_768){corruptFrame();return;}
         let frame:unknown;
-        try{frame=JSON.parse(event.data)}catch{decisions?.close();return;}
-        if(!obj(frame)){decisions?.close();return;}
+        try{frame=JSON.parse(event.data)}catch{corruptFrame();return;}
+        if(!obj(frame)){corruptFrame();return;}
+        // A refusal already in flight must still win if a corrupt envelope
+        // triggered close first. Never accept positive evidence while retiring.
+        if(frame.type==="error"){
+          if(requestedFast&&(frame.id===3||frame.id===4)){
+            decisions?.close();fastDenied=true;
+            fastState="UNAVAILABLE";lastFast=null;
+            fastLastError="fast_cf_benchmark_subscription_refused";return;
+          }
+          denySettlement("cf_benchmark_subscription_error");return;
+        }
+        if(frame.type==="cfbenchmarks_value_indexlist"&&obj(frame.msg)&&
+          (!Array.isArray(frame.msg.index_ids)||!frame.msg.index_ids.includes("BRTI"))){
+          denySettlement("brti_index_not_entitled");return;
+        }
+        if(wantFast&&frame.type==="cfbenchmarks_value_5hz_indexlist"&&frame.sid===fastSid&&obj(frame.msg)&&
+          (!Array.isArray(frame.msg.index_ids)||!frame.msg.index_ids.includes("BRTI"))){
+          decisions?.close();fastDenied=true;
+          fastState="UNAVAILABLE";fastLastError="fast_brti_not_entitled";lastFast=null;return;
+        }
+        if(retiring)return;
         // Parse the provider value once. Advisory display can report an individual
         // verified tick after a gap; the decision channel requires continuity.
         const parsedFast=wantFast&&frame.type==="cfbenchmarks_value_5hz"
           ?parseKalshiFastBrtiTick(frame,receivedAtMs):undefined;
         decisions?.observe(frame,receivedAtMs,parsedFast);
-        if(frame.type==="error"){
-          if(wantFast&&(frame.id===3||frame.id===4)){
-            fastState="UNAVAILABLE";lastFast=null;
-            fastLastError="fast_cf_benchmark_subscription_refused";return;
-          }
-          state="NO_ENTITLEMENT";genericError("cf_benchmark_subscription_error");
-          ws.close();return;
+        // A duplicate grant, invalid subscription identity or unsubscribe can
+        // retire the publisher independently of the 1 Hz settlement channel.
+        if(decisions?.closed&&!fastDenied){
+          fastState="UNAVAILABLE";lastFast=null;
+          fastLastError??="fast_brti_publisher_closed";
         }
         if(frame.type==="subscribed"&&obj(frame.msg)&&frame.msg.channel==="cfbenchmarks_value"){
           const sid=frame.msg.sid;
@@ -181,6 +232,10 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
           }}));}
           catch{decisions?.close();genericError("brti_indexlist_send_failed");try{ws.close()}catch{}}
           return;
+        }
+        if(fastDenied||decisions?.closed){
+          if(frame.type==="cfbenchmarks_value_5hz"||frame.type==="cfbenchmarks_value_5hz_indexlist"||
+            (frame.type==="subscribed"&&obj(frame.msg)&&frame.msg.channel==="cfbenchmarks_value_5hz"))return;
         }
         if(wantFast&&frame.type==="subscribed"&&obj(frame.msg)&&
            frame.msg.channel==="cfbenchmarks_value_5hz"){
@@ -196,14 +251,13 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
         }
         if(wantFast&&frame.type==="cfbenchmarks_value_5hz_indexlist"&&obj(frame.msg)){
           if(frame.sid!==fastSid)return;
-          if(!Array.isArray(frame.msg.index_ids)||!frame.msg.index_ids.includes("BRTI")){
-            fastState="UNAVAILABLE";fastLastError="fast_brti_not_entitled";lastFast=null;
-          }else{
-            fastState="CONFIRMED";fastLastError=null;
-          }
+          fastState="CONFIRMED";fastLastError=null;
           return;
         }
         if(wantFast&&frame.type==="cfbenchmarks_value_5hz"){
+          if(fastState==="DEGRADED"&&decisions?.lastVerifiedAtMs===receivedAtMs){
+            fastState="CONFIRMED";fastLastError=null;lastFastSeq=null;
+          }
           if(fastState!=="CONFIRMED"||frame.sid!==fastSid)return;
           const seq=frame.seq;
           if(typeof seq!=="number"||!Number.isSafeInteger(seq)||seq<1)return;
@@ -225,10 +279,6 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
           return;
         }
         if(frame.type==="cfbenchmarks_value_indexlist"&&obj(frame.msg)){
-          if(!Array.isArray(frame.msg.index_ids)||!frame.msg.index_ids.includes("BRTI")){
-            decisions?.close();state="NO_ENTITLEMENT";genericError("brti_index_not_entitled");
-            ws.close();return;
-          }
           state="BRTI_CONFIRMED";lastError=null;
           console.info("[brti-shadow] BRTI index entitlement confirmed; read-only observer");
           return;
@@ -253,7 +303,14 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
           lastError=parsed.reason;
         }
       });
-      ws.addEventListener("error",()=>{if(socket===ws){decisions?.close();genericError("websocket_transport_error");}});
+      ws.addEventListener("error",()=>{
+        if(socket!==ws||stopped||settlementDenied)return;
+        decisions?.close();
+        if(wantFast&&!fastDenied){fastState="DEGRADED";lastFast=null;}
+        genericError("websocket_transport_error");
+        retiring=true;
+        try{ws.close();}catch{/* retry on the watchdog */}
+      });
       ws.addEventListener("close",()=>{
         clearInterval(watchdog);
         if(activeWatchdog===watchdog)activeWatchdog=null;
@@ -261,16 +318,17 @@ export function startKalshiBrtiShadowFeed(env:NodeJS.ProcessEnv=process.env):{st
         decisions?.close();
         socket=null;lastFrame=null;lastIndex=null;
         lastFast=null;fastSid=null;lastFastSeq=null;
-        fastState=wantFast?"DEGRADED":"DISABLED";connectionEstablishedAtMs=null;
+        fastState=fastDenied?"UNAVAILABLE":wantFast?"DEGRADED":"DISABLED";connectionEstablishedAtMs=null;
         if(stopped)return;
         // Explicit provider denial is terminal until the next operator-approved
         // deployment. Do not hammer the credential or bypass entitlement.
-        if(state==="NO_ENTITLEMENT")return;
+        if(settlementDenied)return;
         state="DISCONNECTED";
         reconnectTimer=setTimeout(connect,RECONNECT_MS);
         reconnectTimer.unref?.();
       });
     }catch{
+      if(stopped||settlementDenied)return;
       state="DISCONNECTED";genericError("websocket_setup_refused");
       reconnectTimer=setTimeout(connect,RECONNECT_MS);
       reconnectTimer.unref?.();

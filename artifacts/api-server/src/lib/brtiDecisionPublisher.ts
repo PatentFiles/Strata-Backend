@@ -107,6 +107,8 @@ export function openDecisionBrtiConnection() {
   let sid: number | null = null;
   let seq = 0;
   let prior: FastBrtiTick | null = null;
+  // Per-connection watchdog clock only. This is never a reusable decision event.
+  let lastVerifiedAtMs: number | null = null;
 
   const breakContinuity = () => {
     invalidate();
@@ -164,7 +166,10 @@ export function openDecisionBrtiConnection() {
     const event: DecisionBrtiEvent = Object.freeze({...tick, generation: generation.generation,
       continuity: generation.continuity, sid, seq: sequence});
     const now = Date.now();
-    if (now - event.sourceTimestampMs <= MAX_AGE_MS) lastEligibleDecisionTick = event;
+    if (now - event.sourceTimestampMs <= MAX_AGE_MS) {
+      lastEligibleDecisionTick = event;
+      lastVerifiedAtMs = receivedAtMs;
+    }
     for (const waiter of pending) {
       if (now >= waiter.expires) { waiter.finish(Error("brti_decision_timeout")); continue; }
       if (event.sourceTimestampMs <= waiter.after || now - event.sourceTimestampMs > MAX_AGE_MS) continue;
@@ -173,5 +178,6 @@ export function openDecisionBrtiConnection() {
       waiter.finish(event);
     }
   };
-  return {observe, close};
+  return {observe, close, get closed() { return active !== generation; },
+    get lastVerifiedAtMs() { return lastVerifiedAtMs; }};
 }

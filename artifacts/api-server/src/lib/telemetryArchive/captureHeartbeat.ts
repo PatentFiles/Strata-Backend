@@ -11,7 +11,11 @@ export function startTelemetryCaptureHeartbeat(env:NodeJS.ProcessEnv=process.env
  if(!env.DATABASE_URL)throw Error('telemetry_heartbeat_database_missing');
  const instance=randomUUID();
  const db=new pg.Pool({...poolConfig(env.DATABASE_URL,env),max:1,
-  connectionTimeoutMillis:1500,idleTimeoutMillis:10_000});
+  connectionTimeoutMillis:1500,idleTimeoutMillis:10_000,
+  statement_timeout:3000,query_timeout:5000});
+ const warn=(reason:string)=>{try{console.warn(reason);}catch{/* advisory only */}};
+ // Idle-client errors arrive outside the individual query's promise.
+ db.on('error',()=>warn('strata_telemetry_capture_pool_error'));
  let busy=false,stopping=false;
  const report=async()=>{
   if(busy||stopping)return;busy=true;
@@ -24,13 +28,16 @@ export function startTelemetryCaptureHeartbeat(env:NodeJS.ProcessEnv=process.env
   }catch{
    // A failed heartbeat is an explicit monitoring-gap signal in service logs.
    // It is not permission to mark the capture stream complete.
-   console.warn('strata_telemetry_capture_heartbeat_failed');
+   warn('strata_telemetry_capture_heartbeat_failed');
   }finally{busy=false;}
  };
  const timer=setInterval(()=>{void report();},30_000);timer.unref();
  return {enabled:true as const,async stop(){
   stopping=true;clearInterval(timer);
   // Never extend the trading shutdown's safety deadline for advisory metrics.
-  await Promise.race([db.end(),new Promise<void>(r=>setTimeout(r,1000))]);
+  let shutdownTimer:ReturnType<typeof setTimeout>|undefined;
+  try{await Promise.race([db.end(),new Promise<void>(r=>{shutdownTimer=setTimeout(r,1000);})]);}
+  catch{warn('strata_telemetry_capture_pool_stop_failed');}
+  finally{if(shutdownTimer)clearTimeout(shutdownTimer);}
  }};
 }
