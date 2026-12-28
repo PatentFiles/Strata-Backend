@@ -1,3 +1,4 @@
+import {observePairedAdmission} from "./pairedBookCapture";
 import {isPrepareReadTiming,type PrepareReadTiming} from './prepareReadTiming';
 import {isEntrySizingDiagnostics,type EntrySizingDiagnostics} from "./entrySizingDiagnostics";
 import {isFeeAuthorityTiming,type FeeAuthorityTiming} from "../strata/feeAuthorityTiming";
@@ -94,6 +95,10 @@ export function beginExecutionStage(observer:TimingObserver|null,stage:Execution
    // In particular, never invoke user/logger code between the last freshness
    // check and synchronous raw HTTP. No observer promise is awaited.
    queueMicrotask(()=>{
+    // Consume only the frozen observation, off the synchronous send path.
+    if(captured.stage==="wire_source_admission"||captured.stage==="final_fee_and_authorization"){
+     try{observePairedAdmission(captured);}catch{/* Never interfere with the original observer. */}
+    }
     try{const pending=observer(captured);if(pending)void Promise.resolve(pending).catch(()=>{});}
     catch{/* Observers have no execution authority. */}
    });

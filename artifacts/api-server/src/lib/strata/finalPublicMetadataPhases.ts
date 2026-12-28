@@ -37,7 +37,7 @@ export class FinalPublicMetadataPhases implements FinalPublicMetadataHooks {
  async finalMarket<T>(context:FinalPublicMetadataContext,operation:()=>Promise<T>):Promise<T>{
   try{
    const result=await this.contexts.run(context,operation);
-   pairedFinalRead(context.source,this.scope,result);
+   pairedFinalRead(context.source,this.scope,result,context);
    return result;
   }finally{this.finishPhase(context.intentId,'FINAL_MARKET',context.invocation);}
  }
