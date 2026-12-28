@@ -122,6 +122,10 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
     async quiesce() {
       started.clear();
       await stopLoadedWorker();
+      // Quiescence is used for shutdown and must include in-flight database
+      // work. Ordinary STOP remains nonblocking: it can be requested by the
+      // running cycle itself when the saved stake is exhausted.
+      await loop;
       return { stopped: true, managingExposure: false };
     },
   };
