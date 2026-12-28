@@ -14,6 +14,7 @@ import { qualifyToken } from '../lib/crypto/tokenSafety';
 import { valuePortfolio } from '../lib/crypto/valuation';
 import { cryptoWorkerStatus, startCryptoIntelligenceWorker } from '../lib/crypto/worker';
 import { walkForwardMomentum } from '../lib/crypto/validation';
+import { quantSwarmReport } from '../lib/crypto/swarm';
 
 async function modeledArb(): Promise<ArbQuote | null> {
   const snapshot = currentIntelligence();
@@ -93,7 +94,8 @@ export function createCryptoPublicRouter(): IRouter {
   });
   router.get('/strategies', async (_req, res) => {
     const signals = await currentSignals();
-    res.json({ modeled: true, executed: false, labels: CRYPTO_STRATEGY_LABELS, signals, profitabilityClaimed: false });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ modeled: true, executed: false, labels: CRYPTO_STRATEGY_LABELS, signals, swarm: quantSwarmReport(currentIntelligence(), signals), profitabilityClaimed: false });
   });
   return router;
 }

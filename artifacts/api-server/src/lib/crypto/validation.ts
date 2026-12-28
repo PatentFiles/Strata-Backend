@@ -16,7 +16,7 @@ export interface WalkForwardReport {
 }
 
 export function walkForwardMomentum(prices: bigint[], feeBps = 15): WalkForwardReport {
-  if (prices.length < 12) {
+  if (prices.length < 12 || prices.some((price) => price <= 0n) || !Number.isSafeInteger(feeBps) || feeBps < 0 || feeBps > 10_000) {
     return { samples: prices.length, trades: 0, netExpectancyMicros: '0', winRateBps: 0, maxDrawdownBps: 0, turnover: 0, buyAndHoldMicros: '0', noTradeMicros: '0', lookaheadPrevented: true, profitabilityClaimed: false };
   }
   let equity = 1_000_000n;
