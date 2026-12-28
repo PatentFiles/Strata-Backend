@@ -261,13 +261,23 @@ export async function persistStrikeLiveDecision(input: StrikeLiveDecisionInput, 
   }
 }
 
+let nextHeartbeatWarningMs = 0;
+export function warnUnconfirmedStrikeHeartbeat() {
+  const now = Date.now();
+  if (now < nextHeartbeatWarningMs) return;
+  nextHeartbeatWarningMs = now + 60_000;
+  try { console.warn("strike_lease_heartbeat_unconfirmed"); }
+  catch { /* Optional monitoring cannot interrupt exposure management. */ }
+}
+
 export async function heartbeatStrikeLease(db: Query, ownerId: string, accountId: string): Promise<void> {
   try {
-    await db.query(`UPDATE private.kalshi_account_worker_lease
+    const result = await db.query(`UPDATE private.kalshi_account_worker_lease
       SET heartbeat_at=clock_timestamp()
       WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND state='owned' AND arm_requested=true AND account_kill=false`,
     [accountId, ownerId]);
+    if (result.rowCount !== 1) warnUnconfirmedStrikeHeartbeat();
   } catch {
-    // Heartbeat is monitoring evidence. A missing lease table must not stop evaluation.
+    warnUnconfirmedStrikeHeartbeat();
   }
 }

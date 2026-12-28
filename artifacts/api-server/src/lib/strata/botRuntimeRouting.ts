@@ -9,7 +9,7 @@ const unavailableStrike:PersonalSessionControl={isScheduled:()=>false,start:asyn
  stop:async()=>({workerStopped:true,managingExposure:false}),stopOwner:async()=>({workerStopped:true,managingExposure:false}),
  quiesce:async()=>({stopped:true,managingExposure:false})};
 export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessionControl,warren:PersonalSessionControl,
- strike:PersonalSessionControl=unavailableStrike,v5Data:PersonalSessionControl=unavailableStrike):PersonalSessionControl{
+ strike:PersonalSessionControl & {hasPendingRecovery?():boolean}=unavailableStrike,v5Data:PersonalSessionControl=unavailableStrike):PersonalSessionControl{
  const engines=[champion,warren,strike,v5Data] as const,pending=new Map<string,Pending>();
  let closing=false;const ownerStops=new Map<string,number>();
  const active=(owner:string,account:string)=>engines.filter(e=>e.isScheduled(owner,account));
@@ -43,6 +43,9 @@ export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessio
    if(pin&&pin.owner!==input.userId)return {workerStopped:false,managingExposure:false};
    if(pin)pin.cancelled=true;
    const targets=new Set(active(input.userId,input.accountId));if(pin?.engine)targets.add(pin.engine);
+   // A pending STRIKE recovery cannot identify scheduled owners until its read
+   // returns. Let that engine fence this exact owner/account before reporting idle.
+   if(!targets.size&&strike.hasPendingRecovery?.())targets.add(strike);
    if(!targets.size)return {workerStopped:true,managingExposure:false};
    const results=await Promise.all([...targets].map(e=>e.stop(input)));
    return {workerStopped:results.every(r=>r.workerStopped),managingExposure:results.some(r=>r.managingExposure===true)};

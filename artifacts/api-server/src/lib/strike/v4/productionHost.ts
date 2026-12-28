@@ -57,6 +57,7 @@ function refusal(reason: string, market: {
  * come from the independent rolling buffer. Missing fees, books, or BRTI abstain.
  * No Coinbase substitution. ARM/START/STOP never clear genuine market history. */
 export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env, exchangeFor?: (account: StrikeWorkerAccount) => Promise<{ exchange: Exchange; identity: Identity } | null>): StrikeWorkerHost {
+  let nextLookupWarningMs = 0;
   return {
     now: () => Date.now(),
     async accounts() {
@@ -71,7 +72,14 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
             AND s.execution_account_id = ANY($1::text[])`, [scheduled.map(row => row.accountId)])).rows;
         return rows.map(row => ({ accountId: String(row.execution_account_id), ownerId: String(row.owner_user_id), policyHash: String(row.policy_hash) }));
       } catch {
-        return [];
+        // Stay idle and retry at the normal cadence. Never log query details or
+        // heartbeat an account whose current selection could not be verified.
+        const now = Date.now();
+        if (now >= nextLookupWarningMs) {
+          nextLookupWarningMs = now + 60_000;
+          try { console.warn("STRIKE_ACCOUNT_LOOKUP_FAILED"); } catch { /* advisory only */ }
+        }
+        return null;
       }
     },
     custody(account) {

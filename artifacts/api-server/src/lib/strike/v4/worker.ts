@@ -7,7 +7,7 @@ import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgre
 import { strikeRiskClockRefusalFacts } from "./riskClock";
 import {stakeFloorReached} from "./stakeBudget";
 import {
-  heartbeatStrikeLease, noteStrikeAccountMonitor, persistStrikeLiveDecision, strikeDecisionOutcome, strikeReasonCode,
+  heartbeatStrikeLease, warnUnconfirmedStrikeHeartbeat, noteStrikeAccountMonitor, persistStrikeLiveDecision, strikeDecisionOutcome, strikeReasonCode,
 } from "./strikeLiveDecision";
 import { PARAMETER_HASH, STRIKE } from "./spec";
 
@@ -24,7 +24,8 @@ export type StrikeWorkerObservation =
 
 export type StrikeWorkerHost = {
   now(): number;
-  accounts(): Promise<StrikeWorkerAccount[]>;
+  /** An empty selection is verified. A failed lookup returns null. */
+  accounts(): Promise<StrikeWorkerAccount[] | null>;
   custody(account: StrikeWorkerAccount): PostgresStrikeCustody;
   observe(account: StrikeWorkerAccount, nowMs: number): Promise<StrikeWorkerObservation>;
   settle(account: StrikeWorkerAccount, custody: PostgresStrikeCustody, observation: Extract<StrikeWorkerObservation, { ok: true }>): Promise<string>;
@@ -115,7 +116,7 @@ async function record(account: StrikeWorkerAccount, input: {
     const { pool } = await import("@workspace/db");
     await heartbeatStrikeLease(pool, account.ownerId, account.accountId);
   } catch {
-    // Isolated unit tests may evaluate without a database. Production still heartbeats.
+    if (input.env.NODE_ENV === "production") warnUnconfirmedStrikeHeartbeat();
   }
 }
 
@@ -125,9 +126,10 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
   reason: string; ordersSubmitted: number; accounts: number;
 }> {
   if (!strikeExecutionAuthorized(env)) return { reason: "STRIKE_LIVE_DISABLED", ordersSubmitted: 0, accounts: 0 };
-  const accounts = await host.accounts();
+  const selection = await host.accounts();
+  const accounts = selection ?? [];
   let ordersSubmitted = 0;
-  let reason = accounts.length ? "NO_ACTION" : "NO_SELECTED_ACCOUNT";
+  let reason = selection === null ? "STRIKE_ACCOUNT_LOOKUP_FAILED" : accounts.length ? "NO_ACTION" : "NO_SELECTED_ACCOUNT";
   for (const account of accounts) {
     if (!strikeOwnerAllowed(account.ownerId, env)) {
       reason = "OWNER_NOT_ALLOWED";
@@ -321,15 +323,20 @@ export async function runStrikeWorkerLoop(host: StrikeWorkerHost, options: {
   const intervalMs = options.intervalMs ?? 1_000;
   const maxCycles = options.maxCycles ?? Number.POSITIVE_INFINITY;
   let cycles = 0;
+  // Count cycle reports only. A submission can still have an unknown ACK.
+  // A thrown cycle may have submitted before failure, so flag incomplete totals.
+  let ordersSubmitted = 0, incompleteCycles = 0;
   while (state?.running && cycles < maxCycles && strikeExecutionAuthorized(env)) {
     try {
-      await runStrikeWorkerCycle(host, env);
+      const result = await runStrikeWorkerCycle(host, env);
+      ordersSubmitted += result.ordersSubmitted;
     } catch {
+      incompleteCycles++;
       // One failed cycle must not stop continuous evaluation of later markets.
       if (state) state = { ...state, lastReason: "STRIKE_CYCLE_FAILED" };
       try {
         const accounts = await host.accounts();
-        for (const account of accounts) {
+        for (const account of accounts ?? []) {
           await record(account, { nowMs: host.now(), reason: "STRIKE_CYCLE_FAILED", phase: "ERROR", evaluated: false, env });
         }
       } catch {
@@ -339,7 +346,7 @@ export async function runStrikeWorkerLoop(host: StrikeWorkerHost, options: {
     cycles++;
     if (cycles < maxCycles && state?.running) await new Promise(resolve => setTimeout(resolve, intervalMs));
   }
-  return { cycles, ordersSubmitted: 0 as const };
+  return { cycles, ordersSubmitted, incompleteCycles };
 }
 
 export function startStrikeRuntimeIfAuthorized(env: NodeJS.ProcessEnv = process.env, host?: StrikeWorkerHost) {
