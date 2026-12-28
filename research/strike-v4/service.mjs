@@ -99,25 +99,44 @@ const server = createServer((req, res) => {
 
 server.listen(port, '0.0.0.0');
 
-function startBrtiWorker() {
-  const worker = new Worker(new URL('./brtiWorker.mjs', import.meta.url), {
-    workerData: {
-      root,
-      origin: process.env.STRIKE_BRTI_ORIGIN,
-      token: process.env.STRIKE_BRTI_EXPORT_TOKEN,
-    },
-  });
-  worker.on('message', stats => {
-    if (!stats || typeof stats !== 'object') return;
-    if (Number.isFinite(stats.brtiCycles)) brtiCycles = stats.brtiCycles;
-    if (Number.isFinite(stats.brtiPollFailures)) brtiPollFailures = stats.brtiPollFailures;
-    if (Number.isFinite(stats.brtiDuplicatesSkipped)) brtiDuplicatesSkipped = stats.brtiDuplicatesSkipped;
-  });
-  worker.on('exit', code => {
-    if (code === 0) return;
+function startBrtiWorker(delay = 1_000) {
+  // The sampler runs forever. Even a zero exit ends coverage unexpectedly.
+  // Keep cumulative diagnostics and retry only after the old thread has exited.
+  const previous = { brtiCycles, brtiPollFailures, brtiDuplicatesSkipped };
+  const retry = () => {
     brtiPollFailures++;
-    setTimeout(startBrtiWorker, 1_000);
+    console.warn('strike_recorder_brti_worker_unavailable');
+    setTimeout(() => startBrtiWorker(Math.min(30_000, delay * 2)), delay);
+  };
+  let worker;
+  try {
+    worker = new Worker(new URL('./brtiWorker.mjs', import.meta.url), {
+      workerData: {
+        root,
+        origin: process.env.STRIKE_BRTI_ORIGIN,
+        token: process.env.STRIKE_BRTI_EXPORT_TOKEN,
+      },
+    });
+  } catch {
+    retry();
+    return;
+  }
+  // An unhandled worker error would terminate the recorder before its exit
+  // listener could recover. Do not log exception text or count the exit twice.
+  let failed = false;
+  worker.on('error', () => { failed = true; });
+  worker.on('message', stats => {
+    if (failed || !stats || typeof stats !== 'object') return;
+    if (Number.isSafeInteger(stats.brtiCycles) && stats.brtiCycles > 0) {
+      brtiCycles = previous.brtiCycles + stats.brtiCycles;
+      delay = 1_000;
+    }
+    if (Number.isSafeInteger(stats.brtiPollFailures) && stats.brtiPollFailures >= 0)
+      brtiPollFailures = previous.brtiPollFailures + stats.brtiPollFailures;
+    if (Number.isSafeInteger(stats.brtiDuplicatesSkipped) && stats.brtiDuplicatesSkipped >= 0)
+      brtiDuplicatesSkipped = previous.brtiDuplicatesSkipped + stats.brtiDuplicatesSkipped;
   });
+  worker.once('exit', retry);
 }
 
 async function run() {
