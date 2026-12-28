@@ -5,6 +5,7 @@ import { digest } from "./spec";
 
 /** Same source set the recorder hashes. Hashed engine files stay frozen. */
 export const STRIKE_IMPLEMENTATION_INPUTS = [
+  "src/lib/strike/v4/cashReservation.ts",
   "src/lib/strike/v4/economics.ts",
   "src/lib/strike/v4/engine.ts",
   "src/lib/strike/v4/lifecycle.ts",

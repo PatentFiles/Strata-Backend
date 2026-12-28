@@ -1,4 +1,5 @@
-import { cashReservation, type FeeEvidence } from "../../warren-value/v3/fees";
+import { type FeeEvidence } from "../../warren-value/v3/fees";
+import { cashReservation } from "./cashReservation";
 import { clientOrderId, type LifecycleScope, type OrderIntent } from "./lifecycle";
 import { PARAMETER_HASH, STRIKE } from "./spec";
 
