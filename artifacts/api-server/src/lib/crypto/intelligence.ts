@@ -55,7 +55,10 @@ function usdMicros(amount: string): bigint | null {
 async function coinbaseSpot(pair: string, fetchImpl: typeof fetch, now: number): Promise<PriceObservation> {
   try {
     const response = await fetchImpl(`https://api.coinbase.com/v2/prices/${pair}/spot`, { signal: AbortSignal.timeout(8000) });
-    if (!response.ok) throw new Error('coinbase_unavailable');
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new Error('coinbase_unavailable');
+    }
     const body = await response.json() as { data?: { amount?: string } };
     const micros = body.data?.amount ? usdMicros(body.data.amount) : null;
     return { asset: pair, chainId: null, priceUsdMicros: micros, source: 'coinbase-public-spot', observedAt: now, stale: micros === null, executable: false };
@@ -79,7 +82,18 @@ async function gasFor(chainId: number, now: number): Promise<GasObservation> {
   };
 }
 
-export async function collectIntelligence(opts?: { fetchImpl?: typeof fetch; now?: number }): Promise<IntelligenceSnapshot> {
+let publicSweep: Promise<IntelligenceSnapshot> | undefined;
+export function collectIntelligence(opts?: { fetchImpl?: typeof fetch; now?: number }): Promise<IntelligenceSnapshot> {
+  // Only the default, public poll is common to the worker and cold HTTP reads.
+  // Never mix injected providers or clocks with the shared poll.
+  if (opts) return collectSnapshot(opts);
+  if (!publicSweep) publicSweep = collectSnapshot()
+    .then(() => currentIntelligence())
+    .finally(() => { publicSweep = undefined; });
+  return publicSweep;
+}
+
+async function collectSnapshot(opts?: { fetchImpl?: typeof fetch; now?: number }): Promise<IntelligenceSnapshot> {
   const now = opts?.now ?? Date.now();
   const fetchImpl = opts?.fetchImpl ?? fetch;
   const prices = await Promise.all([
@@ -121,10 +135,12 @@ export function currentIntelligence(now = Date.now()): IntelligenceSnapshot {
   if (!latest) {
     return { observedAt: 0, prices: [], gas: [], quotes: [], whales: [], social: null, history: ethHistory.map((value) => value.toString()), health: 'unavailable', missing: ['not_collected'] };
   }
-  const stale = now - latest.observedAt > STALE_MS;
+  const age = now - latest.observedAt;
+  const stale = !Number.isFinite(age) || age < 0 || age > STALE_MS;
   return stale ? {
     ...latest,
-    health: 'degraded',
+    health: latest.health === 'unavailable' ? 'unavailable' : 'degraded',
+    gas: latest.gas.map((row) => ({ ...row, stale: true })),
     prices: latest.prices.map((row) => ({ ...row, stale: true, executable: false })),
     quotes: latest.quotes.map((row) => ({ ...row, stale: true, executable: false })),
   } : latest;
@@ -137,5 +153,5 @@ export function replaceIntelligence(snapshot: IntelligenceSnapshot): void {
 }
 
 export function executablePrice(observation: PriceObservation, now = Date.now()): boolean {
-  return observation.executable && !observation.stale && observation.priceUsdMicros !== null && now - observation.observedAt <= STALE_MS;
+  return observation.executable && !observation.stale && observation.priceUsdMicros !== null && now >= observation.observedAt && now - observation.observedAt <= STALE_MS;
 }

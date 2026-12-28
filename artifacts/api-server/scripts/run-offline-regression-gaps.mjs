@@ -12,6 +12,7 @@ const stub = join(root, "database-stub.ts");
 const fence = join(root, "network-fence.cjs");
 const tests = [
   "src/lib/kalshiBrtiShadowStream.test.ts",
+  "src/lib/strike/v4/stakeBudget.test.ts",
   "src/lib/telemetryArchive/captureHeartbeat.test.ts",
   "src/lib/v13-production/dispatchOutcome.test.ts",
   "src/lib/generatePairRestrictedKalshiKey.test.ts",

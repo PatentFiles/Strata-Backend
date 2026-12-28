@@ -112,6 +112,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       if (held && (!market.ok || market.ticker !== held.market)) {
         return {
           ok: true, marketFinal: true, implementationHash, exchange: bound.exchange, identity: bound.identity,
+          settlementTarget: { market: held.market, side: held.side },
           fees: feeEvidence({ market: held.market, accountBinding: digest({ accountId: account.accountId }), scheduleDigest: "0".repeat(64), marketMetadataDigest: "0".repeat(64), nowMs: observedAt }),
           snapshot: null,
         };
@@ -168,6 +169,15 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       const snapshot = await observation.exchange.snapshot(observation.identity, 0);
       if (!snapshot.complete || !snapshot.authenticated) return "SETTLEMENT_EVIDENCE_UNAVAILABLE";
       await custody.reconcile(snapshot, Date.now());
+      // A public feed outage also routes here. Reconciliation may legitimately
+      // succeed with the position still open. The ledger checks settlement size
+      // after late fills and matches the signed position projection under lock.
+      const target = observation.settlementTarget;
+      if (!target || !snapshot.settlements.some(s => s.market === target.market && s.side === target.side &&
+          BigInt(s.quantityHundredths) > 0n) ||
+          snapshot.positions.some(p => p.market === target.market && BigInt(p.quantityHundredths) !== 0n)) {
+        return "SETTLEMENT_EVIDENCE_UNAVAILABLE";
+      }
       return "SETTLED";
     },
   };

@@ -1,5 +1,5 @@
 import type {RequestHandler} from 'express';import type {Pool} from '@workspace/db';
-import {warrenOwnerBoundary,forwardedIntentHeaders,warrenRoutedOwnerPath} from './warrenRuntimeBoundary';
+import {warrenOwnerBoundary,forwardedIntentHeaders,warrenRoutedOwnerPath,watchProxyRead} from './warrenRuntimeBoundary';
 /** Routing-only process: keeps an already-running C52 service on its exact
  * release while Warren deploys independently. Both destinations authenticate
  * their original bearer again; no header impersonation or retry is permitted. */
@@ -43,16 +43,21 @@ export function executionRouterSurface(deps:{db:Pick<Pool,'query'>;requireOwner:
   if(!path.startsWith('/api/')||!['GET','POST','PUT','PATCH','DELETE','OPTIONS'].includes(req.method))return void res.status(404).json({error:'Route unavailable'});
   if(req.method==='OPTIONS')return next();
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),90000),abort=()=>controller.abort();req.once('aborted',abort);
+  const read=watchProxyRead(req.method,res,controller);
   try{
+   if(read.disconnected)return;
    const r=await send(primary.origin+req.originalUrl,{method:req.method,redirect:'error',signal:controller.signal,
     headers:{accept:'application/json','content-type':typeof req.headers['content-type']==='string'?req.headers['content-type']:'application/json',...(req.headers.authorization?{authorization:req.headers.authorization}:{}),
      ...forwardedIntentHeaders(req.headers)},
     ...(req.method==='GET'?{}:{body:Buffer.isBuffer(req.body)?req.body:JSON.stringify(req.body??{})})});
    const reader=r.body?.getReader(),chunks:Uint8Array[]=[];let size=0;
+   read.attach(reader);
+   if(read.disconnected)return;
    if(reader)while(true){const p=await reader.read();if(p.done)break;size+=p.value.length;if(size>8*1024*1024){await reader.cancel();throw Error('response_budget_exceeded');}chunks.push(p.value);}
+   if(read.disconnected)return;
    const data=Buffer.concat(chunks);JSON.parse(data.toString('utf8'));res.setHeader('Cache-Control','private, no-store');res.status(r.status).type('application/json').send(data);
   }catch{if(!res.destroyed)res.status(503).json({ok:false,reason:req.method==='GET'?'upstream_read_unavailable':'upstream_write_outcome_unknown',outcomeUnknown:req.method!=='GET',retryAuthorized:false});}
-  finally{clearTimeout(timer);req.off('aborted',abort);}
+  finally{read.detach();clearTimeout(timer);req.off('aborted',abort);}
   return;
  };
 }

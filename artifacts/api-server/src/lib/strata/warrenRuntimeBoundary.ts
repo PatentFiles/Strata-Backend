@@ -1,4 +1,4 @@
-import type {RequestHandler} from 'express';
+import type {RequestHandler,Response as ExpressResponse} from 'express';
 import type {Pool} from '@workspace/db';
 import {warrenServiceRuntime} from './ownedRuntimeScope';
 /** Preserve only documented request-intent fields. No host, proxy, owner-id,
@@ -37,6 +37,34 @@ export function warrenRoutedOwnerPath(path:string):boolean{
 export function warrenOwnerProxyTimeoutMs(method: string, path: string): number {
   return method === 'POST' && path.split('?')[0] === '/api/strata/me/arm' ? 195_000 : 90_000;
 }
+
+type CancelableBody = { cancel(): Promise<void> };
+function discardBody(body: CancelableBody | null | undefined) {
+ // Disposal must not hide the original refusal or extend its deadline.
+ try { void body?.cancel().catch(()=>{}); } catch { /* already closed */ }
+}
+
+/** Once the inbound request has finished, a disconnected response can still
+ * leave a pending upstream GET. Never tie a mutation to this close event. */
+export function watchProxyRead(method:string,res:ExpressResponse,controller:AbortController){
+ let reader:CancelableBody|undefined,disconnected=false;
+ const close=()=>{
+  if(disconnected||res.writableEnded)return;
+  disconnected=true;
+  controller.abort();
+  discardBody(reader);
+ };
+ if(method==='GET'){
+  res.once?.('close',close);
+  if(res.destroyed)close();
+ }
+ return {
+  get disconnected(){return disconnected;},
+  attach(value:CancelableBody|undefined){reader=value;if(disconnected)discardBody(reader);},
+  detach(){if(method==='GET')res.off?.('close',close);},
+ };
+}
+
 /** Verified owner requests are forwarded ONCE to the independently deployed
  * Warren API. The original bearer is reverified there. No internal owner-id
  * header, service-role impersonation, redirect, transparent retry or fallback
@@ -75,15 +103,24 @@ export function warrenOwnerBoundary(deps:{db:Pick<Pool,'query'>;role:ExecutionRu
    const durableArm=req.method==='POST'&&path.split('?')[0]==='/api/strata/me/arm';
    if(!durableArm)req.once('aborted',abort);
    const timer=setTimeout(abort,warrenOwnerProxyTimeoutMs(req.method,path));
+   const read=watchProxyRead(req.method,res,controller);
    try{
+    if(read.disconnected)return;
     const response=await send(target+path,{method:req.method,redirect:'error',signal:controller.signal,
      headers:{authorization:bearer,'content-type':typeof req.headers['content-type']==='string'?req.headers['content-type']:'application/json',accept:'application/json',
       ...forwardedIntentHeaders(req.headers)},
      ...(req.method==='GET'?{}:{body:Buffer.isBuffer(req.body)?req.body:JSON.stringify(req.body??{})})});
-    if(isWarren&&response.headers.get('x-strata-execution-runtime')!=='WARREN')throw Error('runtime_identity_unverified');
-    if(Number(response.headers.get('content-length')??0)>8*1024*1024)throw Error('response_too_large');
+    if(isWarren&&response.headers.get('x-strata-execution-runtime')!=='WARREN'){
+     discardBody(response.body);throw Error('runtime_identity_unverified');
+    }
+    if(Number(response.headers.get('content-length')??0)>8*1024*1024){
+     discardBody(response.body);throw Error('response_too_large');
+    }
     const reader=response.body?.getReader(),chunks:Uint8Array[]=[];let size=0;
+    read.attach(reader);
+    if(read.disconnected)return;
     if(reader)while(true){const part=await reader.read();if(part.done)break;size+=part.value.length;if(size>8*1024*1024){await reader.cancel();throw Error('response_too_large');}chunks.push(part.value);}
+    if(read.disconnected)return;
     const data=Buffer.concat(chunks);JSON.parse(data.toString('utf8'));
     res.setHeader('Cache-Control','private, no-store');res.setHeader('X-Strata-Execution-Runtime',isWarren?'WARREN':'CHAMPION');
     const retry=response.headers.get('retry-after');if(retry&&/^\d{1,5}$/.test(retry))res.setHeader('Retry-After',retry);
@@ -99,7 +136,7 @@ export function warrenOwnerBoundary(deps:{db:Pick<Pool,'query'>;role:ExecutionRu
     if(!res.destroyed)res.status(503).json({ok:false,reason:req.method==='GET'?'warren_service_unavailable':'warren_request_outcome_unknown',
       outcomeUnknown:req.method!=='GET',retryAuthorized:false,transportCause:cause});
    }
-   finally{clearTimeout(timer);req.off('aborted',abort);}
+   finally{read.detach();clearTimeout(timer);req.off('aborted',abort);}
   }catch{if(!res.destroyed)res.status(503).json({ok:false,reason:'execution_runtime_scope_unavailable',retryAuthorized:false});}
  };
 }

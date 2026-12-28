@@ -19,7 +19,8 @@ let loop: Promise<void> | null = null;
 export type StrikeWorkerAccount = { accountId: string; ownerId: string; policyHash: string };
 
 export type StrikeWorkerObservation =
-  | { ok: true; snapshot: Snapshot | null; implementationHash: string; fees: FeeEvidence; exchange: Exchange; identity: Identity; marketFinal: boolean; economicEvidence?: StrikeEconomicEvidence }
+  | { ok: true; snapshot: Snapshot | null; implementationHash: string; fees: FeeEvidence; exchange: Exchange; identity: Identity; marketFinal: boolean;
+      settlementTarget?: { market: string; side: "YES" | "NO" }; economicEvidence?: StrikeEconomicEvidence }
   | { ok: false; reason: string; market: string | null; facts?: Record<string, number | string | boolean | null> };
 
 export type StrikeWorkerHost = {
@@ -91,9 +92,10 @@ async function record(account: StrikeWorkerAccount, input: {
   evaluated: boolean; env: NodeJS.ProcessEnv;
 }) {
   const outcome = strikeDecisionOutcome(input.reason, Boolean(input.evaluation?.intent) && input.stage !== "DISPATCH");
-  const qualified = Boolean(input.evaluation?.intent) || ["RECONCILED", "RECOVERED", "SETTLED", "ACK_UNKNOWN"].includes(input.reason);
+  const qualified = Boolean(input.evaluation?.intent) || ["RECONCILED", "RECOVERED", "ACK_UNKNOWN"].includes(input.reason);
   const recoveryDispatch = input.stage === "DISPATCH" && input.phase === "RECOVERING";
-  const recordedOutcome = recoveryDispatch
+  // Settlement is a successful readback, but supplies no new entry signal.
+  const recordedOutcome = input.settlementStatus === "SETTLED" ? "PASS" : recoveryDispatch
     ? (["RECOVERED", "RECONCILED"].includes(input.reason) ? "QUALIFIED" : "ERROR")
     : input.stage === "DISPATCH" ? (input.reason === "ACK_UNKNOWN" ? "ERROR" : "QUALIFIED")
     : qualified && input.evaluated ? "QUALIFIED" : outcome;
@@ -163,7 +165,7 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     if (observation.marketFinal) {
       reason = await host.settle(account, custody, observation);
       await record(account, {
-        nowMs: host.now(), reason, market: observation.snapshot?.market.settlement.market ?? null,
+        nowMs: host.now(), reason, market: observation.settlementTarget?.market ?? observation.snapshot?.market.settlement.market ?? null,
         snapshot: observation.snapshot, phase: reason === "SETTLED" ? "EVALUATING" : "AWAITING_MARKET_DATA",
         evaluated: reason === "SETTLED", env, settlementStatus: reason,
       });
