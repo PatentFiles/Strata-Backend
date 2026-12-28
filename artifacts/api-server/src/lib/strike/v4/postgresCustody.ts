@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "@workspace/db";
 import { cashReservation, type FeeEvidence } from "../../warren-value/v3/fees";
 import { ProductionLedger, type Account } from "../../v13-production/ledger";
@@ -113,7 +112,8 @@ export class PostgresStrikeCustody {
   }
 
   async prepare(scope: LifecycleScope, intent: OrderIntent, fees: FeeEvidence, parentId: string | null, nowMs: number,
-    economicEvidence?: StrikeEconomicEvidence, now: () => number = Date.now) {
+    economicEvidence?: StrikeEconomicEvidence, now: () => number = Date.now,
+    marketEvidence?: { snapshot: unknown; implementationHash: string }) {
     const request = productionRequest(scope, intent);
     return this.ledger.transaction(async (tx, account) => {
       if (account.kill_switch) throw new Error("strike_kill_switch");
@@ -136,14 +136,15 @@ export class PostgresStrikeCustody {
       // to it, as required by the production proven-not-posted history contract.
       const id = request.clientOrderId.slice("v13p-".length);
       requireProof(/^v13p-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(request.clientOrderId), "strike_client_order_identity_invalid");
-      const evaluationId = intent.action === "BUY" ? randomUUID() : null;
+      const sourceId = intent.action === "BUY" ? id : null;
       const crossingKey = intent.action === "BUY" ? `${intent.market}:strike:${digest({ scope, intent }).slice(0, 24)}` : null;
       const decision = {
         strategyId: STRIKE.id,
         version: STRIKE.version,
         parameterHash: PARAMETER_HASH,
         source: {
-          evaluated_at: new Date(nowMs).toISOString(),
+          evaluated_at: new Date(intent.decisionAtMs).toISOString(),
+          strike_source_id: sourceId,
           bot_strategy_id: STRIKE.id,
           strategyId: STRIKE.id,
           parameterHash: PARAMETER_HASH,
@@ -155,17 +156,23 @@ export class PostgresStrikeCustody {
       const feeFingerprint = fees.termsDigest;
       const capability = digest({ id, request, decision, policyHash: this.policyHash, fee: feeFingerprint });
       if (intent.action === "BUY") {
-        await tx.query(`INSERT INTO forward_test_evaluations(id,evaluated_at,market_ticker,btc_price,target,
-          signed_buffer,absolute_buffer,velocity,feed_freshness,fresh_cross,crossing_consumed,crossing_key,signal,
-          direction,qualifying_trigger,reason,entry_offer,position_was_open,previous_side,up_offer,down_offer,
-          btc_provider_age_ms,btc_receive_age_ms,market_age_ms)
-          VALUES($1,$2,$3,0,0,0,0,0,'current',false,false,$4,'PASS','NONE',false,'strike_v4',0,false,
-            'NONE',0,0,0,0,0)`,
-        [evaluationId, new Date(nowMs), intent.market, crossingKey]);
-        await tx.query(`INSERT INTO v13_production_intent(id,account_id,evaluation_id,crossing_key,kind,market,side,
+        requireProof(typeof account.owner_user_id === "string", "strike_live_source_owner_required");
+        const original = { strategyId: STRIKE.id, version: STRIKE.version, parameterHash: PARAMETER_HASH,
+          scope, intent, fees, ...(marketEvidence ?? {}) };
+        if (marketEvidence) requireProof(digest({ strategyId: STRIKE.id, version: STRIKE.version,
+          parameterHash: PARAMETER_HASH, implementationHash: marketEvidence.implementationHash,
+          snapshot: marketEvidence.snapshot }) === intent.decisionDigest, "strike_live_source_snapshot_mismatch");
+        // This is the real sealed STRIKE decision, bound to its owner and market.
+        // Never create an invented legacy evaluation to satisfy a foreign key.
+        await tx.query(`INSERT INTO private.strata_strike_v4_live_source
+          (id,execution_account_id,owner_user_id,market_ticker,observed_at,decision_digest,evidence_digest,original_evidence)
+          VALUES($1,$2,$3::uuid,$4,$5,$6,$7,$8)`,
+          [sourceId,account.id,account.owner_user_id,intent.market,new Date(intent.decisionAtMs),
+            intent.decisionDigest,digest(original),JSON.stringify(original)]);
+        await tx.query(`INSERT INTO v13_production_intent(id,account_id,strike_source_id,crossing_key,kind,market,side,
           request,decision,policy_hash,fee_fingerprint,capability_digest,client_order_id,reserved_micros,exit_fee_micros)
           VALUES($1,$2,$3,$4,'ENTRY',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-        [id, account.id, evaluationId, crossingKey, request.market, request.side, JSON.stringify(request),
+        [id, account.id, sourceId, crossingKey, request.market, request.side, JSON.stringify(request),
           JSON.stringify(decision), this.policyHash, feeFingerprint, capability, request.clientOrderId,
           String(reserve), String(exitFee)]);
         await tx.query("INSERT INTO v13_production_position(id,account_id,market,side) VALUES($1,$2,$3,$4)",

@@ -109,8 +109,14 @@ class FixtureExchange implements Exchange {
   async cancel() {}
 }
 
+let sourceSchemaReady=false;
 async function seed() {
   await pool.query("CREATE SCHEMA IF NOT EXISTS private");
+  if(!sourceSchemaReady){
+    const migration=readFileSync(resolve(process.cwd(),"../../supabase/migrations/20261228203000_strike_live_entry_source.sql"),"utf8");
+    await pool.query(migration);await pool.query(migration);
+    sourceSchemaReady=true;
+  }
   await pool.query(`CREATE TABLE IF NOT EXISTS private.strata_strike_worker_fence (
     execution_account_id text PRIMARY KEY REFERENCES public.v13_production_account(id),
     holder_id text NOT NULL, fencing_token bigint NOT NULL CHECK (fencing_token > 0), updated_at timestamptz NOT NULL DEFAULT now())`);
@@ -1467,4 +1473,52 @@ test("STRIKE honors canonical economic discharge only with current signed eviden
     assert.equal((await x.custody.intent(prepared.id))?.state,"PREPARED");
     assert.deepEqual(await x.historical(),before);
   });
+});
+
+test("live STRIKE entry succeeds with the production legacy-write ban and retains real source evidence", async () => {
+  await seed();
+  const retirement=readFileSync(resolve(process.cwd(),"../../supabase/migrations/20261208234406_retire_legacy_simulation_writes.sql"),"utf8");
+  const guard=retirement.slice(retirement.indexOf("CREATE OR REPLACE FUNCTION private.strata_reject_legacy_simulation_write()"),retirement.indexOf("$block$;")+8);
+  await pool.query(guard);
+  await pool.query(`CREATE TRIGGER strata_legacy_simulation_writes_denied BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
+    ON public.forward_test_evaluations FOR EACH STATEMENT EXECUTE FUNCTION private.strata_reject_legacy_simulation_write()`);
+  try {
+    await assert.rejects(pool.query("UPDATE forward_test_evaluations SET target=target WHERE false"),{code:"42501"});
+    const x=fixture(),custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+    const exchange=new FixtureExchange(x.costs.fees);
+    const entry=await runStrikePostgresCycle({snapshot:x,implementationHash:implementation,custody,exchange,identity,
+      fees:x.costs.fees,nowMs:x.market.settlement.nowMs,now:()=>x.market.settlement.nowMs});
+    assert.equal(entry.reconciled,true);assert.equal(exchange.posts.length,1);
+    const row=(await pool.query(`SELECT i.evaluation_id,i.direct_source_id,i.strike_source_id,s.*
+      FROM v13_production_intent i JOIN private.strata_strike_v4_live_source s ON s.id=i.strike_source_id WHERE i.id=$1`,[entry.intentId])).rows[0];
+    assert.ok(row);assert.equal(row.evaluation_id,null);assert.equal(row.direct_source_id,null);
+    assert.equal(row.strike_source_id,entry.intentId);
+    assert.equal(row.owner_user_id,"11111111-1111-4111-8111-111111111111");
+    assert.equal(row.market_ticker,ticker);
+    assert.deepEqual(row.original_evidence.snapshot,x);
+    assert.equal(row.original_evidence.implementationHash,implementation);
+    assert.equal(row.evidence_digest,digest(row.original_evidence));
+    assert.equal(row.decision_digest,evaluate(x,implementation).intent!.decisionDigest);
+    assert.equal((await pool.query("SELECT count(*)::int AS count FROM forward_test_evaluations")).rows[0].count,0);
+    await assert.rejects(pool.query("UPDATE private.strata_strike_v4_live_source SET original_evidence='{}' WHERE id=$1",[row.id]),/strike_live_source_immutable/);
+    await assert.rejects(pool.query("DELETE FROM private.strata_strike_v4_live_source WHERE id=$1",[row.id]),/strike_live_source_immutable/);
+    await assert.rejects(pool.query("UPDATE v13_production_intent SET market='KXBTC15M-26DEC192000-00' WHERE id=$1",[entry.intentId]),{code:"23503"});
+    await assert.rejects(pool.query(`INSERT INTO private.strata_strike_v4_live_source
+      (id,execution_account_id,owner_user_id,market_ticker,observed_at,decision_digest,evidence_digest,original_evidence)
+      SELECT $1,execution_account_id,'22222222-2222-4222-8222-222222222222',market_ticker,observed_at,decision_digest,evidence_digest,original_evidence
+      FROM private.strata_strike_v4_live_source WHERE id=$2`,[randomUUID(),row.id]),/strike_live_source_owner_mismatch/);
+  } finally {
+    // Disposable fixture cleanup only. The production rejection is never removed.
+    await pool.query("DROP TRIGGER strata_legacy_simulation_writes_denied ON public.forward_test_evaluations");
+  }
+});
+
+test("STRIKE source refuses a snapshot that is not bound to its sealed decision", async () => {
+  await seed();const x=fixture(),intent=evaluate(x,implementation).intent!;
+  const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+  const wrong=structuredClone(x);wrong.risk.cash="99999999";
+  await assert.rejects(custody.prepare(scope,intent,x.costs.fees,null,x.market.settlement.nowMs,undefined,
+    ()=>x.market.settlement.nowMs,{snapshot:wrong,implementationHash:implementation}),/strike_live_source_snapshot_mismatch/);
+  assert.equal((await pool.query("SELECT count(*)::int AS count FROM private.strata_strike_v4_live_source")).rows[0].count,0);
+  assert.equal((await custody.ledger.readAccount()).reserved_micros,"0");
 });

@@ -391,12 +391,24 @@ WITH accounts AS MATERIALIZED (
    AND ($11::timestamptz IS NULL OR (observed_at,row_id)<($11::timestamptz,$12::text))
    ORDER BY observed_at DESC,row_id DESC LIMIT $13)
   UNION ALL
-  (SELECT row_id,observed_at,decision_key FROM filtered WHERE record_type='LIVE_DECISION'
-   AND ($11::timestamptz IS NULL OR observed_at<=$11::timestamptz)
-   AND ($11::timestamptz IS NULL OR (observed_at,row_id)<($11::timestamptz,$12::text))
-   -- UUID ordering equals canonical decision row-ID ordering. This lets the
-   -- existing time/UUID index stop at one page rather than sort the full log.
-   ORDER BY observed_at DESC,decision_key DESC LIMIT $13)
+  (SELECT 'decision:'||d.id::text AS row_id,d.observed_at,d.id AS decision_key
+   FROM accounts a CROSS JOIN LATERAL (
+    -- Bound each authorized account before merging pages. The account/time
+    -- index can stop at one page instead of sorting every account's history.
+    SELECT d.id,d.observed_at FROM private.strata_live_decision_log_v1 d
+    WHERE d.execution_account_id=a.id AND d.owner_user_id=a.owner_user_id
+     AND d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz
+     AND ($15::text IS NULL OR $15='LIVE_DECISION')
+     AND ($6::text IS NULL OR ${recordedDecisionOutcomeSql('d')}=$6)
+     AND ($7::text IS NULL OR d.direction=$7)
+     AND ($8::text IS NULL OR position(upper($8) in upper(d.market_ticker))>0)
+     AND ($9::text IS NULL OR d.strategy_version=$9)
+     AND ($10::text IS NULL OR position(lower($10) in lower(coalesce(d.reason_code,'')||' '||coalesce(d.reason_detail,'')))>0)
+     AND ($11::timestamptz IS NULL OR d.observed_at<=$11::timestamptz)
+     AND ($11::timestamptz IS NULL OR (d.observed_at,'decision:'||d.id::text)<($11::timestamptz,$12::text))
+     ${intentIdsOnly?"AND false":""}
+    ORDER BY d.observed_at DESC,d.id DESC LIMIT $13
+   ) d ORDER BY d.observed_at DESC,d.id DESC LIMIT $13)
  ) bounded_pages ORDER BY observed_at DESC,row_id DESC LIMIT $13
 ), page AS (
  SELECT l.row_id,l.observed_at::text AS observed_at,l.account_id,l.account_name,l.market,l.direction,l.signal,l.status,

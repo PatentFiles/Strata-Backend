@@ -8,6 +8,7 @@ import {
 } from "./marketFeed";
 import { strikeImplementationHash } from "./implementationIdentity";
 import { openStrikeOwnedExchange } from "./ownedExchange";
+import type {StrikeMarketJsonReader} from "./authenticatedMarketRead";
 import { strikeEntriesBlocked, strikeScheduledAccounts } from "./ownerSession";
 import { approvedStrikeStakeMicros } from "./stakeBudget";
 import type { Snapshot } from "./engine";
@@ -56,7 +57,7 @@ function refusal(reason: string, market: {
 /** Production host evaluates the same STRIKE core as the recorder. BRTI samples
  * come from the independent rolling buffer. Missing fees, books, or BRTI abstain.
  * No Coinbase substitution. ARM/START/STOP never clear genuine market history. */
-export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env, exchangeFor?: (account: StrikeWorkerAccount) => Promise<{ exchange: Exchange; identity: Identity } | null>): StrikeWorkerHost {
+export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env, exchangeFor?: (account: StrikeWorkerAccount) => Promise<{ exchange: Exchange; identity: Identity; readJson?: StrikeMarketJsonReader } | null>): StrikeWorkerHost {
   return {
     now: () => Date.now(),
     async accounts() {
@@ -82,7 +83,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       if (!implementationHash) return { ok: false, reason: "IMPLEMENTATION_HASH_UNAVAILABLE", market: null };
       const bound = exchangeFor
         ? await exchangeFor(account)
-        : await openStrikeOwnedExchange(pool, account.accountId, account.ownerId).then(exchange => exchange ? { exchange, identity: exchange.identity } : null);
+        : await openStrikeOwnedExchange(pool, account.accountId, account.ownerId).then(exchange => exchange ? { exchange, identity: exchange.identity, readJson: exchange.readMarketJson } : null);
       if (!bound) return { ok: false, reason: "OWNER_EXCHANGE_UNAVAILABLE", market: null };
       const custody = new PostgresStrikeCustody(pool, account.accountId, account.policyHash);
       const held = await custody.held();
@@ -99,7 +100,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
         return { ok: false, reason: "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE", market: held?.market ?? null,
           facts: { refusalStage: "ACCOUNT_HISTORY", refusalReason: code } };
       }
-      const market = await fetchPublicMarket();
+      const market = await fetchPublicMarket(globalThis.fetch,{readJson:bound.readJson});
       const observedAt = Date.now();
       if (held && (!market.ok || market.ticker !== held.market)) {
         return {

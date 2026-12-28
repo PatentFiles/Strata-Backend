@@ -40,9 +40,9 @@ try {
   if (command === 'identity') {
     emit({ ...identity, inputs, executionAuthority: STRIKE.executionAuthority });
   } else if (command === 'test') {
-    bundle([`${activeDir}/engine.test.ts`, `${activeDir}/lifecycle.test.ts`, `${activeDir}/runtime.test.ts`, `${activeDir}/strikeLiveDecision.test.ts`, `${activeDir}/liveBrtiBuffer.test.ts`, 'src/routes/strikeV4.test.ts'], ['express', 'pg', 'pg-native']);
+    bundle([`${activeDir}/engine.test.ts`, `${activeDir}/lifecycle.test.ts`, `${activeDir}/runtime.test.ts`, `${activeDir}/authenticatedMarketRead.test.ts`, `${activeDir}/strikeLiveDecision.test.ts`, `${activeDir}/liveBrtiBuffer.test.ts`, 'src/routes/strikeV4.test.ts'], ['express', 'pg', 'pg-native']);
     const child = spawnSync(process.execPath, ['--test', join(out, relative('src', activeDir), 'engine.test.cjs'),
-      join(out, relative('src', activeDir), 'lifecycle.test.cjs'), join(out, relative('src', activeDir), 'runtime.test.cjs'), join(out, relative('src', activeDir), 'strikeLiveDecision.test.cjs'), join(out, relative('src', activeDir), 'liveBrtiBuffer.test.cjs'), join(out, 'routes/strikeV4.test.cjs'),
+      join(out, relative('src', activeDir), 'lifecycle.test.cjs'), join(out, relative('src', activeDir), 'runtime.test.cjs'), join(out, relative('src', activeDir), 'authenticatedMarketRead.test.cjs'), join(out, relative('src', activeDir), 'strikeLiveDecision.test.cjs'), join(out, relative('src', activeDir), 'liveBrtiBuffer.test.cjs'), join(out, 'routes/strikeV4.test.cjs'),
       join(here, 'validate.test.mjs'), join(here, 'recorder.test.mjs'),
       join(here, 'calibration.test.mjs'), join(here, 'qualification.test.mjs'),
       join(here, 'service.test.mjs'), join(here, 'brtiConsume.test.mjs'),

@@ -11,6 +11,10 @@ export const MEMBER_READ_PATHS = new Set([
  * This allowlist classifies GET only, never guesses mutation bucket type. */
 export function memberReadCost(path:string):number {
  if(MEMBER_READ_PATHS.has(path))return 10;
+ // Kalshi's documented default GET cost is 10 tokens. These fixed BTC15M
+ // metadata paths are used only by the owner-bound STRIKE ARM reader.
+ if(['/trade-api/v2/series/fee_changes','/trade-api/v2/events/fee_changes'].includes(path)
+   || /^\/trade-api\/v2\/events\/KXBTC15M-[A-Za-z0-9-]+$/.test(path))return 10;
  if(/^\/trade-api\/v2\/portfolio\/orders\/[A-Za-z0-9_-]{1,128}$/.test(path))return 2;
  if(['/trade-api/v2/api_keys','/trade-api/v2/account/limits','/trade-api/v2/markets','/trade-api/v2/series/KXBTC15M','/trade-api/v2/portfolio/subaccounts/balances','/trade-api/v2/portfolio/subaccounts/transfers','/trade-api/v2/portfolio/intra_exchange_instance_transfers'].includes(path))return 10;
  if(/^\/trade-api\/v2\/markets\/[A-Za-z0-9_-]+(?:\/orderbook)?$/.test(path)||/^\/trade-api\/v2\/portfolio\/intra_exchange_instance_transfers\/[A-Za-z0-9_-]{8,128}$/.test(path))return 10;

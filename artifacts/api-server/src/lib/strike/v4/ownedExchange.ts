@@ -6,6 +6,7 @@ import { encodeProductionOrder } from "../../v13-production/transport";
 import { readKalshiV2OrderAcknowledgment } from "../../v13-production/postAcknowledgment";
 import type { Exchange, Identity, MarketEvidence, Request, Snapshot } from "../../v13-production/types";
 import { strikeExecutionAuthorized } from "./activation";
+import {createStrikeMarketJsonReader,type StrikeMarketJsonReader} from "./authenticatedMarketRead";
 
 const ORDER_PATH = "/trade-api/v2/portfolio/events/orders";
 const HOST = "https://external-api.kalshi.com";
@@ -54,6 +55,7 @@ async function loadOwnerCredentials(pool: Pool, accountId: string, ownerId: stri
  * never submits while STRIKE execution is unauthorized. */
 export class StrikeOwnedExchange implements Exchange {
   readonly mode = "LIVE" as const;
+  readonly readMarketJson: StrikeMarketJsonReader;
   constructor(
     private readonly pool: Pool,
     private readonly accountId: string,
@@ -61,7 +63,11 @@ export class StrikeOwnedExchange implements Exchange {
     private readonly credentials: Credentials,
     readonly identity: Identity,
     private readonly fetchImpl: typeof fetch = fetch,
-  ) {}
+  ) {
+    this.readMarketJson=createStrikeMarketJsonReader({
+      ownerId,credentials,fingerprint:identity.keyFingerprint,fetchImpl,query:pool.query.bind(pool),
+    });
+  }
 
   async market(): Promise<MarketEvidence> {
     throw new Error("strike_market_evidence_is_public");

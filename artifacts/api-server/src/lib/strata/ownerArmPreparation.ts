@@ -4,6 +4,7 @@ import {pool} from '@workspace/db';
 import type {UserScopePort} from '../../routes/userExecutionRouter';
 import {deployedGitSha} from './deployedGitSha';
 import {withOwnerArmFence,type OwnerArmFence} from './ownerArmContext';
+import {withStrikeArmMarketReads} from '../strike/v4/marketReadContext';
 import {type ArmDatabase,armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,readOwnerArmOutcome,
   ownerArmProgress,finishOwnerArm,blockOwnerArm,beginPreparedStart,finishPreparedStart,readCurrentOwnerArm} from './ownerArmStore';
 import {readOwnerArmScope,holdForOwnerArm,unchangedArmMoney,OWNER_ARM_CONFIRM,OWNER_START_CONFIRM,type OwnerArmScope} from './ownerArmScope';
@@ -149,7 +150,7 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
         }
       }
     }
-    await withOwnerArmFence(fence,async()=>{
+    await withOwnerArmFence(fence,()=>withStrikeArmMarketReads(pool,scope,async()=>{
       await runOwnerArmStages({
         progress:async stage=>{
           lastStage=stage;
@@ -207,7 +208,7 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
           await finishOwnerArm(started,{policyHash:next.policyHash,feeDigest:next.feeDigest,fingerprint:next.fingerprint,stakeCents:next.stakeCents});
         },
       });
-    });
+    }));
     const complete=await readOwnerArmOutcome(owner,parsed.requestId);
     console.info(JSON.stringify({event:'owner_arm_finished',stage:lastStage,elapsedMs:Date.now()-armStartedAt,
       status:complete.ok?complete.state:'outcome_unverified'}));

@@ -324,13 +324,19 @@ export async function runStrikeWorkerLoop(host: StrikeWorkerHost, options: {
   while (state?.running && cycles < maxCycles && strikeExecutionAuthorized(env)) {
     try {
       await runStrikeWorkerCycle(host, env);
-    } catch {
+    } catch (error) {
+      // Retain a non-sensitive database category before collapsing the display
+      // reason. Never log SQL, parameters, credentials, response bodies or stacks.
+      const code=error && typeof error==="object" && "code" in error ? error.code : null;
+      const sqlState=typeof code==="string" && /^[0-9A-Z]{5}$/.test(code) ? code : null;
+      console.error(JSON.stringify({event:"strike_worker_cycle_failed",stage:"cycle",sqlState}));
       // One failed cycle must not stop continuous evaluation of later markets.
       if (state) state = { ...state, lastReason: "STRIKE_CYCLE_FAILED" };
       try {
         const accounts = await host.accounts();
         for (const account of accounts) {
-          await record(account, { nowMs: host.now(), reason: "STRIKE_CYCLE_FAILED", phase: "ERROR", evaluated: false, env });
+          await record(account, { nowMs: host.now(), reason: "STRIKE_CYCLE_FAILED", phase: "ERROR", evaluated: false, env,
+            facts:{refusalStage:"WORKER_CYCLE",refusalReason:sqlState ? "DATABASE_"+sqlState : "WORKER_CYCLE_FAILED"} });
         }
       } catch {
         // Recording the failure is advisory; the loop continues either way.
