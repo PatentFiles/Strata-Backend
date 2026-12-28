@@ -5,7 +5,7 @@ import {checkServerIdentity} from 'node:tls';
 import {host} from './renewal-host.mjs';
 import {join} from 'node:path';
 import {previewSql,redemption,confirmReadback} from './stopped-signer-operator.mjs';
-import {prepareSql,timedIssueSql} from './stopped-prepare-operator.mjs';
+import {prepareSql,timedIssueSql,prepareReadbackSql,timedIssueReadbackSql} from './stopped-prepare-operator.mjs';
 import {planSql} from './stopped-signer-plan.mjs';
 const must=(b,msg='renewal_refused')=>{if(b!==true)throw Error(msg)};
 const valid=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
@@ -109,10 +109,31 @@ export async function preview(db,enrollment) {
 export async function inspect(reader,path,input) {
  const d=directory(path),p=copyFields(input,[...enrollmentKeys,'plan','scope','confirmation']);
  const pid=await idle(reader);
- const saved=access(d,p.plan,'claim'), decision=access(d,p.plan,'decision');
- must(Number.isSafeInteger(saved.writerPid)&&saved.writerPid===decision.writerPid&&saved.writerPid!==pid,'independent_reader_required');
+ const decision=access(d,p.plan,'decision');
+ must(Number.isSafeInteger(decision.writerPid)&&decision.writerPid!==pid,'independent_reader_required');
  previewSql(p);
  must(decision.p.confirmation==='RENEW STOPPED '+p.plan&&JSON.stringify(p)===JSON.stringify(decision.p));
+ // Every write is preceded by its own exclusive, durable marker. An earlier
+ // phase can report presence only. It must never continue the operation.
+ checkDir(d);
+ if(!lstatSync(join(d.path,p.plan+'.claim'),{throwIfNoEntry:false})){
+  const beforeIssue=lstatSync(join(d.path,p.plan+'.issued'),{throwIfNoEntry:false});
+  const inactive={execution:'NONE',ownerApprovalIssued:false,ordersSubmitted:false};
+  if(!beforeIssue){
+   const r=await one(reader,prepareReadbackSql(p));
+   must(eq(r,p,shared)&&stamp(r.createdMs)&&
+    ['READY','EXPIRED','PENDING','CHANGED','INVALID','ISSUED'].includes(r.kind));
+   return Object.freeze({...inactive,status:'PREPARATION_UNCONFIRMED',phase:r.kind});
+  }
+  const issued=access(d,p.plan,'issued');
+  must(issued.phase==='before_issue'&&issued.ready.kind==='READY'&&eq(issued.ready,p,shared));
+  const r=await one(reader,timedIssueReadbackSql(p));
+  must(eq(r,p,shared)&&stamp(r.createdMs)&&stamp(r.observed));
+  // No signature acceptance, claim construction or renewal on this path.
+  return Object.freeze({...inactive,status:'OBSERVATION_RECORDED_UNVERIFIED'});
+ }
+ const saved=access(d,p.plan,'claim');
+ must(saved.writerPid===decision.writerPid,'independent_reader_required');
  const {observed:r,claimant,inspect:stored}=saved;
  must(valid(claimant)&&eq(p,r,shared));
  // Never execute SQL read from the journal. Rebuild and compare it first.

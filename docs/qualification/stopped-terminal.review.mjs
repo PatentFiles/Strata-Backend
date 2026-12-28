@@ -97,8 +97,13 @@ async function main(){
 if(process.argv[1]&&realpathSync(process.argv[1])===fileURLToPath(import.meta.url)){
  try{
   const result=await main();
-  check(result.status==='CONFIRMED_STOPPED'&&result.execution==='NONE'&&!result.ownerApprovalIssued&&!result.ordersSubmitted);
-  console.log('CONFIRMED_STOPPED');
+  if(result.status==='PREPARATION_UNCONFIRMED'||result.status==='OBSERVATION_RECORDED_UNVERIFIED'){
+   console.error(result.status,result.phase??'INSPECTION_ONLY');
+   process.exitCode=1;
+  }else{
+   check(result.status==='CONFIRMED_STOPPED'&&result.execution==='NONE'&&!result.ownerApprovalIssued&&!result.ordersSubmitted);
+   console.log('CONFIRMED_STOPPED');
+  }
  }catch{console.error(stage);process.exitCode=1}
 }
 

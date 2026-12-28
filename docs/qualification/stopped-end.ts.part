@@ -61,8 +61,9 @@ const resultFor=async (mode:string,args:any,key:any,row:any)=>{
  });
  const receive=async()=>{
   await waiter('strata_stopped_prepare_v1');
-  const waiting=waiter('strata_stopped_signer_v1');
+  const waiting=mode==='prepLost'?null:waiter('strata_stopped_signer_v1');
   const r=await restricted.query('INSERT INTO private.stopped_prepare_ready_v1(deployment,plan,scope) SELECT deployment,plan,scope FROM private.stopped_prepare_v1 WHERE deployment=$1',[deployment]);assert.equal(r.rowCount,1);
+  if(!waiting)return;
   await waiting;
   const {rows}=await restricted.query('SELECT nonce,plan,revision,scope,deployment,created_ms::text as born, floor(extract(epoch from clock_timestamp())*1000)::text as seen FROM private.stopped_signer_request_v1 WHERE deployment=$1',[deployment]);
   assert.equal(rows.length,1);
@@ -81,15 +82,35 @@ const resultFor=async (mode:string,args:any,key:any,row:any)=>{
     if(mode==='expired')await new Promise(r=>setTimeout(r,5010));
   }
   const x=await t.query(...v);
+  if((mode==='prepLost'&&v[0].includes('INSERT INTO private.stopped_prepare_v1'))||
+    (mode==='issueLost'&&v[0].includes('INSERT INTO private.stopped_signer_request_v1')))throw Error('early_reply_lost');
   if(final&&mode==='delay')await new Promise(r=>setTimeout(r,5010));
   if(final&&mode==='lost')throw Error('simulated_ack_lost');
   return x;
  }:typeof t[k]==='function'?t[k].bind(t):t[k]});
  const start=performance.now();
  const [s,r]=await Promise.allSettled([receive(),op.once(writer,race,journal,args,row,demo)]);
- if(r.status==='rejected'&&!['signature','expired','lost','delay'].includes(mode))throw r.reason;
+ if(r.status==='rejected'&&!['signature','expired','lost','delay','prepLost','issueLost'].includes(mode))throw r.reason;
  if(s.status==='rejected')throw s.reason;
  const total=Math.round(performance.now()-start);
+ if(mode==='prepLost'||mode==='issueLost'){
+   if(r.status!=='rejected')throw Error('early loss hidden');
+   assert.equal(r.reason.message,'early_reply_lost');assert.equal(submitted,0);
+   const stored=JSON.parse(readFileSync(join(journal,row.plan+'.decision'),'utf8'));
+   await assert.rejects(op.inspect(c,journal,stored.p),/independent_reader_required/);
+   const after=await client('postgres');
+   try{
+    await after.query('SET default_transaction_read_only=on');
+    const x=await op.inspect(after,journal,stored.p);
+    assert.equal(x.status,mode==='prepLost'?'PREPARATION_UNCONFIRMED':'OBSERVATION_RECORDED_UNVERIFIED');
+    if(mode==='prepLost')assert.equal(x.phase,'READY');
+    assert.equal(x.execution,'NONE');assert.equal(x.ownerApprovalIssued,false);assert.equal(x.ordersSubmitted,false);
+    assert.equal((await after.query('SELECT count(*)::int n FROM private.stopped_prepare_v1')).rows[0].n,1);
+    assert.equal((await after.query('SELECT count(*)::int n FROM private.stopped_signer_request_v1')).rows[0].n,mode==='prepLost'?0:1);
+   }finally{await after.end()}
+   passed('early lost reply uses only independent read-only inspection and stops');
+   return;
+ }
  if(mode==='signature'){
    if(r.status!=='rejected')throw Error('signature accepted');assert.match(r.reason.message,/stopped_signer_operation_refused/);
    assert.equal(submitted,0);passed('bad signature never claimed');return;
@@ -119,9 +140,9 @@ const resultFor=async (mode:string,args:any,key:any,row:any)=>{
 };
 await restricted.query('LISTEN strata_stopped_prepare_v1; LISTEN strata_stopped_signer_v1');
 const mode=process.argv[2];
-assert.ok(['ok','lost','negative','late','delay'].includes(mode));
-if(mode==='negative'||mode==='late'){
- await resultFor(mode==='negative'?'signature':'expired',args,key,row);
+assert.ok(['ok','lost','negative','late','delay','prepLost','issueLost'].includes(mode));
+if(['negative','late','prepLost','issueLost'].includes(mode)){
+ await resultFor(mode==='negative'?'signature':mode==='late'?'expired':mode,args,key,row);
  assert.equal((await c.query('SELECT count(*)::int AS n FROM private.stopped_signer_claim_v1')).rows[0].n,0);
  assert.equal((await c.query('SELECT count(*)::int AS n FROM private.strata_direct_review_custody_v1 WHERE revoked_at IS NULL AND id=$1',[old])).rows[0].n,1);
  passed('no claim or renewal after negative cases');
