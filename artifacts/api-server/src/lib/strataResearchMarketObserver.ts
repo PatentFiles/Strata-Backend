@@ -1,3 +1,4 @@
+import {pairedFrame,setPairedBookView} from "./v13-production/pairedBookCapture";
 /**
  * Optional single-process, READ-ONLY research observers for:
  * - sequenced Kalshi book on the currently observed KXBTC15M market
@@ -72,7 +73,30 @@ export function triangulationConfigured(env:NodeJS.ProcessEnv=process.env){
  return env.NODE_ENV==="production"&&env.KALSHI_API_ENVIRONMENT==="production"&&
    env.STRATA_TRIANGULATED_MARKET_RESEARCH_ENABLED==="true";
 }
+// Fixed labels only. An absent current hint is normal before the first
+// validated market or during a rollover. No call here starts a subscription.
+function pairedState(env:NodeJS.ProcessEnv,now:number){
+ if(!triangulationConfigured(env))return "OBSERVER_DISABLED";
+ if(env.STRATA_RESEARCH_KALSHI_ONLY!=="true"||env.STRATA_CHAMPION_ASK_RETURN_TELEMETRY!=="true")
+  return "CHAMPION_PROFILE_MISSING";
+ if(!running)return "WAITING_FOR_START";
+ if(depthState==="UNAVAILABLE")return "OBSERVER_UNAVAILABLE";
+ const ticker=currentChampionMarket(now);
+ if(!ticker)return "NO_CURRENT_HINT";
+ if(depthTicker!==ticker||depth?.ticker!==ticker)return "WAITING_FOR_TICKER";
+ if(depthState!=="CONNECTED")return "WAITING_FOR_SNAPSHOT";
+ const b=depth.get(now);
+ if(!b.ready||b.exchangeSendingAtMs===null||b.receivedAtMs===null||b.exchangeSendingAtMs>b.receivedAtMs)
+  return "STALE_OR_UNVERIFIED";
+ if(b.yesBidTicks===null||b.noBidTicks===null||b.yesBidTicks+b.noBidTicks>=10000)return "INCOMPLETE_BOOK";
+ return "CURRENT_TWO_SIDED";
+}
 export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.env){
+ const paired=env.STRATA_PASSIVE_PAIRED_BOOKS==="true";
+ if(paired&&!running)try{
+  console.info(JSON.stringify({event:"strata_paired_book_config",mode:"RESEARCH_ONLY",
+   tradingAuthority:false,pairedBookState:pairedState(env,Date.now())}));
+ }catch{/* A diagnostic cannot change observer startup. */}
  if(running||!triangulationConfigured(env))return {stop:()=>{}};
  running=true;halted=false;
  const championBook=env.STRATA_RESEARCH_KALSHI_ONLY==="true"&&
@@ -194,6 +218,7 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
    if(sid===null||f.sid!==sid)return;
    const observedAt=Date.now();
    const applied=depth?.ingest(frame,observedAt);
+   if(depth)pairedFrame(depth,f,observedAt,applied===true);
    if(applied){
      try {
       if(f.type==="orderbook_snapshot")abandonAskReturn("snapshot_discontinuity",observedAt);
@@ -322,7 +347,8 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
  };
  let checking=false;
  let lastMarketLookupMs:number|null=null;
- const report=createResearchDiagnosticReporter(summary=>console.info(JSON.stringify(summary)));
+ const report=createResearchDiagnosticReporter(summary=>console.info(JSON.stringify(paired?
+  {...summary,pairedBookState:pairedState(env,Date.now())}:summary)));
  const refreshMarket=async()=>{
   if(halted||checking)return;
   checking=true;
@@ -362,10 +388,14 @@ export function startTriangulatedMarketObserver(env:NodeJS.ProcessEnv=process.en
  },5000);
  monitor.unref?.();
  // Expose only the existing connected stream. Never refresh for telemetry.
+ // A coincidental match with a retained paper-engine ticker is insufficient.
+ setPairedBookView(paired&&championBook?()=>!halted&&depthState==="CONNECTED"&&
+   currentChampionMarket(Date.now())===depthTicker?depth:null:undefined);
  setResearchDepthView(()=>!halted && depthState==="CONNECTED" ? depth : null);
  setAskReturnView(()=>!halted && depthState==="CONNECTED"&&
     (!championBook||currentChampionMarket(Date.now())===depthTicker)?depth:null);
  return {stop:()=>{
+  setPairedBookView(undefined);
   setResearchDepthView(undefined);
   setAskReturnView(undefined);
   halted=true;running=false;

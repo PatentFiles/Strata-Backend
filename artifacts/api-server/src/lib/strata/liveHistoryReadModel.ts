@@ -122,6 +122,49 @@ WITH accounts AS MATERIALIZED (
        WHEN 'final_fence_no_exact_row_before_commit' THEN 'The final locked account/order checks no longer matched. The original order was not transmitted.'
        WHEN 'final_fee_rejected' THEN 'Fresh fee evidence failed verification before transmission.'
        WHEN 'final_fee_unavailable' THEN 'Fresh fee evidence was unavailable before transmission.' END
+     -- Explain only a unique no-send receipt bound to this recorded Champion
+     -- intent. No inference from a later price sample or the selected bot.
+     WHEN i.kind='ENTRY' AND i.state='BLOCKED' AND i.terminal AND i.filled_hundredths=0
+       AND i.exchange_order_id IS NULL AND ${recordedBotSql("(i.decision->'source')")}='${V13_CHAMPION_PARAMETER_SET.id}'
+       AND receipt.kind='PROVEN_NOT_POSTED' AND receipt.id=obs.id AND receipt.observed_at>=i.created_at
+       AND obs.reason='production_final_fee_or_quote_changed' THEN
+       COALESCE(CASE receipt.payload->>'entryRefusalAudit'
+        WHEN 'fee_comparison_refused' THEN 'The final fee comparison failed.'
+        WHEN 'quote_stale_or_invalid' THEN 'The final quote failed its freshness check.'
+        WHEN 'fee_evidence_stale_or_invalid' THEN 'The final fee evidence failed its freshness check.'
+        WHEN 'final_ask_above_sealed_limit' THEN CASE
+          WHEN receipt.payload#>>'{diagnostic,code}'='final_ask_above_sealed_limit'
+           AND jsonb_typeof(i.request->'limitMicros')='number'
+           AND i.request->>'limitMicros' ~ '^[1-9][0-9]{0,5}$'
+           AND receipt.payload#>'{diagnostic,pinnedLimitMicros}'=i.request->'limitMicros'
+           AND jsonb_typeof(receipt.payload#>'{diagnostic,finalAskMicros}')='number'
+           AND receipt.payload#>>'{diagnostic,finalAskMicros}' ~ '^[1-9][0-9]{0,5}$'
+           AND receipt.payload#>'{diagnostic,finalAskMicros}'>i.request->'limitMicros'
+          THEN 'Final ask '||trim_scale((receipt.payload#>>'{diagnostic,finalAskMicros}')::numeric/10000)||
+            '¢ exceeded the sealed limit of '||trim_scale((i.request->>'limitMicros')::numeric/10000)||'¢. No order was sent.'
+         END END,i.decision->'source'->>'reason',i.decision->'ownedEvaluation'->'decision'->>'reason')
+     WHEN i.kind='ENTRY' AND i.state='BLOCKED' AND i.terminal AND i.filled_hundredths=0
+       AND i.exchange_order_id IS NULL AND ${recordedBotSql("(i.decision->'source')")}='${V13_CHAMPION_PARAMETER_SET.id}'
+       AND receipt.kind='PROVEN_NOT_POSTED' AND receipt.id=obs.id AND receipt.observed_at>=i.created_at
+       AND obs.reason='production_final_source_changed_or_expired'
+       AND receipt.payload->>'entryRefusalAudit'='source_changed' THEN 'The final source comparison failed.'
+     -- An acknowledged, terminal zero is different from a local refusal.
+     -- Only use the vetted transport projection, without inferring a venue cause.
+     WHEN i.kind='ENTRY' AND i.state='TERMINAL' AND i.terminal AND i.filled_hundredths=0
+       AND i.exchange_order_id IS NOT NULL AND coalesce(ev.fill_count,0)=0
+       AND ${recordedBotSql("(i.decision->'source')")}='${V13_CHAMPION_PARAMETER_SET.id}'
+       AND i.history_source->>'reason' IS NULL
+       AND jsonb_typeof(i.request->'limitMicros')='number'
+       AND i.request->>'limitMicros' ~ '^[1-9][0-9]{0,5}$'
+       AND post.diagnostic#>>'{wireEvidenceTiming,preSendBestAskMicros}' ~ '^[1-9][0-9]{0,5}$'
+       AND post.diagnostic#>'{wireEvidenceTiming,preSendBestAskMicros}'<=i.request->'limitMicros'
+       AND post.diagnostic#>>'{wireEvidenceTiming,localWireAdmissionAtMs}' ~ '^[1-9][0-9]{12}$'
+       AND post.diagnostic#>>'{wireEvidenceTiming,finalBookAgeMs}' IS NOT NULL
+     THEN 'Zero filled. Last pre-send ask '||
+       trim_scale((post.diagnostic#>>'{wireEvidenceTiming,preSendBestAskMicros}')::numeric/10000)||'¢ '||
+       CASE WHEN post.diagnostic#>'{wireEvidenceTiming,preSendBestAskMicros}'=i.request->'limitMicros' THEN 'at' ELSE 'below' END||
+       ' the '||trim_scale((i.request->>'limitMicros')::numeric/10000)||'¢ limit. Book age at admission was '||
+       (post.diagnostic#>>'{wireEvidenceTiming,finalBookAgeMs}')||' ms. Matching depth is unknown.'
      WHEN obs.reason='production_prepared_exit_expired' THEN
        'Prepared exit was never submitted and its original market evidence expired. '||
        CASE refusal.reason WHEN 'protective_exit_orderbook_changed_after_financial_preparation' THEN
@@ -191,6 +234,19 @@ WITH accounts AS MATERIALIZED (
   ORDER BY o.observed_at DESC,o.id DESC LIMIT 1
  ) obs ON true
  LEFT JOIN LATERAL (
+  -- At most two rows suffice to reject ambiguity for both diagnostics.
+  SELECT p.*
+  FROM (
+   SELECT evidence.*,count(*) OVER () AS candidate_count
+   FROM (
+    SELECT o.id,o.observed_at,o.kind,o.payload FROM public.v13_production_observation o
+    WHERE o.account_id=i.account_id AND o.kind IN ('POST_ATTEMPT','POST_UNCERTAIN','PROVEN_NOT_POSTED')
+     AND o.payload->>'id'=i.id LIMIT 2
+   ) evidence
+  ) p
+  WHERE p.candidate_count=1
+ ) receipt ON true
+ LEFT JOIN LATERAL (
   -- A transport acknowledgment is not a signed order, fill, or balance receipt.
   -- Examine all candidate rows (up to two) before validating the single candidate;
   -- a wrong client ID, duplicate, or contradictory no-send proof cannot be hidden
@@ -221,15 +277,8 @@ WITH accounts AS MATERIALIZED (
      THEN p.payload->'wireEvidenceTiming'->'venueAckTimestampMs' END
    ))
   ) AS diagnostic
-  FROM (
-   SELECT evidence.*,count(*) OVER () AS candidate_count
-   FROM (
-    SELECT o.id,o.observed_at,o.kind,o.payload FROM public.v13_production_observation o
-    WHERE o.account_id=i.account_id AND o.kind IN ('POST_ATTEMPT','POST_UNCERTAIN','PROVEN_NOT_POSTED')
-     AND o.payload->>'id'=i.id LIMIT 2
-   ) evidence
-  ) p
-  WHERE p.candidate_count=1 AND p.kind='POST_ATTEMPT'
+  FROM (SELECT receipt.*) p
+  WHERE p.kind='POST_ATTEMPT'
    AND p.observed_at>=i.created_at AND i.client_order_id IS NOT NULL
    AND p.payload->>'clientOrderId'=i.client_order_id
    AND p.payload->>'outcome'='GET_RECONCILIATION_REQUIRED'

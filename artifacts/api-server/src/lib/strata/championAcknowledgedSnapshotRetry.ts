@@ -1,3 +1,4 @@
+import { takeFillOrderObservation } from './personalReadObservation';
 import {canonical,digest,type Identity,type Request,type Snapshot} from '../v13-production/types';
 import type {OwnedKalshiRead} from './personalExchangeRead';
 import {fillOrderGap,acknowledgedEntryGapStillMissing,acknowledgedEntryGapResolved,type AcknowledgedEntry,type FillOrderGap} from './acknowledgedEntryHistoryGap';
@@ -42,6 +43,7 @@ export async function retryChampionAcknowledgedSnapshot(input:{
  isFillOrderError:(refusal:Refused)=>boolean;
  waitUntil?:(remainingMs:number,signal:AbortSignal)=>Promise<void>;
 }):Promise<{ok:true;snapshot:Snapshot;attempts:number}|ReturnType<typeof no>>{
+ const noteValidated=takeFillOrderObservation(input.initial,input.identity,input.requests);
  const gap=fillOrderGap(input.initial);
  if(!gap||!exactFillSet(input.initial,gap))return no('acknowledged_snapshot_gap_unverified');
  const start=input.now();
@@ -87,6 +89,9 @@ export async function retryChampionAcknowledgedSnapshot(input:{
   },
   retryReadFailure:error=>error instanceof Error&&stillMissing.has(error),
  })();
- if(result.ok)return {ok:true,snapshot:result.snapshot,attempts:result.attempts};
+ if(result.ok){
+  noteValidated?.();
+  return {ok:true,snapshot:result.snapshot,attempts:result.attempts};
+ }
  return no(result.reason,result.reason==='recovery_deadline_transport_abandoned');
 }

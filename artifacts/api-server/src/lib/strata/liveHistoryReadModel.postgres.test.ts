@@ -2,7 +2,7 @@ import test,{after,before} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {pool} from "@workspace/db";
-import {V13_CHAMPION_PARAMETER_HASH} from '@workspace/v13-strategy';
+import {V13_CHAMPION_PARAMETER_SET,V13_CHAMPION_PARAMETER_HASH} from '@workspace/v13-strategy';
 import {normalizeLiveDecision,writeLiveDecisionBatch,liveAnalyticsFailure,normalizeLinkedLiveDecision,confirmedBatch} from "../v13-production/liveDecisionAnalytics";
 import {readLiveHistory,readLiveHistoryAccounts,parseLiveHistoryQuery,LiveHistoryRequestError} from "./liveHistoryReadModel";
 const url=process.env.V13_DISPOSABLE_DATABASE_URL;
@@ -548,4 +548,86 @@ test('V5 original market DATA remains auditable but never inflates trading perfo
    ...range,strategy:"5.0.0-data",recordType:"LIVE_DECISION"});
  assert.equal(exported.rows.length,1);
  assert.equal(exported.rows[0]?.row_id,"decision:"+original.id);
+});
+
+test('a unique owner-bound refusal explains a blocked Champion intent without a decision row',async()=>{
+ const at='2026-12-03T08:00:00Z',post='2026-12-03T08:00:02Z';
+ const query={market:'COMPARE-AUDIT',from:'2026-12-03T07:59:59Z',to:'2026-12-03T08:01:00Z'};
+ const cases=['price','fee','quote','clock','cross','early','bad','misc','other-bot','clash','unknown-post','duplicate','wrong-limit','nonnumeric','wrong-code','source','no-source'];
+ for(const name of cases){
+   const id='review-'+name;
+   const source=name==='other-bot'?{bot_strategy_id:WARREN_BOT}:name==='no-source'?{}:
+     {strategy_parameter_set_id:V13_CHAMPION_PARAMETER_SET.id,strategy_parameter_hash:V13_CHAMPION_PARAMETER_HASH};
+   await pool.query(`INSERT INTO public.v13_production_intent
+    (id,account_id,market,side,kind,state,terminal,created_at,filled_hundredths,client_order_id,dispatch_at,exchange_order_id,decision,request)
+    VALUES($1,'account-a','KXBTC15M-COMPARE-AUDIT','NO','ENTRY','BLOCKED',true,$2,0,$3,$4,NULL,$5,$6)`,
+    [id,at,'v13p-'+id,post,{source},{limitMicros:520000}]);
+   const gate=({fee:'fee_comparison_refused',quote:'quote_stale_or_invalid',clock:'fee_evidence_stale_or_invalid',
+     misc:'unapproved_code',source:'source_changed'} as Record<string,string>)[name]??'final_ask_above_sealed_limit';
+   const payload={id,reason:name==='source'?'production_final_source_changed_or_expired':'production_final_fee_or_quote_changed',
+    entryRefusalAudit:gate,diagnostic:{code:name==='wrong-code'?'bad':gate,finalAskMicros:name==='bad'?510000:name==='nonnumeric'?['malformed']:530000,
+      pinnedLimitMicros:name==='wrong-limit'?500000:520000,extra:'unapproved_detail'}};
+   await pool.query('INSERT INTO public.v13_production_observation VALUES($1,$2,$3,$4,$5)',
+    [id+'-refusal',name==='cross'?'account-b':'account-a','PROVEN_NOT_POSTED',payload,name==='early'?'2026-12-03T07:59:59Z':post]);
+   if(['clash','unknown-post','duplicate'].includes(name))await pool.query(
+    'INSERT INTO public.v13_production_observation VALUES($1,$2,$3,$4,$5)',
+    [id+'-extra','account-a',name==='duplicate'?'PROVEN_NOT_POSTED':name==='clash'?'POST_ATTEMPT':'POST_UNCERTAIN',payload,post]);
+ }
+ const page=await readLiveHistory(owner,query);
+ const exported:Array<Record<string,unknown>>=[];
+ let cursor:string|undefined;
+ do{
+   const part=await readLiveHistoryExportBatch(owner,{...query,limit:'6',cursor});
+   exported.push(...part.rows);cursor=part.nextCursor??undefined;
+   assert.ok(exported.length<=cases.length);
+ }while(cursor);
+ assert.equal(page.rows.length,cases.length);
+ assert.equal(exported.length,cases.length);
+ for(const rows of [page.rows,exported]){
+  const find=(name:string)=>rows.find(x=>x.row_id==='intent:review-'+name)!;
+  assert.equal(find('price').reason_detail,'Final ask 53¢ exceeded the sealed limit of 52¢. No order was sent.');
+  assert.equal(find('price').reason_code,'production_final_fee_or_quote_changed');
+  assert.equal(find('fee').reason_detail,'The final fee comparison failed.');
+  assert.equal(find('quote').reason_detail,'The final quote failed its freshness check.');
+  assert.equal(find('clock').reason_detail,'The final fee evidence failed its freshness check.');
+  assert.equal(find('source').reason_detail,'The final source comparison failed.');
+  for(const name of cases.filter(x=>!['price','fee','quote','clock','source'].includes(x)))assert.equal(find(name).reason_detail,null,name);
+  assert.doesNotMatch(JSON.stringify(rows),/unapproved_detail|unapproved_code|malformed/);
+ }
+ assert.equal(page.summary.submittedOrders,0);
+ assert.equal(page.summary.fills,0);
+ assert.equal((await readLiveHistory(owner,{...query,reason:'sealed limit'})).rows.length,1);
+ assert.equal((await readLiveHistory({subject:B,role:'STANDARD'},query)).rows.length,0);
+});
+
+test('terminal zero displays only the last bound ask, never a claim about match depth',async()=>{
+ const at='2026-12-03T06:00:00Z',post='2026-12-03T06:00:02Z';
+ const query={market:'ZERO-AUDIT',from:'2026-12-03T05:59:59Z',to:'2026-12-03T06:01:00Z'};
+ const cases=['edge','below','uncertain','partial','bad-ask','missing','wrong','cross','other-bot','conflict','higher'];
+ for(const n of cases){
+  const id='zero-'+n;
+  const source={bot_strategy_id:n==='other-bot'?WARREN_BOT:V13_CHAMPION_PARAMETER_SET.id};
+  await pool.query(`INSERT INTO public.v13_production_intent
+   (id,account_id,market,side,kind,state,terminal,created_at,filled_hundredths,client_order_id,dispatch_at,exchange_order_id,decision,request)
+   VALUES($1,'account-a','KXBTC15M-ZERO-AUDIT','YES','ENTRY',$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+   [id,n==='uncertain'?'UNKNOWN':'TERMINAL',n!=='uncertain',at,n==='partial'?100:0,'v13p-'+id,post,'venue-'+id,{source},{limitMicros:520000}]);
+  const ask=n==='missing'?undefined:n==='bad-ask'?'not-a-number':n==='below'?510000:n==='higher'?530000:520000;
+  await pool.query('INSERT INTO public.v13_production_observation VALUES($1,$2,$3,$4,$5)',
+   [id+'-post',n==='cross'?'account-b':'account-a','POST_ATTEMPT',{id,clientOrderId:'v13p-'+id,
+    acknowledgedOrderId:n==='wrong'?'unrelated':'venue-'+id,outcome:'GET_RECONCILIATION_REQUIRED',
+    wireEvidenceTiming:{preSendBestAskMicros:ask,finalBookAgeMs:1039,localWireAdmissionAtMs:Date.parse(post)}},post]);
+  if(n==='conflict')await pool.query('INSERT INTO public.v13_production_observation VALUES($1,$2,$3,$4,$5)',
+   [id+'-other','account-a','POST_UNCERTAIN',{id},post]);
+ }
+ const page=await readLiveHistory(owner,query);
+ assert.equal(page.rows.length,cases.length);
+ for(const n of cases){
+  const r=page.rows.find(x=>x.row_id==='intent:zero-'+n)!;
+  if(n==='edge'||n==='below'){
+   assert.equal(r.status,'CANCELED_UNFILLED');assert.equal(r.fill_count,'0');assert.equal(r.net_pnl_micros,null);
+   assert.equal(r.reason_detail,'Zero filled. Last pre-send ask '+(n==='edge'?'52¢ at':'51¢ below')+
+    ' the 52¢ limit. Book age at admission was 1039 ms. Matching depth is unknown.');
+  }else assert.equal(r.reason_detail,null,n);
+ }
+ assert.equal((await readLiveHistory({subject:B,role:'STANDARD'},query)).rows.length,0);
 });
