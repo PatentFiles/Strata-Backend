@@ -1,4 +1,5 @@
 import {V13_CHAMPION_PARAMETER_SET} from '@workspace/v13-strategy';
+import {isEntryRefusalAuditCode} from '../v13-production/entryRefusalAudit';
 import {WARREN_BOT} from '../strategies/warrenBotIdentity';
 import {STRIKE_WARREN_BOT} from '../strategies/warrenStrikeIdentity';
 
@@ -16,6 +17,18 @@ const isBot=(value:unknown):value is string=>value===CHAMPION||value===WARREN_BO
 const object=(v:unknown):v is Record<string,unknown>=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const clean=(value:unknown)=>isBot(value)?value:null;
 const label=(bot:string|null)=>bot===STRIKE_WARREN_BOT?'Warren Buffett — STRIKE V4':bot===WARREN_BOT?'Warren Buffett (legacy delayed-cross)':bot===CHAMPION?'C52/C53':null;
+
+// Report only the recorded check. A later diagnostic sample cannot establish the guard clock.
+function finalRefusalDetail(code:unknown):string|undefined{
+ if(!isEntryRefusalAuditCode(code))return;
+ switch(code){
+  case 'final_ask_above_sealed_limit':return 'The final ask exceeded the approved price limit.';
+  case 'fee_comparison_refused':return 'The final fee comparison failed.';
+  case 'quote_stale_or_invalid':return 'The final quote failed its freshness check.';
+  case 'fee_evidence_stale_or_invalid':return 'The final fee evidence failed its freshness check.';
+  default:return;
+ }
+}
 
 /** Prefer an immutable execution source over a mutable current selection.
  * If the source lacks bot identity, a same-release historical selection can
@@ -47,7 +60,10 @@ export function attributeBot(row:HistoryRow,selections:Selection[]):HistoryRow{
  const explanation=row.record_type==='LIVE_DECISION'&&details.stage==='DISPATCH'&&
   row.reason_code==='direct_entry_observed_dispatch_returned'&&!row.reason_detail
   ?{reason_detail:'Dispatcher finished evaluating this signal. This is not a separate order or fill; see the linked ledger intent for the exchange outcome.'}:{};
- return {...row,...explanation,bot_id:bot,bot_name:label(bot),bot_source:source};
+ const refusal=recorded===CHAMPION&&row.record_type==='LIVE_DECISION'&&details.stage==='DISPATCH'&&
+  row.status==='BLOCKED'&&row.reason_code==='production_final_fee_or_quote_changed'&&row.reason_detail==null
+  ?finalRefusalDetail(facts.entryRefusalAudit):undefined;
+ return {...row,...explanation,...(refusal?{reason_detail:refusal}:{}),bot_id:bot,bot_name:label(bot),bot_source:source};
 }
 
 /** History selects only the already owner-scoped result page (<= 1000 rows).

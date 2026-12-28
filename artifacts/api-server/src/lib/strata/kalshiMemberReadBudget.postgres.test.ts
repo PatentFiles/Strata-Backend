@@ -31,9 +31,19 @@ test('shared member admission: cold start, roles, replicas, scope, no refunds an
  assert.equal(Number((await pool.query('SELECT tokens FROM private.strata_member_read_budget')).rows[0].tokens),0);
  await pool.query("UPDATE private.strata_member_read_budget SET tokens=0,measured_at=clock_timestamp()-interval '10 seconds'");
  await reserveMemberRead(path,'b'.repeat(64));assert.equal(Number((await pool.query('SELECT tokens FROM private.strata_member_read_budget')).rows[0].tokens),740);
- const rollback=await pool.connect();await rollback.query('BEGIN');
- await reserveMemberRead(path,'b'.repeat(64));await rollback.query('ROLLBACK');rollback.release();
- assert.ok(Number((await pool.query('SELECT tokens FROM private.strata_member_read_budget')).rows[0].tokens)<740,'autocommit debit survives caller rollback');
+ // The bucket refills at 300 tokens/s. A scheduler pause of 34 ms can
+ // replace the entire 10-token debit. Isolate rollback from the refill
+ // tested above by freezing the fixture clock, without changing its balance.
+ await pool.query("UPDATE private.strata_member_read_budget SET measured_at=clock_timestamp()+interval '1 hour'");
+ const rollback=await pool.connect();
+ try{
+  await rollback.query('BEGIN');
+  await reserveMemberRead(path,'b'.repeat(64));
+ }finally{
+  try{await rollback.query('ROLLBACK');}finally{rollback.release();}
+ }
+ assert.equal(Number((await pool.query('SELECT tokens FROM private.strata_member_read_budget')).rows[0].tokens),730,'autocommit debit survives caller rollback');
+ await pool.query("UPDATE private.strata_member_read_budget SET measured_at=clock_timestamp()");
  const blocker=await pool.connect();await blocker.query('BEGIN');await blocker.query('SELECT * FROM private.strata_member_read_budget FOR UPDATE');
  const lockStart=Date.now();
  try{await assert.rejects(reserveMemberRead(path,'b'.repeat(64)),(e:any)=>e.code==='55P03');assert.ok(Date.now()-lockStart<1000,'production default pool bounded by function lock_timeout');}finally{await blocker.query('ROLLBACK');blocker.release();}

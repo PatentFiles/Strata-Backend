@@ -46,7 +46,9 @@ export function captureFinalComparison(input:{cashEntry:boolean;stored:MarketEvi
    if(both){
     if(!flags.policyVersionEqual||!flags.sourceUrlEqual||!flags.formulaVersionEqual||!flags.modelEqual||!flags.marketEqual||!flags.sideEqual||!flags.gridEqual)categories.push('semantic_model_or_scope_changed');
     if(!flags.feeLimitNotHigher)categories.push('fresh_fee_limit_above_pinned');
-    if(!flags.cashBoundEqual||!flags.exitBoundEqual||!flags.tradeBoundNotHigher||!flags.samePriceTradeBoundEqual)categories.push('cash_or_fee_bound_changed');
+    // A valid lower Direct debit is allowed. Retain the raw equality
+    // flag, but do not classify that favorable move as a failed bound.
+    if((!flags.cashBoundEqual&&flags.samePinnedCashModel!==true)||!flags.exitBoundEqual||!flags.tradeBoundNotHigher||!flags.samePriceTradeBoundEqual)categories.push('cash_or_fee_bound_changed');
    }
   }else categories.push('legacy_fee_comparison_rejected_or_clock');
   if(bookAge===null||bookAge<0||bookAge>input.maxQuoteAgeMs)categories.push('quote_age_outside_limit_at_sample');
