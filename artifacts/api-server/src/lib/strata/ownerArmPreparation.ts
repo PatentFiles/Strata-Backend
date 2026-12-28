@@ -4,7 +4,7 @@ import {pool} from '@workspace/db';
 import type {UserScopePort} from '../../routes/userExecutionRouter';
 import {deployedGitSha} from './deployedGitSha';
 import {withOwnerArmFence,type OwnerArmFence} from './ownerArmContext';
-import {withStrikeArmMarketReads} from '../strike/v4/marketReadContext';
+import {withStrikeArmMarketReads} from '../strike/v4/armMarketReads';
 import {type ArmDatabase,armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,readOwnerArmOutcome,
   ownerArmProgress,finishOwnerArm,blockOwnerArm,beginPreparedStart,finishPreparedStart,readCurrentOwnerArm} from './ownerArmStore';
 import {readOwnerArmScope,holdForOwnerArm,unchangedArmMoney,OWNER_ARM_CONFIRM,OWNER_START_CONFIRM,type OwnerArmScope} from './ownerArmScope';

@@ -5,7 +5,8 @@ import type {Pool} from "@workspace/db";
 import {dedicatedSignerFingerprint} from "../../strata/commissioning";
 import {memberReadCost} from "../../strata/kalshiMemberReadBudget";
 import {createStrikeMarketJsonReader,StrikeMarketReadError} from "./authenticatedMarketRead";
-import {currentStrikeMarketReader,withStrikeMarketReader,withStrikeArmMarketReads} from "./marketReadContext";
+import {currentStrikeMarketReader,withStrikeMarketReader} from "./marketReadContext";
+import {withStrikeArmMarketReads} from "./armMarketReads";
 import {fetchPublicMarket,bookFrame,bookReadinessReason} from "./marketFeed";
 
 const keys=generateKeyPairSync("rsa",{modulusLength:2048});
