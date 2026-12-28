@@ -8,6 +8,34 @@ test('same-market comparison uses unchanged Champion classifier, counts displace
  for(const l of r.lanes){assert.equal(l.trades.length,1,JSON.stringify(l));const t=l.trades[0]!;assert.ok(t.quantityHundredths>0&&BigInt(t.costMicros)<=15000000n);assert.equal(t.modeledFill,true);assert.ok(t.payoutMicros!==null);assert.equal(BigInt(t.netMicros!),BigInt(t.payoutMicros!)-BigInt(t.costMicros));if(l.variant==='COMBINED')assert.equal(t.origin,'FINAL_30S');}
  assert.equal(r.executionAuthority,'NONE');assert.equal(r.qualifyingCapture,false,'synthetic fixtures are not empirical proof');assert.equal(r.profitabilityEstablished,false);
 });
+test('matched shadow additions are report-only and no common evidence means UNSCORED',()=>{
+ const price=(at:number)=>CLOSE-at>27000?50002:CLOSE-at>26000?49999:50001;
+ const r=run(capture({price}));assert.equal(r.ordersSubmitted,0);
+ for(const c of r.comparisons){
+  assert.equal(c.comparisonStatus,'SCORED');
+  assert.deepEqual(c.addedMarkets,[TICKER]);
+  assert.deepEqual(c.shadowHandoffs,[{kind:'CHAMPION_PLUS_SHADOW_HANDOFF_V1',source:'FINAL_30S',destination:'CHAMPION_AUDIT',market:TICKER,side:'yes',
+    qualifiedAtMs:CLOSE-26000+5,executionAuthority:'NONE',delivery:'REPORT_ONLY'}]);
+ }
+ for(const c of run(capture()).comparisons)assert.deepEqual(c.shadowHandoffs,[]);
+ const missing=run(capture({price,alter:e=>e.kind==='FEE'&&e.payload.mode==='DURABLE'?null:e}));
+ for(const c of missing.comparisons){assert.equal(c.comparisonStatus,'UNSCORED');assert.deepEqual(c.shadowHandoffs,[]);}
+});
+test('after-fee edge attributes late additions and overlap separately, never scoring missing data',()=>{
+ const addition=(at:number)=>CLOSE-at>27000?50002:CLOSE-at>26000?49999:50001;
+ for(const result of [run(capture({price:addition})),run(capture())]){
+  for(const c of result.comparisons){
+   const e=c.afterFeeEvidence!;assert.ok(e);
+   const p=e.plusBreakdown;
+   assert.equal(BigInt(p.plusOnly.deltaMicros)+BigInt(p.championOnly.deltaMicros)+BigInt(p.bothFilled.deltaMicros),BigInt(c.incrementalAfterFeeMicros));
+   assert.equal(e.finalOnlyVersusChampionMicros,String(BigInt(c.finalOnlyNetMicros)-BigInt(c.championNetMicros)));
+   assert.equal(p.plusOnly.marketCount,c.shadowHandoffs.length);
+  }
+ }
+ for(const c of run(capture({price:addition,alter:e=>e.kind==='FEE'&&e.payload.mode==='DURABLE'?null:e})).comparisons){
+  assert.equal(c.comparisonStatus,'UNSCORED');assert.equal(c.afterFeeEvidence,null);
+ }
+});
 test('Champion keeps tie priority, with one entry per market and no delayed replacement',()=>{
  const r=run(capture({price:at=>CLOSE-at>26000?50002:CLOSE-at>25000?49990:50010}));
  assert.ok(r.signals.some(s=>s.champion&&s.final30));
@@ -330,4 +358,31 @@ test('unrelated event override does not affect matched ticker receipts; a lifecy
  assert.equal(affected.coverage[0]!.eligible,false);
  assert.ok(affected.coverage[0]!.reasons.includes('FEE_LIFECYCLE_CONTINUITY_UNPROVEN'));
  for(const l of affected.lanes)assert.equal(l.trades.length,0);
+});
+
+
+for(const variant of ['delayed','expired','override','wrong-digest'] as const)
+test('fee rotation while a decision is pending: '+variant,()=>{
+ const at=CLOSE-26000+5,due=at+250,batch=due-40;
+ const f=capture({p:plan({latencyMs:[250]}),bookEveryTick:true,alter:e=>{
+   if(e.kind==='MARKET')(e.payload.market as any).event_ticker=EVENT_TICKER;
+   if(variant==='expired'&&e.kind==='FEE'&&e.availableAtMs===at)e.payload=fee(at,String(e.payload.mode),{validUntilMs:due});
+   return e;
+ }});
+ const add=(mode:string,when:number,d:string)=>{
+  const i=f.events.findIndex(e=>e.availableAtMs>=when);
+  f.events.splice(i,0,{...f.events[i]!,kind:'FEE',availableAtMs:when,receivedAtMs:when,
+   monotonicNs:String(BigInt(when-(START-10000))*1000000n),
+   payload:fee(when,mode,{receiptId:'rotate-'+mode,marketVerifiedAtMs:batch,apiEvidenceDigest:d.repeat(64)})});
+ };
+ add('REVIEWED',due-30,'e');
+ add('DURABLE',due+40,variant==='wrong-digest'?'f':'e');
+ f.events.forEach((e,i)=>e.seq=i+1);f.events.at(-1)!.payload.eventCount=f.events.length-1;
+ if(variant==='override')addLifecycle(f,due-10,{action:'OVERRIDE',eventTicker:EVENT_TICKER});
+ const r=run(f), expected=variant==='delayed'||variant==='wrong-digest';
+ assert.equal(r.ordersSubmitted,0);
+ for(const l of r.lanes.filter(l=>l.variant==='FINAL_30S')){
+   assert.equal(l.trades.some(t=>t.decisionAt===at),expected,JSON.stringify(l));
+   if(!expected)assert.equal(l.refusals[variant==='override'?'DISPATCH_FEE_OVERRIDE_INVALIDATED':'DISPATCH_FEE_CHANGED_OR_STALE'],1);
+ }
 });
