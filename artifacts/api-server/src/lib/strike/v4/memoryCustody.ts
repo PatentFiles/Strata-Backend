@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { cashReservation, fillCash, type FeeEvidence } from "../../warren-value/v3/fees";
+import { fillCash, type FeeEvidence } from "../../warren-value/v3/fees";
+import { cashReservation } from "./cashReservation";
 import type { Fill, Request, Snapshot } from "../../v13-production/types";
 import { requestQuantityHundredths } from "../../v13-production/requestQuantity";
 import type { LifecycleScope, OrderIntent } from "./lifecycle";

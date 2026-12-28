@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "@workspace/db";
-import { cashReservation, type FeeEvidence } from "../../warren-value/v3/fees";
+import { type FeeEvidence } from "../../warren-value/v3/fees";
+import { cashReservation } from "./cashReservation";
 import { ProductionLedger, type Account } from "../../v13-production/ledger";
 import { canonical, digest, money, requireProof, type Exchange, type Identity, type Request, type Snapshot } from "../../v13-production/types";
 import { economicExitFinalityEnabled, readEconomicExitDischarges, unresolvedEconomicExposureSQL } from "../../strata/economicExitDischargeScope";

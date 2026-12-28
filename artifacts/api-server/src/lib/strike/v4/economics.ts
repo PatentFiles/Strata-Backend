@@ -1,4 +1,5 @@
-import { cashReservation, fillCash, verifyFees, type FeeEvidence } from "../../warren-value/v3/fees";
+import { cashReservation } from "./cashReservation";
+import { fillCash, verifyFees, type FeeEvidence } from "../../warren-value/v3/fees";
 import { ceilDiv, dollars, fresh, hash, int, minMoney } from "../../warren-value/v3/spec";
 import type { Intelligence } from "./market";
 import type { LifecycleScope } from "./lifecycle";

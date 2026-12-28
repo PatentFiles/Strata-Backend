@@ -1,3 +1,5 @@
+import {STRIKE_WARREN_BOT} from '../strategies/warrenStrikeIdentity';
+import {STRIKE_EXIT_FEE_HOLD} from './ownerStrikeFeeRecovery';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
 import {readOwnerBotCatalog} from '../strategies/ownerBotCatalog';
 import {ownerArmBotBinding} from './ownerArmBotBinding';
@@ -20,6 +22,8 @@ export type OwnerArmScope = {
   ownerId:string;accountId:string;releaseSha:string;policyId:string;policyHash:string;policyVersion:number;
   botId:string;botRevision:number;botSpecHash:string;
   controlEpoch:string;initialLeaseRequired:boolean;stakeCents:number;feeDigest:string;feeSource:string;feeVersion:string;fingerprint:string;minimumExitMicros:number;
+  recoveryReason?:typeof STRIKE_EXIT_FEE_HOLD;
+  recoveryBotRevision?:number;
   limits:Record<typeof riskNames[number],number>;scopeDigest:string;
 };
 export function armScopeDigest(scope: Omit<OwnerArmScope,'scopeDigest'>): string {
@@ -29,7 +33,7 @@ export function armScopeDigest(scope: Omit<OwnerArmScope,'scopeDigest'>): string
 /** This is an owner-scope review, not a fee verification, an exchange proof or
  * a trading permit. Fresh evidence is deliberately collected by the explicit
  * ARM action, rather than requiring the user to refresh it in another page. */
-export async function readOwnerArmScope(owner:string):Promise<OwnerArmScope> {
+export async function readOwnerArmScope(owner:string,options:{allowRecoverableHold?:boolean}={}):Promise<OwnerArmScope> {
   requireArm(UUID.test(owner),'owner_arm_owner_unverified');
   requireArm(await ownerArmSchemaReady(),'owner_arm_platform_upgrade_required');
   const sha=deployedGitSha();
@@ -37,10 +41,9 @@ export async function readOwnerArmScope(owner:string):Promise<OwnerArmScope> {
   const a=await readOwnedSelfServiceScope(pool,owner,sha);
   requireArm(a,'owner_arm_account_scope_unverified');
   requireArm(a.commissioned,'owner_arm_complete_wallet_setup');
-  requireArm(!a.blocked,'owner_arm_financial_hold_requires_review');
   requireArm(a.cashConserved,'owner_arm_cash_conservation_unverified');
   requireArm(a.reservedMicros==='0','owner_arm_reserved_funds_require_reconciliation');
-  const r=await pool.query(`SELECT a.owner_control_epoch::text AS control_epoch,a.policy_id,a.minimum_exit_micros,a.fee_artifact_digest,
+  const r=await pool.query(`SELECT a.owner_control_epoch::text AS control_epoch,a.policy_id,a.minimum_exit_micros,a.fee_artifact_digest,a.blocked_reason,
     p.version,p.policy_hash,p.fee_source_url,p.fee_policy_version,
     p.capital_limit_cents,p.max_entry_stake_cents,p.max_entry_all_in_cents,
     p.max_daily_loss_cents,p.max_total_loss_cents,p.max_open_positions,p.max_quote_age_ms,p.max_fee_evidence_age_ms,
@@ -52,6 +55,9 @@ export async function readOwnerArmScope(owner:string):Promise<OwnerArmScope> {
       AND p.created_by=$1::text AND p.approved_by=$1::text`,[owner,a.accountId]);
   requireArm(r.rows.length===1,'owner_arm_account_scope_unverified');
   const p=r.rows[0]!;
+  const recoveryReason=options.allowRecoverableHold&&a.blocked&&p.blocked_reason===STRIKE_EXIT_FEE_HOLD
+    ?STRIKE_EXIT_FEE_HOLD:undefined;
+  requireArm(!a.blocked||recoveryReason!==undefined,'owner_arm_financial_hold_requires_review');
   requireArm(p.arm_requested!==true,'owner_arm_stop_running_worker_first');
   const initialLeaseRequired=p.worker_state===null&&a.killSwitchOn&&!a.executionEnabled;
   requireArm(initialLeaseRequired||['released','killed','owned'].includes(String(p.worker_state)),'owner_arm_worker_state_unverified');
@@ -61,17 +67,23 @@ export async function readOwnerArmScope(owner:string):Promise<OwnerArmScope> {
   requireArm(HASH.test(String(p.fee_artifact_digest))&&p.policy_hash===a.policyHash,'owner_arm_fee_or_policy_unverified');
   const bot=await readOwnerBotCatalog(owner,pool);
   const selection=ownerArmBotBinding(bot);
+  // Review admits only this completed-STRIKE fee-reserve defect. It does not
+  // clear a hold; the explicit ARM must obtain fresh signed financial proof.
+  if(recoveryReason)requireArm(selection.botId===STRIKE_WARREN_BOT&&bot.ok&&
+    bot.workerMayBeActive===false&&bot.openPositions===0&&bot.unresolvedIntents===0&&
+    bot.pendingProtectiveExits===0,'owner_arm_fee_recovery_requires_stopped_flat_strike');
   const core={ownerId:owner,accountId:a.accountId,releaseSha:sha,policyId:String(p.policy_id),
     botId:selection.botId,botRevision:selection.botRevision,botSpecHash:selection.botSpecHash,
     policyHash:a.policyHash,policyVersion:Number(p.version),controlEpoch:String(p.control_epoch),initialLeaseRequired,stakeCents:a.stakeCents,
     feeDigest:String(p.fee_artifact_digest),feeSource:String(p.fee_source_url),
-    feeVersion:String(p.fee_policy_version),fingerprint:a.keyFingerprint,minimumExitMicros:10000,limits};
+    feeVersion:String(p.fee_policy_version),fingerprint:a.keyFingerprint,minimumExitMicros:10000,limits,
+    ...(recoveryReason?{recoveryReason,recoveryBotRevision:bot.ok?bot.selectionRevision:undefined}: {})};
   return {...core,scopeDigest:armScopeDigest(core)};
 }
 
 export async function reviewOwnerArm(owner:string) {
   try {
-    const scope=await readOwnerArmScope(owner);
+    const scope=await readOwnerArmScope(owner,{allowRecoverableHold:true});
     return {ok:true as const,version:'OWNER_ARM_REVIEW_V1' as const,
       review:{ownerId:owner,scopeDigest:scope.scopeDigest,releaseSha:scope.releaseSha,
         botId:scope.botId,botRevision:scope.botRevision,
@@ -141,11 +153,12 @@ export async function holdForOwnerArm(fence:OwnerArmFence,scope:OwnerArmScope,db
       maintenance.rows[0].maintenance===false,'owner_arm_funds_operation_in_progress');
     const held=await tx.query(`UPDATE public.v13_production_account a
       SET execution_enabled=false,kill_switch=true,revision=revision+1
-      WHERE a.id=$1 AND a.owner_user_id=$2::uuid AND a.commissioned=true AND a.blocked_reason IS NULL
+      WHERE a.id=$1 AND a.owner_user_id=$2::uuid AND a.commissioned=true
+        AND (a.blocked_reason IS NULL OR a.blocked_reason=$7)
         AND a.reserved_micros=0 AND a.key_fingerprint=$3 AND a.policy_id=$4
         AND a.fee_artifact_digest=$5
         AND EXISTS(SELECT 1 FROM public.v13_live_money_policy p WHERE p.id=a.policy_id AND p.policy_hash=$6 AND p.state='APPROVED')
-      RETURNING id`,[scope.accountId,scope.ownerId,scope.fingerprint,scope.policyId,scope.feeDigest,scope.policyHash]);
+      RETURNING id`,[scope.accountId,scope.ownerId,scope.fingerprint,scope.policyId,scope.feeDigest,scope.policyHash,scope.recoveryReason??null]);
     requireArm(held.rows.length===1,'owner_arm_account_scope_changed');
   });
 }

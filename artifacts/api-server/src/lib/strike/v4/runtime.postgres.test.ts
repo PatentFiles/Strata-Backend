@@ -577,7 +577,7 @@ test("running STRIKE worker persists PASS and BLOCKED history even with zero ord
   const rows = (await pool.query(`SELECT outcome, reason_code, strategy_version, facts->>'botId' AS bot_id, facts->>'previousBuffer' AS previous_buffer
     FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
   assert.ok(rows.length >= 5);
-  assert.ok(rows.every(row => row.strategy_version === "4.1.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
+  assert.ok(rows.every(row => row.strategy_version === "4.1.1" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
   assert.ok(rows.some(row => row.reason_code !== "no_intent"));
   assert.ok(rows.some(row => row.reason_code === "brti_unavailable" && row.outcome === "BLOCKED"));
   assert.ok(rows.some(row => row.reason_code === "book_unavailable"));
@@ -1521,4 +1521,35 @@ test("STRIKE source refuses a snapshot that is not bound to its sealed decision"
     ()=>x.market.settlement.nowMs,{snapshot:wrong,implementationHash:implementation}),/strike_live_source_snapshot_mismatch/);
   assert.equal((await pool.query("SELECT count(*)::int AS count FROM private.strata_strike_v4_live_source")).rows[0].count,0);
   assert.equal((await custody.ledger.readAccount()).reserved_micros,"0");
+});
+
+test("STRIKE native round trip pays full exit fees without a false hold, including partial exits",async()=>{
+ for(const pieces of [[600],[300,300]]){
+  await seed();const x=fixture(),fees=x.costs.fees,clock=x.market.settlement.nowMs;
+  const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+  const venue=new FixtureExchange(fees);
+  const intent={...evaluate(x,implementation).intent!,side:"NO" as const,priceMicros:770000,centicontracts:600};
+  const entry=await custody.prepare(scope,intent,fees,null,clock);
+  assert.equal((await pool.query("SELECT exit_fee_micros FROM v13_production_intent WHERE id=$1",[entry.id])).rows[0].exit_fee_micros,"164400");
+  await custody.markDispatched(entry.id,clock);await venue.submit(entry.request,async()=>{});
+  await custody.reconcile(await venue.snapshot(),clock);
+  assert.equal((await custody.ledger.readAccount()).blocked_reason,null);
+  for(let i=0;i<pieces.length;i++){
+   venue.now=clock+i+1;
+   const exitIntent={...intent,action:"SELL" as const,priceMicros:740000,centicontracts:pieces[i]!,decisionAtMs:venue.now};
+   const exit=await custody.prepare(scope,exitIntent,fees,entry.id,venue.now);
+   await custody.markDispatched(exit.id,venue.now);await venue.submit(exit.request,async()=>{});
+   await custody.reconcile(await venue.snapshot(),venue.now);
+   assert.equal((await custody.ledger.readAccount()).blocked_reason,null);
+  }
+  const account=await custody.ledger.readAccount(),history=await venue.snapshot();
+  assert.equal(history.positions.length,0);assert.equal(account.reserved_micros,"0");
+  const exitFees=history.fills.filter(f=>f.action==="SELL").reduce((n,f)=>n+BigInt(f.feeMicros),0n);
+  assert.equal(exitFees,pieces.length===1?80900n:81000n);
+  assert.equal(account.cash_micros,history.cashMicros);
+  const before=(await pool.query("SELECT event_id,cash_delta_micros,pnl_micros FROM v13_production_event WHERE account_id='strike-account' ORDER BY event_id")).rows;
+  await custody.reconcile(history,venue.now);
+  assert.deepEqual((await pool.query("SELECT event_id,cash_delta_micros,pnl_micros FROM v13_production_event WHERE account_id='strike-account' ORDER BY event_id")).rows,before);
+  assert.equal((await custody.ledger.readAccount()).cash_micros,account.cash_micros);
+ }
 });

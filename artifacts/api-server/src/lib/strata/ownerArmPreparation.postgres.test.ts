@@ -145,7 +145,7 @@ test('native owner preparation: two tenants, cancellation, duplicate requests, o
 
   // Actual durable READY -> STARTING bookkeeping, not live workers or orders.
   // Include the reported 400 cents, sub-$5 boundaries, legacy $5, and upper bound.
-  for(const stake of [1,120,200,400,499,500,2500000]) {
+  for(const stake of [1,120,200,400,499,500,2000,5262,2500000]) {
     const epoch=(await db.query("SELECT owner_control_epoch::text AS epoch FROM public.v13_production_account WHERE id='account-b'")).rows[0].epoch;
     await db.query("UPDATE public.strata_configured_stake SET configured_stake_cents=$1 WHERE execution_account_id='account-b'",[stake]);
     const f=await beginOwnerArm({owner:ownerB,account:'account-b',requestId:randomUUID(),scopeDigest:digest,sha,expectedEpoch:epoch},db);assert.ok(f);
