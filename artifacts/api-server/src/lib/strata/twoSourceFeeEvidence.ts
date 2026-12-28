@@ -2,6 +2,7 @@ import {joinAbortableProtectiveRead} from "./protectivePreparationDeadline";
 import {validateMetadataCapture,type MetadataCaptureManifest,type ValidatedMetadataCapture} from "./metadataCapture";
 import {annotateFeeFailure} from "./feeFailureDiagnostics";
 import {beginPublicMetadataRead} from "./publicMetadataReadRateLimit";
+import {currentStrikeMarketReader} from "../strike/v4/marketReadContext";
 /**
  * Commissioning DIAGNOSTIC ONLY: independent Kalshi API market-fee evidence.
  *
@@ -69,6 +70,10 @@ async function getJson(path: string, fetchImpl: typeof fetch,external?:AbortSign
   const signal=external?AbortSignal.any([timeout,external]):timeout;
   try {
   signal.throwIfAborted();
+  // Only an already verified Warren ARM scope can provide this capability.
+  // Other strategies and explicit fixture transports keep the existing reader.
+  const owned=fetchImpl===globalThis.fetch?currentStrikeMarketReader():undefined;
+  if(owned)return await joinAbortableProtectiveRead(signal,()=>owned(path,signal));
   const attempt=beginPublicMetadataRead(fetchImpl,path);
   const url = KALSHI_API_ORIGIN + path;
   const request=()=>fetchImpl(url, {

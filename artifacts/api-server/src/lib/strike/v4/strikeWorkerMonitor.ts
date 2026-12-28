@@ -67,10 +67,13 @@ export function strikeWorkerPhase(input: {
 }): StrikeAccountMonitor["phase"] {
   if (!input.scheduled) return "STOPPED";
   if (!input.monitor) return "SCHEDULED";
+  // A completed refusal proves the loop is active, even when no market can
+  // be valued. Preserve that data failure separately from worker liveness.
+  const heartbeat = input.monitor.heartbeatAtMs;
+  const age = heartbeat === null ? Number.POSITIVE_INFINITY : input.nowMs - heartbeat;
+  if (input.monitor.cycles > 0 && (!Number.isFinite(age) || age < 0 || age > 8_000)) return "STALE";
   if (input.monitor.phase === "ERROR") return "ERROR";
   if (input.monitor.phase === "RECOVERING") return "RECOVERING";
-  const age = input.monitor.lastSuccessAtMs === null ? Number.POSITIVE_INFINITY : input.nowMs - input.monitor.lastSuccessAtMs;
-  if (input.monitor.cycles > 0 && age > 8_000) return "STALE";
   if (input.monitor.phase === "AWAITING_MARKET_DATA") return "AWAITING_MARKET_DATA";
   if (input.monitor.lastSuccessAtMs !== null) return "EVALUATING";
   return input.monitor.phase;

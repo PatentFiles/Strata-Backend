@@ -23,7 +23,7 @@
     },
     {
       "path": "artifacts/api-server/src/lib/readOnlyRateLimit.ts",
-      "baselineSha256": "28f84c0e5d73c1943e022adc08c59a6ab7f87fd1d2803f0b96e1ed4d685f5049"
+      "baselineSha256": "2db5cb4aa1b37772e959d14687a07d14e54633d8a0d5f7b4ab237d8337c15ab0"
     },
     {
       "path": "artifacts/api-server/src/lib/strata/deployedGitSha.ts",
@@ -39,7 +39,7 @@
     },
     {
       "path": "artifacts/api-server/src/lib/strata/kalshiMemberReadBudget.ts",
-      "baselineSha256": "e2c00bc2c5ed882565800a1dce84434f0dd0d45d411d2f178499254caa53fe72"
+      "baselineSha256": "cbefc4a099f68adc990270d5649ba2df13f429216db860c77cbc0312eefba0cc"
     },
     {
       "path": "artifacts/api-server/src/lib/strata/boundedHistoryReadLane.ts",

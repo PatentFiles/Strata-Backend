@@ -1,6 +1,7 @@
 import { digest, STRIKE } from "./spec";
 import type { MarketInput } from "./market";
 import { beginPublicKalshiRead, emitReadRateLimitDiagnostic } from "../../readOnlyRateLimit";
+import {StrikeMarketReadError,type StrikeMarketJsonReader} from "./authenticatedMarketRead";
 
 // Public GETs use Kalshi's dedicated production read host. Paths and the
 // shared provider cooldown stay unchanged; never rotate hosts after a 429.
@@ -71,6 +72,16 @@ function levels(value: unknown) {
     rows.push([String(item[0]), Math.min(quantity, 1_000_000).toFixed(2)]);
   }
   return rows;
+}
+
+/** Diagnose absent liquidity separately from an invalid API shape. Neither
+ * permits a synthetic quote or relaxes the unchanged two-sided book requirement. */
+export function bookReadinessReason(book: unknown): "BOOK_SCHEMA_INVALID" | "BOOK_LIQUIDITY_UNAVAILABLE" | null {
+  if (!book || typeof book !== "object") return "BOOK_SCHEMA_INVALID";
+  const fp=(book as {orderbook_fp?:{yes_dollars?:unknown;no_dollars?:unknown}}).orderbook_fp;
+  const yes=levels(fp?.yes_dollars),no=levels(fp?.no_dollars);
+  if (!yes || !no) return "BOOK_SCHEMA_INVALID";
+  return yes.length===0 || no.length===0 ? "BOOK_LIQUIDITY_UNAVAILABLE" : null;
 }
 
 export function bookFrame(ticker: string, book: unknown, receivedAtMs: number, seq: number) {
@@ -163,7 +174,7 @@ export function buildMarketInput(input: {
   if (!built) return { ok: false, reason: "MARKET_TERMS" };
   if (input.ticks.length < 121) return { ok: false, reason: "BRTI_WINDOW_INCOMPLETE" };
   const frame = bookFrame(input.ticker, input.book, input.bookReceivedMs, input.seq);
-  if (!frame) return { ok: false, reason: "BOOK_MISSING" };
+  if (!frame) return { ok: false, reason: bookReadinessReason(input.book) ?? "BOOK_MISSING" };
   const ticks = input.ticks.slice(-121).map(tick => ({ sourceAtMs: tick.sourceAtMs, receivedAtMs: tick.receivedAtMs, priceUsd: tick.priceUsd }));
   const last = ticks.at(-1)!;
   // Before the final settlement minute, future closing samples do not exist and
@@ -231,16 +242,23 @@ async function getPublicJson(fetchImpl: typeof fetch, path: string) {
 
 export async function fetchPublicMarket(
   fetchImpl: typeof fetch = fetch,
-  options: { attempts?: number; retryDelayMs?: number } = {},
+  options: { attempts?: number; retryDelayMs?: number; readJson?: StrikeMarketJsonReader } = {},
 ) {
   const attempts = Math.max(1, options.attempts ?? 3);
   const retryDelayMs = Math.max(0, options.retryDelayMs ?? 150);
   const started = Date.now();
+  // An active owner uses one signed, quota-admitted transport. Idle diagnostics
+  // retain the public reader. A failed signed read never falls back to unsigned.
+  const getJson = options.readJson
+    ? async(path:string)=>({response:{ok:true,status:200},json:await options.readJson!(path)})
+    : (path:string)=>getPublicJson(fetchImpl,path);
+  let stage: "MARKET" | "BOOK" = "MARKET";
   let lastReason: "MARKET_UNAVAILABLE" | "BOOK_UNAVAILABLE" | "MARKET_CLOCK" = "MARKET_UNAVAILABLE";
   for (let attempt = 1; attempt <= attempts; attempt++) {
     publicMarketFetchDiagnostics.attempts++;
     try {
-      const marketRead = await getPublicJson(fetchImpl, "/markets?series_ticker=KXBTC15M&status=open&limit=5");
+      stage = "MARKET";
+      const marketRead = await getJson("/markets?series_ticker=KXBTC15M&status=open&limit=5");
       publicMarketFetchDiagnostics.lastMarketHttpStatus = marketRead.response.status;
       if (!marketRead.response.ok) {
         lastReason = "MARKET_UNAVAILABLE";
@@ -263,7 +281,8 @@ export async function fetchPublicMarket(
             publicMarketFetchDiagnostics.failures++;
             return { ok: false as const, reason: "MARKET_CLOCK" };
           }
-          const bookRead = await getPublicJson(fetchImpl, `/markets/${encodeURIComponent(row.ticker)}/orderbook`);
+          stage = "BOOK";
+          const bookRead = await getJson(`/markets/${encodeURIComponent(row.ticker)}/orderbook`);
           publicMarketFetchDiagnostics.lastBookHttpStatus = bookRead.response.status;
           if (!bookRead.response.ok) {
             lastReason = "BOOK_UNAVAILABLE";
@@ -281,10 +300,17 @@ export async function fetchPublicMarket(
         }
       }
     } catch (error) {
-      lastReason = "MARKET_UNAVAILABLE";
+      lastReason = stage === "BOOK" ? "BOOK_UNAVAILABLE" : "MARKET_UNAVAILABLE";
       const cooldown = error instanceof Error && error.message === "public_market_read_cooldown";
-      publicMarketFetchDiagnostics.lastError = cooldown ? "PUBLIC_READ_COOLDOWN"
-        : error instanceof Error ? error.name : "MARKET_FETCH_ERROR";
+      if (error instanceof StrikeMarketReadError) {
+        if (stage === "BOOK") publicMarketFetchDiagnostics.lastBookHttpStatus = error.status;
+        else publicMarketFetchDiagnostics.lastMarketHttpStatus = error.status;
+        publicMarketFetchDiagnostics.lastError = error.code;
+        if (error.status !== null && !retryableHttp(error.status)) break;
+      } else {
+        publicMarketFetchDiagnostics.lastError = cooldown ? "PUBLIC_READ_COOLDOWN"
+          : error instanceof Error ? error.name : "MARKET_FETCH_ERROR";
+      }
       if (cooldown) break;
     }
     if (attempt < attempts && retryDelayMs > 0) await new Promise(resolve => setTimeout(resolve, retryDelayMs));

@@ -88,7 +88,7 @@ const ORIGIN = "https://external-api.kalshi.com";
 
 /** Only the existing unsigned BTC15M metadata and STRIKE quote reads belong to
  * this budget. Account reads, credentials and order paths never enter it. */
-function publicKalshiEndpoint(path: string): string {
+export function publicKalshiEndpoint(path: string): string {
   if (path === "/markets?series_ticker=KXBTC15M&status=open&limit=5"
       || /^\/markets\?series_ticker=KXBTC15M&status=open&limit=100(?:&cursor=[^&]*)?$/.test(path)) {
     return "/trade-api/v2/markets";

@@ -35,7 +35,7 @@ export async function runStrikePostgresCycle(input: {
   if (decision.intent.action === "SELL" && !parent) throw new Error("strike_exit_parent_required");
   if (!input.custody.holder || !input.custody.fence) await input.custody.claimFence("strike-worker");
   const prepared = await input.custody.prepare(input.snapshot.scope, decision.intent, input.fees, parent,
-    input.nowMs, input.economicEvidence, now);
+    input.nowMs, input.economicEvidence, now, { snapshot: input.snapshot, implementationHash: input.implementationHash });
   const claimed = await input.custody.markDispatched(prepared.id, now());
   if (!claimed) return { authorized: true, evaluated: true, reserved: true, dispatched: false, submitted: false, reconciled: false, intentId: prepared.id, reason: "CLAIM_ALREADY_USED", ordersSubmitted: 0 };
   const pinned = decision.intent;
