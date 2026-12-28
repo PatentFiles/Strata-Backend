@@ -41,11 +41,11 @@ const readRequest=`SELECT nonce::text,plan,revision,deployment::text,account,own
 
 // Notifications contain no data. Only the managed request, read over the
 // authenticated session, supplies a challenge. Every checkout is destroyed.
-async function serve(pool:Pool){
+async function serve(pool:Pool,onReady?:(ready:boolean)=>void){
  const {revision,deployment}=authority();
  const db:PoolClient=await pool.connect();
  let timer:ReturnType<typeof setTimeout>|undefined,failed=false,signal:()=>void=()=>{};
- const failure=()=>{failed=true;signal()};
+ const failure=()=>{failed=true;onReady?.(false);signal()};
  let waiting=prepChannel;
  const wake=(m:{channel:string})=>{if(m.channel===waiting)signal()};
  db.on('error',failure);
@@ -79,6 +79,7 @@ async function serve(pool:Pool){
      VALUES($1::uuid,$2,$3)`,[deployment,revision,spki]);
    check(boot.rowCount===1&&!failed);
    console.info(JSON.stringify({event:'stopped_signer_ready',deployment,revision,publicDigest,execution:'NONE'}));
+   onReady?.(true);
    await notified;
    check(!failed);
    authority();
@@ -118,6 +119,7 @@ async function serve(pool:Pool){
    check(saved.rowCount===1);
    console.info(JSON.stringify({event:'stopped_signer_answered',revision,deployment,execution:'NONE'}));
  }finally{
+   onReady?.(false);
    if(timer)clearTimeout(timer);
    db.off('notification',wake);
    db.off('error',failure);
@@ -125,12 +127,12 @@ async function serve(pool:Pool){
  }
 }
 
-async function once(open:()=>Pool){
+export async function runStoppedSignerOnce(open:()=>Pool,onReady?:(ready:boolean)=>void){
  authority();
  const pool=open();
- try{await serve(pool)}finally{await pool.end()}
+ try{await serve(pool,onReady)}finally{await pool.end()}
 }
 export function startStoppedSigner(open:()=>Pool){
  if(!process.env.STRATA_STOPPED_SIGNER_SHA)return;
- void once(open).catch(()=>console.error(JSON.stringify({event:'stopped_signer_unavailable',execution:'NONE'})));
+ void runStoppedSignerOnce(open).catch(()=>console.error(JSON.stringify({event:'stopped_signer_unavailable',execution:'NONE'})));
 }
