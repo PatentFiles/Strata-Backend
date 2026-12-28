@@ -1,3 +1,4 @@
+import { noteOwnedNetworkFailure, markFillOrderMiss, fillOrderFields } from './personalReadObservation';
 import {rememberHistoryMappingFailure,historyMappingDiagnostic,type HistoryMappingStage} from './personalHistoryMappingDiagnostic';
 // Do not import the application logger into this read-only mapper. Its bundled
 // development transport starts worker threads even for an isolated parser test.
@@ -132,7 +133,9 @@ export async function readOwnedKalshiFeeds(
       :await get(creds, BALANCE_PATH, "?subaccount=1&exchange_index=2");
     if(failure)return {ok:false,reason:failure};
   } catch(error) {
-    return { ok: false, reason: failure??classifyOwnedKalshiReadFailure(error) };
+    const reason=failure??classifyOwnedKalshiReadFailure(error);
+    noteOwnedNetworkFailure(reason,BALANCE_PATH,signal);
+    return { ok: false, reason };
   }
   if (!scopeEcho(balance)) return { ok: false, reason: "account_target_pair_mismatch" };
   const cash = readSubaccountSpendableCash({
@@ -257,13 +260,18 @@ export function personalAccountSnapshot(
     for (const row of read.fills) {
       stage='fill_record';
       const record = recordOf(row);
-      const order = orders.get(text(record.order_id) ?? "");
+      const orderReference = text(record.order_id);
+      const order = orders.get(orderReference ?? "");
       const id = text(record.trade_id) ?? text(record.fill_id);
       const qty = countHundredths(record.count_fp ?? record.count);
       const price = rowPriceMicros(record, order?.request.side);
       const fee = feeMicros(record.fee_cost ?? record.fee_cost_dollars);
       const occurredAtMs = fillOccurredAtMs(record);
-      if (!order) return refused('fill_order');
+      if (!order) {
+        const failure=refused('fill_order');
+        markFillOrderMiss(failure,orderReference!==null);
+        return failure;
+      }
       if (!id || seenFills.has(id)) return refused('fill_identity');
       if (qty === null || qty <= 0n) return refused('fill_quantity');
       if (price === null) return refused('fill_price');
@@ -344,7 +352,8 @@ export function emptySnapshot(
     if(diagnostic)try {
       // Only fixed categories and bounded counts leave this boundary. No provider
       // body, account ID, signer material or caller text can enter this record.
-      console.warn(JSON.stringify({level:40,time:Date.now(),event:'strata_signed_history_mapping_refused',...diagnostic}));
+      console.warn(JSON.stringify({level:40,time:Date.now(),event:'strata_signed_history_mapping_refused',...diagnostic,
+        ...(diagnostic.stage==='fill_order'?fillOrderFields(result,read,identity,requests):{})}));
     } catch { /* Best-effort diagnostics never change the accounting result. */ }
   }
   return result;
@@ -371,7 +380,9 @@ async function pages(
       if (status === 404 && page === 0 && (path === HISTORICAL_ORDER_PATH || path === HISTORICAL_FILL_PATH)) {
         return { rows: [], unavailable: true };
       }
-      return { failed: classifyOwnedKalshiReadFailure(error) };
+      const failed=classifyOwnedKalshiReadFailure(error);
+      noteOwnedNetworkFailure(failed,path);
+      return { failed };
     }
     const parsed = pageOf(payload, keys);
     if (!parsed || (parsed.cursor && seen.has(parsed.cursor))) {

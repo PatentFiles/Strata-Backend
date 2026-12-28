@@ -1,3 +1,4 @@
+import {pairedFinalRead} from "../v13-production/pairedBookCapture";
 import {bindDurablePhaseMetadata} from './durablePhaseMetadata';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {CommittedPublicMetadataCoordinator,type MetadataPrefetchScope,type PreparedMetadataSource,type PrefetchedPublicMetadata,type PhaseMetadataAttempt} from './committedPublicMetadata';
@@ -34,7 +35,11 @@ export class FinalPublicMetadataPhases implements FinalPublicMetadataHooks {
   }catch{/* An unstarted advisory attempt leaves the original fresh path. */}
  }
  async finalMarket<T>(context:FinalPublicMetadataContext,operation:()=>Promise<T>):Promise<T>{
-  try{return await this.contexts.run(context,operation);}finally{this.finishPhase(context.intentId,'FINAL_MARKET',context.invocation);}
+  try{
+   const result=await this.contexts.run(context,operation);
+   pairedFinalRead(context.source,this.scope,result);
+   return result;
+  }finally{this.finishPhase(context.intentId,'FINAL_MARKET',context.invocation);}
  }
  consumeFinalMarket(market:string):PrefetchedPublicMetadata|undefined {
   const context=this.contexts.getStore();if(!context)return undefined;

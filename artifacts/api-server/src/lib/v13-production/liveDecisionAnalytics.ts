@@ -1,3 +1,4 @@
+import {withPairedBooks} from "./pairedBookCapture";
 import {ASK_RETURN,UNMEASURED,ASK_REASONS} from "./askReturnObservation";
 import {isEntryRefusalAuditCode,normalizePrepareEntryPriceFacts,PREPARE_ENTRY_PRICE_REFUSAL} from "./entryRefusalAudit";
 import {isEntryGateBlockReason} from "./entryGateBlockAudit";
@@ -224,7 +225,9 @@ export function normalizeLinkedLiveDecision(input:LiveDecisionInput):Stored|null
    }
   }
  }
- return row;
+ // Append only after the cache has recorded the original row. A later linked
+ // refusal or dispatch must never inherit a signal snapshot as a newer quote.
+ return input.botId===LIVE_CHAMPION_BOT?withPairedBooks(row,input.observedBook):row;
 }
 let invalid=0,lastFailureLog=0;
 function noteGap(){
