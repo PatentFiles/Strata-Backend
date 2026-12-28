@@ -27,7 +27,7 @@ async function buildAll() {
   ]);
   const ownerUI=await buildPortal();
   await esbuild({
-    entryPoints: ["src/index.ts", "src/paperWorkerMain.ts", "src/telemetryArchiveWorkerMain.ts", "src/operatorAccountReadinessMain.ts", "src/operatorBrtiWorkerProofMain.ts", "src/strikeWorkerMain.ts", "src/cryptoMain.ts"].map((entry) => path.resolve(artifactDir, entry)),
+    entryPoints: ["src/index.ts", "src/paperWorkerMain.ts", "src/telemetryArchiveWorkerMain.ts", "src/operatorAccountReadinessMain.ts", "src/operatorBrtiWorkerProofMain.ts", "src/strikeWorkerMain.ts", "src/cryptoMain.ts", "src/stoppedRenewalMain.ts"].map((entry) => path.resolve(artifactDir, entry)),
     platform: "node",
     bundle: true,
     define: { __STRATA_OWNER_UI__:JSON.stringify(ownerUI), __STRATA_OFFLINE_SAVE_PROOF__: "false", __BTC_RELEASE__: JSON.stringify(buildReleaseIdentity(path.resolve(artifactDir, "../.."))), __STRATA_BUILD__:JSON.stringify(metadata) },
