@@ -3,7 +3,7 @@ import {signalTraceSourceAgeMs} from "./signalTraceSourceAge";
 import {onCommittedForwardSignal,type CommittedForwardSourceHint} from "../forwardTestSignalWake";
 import {ProtectivePreparationInterrupted} from "../strata/protectivePreparationDeadline";
 import { ProductionExecutor } from "./executor";
-import {getEntryRefusalAudit,getPrepareEntryPriceFacts} from "./entryRefusalAudit";
+import {entryPostUncertain,getEntryRefusalAudit,getPrepareEntryPriceFacts} from "./entryRefusalAudit";
 import {isEntryGateBlockReason,isNewEntryHoldCause,type EntryGateBlockReason} from "./entryGateBlockAudit";
 import {enqueueLiveDecision,liveAnalyticsFailure} from "./liveDecisionAnalytics";
 import {nativeFailure} from "./nativeRecrossAudit";
@@ -271,8 +271,21 @@ export class ProductionWorker {
         try{intent=await this.executor.prepareEntry(id,()=>this.lifecycle===tickLifecycle&&this.entriesOpen());}
         catch(error){audit("PREPARE",liveAnalyticsFailure(error),id,error);throw error;}
         if(!this.entriesOpen()||this.lifecycle!==tickLifecycle){this.executor.abandonPreparedPublic(intent);audit("ENTRY_GATE","entry_gate_closed_before_dispatch",id);return;}
-        try{await this.executor.dispatch(intent);}
-        catch(error){audit("DISPATCH",liveAnalyticsFailure(error),id,error);throw error;}
+        // Each invocation has its own receipt, independent of the thrown
+        // object. Never label a possibly transmitted order as a local refusal.
+        const postAudit={};
+        try{await this.executor.dispatch(intent,postAudit);}
+        catch(error){
+          if(entryPostUncertain(postAudit)){
+            try{
+              if(this.executor.exchange.mode==="LIVE"&&this.executor.accountOwnerUserId)
+                this.enqueueOwnedDecision({accountId:this.executor.ledger.accountId,ownerId:this.executor.accountOwnerUserId,
+                  botId:this.executor.observedBotId??undefined,releaseSha:deployedGitSha(),observedAtMs:Date.now(),
+                  stage:"DISPATCH",outcome:"ERROR",reasonCode:"production_post_uncertain",sourceId:id});
+            }catch{/* The original exception must reach reconciliation and recovery. */}
+          }else audit("DISPATCH",liveAnalyticsFailure(error),id,error);
+          throw error;
+        }
         // A dispatcher callback returning is not proof of an order or fill.
         // This is advisory DISPATCH context; a second OBSERVATION would replace
         // the richer source record used by the analytics normalizer.

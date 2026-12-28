@@ -11,6 +11,9 @@ const root = mkdtempSync(join(tmpdir(), "strata-offline-regressions-"));
 const stub = join(root, "database-stub.ts");
 const fence = join(root, "network-fence.cjs");
 const tests = [
+  "src/lib/kalshiBrtiShadowStream.test.ts",
+  "src/lib/telemetryArchive/captureHeartbeat.test.ts",
+  "src/lib/v13-production/dispatchOutcome.test.ts",
   "src/lib/generatePairRestrictedKalshiKey.test.ts",
   "src/lib/microLiveBoundedRunTransition.test.ts",
   "src/lib/microLiveFeeCap.test.ts",
@@ -73,6 +76,7 @@ try {
     `--define:import.meta.url=${JSON.stringify(pathToFileURL(resolve(api, path)).href)}`,
     "--entry-names=[name]", "--out-extension:.js=.cjs", `--alias:@workspace/db=${stub}`,
     `--alias:@workspace/db/schema=${join(api, "../../lib/db/src/schema/index.ts")}`,
+    `--alias:@workspace/db/pool-config=${join(api, "../../lib/db/src/poolConfig.ts")}`,
     `--alias:@workspace/db/pool-checkout-timing=${join(api, "../../lib/db/src/poolCheckoutTiming.ts")}`,
     "--external:pg-native", "--external:pdfjs-dist", "--external:pdfjs-dist/*",
     "--external:pino", "--external:pino-pretty", "--external:express", "--external:@clerk/express",

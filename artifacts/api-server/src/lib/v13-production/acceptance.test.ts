@@ -1,4 +1,5 @@
 import "./reconciliationEventDigests.test";
+import {entryPostUncertain} from "./entryRefusalAudit";
 import "./prepareEntryCapacity.test";
 import {readPrepareEntryCapacity} from "./prepareEntryCapacity";
 import "./reconciliationProjection.postgres.test";
@@ -788,7 +789,9 @@ test("durable transport rethrow of an authenticated local refusal retains UNKNOW
   await send(); // Raw transport enters and rethrows that exact object.
   throw Error("unreachable");
  };
- await assert.rejects(f.executor.dispatch(id),/durable_fee_final_fresh_model_unverified/);
+ const postAudit={};
+ await assert.rejects(f.executor.dispatch(id,postAudit),/durable_fee_final_fresh_model_unverified/);
+ assert.equal(entryPostUncertain(postAudit),true);
  await f.executor.dispatch(id);
  assert.equal(sends,1);
  assert.equal((await f.ledger.readAccount()).reserved_micros,reserved);
@@ -806,7 +809,9 @@ test("late transport fee verification cannot send an entry after its pinned sour
    method:"POST",body:JSON.stringify({reduce_only:false,client_order_id:"v13p-"+id})
   });
  };
- await assert.rejects(f.executor.dispatch(id),/production_final_wire_source_expired/);
+ const postAudit={};
+ await assert.rejects(f.executor.dispatch(id,postAudit),/production_final_wire_source_expired/);
+ assert.equal(entryPostUncertain(postAudit),false);
  assert.equal(f.exchange.posts.length,0);
  assert.equal((await pool.query("SELECT state FROM v13_production_intent WHERE id=$1",[id])).rows[0].state,"BLOCKED");
  assert.equal((await f.ledger.readAccount()).reserved_micros,"0");

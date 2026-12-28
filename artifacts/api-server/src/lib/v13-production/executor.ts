@@ -26,7 +26,7 @@ import {getOwnedFeeFailureStage,type OwnedFeeFailureStage} from "../strata/owned
 import {OwnedFeedTimingCapture} from "../strata/ownedFeedReadTiming";
 import type {CommittedForwardSourceHint} from "../forwardTestSignalWake";
 import {ExecutionSubtimings} from "./executionSubtimings";
-import {recordEntryRefusalAudit,recordPrepareEntryPriceFacts,type EntryRefusalAuditCode} from "./entryRefusalAudit";
+import {markPossibleEntryPost,confirmEntryNotPosted,recordEntryRefusalAudit,recordPrepareEntryPriceFacts,type EntryRefusalAuditCode} from "./entryRefusalAudit";
 import {captureFinalComparison,finalAskAboveSealedLimit,isFinalComparisonDiagnostics,type FinalComparisonDiagnostics} from "./finalComparisonDiagnostics";
 import {bindClassCeiling} from "../strata/bindClassCeiling";
 import {CLASS_IOC_V2,type ClassExecutionCeiling} from "../v13ClassIocTerms";
@@ -1186,17 +1186,17 @@ export class ProductionExecutor {
     },deadline?{lockTimeoutMs:deadline.remaining()}:undefined);
   }
 
-  dispatch(id: string): Promise<void> {
+  dispatch(id: string,postAudit?:object): Promise<void> {
     // A nested dispatch must not contribute pre-submit authorization to its parent.
     // Scope exit is synchronous and returns the exact existing promise.
     return withoutFeeAuthorityTiming(()=>{
-    if(!this.finalPublicMetadata)return this.dispatchWithPhases(id);
+    if(!this.finalPublicMetadata)return this.dispatchWithPhases(id,undefined,undefined,postAudit);
     const prepared=this.#preparedPublic?.id===id?this.#preparedPublic:null;
     const invocation=prepared?.invocation??Symbol("dispatch-metadata");
     if(prepared)this.#preparedPublic=null;
     const operation=()=>{
       if(prepared)this.finalPublicMetadata?.start("FINAL_MARKET",{intentId:id,invocation,source:prepared.source,policyHash:prepared.policyHash});
-      const execute=()=>this.dispatchWithPhases(id,invocation,prepared);
+      const execute=()=>this.dispatchWithPhases(id,invocation,prepared,postAudit);
       return (prepared?.first||prepared?.recrossReads)&&this.accountOwnerUserId
         ?withFirstEntryReads(this.accountOwnerUserId,this.ledger.accountId,execute,prepared.classPolicy):execute();
     };
@@ -1249,7 +1249,7 @@ export class ProductionExecutor {
   private batchIntent(i:Intent):boolean {
     return i.kind==="ENTRY"&&this.batchFirstEntryProofs(i.decision?.source as Partial<DirectEvaluation>,i.direct_source_id??null);
   }
-  private async dispatchWithPhases(id:string,invocation?:symbol,prepared?:PreparedPublicHandoff|null):Promise<void> {
+  private async dispatchWithPhases(id:string,invocation?:symbol,prepared?:PreparedPublicHandoff|null,postAudit?:object):Promise<void> {
     // Precommit dispatch identity BEFORE any network side effect. A crash in
     // the gap is indistinguishable from an uncertain POST, so NEVER replay it.
     const claim:{rows?:Intent[]}={};
@@ -1762,14 +1762,20 @@ export class ProductionExecutor {
         });
         await this.ledger.persist(tx, a);
       },(prepared?.first||prepared?.recrossReads)?{initialIntent:{id,receive:rows=>{finalLock.rows=rows;}}}:undefined);
+      if(invoked)markPossibleEntryPost(postAudit);
       dispatchTiming("reconciliation_required",{feeAuthorityReads:feeAuthorityTiming.capture?.snapshot()});
     } catch (error) {
+      // No extra database or wire work. Keep ambiguity even if the
+      // recovery transaction itself fails to commit.
+      if(invoked)markPossibleEntryPost(postAudit);
+      let provenNotPosted=false;
       let refusalAudit:EntryRefusalAuditCode|undefined;
       // Even a rejected/timeout response is not terminal account evidence.
       await this.ledger.transaction(async (tx, a) => {
         const failed = (await tx.query<Intent>("SELECT * FROM v13_production_intent WHERE id=$1 FOR UPDATE", [id])).rows[0]!;
         if (!invoked || isEntryWireClockRefusal(error,failed.client_order_id) ||
             isReviewedApiFeeWireRefusal(error,failed.client_order_id)||isDurableFeePreTransportRefusal(wireScope,error,failed.client_order_id)) {
+          provenNotPosted=true;
           dispatchTiming("proven_not_posted",{error,preFinalOriginalSourceAgeMs,feeAuthorityReads:feeAuthorityTiming.capture?.snapshot()});
           const i = failed;
           requireProof(i.state === "DISPATCHED" && money(i.filled_hundredths) === 0n, "production_local_abort_identity_changed");
@@ -1801,6 +1807,7 @@ export class ProductionExecutor {
         await this.ledger.persist(tx, a);
         await this.ledger.assertConservation(tx, a);
       });
+      if(provenNotPosted)confirmEntryNotPosted(postAudit);
       if(refusalAudit)recordEntryRefusalAudit(error,refusalAudit);
       throw error;
     }

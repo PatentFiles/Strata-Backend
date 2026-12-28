@@ -1,7 +1,7 @@
 # Current Strata source and verification guide
 
-Reviewed against backend main `2982c822c608beaccfd2142c4b4cc9e665aacb41`
-on December 19, 2026. This is a source map, not evidence of a deployed build,
+Reviewed against backend main `9e6ed0a108f5fc169d81d2573827b5a979cd61ba`
+on December 28, 2026. This is a source map, not evidence of a deployed build,
 active strategy, account state or permission to trade. Start with
 [AGENTS.md](../AGENTS.md) for current product and release constraints.
 
@@ -33,24 +33,25 @@ active strategy, account state or permission to trade. Start with
 - **Champion C52/C53** uses [V1.3 parameters and classification](../lib/v13-strategy/src),
   the [Champion supervisor](../artifacts/api-server/src/lib/strata/personalExecutionSupervisor.ts)
   and [production modules](../artifacts/api-server/src/lib/v13-production).
-- **Warren Buffett** uses [its own frozen runtime](../artifacts/api-server/src/lib/warren-runtime/v1),
-  including its own supervisor, worker, direct source, executor, protective exits
-  and ledger. V1 delays crossing confirmation; V2 valuation is normally
-  diagnostic. The separately selected calibrated value experiment is not the
-  default. [Independent V3](../artifacts/api-server/src/lib/warren-value/v3)
-  is evaluation-only; its [native candidate](../research/warren-value-v3/NATIVE-EXECUTION.md)
-  is not installed into live execution.
-- **[STRIKE V4](../research/strike-v4/README.md)** is separately versioned offline
-  research. Only its authenticated, read-only status is mounted; neither the engine
-  nor its local scenario journal is connected to a production worker.
+- The [frozen Warren V1 implementation](../artifacts/api-server/src/lib/warren-runtime/v1)
+  remains available for isolation tests and existing session controls. The owner
+  router refuses new legacy Warren starts with `warren_strike_upgrade_required`.
+  It does not automatically select a substitute.
+- **STRIKE V4** has a gated [owner session](../artifacts/api-server/src/lib/strike/v4/ownerSession.ts)
+  on the Warren or combined runtime. The [production host](../artifacts/api-server/src/lib/strike/v4/productionHost.ts)
+  supplies observations to the [worker](../artifacts/api-server/src/lib/strike/v4/worker.ts).
+  A selected account, enabled runtime and owner authorization are required.
+  Startup recovery reads already-owned sessions. The V5 data-only selection
+  uses a separate session. Source availability does not establish activation.
 
-For either live engine, trace `strata/personalExecutionSupervisor.ts` →
-`strata/accountProductionSession.ts` → `v13-production/worker.ts` under its
-own library root. Follow `directEntrySource.ts` for observations, `executor.ts`
-for locked preparation and dispatch, and `strata/personalExchangeRead.ts` plus
-`v13-production/ledger.ts` for signed reconciliation. An acknowledgment is not a
-fill. See the [Strike V4 source audit](strike-v4-audit.md) for parameter identity,
-settlement, post-ACK handling, refusal codes and the deployment-revision comparison.
+For Champion, follow `strata/personalExecutionSupervisor.ts` through
+`strata/accountProductionSession.ts` to `v13-production/worker.ts`.
+Follow `directEntrySource.ts` for observations, `executor.ts` for locked
+preparation and dispatch, and `strata/personalExchangeRead.ts` plus
+`v13-production/ledger.ts` for signed reconciliation. A scheduled worker
+has no implied cycle count. A dispatch return, an acknowledged order,
+a recorded fill and a settlement are four distinct facts. For STRIKE use
+the V4 modules above and the [source audit](strike-v4-audit.md).
 
 ## Current process and data boundaries
 

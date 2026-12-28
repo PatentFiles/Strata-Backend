@@ -617,7 +617,10 @@ export class DirectEntrySource{
     reason:warrenPriced?.reason??'warren_qualification_refused'}:baseDecision;
    auditAt=observed;audit.signal=decision.signal;audit.direction=decision.direction;
    audit.reasonDetail=decision.reason;
+   // Priced observations use the post-book clock. Include the book wait in
+   // every age, even when the price prevents a durable source being created.
    Object.assign(facts,{upOffer:up,downOffer:down,entryOffer:decision.entrySideOffer,candidateOffer:decision.candidateOffer,
+    btcProviderAgeMs:observed-provider,btcReceiveAgeMs:observed-received,marketAgeMs:observed-fetched,
     freshCross:decision.freshCross,separation:decision.separation,qualifyingTrigger:decision.qualifyingTrigger});
    if(this.#warren&&warren?.candidate){
     const diagnostic=warrenQuoteAudit(warren.candidate,warrenPriced,up,down);

@@ -49,3 +49,16 @@ export function recordPrepareEntryPriceFacts(error:unknown,price:Readonly<{
 export function getPrepareEntryPriceFacts(error:unknown):PrepareEntryPriceFacts|undefined{
   return error instanceof Error?preparePriceMarks.get(error):undefined;
 }
+
+// Opaque, per-invocation telemetry only. Never infer refusal from a thrown
+// Error's identity, text, or an order ID that a later tick could reuse.
+const possiblePosts = new WeakSet<object>();
+export function markPossibleEntryPost(token?:object):void {
+  if(token && typeof token==="object")possiblePosts.add(token);
+}
+export function confirmEntryNotPosted(token?:object):void {
+  if(token)possiblePosts.delete(token);
+}
+export function entryPostUncertain(token:object):boolean {
+  return possiblePosts.has(token);
+}
