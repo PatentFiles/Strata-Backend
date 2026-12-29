@@ -38,6 +38,9 @@ export type V13ApprovedLiveMoneyPolicy = {
   requireFullDepth: boolean;
   entryTimeInForce: string;
   entryLimitSource: string;
+  /** Null / absent preserves every incumbent receipt byte. No automatic upgrade. */
+  championDirectionRevision?: number|null;
+  championDirectionMode?: import('./v13-production/championDirection').Mode | null;
   policyHash: string | null;
   createdBy: string;
   approvedBy: string | null;

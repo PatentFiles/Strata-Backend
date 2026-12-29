@@ -638,28 +638,30 @@ test('terminal zero displays only the last bound ask, never a claim about match 
 test("STRIKE V4.1 waiting reports PASS consistently without rewriting history or changing Champion",async()=>{
  const financialBefore=(await readLiveHistory(owner,{})).summary;
  const reason="win_probability_below_target";
- const add=async(input:Partial<Parameters<typeof normalizeLiveDecision>[0]>={},strike=true)=>{
+ const add=async(input:Partial<Parameters<typeof normalizeLiveDecision>[0]>={},identity:"original"|"current"|"champion"="original")=>{
   const row=normalizeLiveDecision({...base,outcome:"BLOCKED",reasonCode:reason,
    signal:"PASS",direction:"NONE",...input})!;
-  // This projection corrects only the historically recorded 4.1.0 release.
-  // Current STRIKE versions already persist ordinary waiting as PASS.
-  if(strike){row.strategy_version='4.1.0';row.strategy_parameter_hash='bec882bd6b9f3858d55fa8fff022f5f0b5de5e68331352017001e54f5269fbc6';}
+  // The projection only applies to the immutable 4.1.0 monitor. Keep a separate current control.
+  if(identity==="original"){row.strategy_version="4.1.0";row.strategy_parameter_hash="bec882bd6b9f3858d55fa8fff022f5f0b5de5e68331352017001e54f5269fbc6";}
+  if(identity==="current"){row.strategy_version=STRIKE_CONFIG.version;row.strategy_parameter_hash=STRIKE_PARAMETER_HASH;}
   assert.equal(await writeLiveDecisionBatch(pool,[row]),1);
   return row.id;
  };
  const waiting=await add();
- const champion=await add({},false);
+ const champion=await add({},"champion");
+ const newer=await add({observedAtMs:base.observedAtMs+1},"current");
  const actualError=await add({outcome:"ERROR"});
  const preparation=await add({stage:"PREPARE"});
  await add({ownerId:B,accountId:"account-b"});
  const page=await readLiveHistory(owner,{reason});
- assert.equal(page.rows.length,4);
+ assert.equal(page.rows.length,5);
  assert.equal(page.summary.passes,1);
- assert.equal(page.summary.blockedRecords,2);
+ assert.equal(page.summary.blockedRecords,3);
  const byId=(id:string)=>page.rows.find(r=>r.row_id==="decision:"+id)!;
  assert.equal(byId(waiting).status,"PASS");
  assert.equal(byId(waiting).details.recordedOutcome,"BLOCKED");
  assert.equal(byId(champion).status,"BLOCKED");
+ assert.equal(byId(newer).status,"BLOCKED");
  assert.equal(byId(actualError).status,"ERROR");
  assert.equal(byId(preparation).status,"BLOCKED");
  const pass=await readLiveHistory(owner,{reason,status:"PASS",limit:"1"});
@@ -669,8 +671,8 @@ test("STRIKE V4.1 waiting reports PASS consistently without rewriting history or
  const exported=await readLiveHistoryExportBatch(owner,{reason,status:"PASS",recordType:"LIVE_DECISION",limit:"1000"});
  assert.deepEqual(exported.rows,[byId(waiting)]);
  const exportedBlocked=await readLiveHistoryExportBatch(owner,{reason,status:"BLOCKED",recordType:"LIVE_DECISION",limit:"1000"});
- assert.deepEqual(new Set(exportedBlocked.rows.map(r=>r.row_id)),new Set([byId(champion).row_id,byId(preparation).row_id]));
- assert.equal((await readLiveHistory(owner,{reason,status:"BLOCKED"})).rows.length,2);
+ assert.deepEqual(new Set(exportedBlocked.rows.map(r=>r.row_id)),new Set([byId(champion).row_id,byId(preparation).row_id,byId(newer).row_id]));
+ assert.equal((await readLiveHistory(owner,{reason,status:"BLOCKED"})).rows.length,3);
  assert.equal((await pool.query("SELECT outcome FROM private.strata_live_decision_log_v1 WHERE id=$1",[waiting])).rows[0].outcome,"BLOCKED");
  const financialAfter=(await readLiveHistory(owner,{})).summary;
  for(const key of ["submittedOrders","fills","netPnlMicros","feeMicros"] as const)

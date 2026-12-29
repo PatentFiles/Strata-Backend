@@ -1,3 +1,4 @@
+import {assertChampionDirectionDormant} from './championDirectionFence';
 import {pool} from '@workspace/db';
 import {checkFlexShadowClaim,flexShadowRequested,readFlexShadowStart,rejectUnapprovedFlex} from './flexShadow';
 import {requireDirectRunForStart,readDirectRun,requiresDirectRun} from './directControlledRun';
@@ -110,9 +111,11 @@ export async function beginOwnerArm(input: {
   owner: string; account: string; requestId: string; scopeDigest: string; sha: string; expectedEpoch:string;
 }, db: ArmDatabase = pool): Promise<OwnerArmFence | null> {
   return armTransaction(db, async tx => {
-    const account = await tx.query(`SELECT id,owner_control_epoch::text AS epoch
+    const account = await tx.query(`SELECT id,owner_control_epoch::text AS epoch,
+      to_regclass('private.strata_champion_direction_choice') IS NOT NULL AS direction_installed
       FROM public.v13_production_account WHERE id=$1 AND owner_user_id=$2::uuid FOR UPDATE`, [input.account,input.owner]);
     requireArm(account.rows.length === 1, 'owner_arm_account_unavailable');
+    await assertChampionDirectionDormant(tx,input.owner,input.account,account.rows[0]!.direction_installed===true);
     const existing = await tx.query(`SELECT owner_user_id::text,scope_digest FROM private.strata_owner_arm_attempt
       WHERE request_id=$1::uuid`, [input.requestId]);
     if (existing.rows.length) {
@@ -206,9 +209,11 @@ export async function finishOwnerArm(fence: OwnerArmFence, expected: {policyHash
 export async function beginPreparedStart(owner: string, requestId: string, sha: string, db: ArmDatabase = pool): Promise<OwnerArmFence> {
   requireArm(UUID.test(requestId), 'owner_arm_required');
   return armTransaction(db, async tx => {
-    const a = await tx.query(`SELECT id,owner_control_epoch::text AS epoch FROM public.v13_production_account
+    const a = await tx.query(`SELECT id,owner_control_epoch::text AS epoch,
+      to_regclass('private.strata_champion_direction_choice') IS NOT NULL AS direction_installed FROM public.v13_production_account
       WHERE owner_user_id=$1::uuid AND subaccount=1 AND exchange_index=2 FOR UPDATE`, [owner]);
     requireArm(a.rows.length === 1, 'owner_arm_account_unavailable');
+    await assertChampionDirectionDormant(tx,owner,String(a.rows[0].id),a.rows[0]!.direction_installed===true);
     const r = await tx.query(`UPDATE private.strata_owner_arm_attempt r SET state='STARTING',stage='start_checks',
       reason='owner_start_verifying',expires_at=clock_timestamp()+interval '3 minutes',updated_at=clock_timestamp()
       FROM public.v13_production_account a JOIN public.v13_live_money_policy p ON p.id=a.policy_id
