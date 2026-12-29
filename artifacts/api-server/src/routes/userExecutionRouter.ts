@@ -1,3 +1,5 @@
+import {championDirectionRouter} from '../lib/strata/ownerChampionDirection';
+import type {MaintenanceFlatEvidence} from '../lib/strata/ownerSignedExchangeReleaseProof';
 import {prepareOwnerCashTransferLock} from '../lib/strata/ownerCashTransferLock';
 import {expiredReadyRouter} from "./expiredReadyRoute";
 import {previewDirectReview} from "../lib/strata/directRoundingReview";
@@ -361,6 +363,16 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
     next();
   });
   router.use(requireUser);
+  router.use('/champion-direction',championDirectionRouter({
+    db:pool,scheduled:(owner,account)=>personalTradingSession.isScheduled(owner,account),
+    signedFlat:async(owner)=>{
+      const captured:MaintenanceFlatEvidence[]=[];
+      const proof=await inspectOwnerSignedExchangeReleaseProof(owner,{captureMaintenanceFlat:e=>{captured.push(e);}});
+      if(!proof.ok||!proof.readOnly||proof.ordersSubmitted!==false||!proof.authenticatedExchangeFlat||
+          !proof.exchangeCashMatchesLedger||captured.length!==1)throw Error('direction_signed_flat_required');
+      return captured[0]!;
+    }
+  }));
   router.use("/arm/expired-ready", expiredReadyRouter(pool, (owner,account) => personalTradingSession.isScheduled(owner,account)));
   // The retained Direct scope is visible only to its confirmed AAL2 owner.
   // The app and worker never receive an issuer connection or confirmation route.

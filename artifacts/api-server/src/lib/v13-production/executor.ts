@@ -1,3 +1,4 @@
+import {type DirectionPin,type EntryChoice,type LockedView,selectEntry,assertSelectedBook,assertDirectionFinal} from "./championDirection";
 import {championBudget} from '../v13ClassIocTerms';
 import {inspectionBudget,type CommittedInspection} from "../strata/committedRecrossInspection";
 import {refusedAskMicros} from "./championPriceRefusal";
@@ -453,8 +454,17 @@ export class ProductionExecutor {
     requireProof(!this.independentEntryHold, "production_independent_entry_source_unavailable");
   }
   static isFinalFence(check: () => Promise<void>): boolean { return this.#fences.has(check); }
+  // Candidate only. No live direction issuer, activation flag or caller-supplied HTTP mode.
+  readonly #directionPin:DirectionPin|null;
+  readonly #readDirection:((tx:PoolClient)=>Promise<LockedView>)|null;
   constructor(readonly ledger: ProductionLedger, readonly exchange: Exchange,
-    readonly now: () => number = Date.now, readonly fault: (stage: string) => void = () => {}) {}
+    readonly now: () => number = Date.now, readonly fault: (stage: string) => void = () => {},
+    directionPin:DirectionPin|null=null,readDirection:((tx:PoolClient)=>Promise<LockedView>)|null=null) {
+    requireProof((directionPin===null)===(readDirection===null),"direction_binding_missing");
+    requireProof(directionPin===null||exchange.mode==="SIMULATION","direction_orders_disabled");
+    this.#readDirection=readDirection;
+    this.#directionPin=directionPin===null?null:Object.freeze({...directionPin});
+  }
   /** Set only for an owned user account. The legacy singleton leaves this null. */
   accountOwnerUserId: string | null = null;
   timingObserver: TimingObserver | null = null;
@@ -741,7 +751,11 @@ export class ProductionExecutor {
       feedAlreadyExpired = ages.every(age => typeof age === "number" && Number.isFinite(age) && age >= 0) &&
         ages.some(age => age + elapsed > 5000);
     }
-    const side = source.direction === "UP" ? "YES" : "NO";
+    const pin=this.#directionPin;
+    const choice=pin?selectEntry(pin,source,this.now()):null;
+    if(pin)requireProof(direct&&source.id===evaluationId&&this.accountOwnerUserId===pin.ownerId&&
+      this.ledger.accountId===pin.accountId,"direction_requires_direct_owner");
+    const side = choice?.side??(source.direction === "UP" ? "YES" : "NO");
     subtimings.mark("market_evidence");
     const readBook = () => this.exchange.market(source.market_ticker, side, {
       stage:"prepare",evaluationId,marketTicker:source.market_ticker,
@@ -822,6 +836,8 @@ export class ProductionExecutor {
       const firstPolicy=first?await this.ledger.firstEntryPolicy(tx,a):null;
       const p=firstPolicy?firstPolicy.p:await this.ledger.policy(tx,a);
       rejectUnapprovedFlex(p.entryLimitSource);
+      requireProof(pin ? p.championDirectionMode===pin.mode&&p.championDirectionRevision===pin.directionRevision&&p.policyHash===pin.policyHash&&
+        p.entryLimitSource===CLASS_IOC_V2 : p.championDirectionMode==null&&p.championDirectionRevision==null,"direction_policy_changed");
       // Only the persisted owner-scoped policy, validated under this same
       // account/policy lock, may remove the routine exit reserve.
       let holdPolicyHash:string|undefined;
@@ -925,10 +941,18 @@ export class ProductionExecutor {
       }
       if(source.class_refusal_of)requireProof(first&&!pending&&direct&&executionCeiling&&invocationActive?.()&&
         direct.validClassContinuation(source as DirectEvaluation,executionCeiling),"class_fresh_cross_authority_changed");
+      if(pin){
+        requireProof(choice&&executionCeiling&&holdPolicyHash&&stake.presetId,"direction_terms_missing");
+        const live=await this.#readDirection!(tx);
+        requireProof(invocationOpen()&&live.stakeRevision===stake.revision&&live.stakeCents===stake.cents&&
+          live.presetId===stake.presetId&&live.holdPolicyHash===holdPolicyHash,"direction_stake_changed");
+        assertSelectedBook(pin,{...live,policy:p,terms:executionCeiling},source,choice,book,this.now());
+      }
       const preflightInput = {
         ...(executionCeiling?{sealQualifiedCeiling:true,executionCeiling}:{}),
         policy: p, strategyParameterSetId: source.strategy_parameter_set_id, strategyParameterHash: source.strategy_parameter_hash,
-        signal: source.signal, direction: source.direction, referenceOffer: source.entry_offer,
+        // The original reference remains the classifier evidence. The cash model needs the purchased side.
+        signal: source.signal, direction: choice?.executionDirection??source.direction, referenceOffer: source.entry_offer,
         bestAskDollars: book.bestAskDollars, askLevels: book.asks,
         quoteAgeMs: this.now() - book.observedAtMs, nowMs: this.now(), feeEvidence: book.fee,
         availableCashCents: cents(money(a.cash_micros) - money(a.reserved_micros)),
@@ -941,6 +965,8 @@ export class ProductionExecutor {
       };
       const pf=preflightV13LiveMoneyEntry(preflightInput);
       diagnostics.sizing=captureEntrySizingDiagnostics(preflightInput,pf);
+      // No direction successor may reserve, claim, write a refusal or send during this review.
+      requireProof(!pin,"direction_orders_disabled");
       // Telemetry only, after a definitive refusal. No extra book or authority read.
       if(executionCeiling&&!pf.ok&&pf.reason==='live_money_best_ask_above_signal_ceiling')
         diagnostics.price=captureEntryPriceDiagnostics(source,book,executionCeiling);
@@ -993,6 +1019,7 @@ export class ProductionExecutor {
         ?assessWarrenV2Entry(source as DirectEvaluation,preflightInput,pf,preparedBook):undefined;
       const decision = {
         source, book:preparedBook, preflight: pf, policy: p, identity: identity(a),
+        ...(choice?{directionChoice:choice}:{}),
         ...(flexShadow?{flexShadow}:{}),
         ...(executionCeiling?{executionCeiling}:{}),
         ...(warrenV2Assessment?{warrenV2Assessment}:{}),
@@ -1260,6 +1287,10 @@ export class ProductionExecutor {
       // The independent database shape also makes every wire state invalid.
       if ((i as Intent&{recross_v2_source_id?:string|null}).recross_v2_source_id!=null) return false;
       if (i.state !== "PREPARED") return false;
+      if(i.kind==="ENTRY")requireProof(!this.#directionPin&&!("directionChoice" in i.decision)&&
+        (i.decision.policy as V13ApprovedLiveMoneyPolicy|undefined)?.championDirectionMode==null&&
+        (i.decision.policy as V13ApprovedLiveMoneyPolicy|undefined)?.championDirectionRevision==null,
+        "direction_orders_disabled");
       if(i.kind==="ENTRY"&&("flexShadow" in i.decision||flexShadowRequested()))
         requireProof(this.independentSimulationBound&&flexShadowRequested()&&typeof i.decision.flexShadow==="string",
           "flex_shadow_dispatch_unavailable");
@@ -1432,7 +1463,24 @@ export class ProductionExecutor {
           const cashEntry=i.kind==="ENTRY"&&pinnedCash!==undefined;
           const classEntry=i.kind==="ENTRY"&&p.entryLimitSource===CLASS_IOC_V2;
           const terms=i.decision.executionCeiling as ClassExecutionCeiling|undefined;
+          const direction=i.decision.directionChoice as EntryChoice|undefined;
+          const scope=i.kind==="ENTRY"?this.#directionPin:null;
+          const live=scope?await this.#readDirection!(tx):null;
           const checkCeiling=(wire=false)=>{
+            if(i.kind==="ENTRY"){
+              requireProof(scope?!!direction&&p.championDirectionMode===scope.mode&&p.championDirectionRevision===scope.directionRevision:
+                direction===undefined&&p.championDirectionMode==null&&p.championDirectionRevision==null,"direction_commitment_missing");
+              if(scope){
+                requireProof(terms&&direction&&pinnedCash&&pinnedCash.holdPolicyHash&&
+                  i.side===direction.side&&i.account_id===scope.accountId&&a.owner_user_id===scope.ownerId,
+                  "direction_final_scope");
+                requireProof(live&&live.holdPolicyHash===pinnedCash.holdPolicyHash&&live.stakeCents===i.decision.configuredStakeCents&&
+                  live.stakeRevision===i.decision.stakeRevision&&live.presetId===i.decision.riskPresetId,"direction_final_stake");
+                const locked:LockedView={...live,policy:p,terms};
+                assertDirectionFinal(scope,locked,i.decision.source as DirectEvaluation,direction,stored,book,
+                  i.request,pinnedCash,i.reserved_micros,this.now());
+              }
+            }
             if(!classEntry){
               requireProof(terms===undefined&&i.decision.directCeilingRelease===undefined,"direct_class_not_authorized");
               return;
@@ -1470,7 +1518,7 @@ export class ProductionExecutor {
             // Admissibility is not reoptimization. Pin the originally approved
             // request, while independently retaining its source price ceiling.
             requireProof(i.request.action==="BUY"&&!i.request.reduceOnly&&i.request.timeInForce==="IOC"&&
-              i.request.market===source.market_ticker&&i.request.side===(source.direction==="UP"?"YES":"NO")&&
+              i.request.market===source.market_ticker&&i.request.side===(direction?.side??(source.direction==="UP"?"YES":"NO"))&&
               (classEntry?i.request.limitMicros===terms?.executionCeilingMicros:
                i.request.limitMicros<=Math.round(Math.min(signalCap(source.signal),source.entry_offer)*1_000_000))&&
               preparedPlan?.contracts===i.request.contracts&&Math.round(preparedPlan.limitPrice*1_000_000)===i.request.limitMicros,
