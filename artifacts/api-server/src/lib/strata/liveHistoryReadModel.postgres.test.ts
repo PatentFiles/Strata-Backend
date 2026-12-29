@@ -720,6 +720,7 @@ import {readHistorySessions,startHistorySession} from "./historySessions";
 
 test("testing sessions preserve the ledger, survive controls, and keep a late exit with its opening session",async()=>{
  await pool.query(readFileSync("../../lib/db/drizzle/0056_strata_history_sessions.sql","utf8"));
+ await pool.query(readFileSync("../../lib/db/drizzle/0057_history_session_policy_initplans.sql","utf8"));
  const financialBefore=await pool.query("SELECT (SELECT count(*) FROM public.v13_production_intent)::int intents,(SELECT count(*) FROM public.v13_production_event)::int events");
  const request={account:"account-a",name:"STRIKE tuning",requestId:"40000000-0000-4000-8000-000000000001"};
  const first=await startHistorySession(owner,request),replay=await startHistorySession(owner,request);

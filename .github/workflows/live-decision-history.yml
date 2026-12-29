@@ -6,6 +6,7 @@ on:
       - 'artifacts/api-server/src/lib/strata/liveHistory*'
       - 'artifacts/api-server/src/lib/strata/historySessions.ts'
       - 'lib/db/drizzle/0056_strata_history_sessions.sql'
+      - 'lib/db/drizzle/0057_history_session_policy_initplans.sql'
       - 'artifacts/api-server/src/lib/strike/v4/strikeLiveDecision.ts'
       - 'artifacts/api-server/src/lib/strike/v4/strikeWorkerMonitor.ts'
       - 'artifacts/api-server/src/lib/strike/v4/worker.ts'
