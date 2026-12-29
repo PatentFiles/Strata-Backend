@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -28,13 +29,56 @@ PLAN_KEYS = {'version', 'id', 'datasetKind', 'baseCommit', 'championParameterHas
  'captureStartMs', 'captureEndMs', 'settlementGraceMs', 'stakeMicros', 'initialCashMicros', 'latencyMs',
  'liquidityHaircutPpm', 'decisionCadenceMs', 'finalWindowMs', 'finalMaxPriceTick', 'feeModes'}
 
+
+# This optional profile is part of the plan digest and limited to a single
+# market. Existing plans retain the original journal and replay limits.
+DEPTH_PROFILE = 'DEPTH_768M_V1'
+DEPTH_BYTES = 768_000_000
+END_RESERVE = 4096
+EVENT_LIMIT = 2_000_000
+
+class DepthJournal(Journal):
+    """Keep space for an explicit incomplete trailer on capacity refusal."""
+    def __init__(self, path):
+        self.refused = False
+        self.closing = False
+        super().__init__(path, max_bytes=DEPTH_BYTES - END_RESERVE)
+
+    def emit(self, kind, payload, *args, **kwargs):
+        if self.closing and kind == 'END':
+            return super().emit(kind, payload, *args, **kwargs)
+        before = self.seq, self.bytes
+        try:
+            if self.refused or self.closing or kind == 'END':
+                raise CaptureError('JOURNAL_ALREADY_REFUSED_OR_CLOSED')
+            if self.seq >= EVENT_LIMIT - 1:
+                raise CaptureError('JOURNAL_EVENT_BUDGET_EXCEEDED')
+            return super().emit(kind, payload, *args, **kwargs)
+        except Exception:
+            # The pinned base writer only raises before queue admission.
+            self.seq, self.bytes = before
+            self.refused = True
+            raise
+
+    async def close(self, complete):
+        self.closing = True
+        self.max_bytes = DEPTH_BYTES
+        await super().close(complete and not self.refused)
+        if complete and self.refused:
+            raise CaptureError('JOURNAL_CAPTURE_REFUSED')
+
+def check_depth_capacity(path):
+    # Preserve free headroom even if the entire file is consumed.
+    if shutil.disk_usage(path.parent).free < 12_500_000_000 + DEPTH_BYTES:
+        raise CaptureError('JOURNAL_DISK_HEADROOM_REQUIRED')
+
 def load_plan(path):
     if Path(path).stat().st_size > 16384:
         raise CaptureError('PLAN_TOO_LARGE')
     return validate_plan(json.loads(Path(path).read_text(encoding='utf-8')))
 
 def validate_plan(p):
-    if not isinstance(p, dict) or set(p) not in (PLAN_KEYS, PLAN_KEYS | {'scoutChallengerUsd'}) or p['version'] != 'CHAMPION_FINAL_MINUTE_V1':
+    if not isinstance(p, dict) or set(p) - {'journalProfile'} not in (PLAN_KEYS, PLAN_KEYS | {'scoutChallengerUsd'}) or p['version'] != 'CHAMPION_FINAL_MINUTE_V1':
         raise CaptureError('PLAN_FIELDS_INVALID')
     if (p['datasetKind'] not in ('EMPIRICAL', 'SYNTHETIC') or p['championParameterHash'] != base.CHAMPION_HASH
         or not isinstance(p['baseCommit'], str) or not re.fullmatch('[a-f0-9]{40}', p['baseCommit'])
@@ -44,6 +88,8 @@ def validate_plan(p):
         if type(p[k]) is not int or not 0 <= p[k] < 2**53:
             raise CaptureError('PLAN_INTEGER_INVALID')
     start, end = p['captureStartMs'], p['captureEndMs']
+    if 'journalProfile' in p and (p['journalProfile'] != DEPTH_PROFILE or end-start != 900000 or p['settlementGraceMs'] > 180000):
+        raise CaptureError('PLAN_JOURNAL_PROFILE_INVALID')
     if (not 0 < p['registeredAtMs'] < start < end or start % 900000 or end % 900000 or end-start > 96*900000
         or p['settlementGraceMs'] > 1800000 or p['stakeMicros'] != '15000000' or p['finalWindowMs'] != 30000
         or not 200 <= p['decisionCadenceMs'] <= 5000 or not 100 <= p['finalMaxPriceTick'] <= 9900
@@ -300,9 +346,11 @@ class FinalMinuteCollector(base.Collector):
 
 def plan_command(args):
     at=base.now_ms();start=base.iso_ms(args.start) if args.start else (at//900000+2)*900000
+    depth = getattr(args,'depth_capacity',False)
     p=validate_plan({'version':'CHAMPION_FINAL_MINUTE_V1','id':args.id,'datasetKind':'EMPIRICAL','baseCommit':base.source_commit(),
       'championParameterHash':base.CHAMPION_HASH,'registeredAtMs':at,'captureStartMs':start,'captureEndMs':start+args.markets*900000,
-      'settlementGraceMs':900000,'stakeMicros':'15000000','initialCashMicros':'100000000','latencyMs':[0,250,1000],
+      'settlementGraceMs':180000 if depth else 900000,
+      **({'journalProfile': DEPTH_PROFILE} if depth else {}),'stakeMicros':'15000000','initialCashMicros':'100000000','latencyMs':[0,250,1000],
       'liquidityHaircutPpm':500000,'decisionCadenceMs':1000,'finalWindowMs':30000,'finalMaxPriceTick':5300,'feeModes':args.fee_modes.split(','),
       **({'scoutChallengerUsd':11} if getattr(args,'compare_scout_11',False) else {})})
     out=Path(args.output).resolve()
@@ -450,7 +498,14 @@ async def main_async(args):
         raise CaptureError('CAPTURE_AND_AUTHORITY_FILES_MUST_BE_EXTERNAL')
     fee_export_preflight(fees,p['feeModes'])
     os.umask(0o077)
-    await FinalMinuteCollector(p,Journal(output,max_bytes=512000000),auth,fees).run()
+    if 'journalProfile' in p:
+        if p['captureStartMs'] - base.now_ms() > 90000:
+            raise CaptureError('DEPTH_PREROLL_TOO_LONG')
+        check_depth_capacity(output)
+        journal = DepthJournal(output)
+    else:
+        journal = Journal(output,max_bytes=512000000)
+    await FinalMinuteCollector(p,journal,auth,fees).run()
     print(base.canonical({'captureProcessesComplete':True,'comparisonStatus':'NOT_VALIDATED','ordersEnabled':False}))
 
 def main():
@@ -459,6 +514,7 @@ def main():
     ready.add_argument('--fee-export');ready.add_argument('--fee-modes',default='REVIEWED,DURABLE')
     sub.add_parser('check');p=sub.add_parser('plan');p.add_argument('--id',required=True);p.add_argument('--output',required=True)
     p.add_argument('--compare-scout-11',action='store_true')
+    p.add_argument('--depth-capacity',action='store_true',help='Single 15-minute plan, 768 MB including trailer, 180 s grace, start recorder within 90 s of open')
     p.add_argument('--start');p.add_argument('--markets',type=int,default=1);p.add_argument('--fee-modes',default='REVIEWED,DURABLE')
     c=sub.add_parser('capture');c.add_argument('--plan',required=True);c.add_argument('--output',required=True);c.add_argument('--fee-export',required=True)
     try:asyncio.run(main_async(parser.parse_args()))
