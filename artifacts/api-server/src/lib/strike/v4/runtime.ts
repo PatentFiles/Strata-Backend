@@ -16,6 +16,7 @@ export type StrikeCycleResult = {
   intentId: string | null;
   reason: string;
   ordersSubmitted: number;
+  reconciliationReason?: string;
 };
 
 function refused(reason: string): StrikeCycleResult {

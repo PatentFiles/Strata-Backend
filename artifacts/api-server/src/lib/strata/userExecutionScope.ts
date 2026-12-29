@@ -39,6 +39,9 @@ export interface ScopedAccount {
   realizedTotalLossCents: number;
   realizedPnlCents: number | null;
   realizedPnlMicros?: string | null;
+  settledTradingBalanceCents?: number | null;
+  settledTradingBalanceMicros?: string | null;
+  pendingTradeCount?: number | null;
   minimumExitApproved: boolean;
   primaryCashCents: number | null;
   primaryPortfolioValueCents: number | null;
@@ -89,6 +92,9 @@ export interface UserExecutionView {
   botPortfolioValueCents: number | null;
   realizedPnlCents: number | null;
   realizedPnlMicros?: string | null;
+  settledTradingBalanceCents?: number | null;
+  settledTradingBalanceMicros?: string | null;
+  pendingTradeCount?: number | null;
   realizedDailyLossCents: number | null;
   realizedTotalLossCents: number | null;
   minimumExitApproved: boolean;
@@ -126,6 +132,9 @@ export const READ_ONLY_TELEMETRY = [
   "settlements",
   "realizedPnlCents",
   "realizedPnlMicros",
+  "settledTradingBalanceCents",
+  "settledTradingBalanceMicros",
+  "pendingTradeCount",
   "realizedDailyLossCents",
   "realizedTotalLossCents",
   "workerRunning",
@@ -172,6 +181,7 @@ export function emptyUserExecutionView(ownerUserId: string): UserExecutionView {
     botPortfolioValueCents: null,
     realizedPnlCents: null,
     realizedPnlMicros: null,
+    settledTradingBalanceCents: null, settledTradingBalanceMicros: null, pendingTradeCount: null,
     realizedDailyLossCents: null,
     realizedTotalLossCents: null,
     minimumExitApproved: false,
@@ -243,6 +253,9 @@ export function viewForCaller(callerUserId: string, account: ScopedAccount | nul
     botPortfolioValueCents: account.portfolioValueCents,
     realizedPnlCents: account.realizedPnlCents,
     realizedPnlMicros: account.realizedPnlMicros ?? null,
+    settledTradingBalanceCents: account.settledTradingBalanceCents ?? null,
+    settledTradingBalanceMicros: account.settledTradingBalanceMicros ?? null,
+    pendingTradeCount: account.pendingTradeCount ?? null,
     realizedDailyLossCents: account.realizedDailyLossCents,
     realizedTotalLossCents: account.realizedTotalLossCents,
     minimumExitApproved: account.minimumExitApproved,

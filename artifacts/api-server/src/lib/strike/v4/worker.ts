@@ -19,13 +19,14 @@ let loop: Promise<void> | null = null;
 export type StrikeWorkerAccount = { accountId: string; ownerId: string; policyHash: string };
 
 export type StrikeWorkerObservation =
-  | { ok: true; snapshot: Snapshot | null; implementationHash: string; fees: FeeEvidence; exchange: Exchange; identity: Identity; marketFinal: boolean; economicEvidence?: StrikeEconomicEvidence }
+  | { ok: true; snapshot: Snapshot | null; implementationHash: string; fees: FeeEvidence; exchange: Exchange; identity: Identity; marketFinal: boolean; settlementTarget?: { market: string; intentId: string }; economicEvidence?: StrikeEconomicEvidence }
   | { ok: false; reason: string; market: string | null; facts?: Record<string, number | string | boolean | null> };
 
 export type StrikeWorkerHost = {
   now(): number;
   accounts(): Promise<StrikeWorkerAccount[]>;
   custody(account: StrikeWorkerAccount): PostgresStrikeCustody;
+  completeStop?(account: StrikeWorkerAccount, custody: PostgresStrikeCustody): Promise<boolean>;
   observe(account: StrikeWorkerAccount, nowMs: number): Promise<StrikeWorkerObservation>;
   settle(account: StrikeWorkerAccount, custody: PostgresStrikeCustody, observation: Extract<StrikeWorkerObservation, { ok: true }>): Promise<string>;
 };
@@ -92,7 +93,7 @@ async function record(account: StrikeWorkerAccount, input: {
   const outcome = strikeDecisionOutcome(input.reason, Boolean(input.evaluation?.intent) && input.stage !== "DISPATCH");
   const qualified = Boolean(input.evaluation?.intent) || ["RECONCILED", "RECOVERED", "SETTLED", "ACK_UNKNOWN"].includes(input.reason);
   const recoveryDispatch = input.stage === "DISPATCH" && input.phase === "RECOVERING";
-  const recordedOutcome = recoveryDispatch
+  const recordedOutcome = input.reason === "RECONCILIATION_PENDING" ? "PASS" : recoveryDispatch
     ? (["RECOVERED", "RECONCILED"].includes(input.reason) ? "QUALIFIED" : "ERROR")
     : input.stage === "DISPATCH" ? (input.reason === "ACK_UNKNOWN" ? "ERROR" : "QUALIFIED")
     : qualified && input.evaluated ? "QUALIFIED" : outcome;
@@ -129,12 +130,20 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
   let ordersSubmitted = 0;
   let reason = accounts.length ? "NO_ACTION" : "NO_SELECTED_ACCOUNT";
   for (const account of accounts) {
+    try {
     if (!strikeOwnerAllowed(account.ownerId, env)) {
       reason = "OWNER_NOT_ALLOWED";
       await record(account, { nowMs: host.now(), reason, phase: "ERROR", evaluated: false, env });
       continue;
     }
     const custody = host.custody(account);
+    // A completed protective STOP must release even when market data is missing.
+    // This checks durable exposure under the same locks as order dispatch.
+    if (await host.completeStop?.(account, custody)) {
+      reason = "STOP_COMPLETED";
+      await record(account, { nowMs: host.now(), reason, phase: "STOPPED", evaluated: false, env });
+      continue;
+    }
     try {
       if (!custody.holder || !custody.fence) await custody.claimFence("strike-worker");
     } catch {
@@ -161,8 +170,9 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     if (observation.marketFinal) {
       reason = await host.settle(account, custody, observation);
       await record(account, {
-        nowMs: host.now(), reason, market: observation.snapshot?.market.settlement.market ?? null,
-        snapshot: observation.snapshot, phase: reason === "SETTLED" ? "EVALUATING" : "AWAITING_MARKET_DATA",
+        nowMs: host.now(), reason, market: observation.settlementTarget?.market ?? observation.snapshot?.market.settlement.market ?? null,
+        intentId: observation.settlementTarget?.intentId,
+        snapshot: observation.snapshot, phase: reason === "SETTLED" ? "EVALUATING" : "RECOVERING",
         evaluated: reason === "SETTLED", env, settlementStatus: reason,
       });
       continue;
@@ -307,8 +317,24 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     });
     await record(account, {
       nowMs: host.now(), reason, snapshot: prepared.snapshot, evaluation: decision, market: decision.estimate.market,
-      stage: "DISPATCH", phase: "EVALUATING", evaluated: true, env, intentId: result.intentId, orderId, fillStatus,
+      stage: "DISPATCH", phase: result.reconciled ? "EVALUATING" : "RECOVERING", evaluated: true, env, intentId: result.intentId, orderId, fillStatus,
+      facts: result.reconciliationReason ? { refusalStage: "POST_SUBMIT_RECONCILIATION", refusalReason: result.reconciliationReason } : undefined,
     });
+    } catch (error) {
+      // Isolate failures to this account; another owner must still be served.
+      const code = error && typeof error === "object" && "code" in error ? error.code : null;
+      const sqlState = typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : null;
+      const failure = error instanceof Error && /^[a-z][a-z0-9_]{0,127}$/.test(error.message)
+        ? error.message : "account_cycle_failed";
+      reason = "STRIKE_CYCLE_FAILED";
+      console.error(JSON.stringify({ event: "strike_account_cycle_failed", accountId: account.accountId, sqlState, reason: failure }));
+      try {
+        await record(account, { nowMs: host.now(), reason, phase: "ERROR", evaluated: false, env,
+          facts: { refusalStage: "ACCOUNT_CYCLE", refusalReason: sqlState ? "DATABASE_" + sqlState : failure } });
+      } catch {
+        // A telemetry outage does not prevent the next owner from being served.
+      }
+    }
   }
   if (state) state = { ...state, cycles: state.cycles + 1, lastReason: reason };
   return { reason, ordersSubmitted, accounts: accounts.length };

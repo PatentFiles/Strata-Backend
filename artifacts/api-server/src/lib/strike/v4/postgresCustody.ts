@@ -234,6 +234,13 @@ export class PostgresStrikeCustody {
             if (account.kill_switch) throw new Error("strike_kill_switch");
             if (!account.execution_enabled && row.request.action === "BUY") throw new Error("strike_stop");
             if (account.blocked_reason) throw new Error("strike_account_blocked");
+            // Match STOP's account-then-lease lock order at the final send boundary.
+            const lease = (await tx.query(`SELECT state, arm_requested, account_kill
+              FROM private.kalshi_account_worker_lease
+              WHERE execution_account_id=$1 AND owner_user_id=$2::uuid FOR UPDATE`,
+              [account.id, account.owner_user_id])).rows[0];
+            requireProof(lease?.state === "owned" && lease.account_kill === false &&
+              (row.request.action !== "BUY" || lease.arm_requested === true), "strike_owner_stop_before_send");
             requireProof(this.holder && this.fence, "strike_worker_fence_missing");
             await this.assertFence(tx, this.holder, this.fence);
             const proof = await this.economicProof(tx, account, input.economicEvidence, row.id, now);
