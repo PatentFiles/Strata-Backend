@@ -6,7 +6,7 @@ import type {Request} from "../v13-production/types";
 
 const market="KXBTC15M-26DEC291530-30";
 const identity={subaccount:1,exchangeIndex:2,keyFingerprint:"fixture"};
-function fixture(side:"YES"|"NO"="YES"){
+function fixture(mode:"YES"|"NO"|"MIXED"="YES"){
  const requests:Request[]=[],orders:Record<string,unknown>[]=[],fills:Record<string,unknown>[]=[];
  const legs=[
   {action:"BUY",count:68,limit:610000,price:600000,fee:"1.142400",at:"2026-12-29T20:16:16.902Z"},
@@ -15,6 +15,7 @@ function fixture(side:"YES"|"NO"="YES"){
   {action:"SELL",count:53,limit:630000,price:630000,fee:"0.864900",at:"2026-12-29T20:26:05.630Z"},
  ] as const;
  for(const [i,l] of legs.entries()){
+  const side=mode==="MIXED"?(i<2?"YES":"NO"):mode;
   const base={market,side,timeInForce:"IOC" as const,clientOrderId:"fixture-client-"+i,limitMicros:l.limit};
   const req:Request=l.action==="BUY"?{...base,action:"BUY",reduceOnly:false,contracts:l.count}:
     {...base,action:"SELL",reduceOnly:true,quantityVersion:"EXIT_HUNDREDTHS_V1",quantityHundredths:String(l.count*100)};
@@ -33,7 +34,7 @@ function fixture(side:"YES"|"NO"="YES"){
    revenue:0,revenue_dollars:"0.0000",fee_cost:"3.362500",settled_time:"2026-12-29T20:30:01.872355Z"}]};
  return {read,requests};
 }
-for(const side of ["YES","NO"] as const)test("multiple closed "+side+" entries preserve every fill and cash without a second settlement credit",()=>{
+for(const side of ["YES","NO","MIXED"] as const)test("multiple closed "+side+" entries preserve every fill and cash without a second settlement credit",()=>{
  const {read,requests}=fixture(side),original=structuredClone(read);
  const mapped=personalAccountSnapshot(identity,read,requests);
  assert.ok("identity" in mapped);
@@ -66,4 +67,15 @@ test("multi-entry proof refuses missing or contradictory economic evidence",()=>
   const result=personalAccountSnapshot(identity,read,requests);
   assert.equal("identity" in result,false,name);assert.ok(historyMappingDiagnostic(result),name);
  }
+});
+
+
+test("opposite-side sales cannot borrow inventory from the other side",()=>{
+ const {read,requests}=fixture("MIXED");
+ requests[2]={...requests[2],side:"YES"};
+ Object.assign(read.orders[2] as object,{book_side:"bid",yes_price_dollars:"0.8000"});
+ Object.assign(read.fills[2] as object,{yes_price_dollars:"0.8000",no_price_dollars:"0.2000"});
+ const mapped=personalAccountSnapshot(identity,read,requests);
+ assert.equal("identity" in mapped,false);
+ assert.ok(historyMappingDiagnostic(mapped));
 });

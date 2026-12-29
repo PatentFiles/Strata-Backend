@@ -720,9 +720,7 @@ function closedSettlementNoOp(
  // order's fill total, then replay inventory; an aggregate venue count alone
  // cannot prove either the cash movement or a closed position.
  if(!buy.length||!sell.length||linked.length!==buy.length+sell.length)return false;
- const side=buy[0]!.request.side;
- if(linked.some(o=>o.request.side!==side)||
-    buy.reduce((n,o)=>n+BigInt(o.filledHundredths),0n)!==yes||
+ if(buy.reduce((n,o)=>n+BigInt(o.filledHundredths),0n)!==yes||
     sell.reduce((n,o)=>n+BigInt(o.filledHundredths),0n)!==no)return false;
  const byOrder=new Map(linked.map(o=>[o.orderId,o]));
  const filledByOrder=new Map<string,bigint>();
@@ -730,7 +728,7 @@ function closedSettlementNoOp(
  let fees=0n;
  for(const f of marketFills){
   const order=byOrder.get(f.orderId);
-  if(!order||f.occurredAtMs>settledAt||f.side!==side||
+  if(!order||f.occurredAtMs>settledAt||f.side!==order.request.side||
      f.action!==order.request.action||f.clientOrderId!==order.request.clientOrderId)return false;
   filledByOrder.set(f.orderId,(filledByOrder.get(f.orderId)??0n)+BigInt(f.quantityHundredths));
   fees+=BigInt(f.feeMicros);
@@ -739,13 +737,15 @@ function closedSettlementNoOp(
    BigInt(o.filledHundredths)>requestQuantityHundredths(o.request)))return false;
  // A reduce-only sale must be funded by inventory already bought. Process
  // sales first at an equal millisecond: ambiguous timing cannot invent stock.
- let inventory=0n;
+ const inventory={YES:0n,NO:0n};
  for(const f of [...marketFills].sort((a,b)=>a.occurredAtMs-b.occurredAtMs||
    (a.action===b.action?0:a.action==="SELL"?-1:1))){
-  inventory+=(f.action==="BUY"?1n:-1n)*BigInt(f.quantityHundredths);
-  if(inventory<0n)return false;
+  inventory[f.side]+=(f.action==="BUY"?1n:-1n)*BigInt(f.quantityHundredths);
+  if(inventory[f.side]<0n)return false;
  }
- if(inventory!==0n)return false;
+ // A later opposite-side round trip is valid only when EACH side closes.
+ // Never net a naked YES sale against a NO purchase (or vice versa).
+ if(inventory.YES!==0n||inventory.NO!==0n)return false;
  const ofRecord=feeMicros(row.fee_cost);
  return ofRecord!==null&&BigInt(ofRecord)===fees;
 }
