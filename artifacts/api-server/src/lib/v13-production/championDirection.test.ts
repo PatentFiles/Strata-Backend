@@ -895,11 +895,23 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
     classDecision = "2".repeat(64),
     revoked = false;
   let signedReads = 0;
+  let corruptReadback = false;
+  let readbacks = 0;
   const dbFor = (who: string) => {
+    // Keep an inserted choice local to this transaction until the issuer-input check succeeds.
+    let pending: {owner:string; id:string; rev:number; mode:string; evidence:string; confirmed:number} | undefined;
     const query = async (sql: string, args: unknown[] = []) => {
       const q = sql.trim().replace(/\s+/g, " ");
       const rows = (...rows: Record<string, unknown>[]) => ({ rows, rowCount: rows.length });
-      if (/^(BEGIN|COMMIT|SET |ROLLBACK|SELECT set_config)/.test(q)) return rows();
+      if (q === "COMMIT" || q === "ROLLBACK") {
+        if (q === "COMMIT" && pending) {
+          writes.push("choice");
+          receipts.push(pending);
+        }
+        pending = undefined;
+        return rows();
+      }
+      if (/^(BEGIN|SET |SELECT set_config)/.test(q)) return rows();
       if (q.startsWith("SELECT r.scoped_review")) {
         const r = reviews.get(String(args[2]));
         return r &&
@@ -984,11 +996,26 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
         return rows({ review_id: args[2] });
       }
       if (q.startsWith("INSERT INTO private.strata_champion_direction_choice")) {
-        writes.push("choice");
         assert.equal(args[0], account);
         assert.equal(args[1], who);
-        receipts.push({ owner: who, id: String(args[4]), rev: Number(args[2]), mode: String(args[3]) });
+        pending = {owner: who, id: String(args[4]), rev: Number(args[2]), mode: String(args[3]),
+          evidence: String(args[5]), confirmed: Date.now()};
         return rows({ direction_revision: args[2], mode: args[3], execution_authority: false });
+      }
+      if (q.startsWith("SELECT c.review_id,c.evidence_digest,c.direction_revision,c.mode,r.scoped_review,")) {
+        const review = pending && reviews.get(pending.id);
+        if (!pending || !review || review.owner !== who || review.mode !== pending.mode) return rows();
+        assert.deepEqual(args.slice(0, 13), [
+          account, who, review.session, amount, rev, p.id, "a".repeat(64), epoch, "40000000",
+          killed ? "STOPPED_DISABLED" : "STOPPED_ELIGIBLE", p.policyHash, classDecision, pending.id,
+        ]);
+        assert.ok(Number.isSafeInteger(args[13]) && Number(args[13]) <= pending.confirmed);
+        readbacks++;
+        return rows({
+          review_id: pending.id, evidence_digest: corruptReadback ? "0".repeat(64) : pending.evidence,
+          direction_revision: pending.rev, mode: pending.mode, scoped_review: review.data,
+          execution_authority: false, confirmed: String(pending.confirmed),
+        });
       }
       throw Error("unapproved query");
     };
@@ -1135,9 +1162,16 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
     assert.equal((await run(first, "/")).status, 409);
     selected = "Champion";
     assert.equal(receipts.length, 0);
+    corruptReadback = true;
+    assert.equal((await confirm()).status, 409);
+    assert.equal(readbacks, 1);
+    assert.equal(receipts.length, 0);
+    assert.deepEqual(writes, ["preview"]);
+    corruptReadback = false;
     const saved = await confirm();
     assert.equal(saved.status, 200);
     assert.equal(saved.body.mode, "REVERSED");
+    assert.match(String(saved.body.directionReviewCommitment), /^[a-f0-9]{64}$/);
     assert.equal(saved.body.stakeCents, 500);
     assert.equal(saved.body.stakeRevision, 5);
     assert.equal(saved.body.directionRevision, 1);
@@ -1170,6 +1204,9 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
     });
     assert.equal(restored.status, 200);
     assert.equal(restored.body.mode, "ORIGINAL");
+    assert.equal(readbacks, 3);
+    assert.match(String(restored.body.directionReviewCommitment), /^[a-f0-9]{64}$/);
+    assert.notEqual(restored.body.directionReviewCommitment, saved.body.directionReviewCommitment);
     assert.equal(restored.body.directionRevision, 2);
     assert.equal(restored.body.stakeCents, 2000);
     assert.equal(restored.body.stakeRevision, 6);
