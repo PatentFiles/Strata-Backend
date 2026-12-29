@@ -102,6 +102,7 @@ class StreamCursor:
     def __init__(self):
         self.seq = {}
         self.provider = {}
+        self.receipt = {}
     def check(self, frame, channel, received):
         sid, seq = frame.get('sid'), frame.get('seq')
         if type(sid) is not int or sid < 1 or type(seq) is not int or seq < 1:
@@ -114,9 +115,15 @@ class StreamCursor:
             if not all(type(x) is int for x in (t, relay, sent, received)) or not t <= relay <= sent <= received or received-t > 3000:
                 raise CaptureError('REFERENCE_CLOCK_INVALID')
             previous = self.provider.get(sid)
-            if previous is not None and (t <= previous or t-previous > (1000 if channel.endswith('5hz') else 1500)):
+            # Like DualReferences, use per-subscription elapsed receipt time.
+            # The caller journals GAP then the original frame. A new connection
+            # creates a new cursor. A catch-up burst may share a millisecond.
+            limit = 1000 if channel.endswith('5hz') else 1500
+            if previous is not None and (t <= previous or t-previous > limit
+                    or received-self.receipt[sid] > limit):
                 gap = True
             self.provider[sid] = t
+            self.receipt[sid] = received
         return gap
 
 def lifecycle_notice(cursor, raw, received):
