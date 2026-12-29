@@ -6,7 +6,8 @@ import {readFileSync} from 'node:fs';
 import {pool,type Pool} from '@workspace/db';
 import {digest,type Fill,type Snapshot,type Request} from '../v13-production/types';
 import {feeTermsDigest} from '../warren-value/v3/fees';
-import {STRIKE_WARREN_BOT} from '../strategies/warrenStrikeIdentity';
+import {STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH,warrenCatalogFingerprint} from '../strategies/warrenStrikeIdentity';
+import {PARAMETER_HASH as ACTIVE_STRIKE_PARAMETER_HASH} from '../strike/v4/spec';
 import {commitStrikeFeeRecovery,recoverStrikeExitFeeHold,STRIKE_EXIT_FEE_HOLD} from './ownerStrikeFeeRecovery';
 import {proveStrikeFeeReserveDefect} from './strikeFeeRecoveryEvidence';
 import {collectCommissioningCashEvidence,OWNER_SIGNED_PROOF_ACCOUNT_SQL,type MatchingCommissioningEvidence} from './ownerSignedExchangeReleaseProof';
@@ -62,12 +63,12 @@ async function setup(){
  await db.query('INSERT INTO private.provider_connections VALUES($1,$2)',[pc,fa]);
  await db.query("INSERT INTO private.kalshi_connection_credentials VALUES($1,$2,$3,'restricted_execution',NULL,now(),'credential_verified',$4,$5)",[owner,fa,pc,key,vault]);
  await db.query("INSERT INTO private.kalshi_account_worker_lease VALUES($1,$2,'released',false,false,1,'fixture')",[account,owner]);
- await db.query('INSERT INTO private.strata_owner_bot_selection VALUES($1,$2,$3,$4,7)',[account,owner,STRIKE_WARREN_BOT,digest(STRIKE_WARREN_BOT)]);
+ await db.query('INSERT INTO private.strata_owner_bot_selection VALUES($1,$2,$3,$4,7)',[account,owner,STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH]);
  fence={ownerId:owner,accountId:account,requestId:randomUUID(),epoch:'1',sha,phase:'PREPARING'};
  await db.query("INSERT INTO private.strata_owner_arm_attempt VALUES($1,$2,$3,1,$4,'PREPARING',clock_timestamp()+interval '5 minutes')",[fence.requestId,owner,account,sha]);
  const limits={capital_limit_cents:10000,max_entry_stake_cents:2000,max_entry_all_in_cents:2000,max_daily_loss_cents:1000,max_total_loss_cents:2000,max_open_positions:1,max_quote_age_ms:15000,max_fee_evidence_age_ms:15000};
  scope={ownerId:owner,accountId:account,releaseSha:sha,policyId:'fee-policy',policyHash:policy,policyVersion:1,
-  botId:STRIKE_WARREN_BOT,botRevision:8,botSpecHash:'f'.repeat(64),controlEpoch:'0',initialLeaseRequired:false,
+  botId:STRIKE_WARREN_BOT,botRevision:8,botSpecHash:STRIKE_WARREN_BOT_HASH,controlEpoch:'0',initialLeaseRequired:false,
   stakeCents:2000,feeDigest:fee,feeSource:'https://invalid.test/fees',feeVersion:'fixture',fingerprint:key,
   minimumExitMicros:10000,limits,scopeDigest:'a'.repeat(64),recoveryReason:STRIKE_EXIT_FEE_HOLD,recoveryBotRevision:7};
  const at=Date.now(),market='KXBTC15M-26DEC281745-45',oldPolicy='9'.repeat(64),binding='8'.repeat(64);
@@ -116,7 +117,10 @@ test('native STRIKE ARM recovery preserves the new $20 policy and every financia
  assert.ok(process.env.V13_DISPOSABLE_DATABASE_URL,'disposable cluster required');
  process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED='false';
  try{
-  await t.test('ARM collector admits the exact stopped fee hold only inside the owner request',async()=>{
+  await t.test('ARM collector admits the real catalog identity and exact stopped fee hold only inside the owner request',async()=>{
+   assert.equal(STRIKE_WARREN_BOT_HASH,warrenCatalogFingerprint(STRIKE_WARREN_BOT,'unused','unused'));
+   assert.notEqual(STRIKE_WARREN_BOT_HASH,digest(STRIKE_WARREN_BOT),'a bot-name digest is not a saved selection');
+   assert.notEqual(STRIKE_WARREN_BOT_HASH,ACTIVE_STRIKE_PARAMETER_HASH,'runtime releases retain the saved catalog identity');
    await setup();
    const collect:typeof collectCommissioningCashEvidence=(id,deps={})=>collectCommissioningCashEvidence(id,{
     ...deps,db,material:async()=>material,
@@ -152,6 +156,24 @@ test('native STRIKE ARM recovery preserves the new $20 policy and every financia
    await assert.rejects(withOwnerArmFence(fence,()=>commitStrikeFeeRecovery({...scope,ownerId:other},proof,db)),/explicit_arm_required/);
    await db.query('UPDATE public.strata_configured_stake SET configured_stake_cents=500');
    await assert.rejects(withOwnerArmFence(fence,()=>commitStrikeFeeRecovery(scope,proof,db)),/saved_terms_changed/);
+  });
+  // Reject identity substitutions independently of the successful catalog case.
+  // The previous fixture used the same bot-name digest as the faulty validator,
+  // hiding the production mismatch instead of exercising the catalog contract.
+  for(const [name,change] of [
+   ['bot-name digest',async()=>{await db.query('UPDATE private.strata_owner_bot_selection SET bot_fingerprint=$1',[digest(STRIKE_WARREN_BOT)]);}],
+   ['active runtime hash',async()=>{await db.query('UPDATE private.strata_owner_bot_selection SET bot_fingerprint=$1',[ACTIVE_STRIKE_PARAMETER_HASH]);}],
+   ['different saved bot',async()=>{await db.query("UPDATE private.strata_owner_bot_selection SET bot_id='v13-champion-2-c52-confirm53'");}],
+   ['changed selection revision',async()=>{await db.query('UPDATE private.strata_owner_bot_selection SET revision=revision+1');}],
+   ['changed reviewed identity',async()=>{scope={...scope,botSpecHash:digest(STRIKE_WARREN_BOT)};}],
+   ['changed approved policy',async()=>{await db.query('UPDATE public.v13_live_money_policy SET policy_hash=$1',['a'.repeat(64)]);}],
+   ['changed all-in limit',async()=>{await db.query('UPDATE public.v13_live_money_policy SET max_entry_all_in_cents=2001');}]
+  ] as const)await t.test(name+' cannot authorize recovery of the saved selection',async()=>{
+   await setup();const proof=await evidence();await change();
+   await assert.rejects(withOwnerArmFence(fence,()=>commitStrikeFeeRecovery(scope,proof,db)),/owner_arm_fee_recovery_saved_terms_changed/);
+   const a=(await db.query('SELECT blocked_reason,cash_micros,reserved_micros FROM public.v13_production_account')).rows[0]!;
+   assert.equal(a.blocked_reason,STRIKE_EXIT_FEE_HOLD);assert.equal(a.cash_micros,'49664700');assert.equal(a.reserved_micros,'0');
+   assert.equal((await db.query('SELECT * FROM public.v13_production_observation')).rows.length,0);
   });
   for(const [name,change] of [
    ['cash mismatch',(e:MatchingCommissioningEvidence)=>{e.snapshot.cashMicros='50000000';}],
