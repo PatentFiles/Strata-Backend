@@ -60,16 +60,33 @@ export async function runStrikePostgresCycle(input: {
     authorized: true, evaluated: true, reserved: false, dispatched: false, submitted: false,
     reconciled: false, intentId: prepared.id, reason: dispatched.reason ?? "FINAL_CHECK_REFUSED", ordersSubmitted: 0,
   };
-  const exchangeSnap = await input.exchange.snapshot(input.identity, 0);
-  const seen = exchangeSnap.orders.find(order => order.request.clientOrderId === prepared.request.clientOrderId);
-  if (!seen) await input.custody.markUnknown(prepared.id);
-  else await input.custody.reconcile(exchangeSnap, now());
-  return {
-    authorized: true, evaluated: true, reserved: true, dispatched: true, submitted: true,
-    reconciled: Boolean(seen), intentId: prepared.id,
-    reason: seen ? "RECONCILED" : "ACK_UNKNOWN",
-    ordersSubmitted: 1,
-  };
+  // POST has already crossed its durable dispatch boundary. A slow or internally
+  // inconsistent first GET cannot erase that fact or authorize another POST.
+  // Keep the original intent/reservation and let signed recovery retry the read.
+  try {
+    const exchangeSnap = await input.exchange.snapshot(input.identity, 0);
+    requireProof(exchangeSnap.complete && exchangeSnap.authenticated &&
+      exchangeSnap.identity.subaccount === input.identity.subaccount &&
+      exchangeSnap.identity.exchangeIndex === input.identity.exchangeIndex &&
+      exchangeSnap.identity.keyFingerprint === input.identity.keyFingerprint,
+      "strike_post_submit_history_unverified");
+    const seen = exchangeSnap.orders.find(order => order.request.clientOrderId === prepared.request.clientOrderId);
+    if (!seen) await input.custody.markUnknown(prepared.id);
+    else await input.custody.reconcile(exchangeSnap, now());
+    return {
+      authorized: true, evaluated: true, reserved: true, dispatched: true, submitted: true,
+      reconciled: Boolean(seen), intentId: prepared.id,
+      reason: seen ? "RECONCILED" : "ACK_UNKNOWN", ordersSubmitted: 1,
+    };
+  } catch (error) {
+    const reconciliationReason = error instanceof Error && /^[a-z][a-z0-9_]{0,127}$/.test(error.message)
+      ? error.message : "signed_reconciliation_read_failed";
+    return {
+      authorized: true, evaluated: true, reserved: true, dispatched: true, submitted: true,
+      reconciled: false, intentId: prepared.id, reason: "RECONCILIATION_PENDING",
+      reconciliationReason, ordersSubmitted: 1,
+    };
+  }
 }
 
 async function publicMarketFinalized(market: string): Promise<boolean | null> {

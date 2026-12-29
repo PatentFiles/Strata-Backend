@@ -185,30 +185,40 @@ WITH accounts AS MATERIALIZED (
          'Original refusal: the pre-send account/position marker could not be verified. '
        ELSE '' END||'The position remains open until a verified exit fill or settlement.'
      ELSE COALESCE(i.decision->'source'->>'reason',i.decision->'ownedEvaluation'->'decision'->>'reason') END AS reason_detail,
-   COALESCE(i.decision->'policy'->>'strategyVersion',pol.strategy_version) AS strategy_version,
+   CASE WHEN i.decision->>'strategyId'='strike-quantitative-v4' THEN i.decision->>'version'
+     ELSE COALESCE(i.decision->'policy'->>'strategyVersion',pol.strategy_version) END AS strategy_version,
    'LEDGER_INTENT'::text AS record_type,
    CASE WHEN i.exchange_order_id IS NOT NULL THEN 1 ELSE 0 END AS submitted_orders,
    COALESCE(ev.fill_count,0) AS fill_count,ev.net_pnl AS net_pnl,ev.fees AS fees,
    jsonb_build_object(
     'intentId',i.id,'parentIntentId',i.parent_id,'intentKind',i.kind,'intentState',i.state,
     'warrenExperiment',CASE WHEN i.decision->'source'->>'bot_strategy_id'='warren-buffett-delayed-cross-v1' THEN i.decision->'warrenExperiment' ELSE parent.decision->'warrenExperiment' END,
-    'exchangeOrderId',i.exchange_order_id,'evaluationId',i.evaluation_id,'directSourceId',i.direct_source_id,
+    'exchangeOrderId',i.exchange_order_id,'evaluationId',i.evaluation_id,'directSourceId',COALESCE(i.direct_source_id,strike_source.id::text),
     'dispatchAt',i.dispatch_at,'postAcknowledgment',post.diagnostic,
-    'sourceProvenance',CASE WHEN i.direct_source_id IS NOT NULL THEN 'INDEPENDENT_LIVE_SOURCE' ELSE 'HISTORICAL_LEDGER_INTENT' END,
-    'side',i.side,'configuredStakeCents',i.decision->>'configuredStakeCents',
+    'sourceProvenance',CASE WHEN strike_source.id IS NOT NULL THEN 'STRIKE_LIVE_SOURCE'
+      WHEN i.direct_source_id IS NOT NULL THEN 'INDEPENDENT_LIVE_SOURCE' ELSE 'HISTORICAL_LEDGER_INTENT' END,
+    'side',i.side,'configuredStakeCents',CASE WHEN strike_source.original_evidence#>>'{snapshot,risk,stakeLimit}' ~ '^[0-9]{1,20}$'
+      THEN trunc((strike_source.original_evidence#>>'{snapshot,risk,stakeLimit}')::numeric/10000)::text ELSE i.decision->>'configuredStakeCents' END,
     'botId',COALESCE(${recordedBotSql("(i.decision->'source')")},${recordedBotSql("(parent.decision->'source')")}),
     'botIdentityOrigin',CASE WHEN i.decision->'source'->>'bot_strategy_id' IS NOT NULL THEN 'intent'
       WHEN ${recordedBotSql("(i.decision->'source')")} IS NOT NULL THEN 'intent_parameters'
       WHEN parent.decision->'source'->>'bot_strategy_id' IS NOT NULL THEN 'parent_entry'
       WHEN ${recordedBotSql("(parent.decision->'source')")} IS NOT NULL THEN 'parent_entry_parameters' END,
     'policyHash',i.policy_hash,'policyRevision',pol.version,
-    'strategyParameterHash',pol.strategy_parameter_hash,
+    'strategyParameterHash',CASE WHEN i.decision->>'strategyId'='strike-quantitative-v4'
+      THEN i.decision->>'parameterHash' ELSE pol.strategy_parameter_hash END,
     'quotedEntryOffer',i.decision->'source'->>'entry_offer','orderLimitMicros',i.request->>'limitMicros',
     'evaluationAt',i.history_source->>'evaluated_at',
-    'btcPrice',i.history_source->>'btc_price','target',i.history_source->>'target',
+    'btcPrice',COALESCE(strike_source.original_evidence#>>'{snapshot,market,settlement,ticks,-1,priceUsd}',i.history_source->>'btc_price'),
+    'target',COALESCE(strike_source.original_evidence#>>'{snapshot,market,settlement,targetUsd}',i.history_source->>'target'),
     'distance',i.history_source->>'signed_buffer','velocity',i.history_source->>'velocity',
     'upOffer',i.history_source->>'up_offer','downOffer',i.history_source->>'down_offer',
-    'marketOpenMs',i.history_source->>'market_open_ms','marketCloseMs',i.history_source->>'market_close_ms',
+    'marketOpenMs',COALESCE(strike_source.original_evidence#>>'{snapshot,market,settlement,openMs}',i.history_source->>'market_open_ms'),
+    'marketCloseMs',COALESCE(strike_source.original_evidence#>>'{snapshot,market,settlement,closeMs}',i.history_source->>'market_close_ms'),
+    'facts',CASE WHEN strike_source.id IS NOT NULL THEN jsonb_build_object(
+      'btcPrice',strike_source.original_evidence#>>'{snapshot,market,settlement,ticks,-1,priceUsd}',
+      'target',strike_source.original_evidence#>>'{snapshot,market,settlement,targetUsd}',
+      'implementationHash',strike_source.original_evidence->>'implementationHash') ELSE NULL END,
     'releaseSha',i.history_source->'worker_pin'->>'releaseSha',
     'filledHundredths',i.filled_hundredths::text,'executedEntryGrossMicros',ev.buy_gross::text,
     'entryFillPriceMicros',ev.buy_price::text,'exitFillPriceMicros',CASE WHEN i.kind='ENTRY' THEN linked.sell_price::text ELSE ev.sell_price::text END,
@@ -229,6 +239,18 @@ WITH accounts AS MATERIALIZED (
  LEFT JOIN public.v13_production_intent parent ON i.kind='EXIT' AND parent.id=i.parent_id
   AND parent.account_id=i.account_id AND parent.kind='ENTRY'
   AND parent.market=i.market AND parent.side=i.side AND parent.created_at<=i.created_at
+ LEFT JOIN private.strata_strike_v4_live_source strike_source
+   ON i.kind='ENTRY' AND i.decision->>'strategyId'='strike-quantitative-v4'
+   -- Keep the UUID primary-key lookup indexed. Old or malformed journal text
+   -- must leave evidence unavailable rather than abort the entire history page.
+   AND strike_source.id=CASE
+     WHEN i.decision->'source'->>'strike_source_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+     THEN (i.decision->'source'->>'strike_source_id')::uuid END
+   AND strike_source.execution_account_id=i.account_id AND strike_source.owner_user_id=i.owner_user_id
+   AND strike_source.market_ticker=i.market
+   AND strike_source.original_evidence->>'strategyId'=i.decision->>'strategyId'
+   AND strike_source.original_evidence->>'version'=i.decision->>'version'
+   AND strike_source.original_evidence->>'parameterHash'=i.decision->>'parameterHash'
  LEFT JOIN exit_refusals refusal ON refusal.account_id=i.account_id AND refusal.intent_id=i.id
  LEFT JOIN private.strata_protective_exit_local_no_send no_send ON i.kind='EXIT'
   AND i.state='BLOCKED' AND i.terminal AND i.exchange_order_id IS NULL AND i.filled_hundredths=0

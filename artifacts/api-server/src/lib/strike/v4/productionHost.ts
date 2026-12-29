@@ -9,7 +9,7 @@ import {
 import { strikeImplementationHash } from "./implementationIdentity";
 import { openStrikeOwnedExchange } from "./ownedExchange";
 import type {StrikeMarketJsonReader} from "./authenticatedMarketRead";
-import { strikeEntriesBlocked, strikeScheduledAccounts } from "./ownerSession";
+import { strikeEntriesBlocked, strikeScheduledAccounts, finalizeStoppedStrikeSession } from "./ownerSession";
 import { approvedStrikeStakeMicros } from "./stakeBudget";
 import type { Snapshot } from "./engine";
 import type { StrikeWorkerAccount, StrikeWorkerHost, StrikeWorkerObservation } from "./worker";
@@ -78,6 +78,9 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
     custody(account) {
       return new PostgresStrikeCustody(pool, account.accountId, account.policyHash);
     },
+    completeStop(account, custody) {
+      return finalizeStoppedStrikeSession(custody.pool, account.ownerId, account.accountId);
+    },
     async observe(account, nowMs): Promise<StrikeWorkerObservation> {
       const implementationHash = strikeImplementationHash();
       if (!implementationHash) return { ok: false, reason: "IMPLEMENTATION_HASH_UNAVAILABLE", market: null };
@@ -106,7 +109,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
         return {
           ok: true, marketFinal: true, implementationHash, exchange: bound.exchange, identity: bound.identity,
           fees: feeEvidence({ market: held.market, accountBinding: digest({ accountId: account.accountId }), scheduleDigest: "0".repeat(64), marketMetadataDigest: "0".repeat(64), nowMs: observedAt }),
-          snapshot: null,
+          snapshot: null, settlementTarget: { market: held.market, intentId: held.id },
         };
       }
       const ticks: BrtiTick[] = strikeLiveBrtiTicks();
@@ -161,7 +164,12 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       const snapshot = await observation.exchange.snapshot(observation.identity, 0);
       if (!snapshot.complete || !snapshot.authenticated) return "SETTLEMENT_EVIDENCE_UNAVAILABLE";
       await custody.reconcile(snapshot, Date.now());
-      return "SETTLED";
+      // A complete history read can precede the venue publishing its payout.
+      // Reconciliation success alone does not mean the held trade is complete.
+      const held = await custody.held();
+      const unresolved = await custody.unresolved();
+      const account = await custody.ledger.readAccount();
+      return !held && !unresolved && String(account.reserved_micros) === "0" ? "SETTLED" : "SETTLEMENT_PENDING";
     },
   };
 }
