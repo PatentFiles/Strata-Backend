@@ -123,6 +123,41 @@ class CaptureTests(unittest.TestCase):
             with self.assertRaises(c.CaptureError):c.base.allowed_get(path)
 
 class AsyncTests(unittest.IsolatedAsyncioTestCase):
+    def test_profile_is_explicit_single_slot_and_bound_to_digest(self):
+        p=plan()
+        q=c.validate_plan({**p,'journalProfile':'DEPTH_768M_V1'})
+        self.assertNotEqual(c.base.digest(p),c.base.digest(q))
+        self.assertEqual(c.validate_plan(p),p)
+        for change in ({'journalProfile':None},{'journalProfile':True},{'journalProfile':'unbounded'},
+                       {'captureEndMs':CLOSE+900000},{'settlementGraceMs':180001},{'maxBytes':800000000}):
+            with self.subTest(change=change), self.assertRaises(c.CaptureError):
+                c.validate_plan({**q,**change})
+        for free in [13267999999,13268000000]:
+            with patch.object(c.shutil,'disk_usage',return_value=types.SimpleNamespace(free=free)):
+                if free<13268000000:
+                    with self.assertRaisesRegex(c.CaptureError,'DISK_HEADROOM'):c.check_depth_capacity(Path('x'))
+                else:c.check_depth_capacity(Path('x'))
+
+    async def test_capacity_refusal_writes_only_an_incomplete_trailer(self):
+        for code in ('STORAGE','EVENT'):
+            with self.subTest(reason=code), tempfile.TemporaryDirectory() as directory:
+                path=Path(directory)/'journal'
+                j=c.DepthJournal(path)
+                self.assertEqual(j.max_bytes,768000000-4096)
+                j.emit('START',{'ordersEnabled':False})
+                if code=='STORAGE':j.max_bytes=j.bytes+238
+                with patch.object(c,'EVENT_LIMIT',2 if code=='EVENT' else 2000000):
+                    with self.assertRaisesRegex(c.CaptureError,'JOURNAL_'+code+'_BUDGET_EXCEEDED'):
+                        j.emit('WS',{'f':'a'*400})
+                with self.assertRaisesRegex(c.CaptureError,'REFUSED'):j.emit('WS',{})
+                with self.assertRaisesRegex(c.CaptureError,'REFUSED'):await j.close(True)
+                start,end=path.read_bytes().splitlines(keepends=True)
+                row=json.loads(end);self.assertEqual(row['seq'],2)
+                self.assertEqual(row['kind'],'END');self.assertLessEqual(len(end),c.END_RESERVE)
+                self.assertFalse(row['payload']['complete']);self.assertFalse(row['payload']['ordersEnabled'])
+                self.assertEqual(row['payload']['eventCount'],1)
+                self.assertEqual(row['payload']['captureSha256'],hashlib.sha256(start).hexdigest())
+
     async def test_passive_file_io_drains_cancel_and_propagates_disk_errors(self):
         import threading
         from passive_io import file_operation, write_line
