@@ -846,3 +846,66 @@ test("wallet malformed bot money is unavailable despite a successful primary dis
  assert.equal(wallet.displayReadDiagnostics?.reads.bot.reason,"INVALID_RESPONSE");
  assert.equal(wallet.displayReadDiagnostics?.reads.bot.status,"unavailable");
 });
+
+
+test("real owner settings HTTP response carries the cash projection for two ordinary owners",async()=>{
+  const base=database(true);
+  let settled=false,subjectId=USER_A;
+  const db:UserScopeQuery={query:async(text,params=[])=>{
+    if(text.includes("WHERE a.owner_user_id")){
+      const owner=String(params[0]);
+      const row=account(owner,owner===USER_A?"acct-a":"acct-b",true,
+        owner===USER_A?(settled?"77279800":"58480200"):"99000000");
+      return {rows:[{...row,pending_trade_count:owner===USER_A&&!settled?"1":"0",
+        pending_trade_cash_delta_micros:owner===USER_A&&!settled?"-18799600":"0"}]};
+    }
+    return base.db.query(text,params);
+  }};
+  const port=createDatabaseUserScopePort(db),app=express();
+  app.use((_req,res,next)=>{res.locals.strata={subject:subjectId};next();});
+  app.use("/me",createUserExecutionRouter((_req,_res,next)=>next(),port));
+  const server=createServer(app);
+  await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+  const url="http://127.0.0.1:"+(server.address() as AddressInfo).port+"/me/bot-settings";
+  try{
+    const read=async()=>{const r=await fetch(url+"?owner_user_id="+USER_B);assert.equal(r.status,200);return r.json() as Promise<Record<string,unknown>>;};
+    const pending=await read();
+    assert.equal(pending.ownerUserId,USER_A);
+    assert.equal(pending.botCashCents,5848);
+    assert.equal(pending.settledTradingBalanceCents,7727);
+    assert.equal(pending.settledTradingBalanceMicros,"77279800");
+    assert.equal(pending.pendingTradeCount,1);
+    settled=true;
+    const complete=await read();
+    assert.equal(complete.botCashCents,7727);
+    assert.equal(complete.settledTradingBalanceCents,7727);
+    assert.equal(complete.pendingTradeCount,0);
+    subjectId=USER_B;
+    const other=await read();
+    assert.equal(other.ownerUserId,USER_B);assert.equal(other.botCashCents,9900);
+    assert.equal(other.settledTradingBalanceMicros,"99000000");
+    assert.equal(other.pendingTradeCount,0);
+    assert.equal(base.calls.some(c=>/^\s*(UPDATE|INSERT|DELETE)/i.test(c.text)),false);
+  }finally{await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));}
+});
+
+
+test("account recovery is distinct from source readiness and never hides a stale worker",async()=>{
+ const original=process.env.STRATA_EXECUTION_RUNTIME_ROLE;process.env.STRATA_EXECUTION_RUNTIME_ROLE="WARREN";
+ const {noteStrikeAccountMonitor}=await import("../strike/v4/strikeWorkerMonitor");
+ const base=database(true);let scheduled=true;
+ const db:UserScopeQuery={query:async(text,params=[])=>text.includes("WHERE a.owner_user_id")?
+  {rows:[{...account(USER_A,"cash-phase-account",true,"77279800"),blocked_reason:"production_order_fill_total_incomplete",
+    worker_arm_requested:false,worker_lease_state:"owned",worker_account_kill:false,kill_switch:false}]}:
+  base.db.query(text,params)};
+ const port=createDatabaseUserScopePort(db,{session:{isScheduled:()=>scheduled} as never});
+ try{
+  noteStrikeAccountMonitor({ownerId:USER_A,accountId:"cash-phase-account",phase:"EVALUATING",reason:"pass",
+    outcome:"PASS",evaluated:true,nowMs:Date.now()});
+  assert.equal((await port.settings(USER_A)).workerPhase,"RECOVERING");
+  noteStrikeAccountMonitor({ownerId:USER_A,accountId:"cash-phase-account",phase:"RECOVERING",reason:"account_reconciliation_pending",
+    outcome:"BLOCKED",evaluated:false,nowMs:Date.now()-20_000});
+  assert.equal((await port.settings(USER_A)).workerPhase,"STALE");
+  scheduled=false;assert.equal((await port.settings(USER_A)).workerPhase,"STOPPED");
+ }finally{if(original===undefined)delete process.env.STRATA_EXECUTION_RUNTIME_ROLE;else process.env.STRATA_EXECUTION_RUNTIME_ROLE=original;}
+});

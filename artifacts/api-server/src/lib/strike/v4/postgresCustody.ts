@@ -8,6 +8,7 @@ import { readEconomicRuntimeEvidence } from "../../strata/economicExitRuntimeEvi
 import type { LifecycleScope, OrderIntent } from "./lifecycle";
 import { PARAMETER_HASH, STRIKE } from "./spec";
 import { productionRequest } from "./wire";
+import { reconcileStrikeAccount } from "./fillHistoryRecovery";
 
 /** Internal signed evidence carry. Every use rechecks the canonical receipts,
  * owner, account and original observation time under the account lock. */
@@ -329,8 +330,7 @@ export class PostgresStrikeCustody {
   }
 
   async reconcile(snapshot: Snapshot, nowMs: number) {
-    const account = await this.ledger.readAccount();
-    return this.ledger.reconcile(snapshot, account.revision, nowMs);
+    return reconcileStrikeAccount(this.ledger, snapshot, nowMs);
   }
 
   async intent(id: string) {
