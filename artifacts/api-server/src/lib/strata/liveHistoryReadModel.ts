@@ -193,7 +193,7 @@ WITH accounts AS MATERIALIZED (
    jsonb_build_object(
     'intentId',i.id,'parentIntentId',i.parent_id,'intentKind',i.kind,'intentState',i.state,
     'warrenExperiment',CASE WHEN i.decision->'source'->>'bot_strategy_id'='warren-buffett-delayed-cross-v1' THEN i.decision->'warrenExperiment' ELSE parent.decision->'warrenExperiment' END,
-    'exchangeOrderId',i.exchange_order_id,'evaluationId',i.evaluation_id,'directSourceId',COALESCE(i.direct_source_id,strike_source.id),
+    'exchangeOrderId',i.exchange_order_id,'evaluationId',i.evaluation_id,'directSourceId',COALESCE(i.direct_source_id,strike_source.id::text),
     'dispatchAt',i.dispatch_at,'postAcknowledgment',post.diagnostic,
     'sourceProvenance',CASE WHEN strike_source.id IS NOT NULL THEN 'STRIKE_LIVE_SOURCE'
       WHEN i.direct_source_id IS NOT NULL THEN 'INDEPENDENT_LIVE_SOURCE' ELSE 'HISTORICAL_LEDGER_INTENT' END,
@@ -241,7 +241,11 @@ WITH accounts AS MATERIALIZED (
   AND parent.market=i.market AND parent.side=i.side AND parent.created_at<=i.created_at
  LEFT JOIN private.strata_strike_v4_live_source strike_source
    ON i.kind='ENTRY' AND i.decision->>'strategyId'='strike-quantitative-v4'
-   AND strike_source.id=i.decision->'source'->>'strike_source_id'
+   -- Keep the UUID primary-key lookup indexed. Old or malformed journal text
+   -- must leave evidence unavailable rather than abort the entire history page.
+   AND strike_source.id=CASE
+     WHEN i.decision->'source'->>'strike_source_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+     THEN (i.decision->'source'->>'strike_source_id')::uuid END
    AND strike_source.execution_account_id=i.account_id AND strike_source.owner_user_id=i.owner_user_id
    AND strike_source.market_ticker=i.market
    AND strike_source.original_evidence->>'strategyId'=i.decision->>'strategyId'

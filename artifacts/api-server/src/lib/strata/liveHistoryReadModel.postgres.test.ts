@@ -32,7 +32,7 @@ before(async()=>{
  // The exact live-history read model requires historical owner selection evidence.
  // Disposable fixture creates only the read columns; production migrations own the actual table.
  await pool.query(`CREATE TABLE private.strata_strike_v4_live_source(
-  id text PRIMARY KEY,execution_account_id text,owner_user_id uuid,market_ticker text,original_evidence jsonb)`);
+  id uuid PRIMARY KEY,execution_account_id text,owner_user_id uuid,market_ticker text,original_evidence jsonb)`);
  await pool.query(`CREATE TABLE private.strata_protective_exit_local_no_send(
   reservation_id uuid PRIMARY KEY,owner_user_id uuid NOT NULL,execution_account_id text NOT NULL,
   client_order_id text NOT NULL,market_ticker text NOT NULL,reducing_side text NOT NULL,reason text NOT NULL,
@@ -706,4 +706,12 @@ test("STRIKE ledger history uses its retained entry identity, source facts and e
  assert.equal(mismatched.details.sourceProvenance,"HISTORICAL_LEDGER_INTENT");
  assert.equal(mismatched.details.btcPrice,null);
  assert.equal(mismatched.strategy_version,"4.1.1","ledger identity never falls back to the Champion policy");
+ // The production source primary key is UUID. Invalid legacy JSON must not
+ // throw a UUID cast error or make every history page unavailable.
+ await pool.query("UPDATE private.strata_strike_v4_live_source SET owner_user_id=$2 WHERE id=$1",[id,A]);
+ await pool.query("UPDATE public.v13_production_intent SET decision=jsonb_set(decision,'{source,strike_source_id}',to_jsonb($2::text)) WHERE id=$1",[id,"invalid-source-id"]);
+ const malformed=(await readLiveHistory(owner,{market,recordType:"LEDGER_INTENT"})).rows[0]!;
+ assert.equal(malformed.details.sourceProvenance,"HISTORICAL_LEDGER_INTENT");
+ assert.equal(malformed.details.btcPrice,null);
+ assert.equal(malformed.strategy_version,"4.1.1");
 });
