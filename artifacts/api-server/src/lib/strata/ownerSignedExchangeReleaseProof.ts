@@ -1,3 +1,4 @@
+import {readChampionLossPairs,championAccountingLosses} from './championArchivedLoss';
 import {ownerArmFence} from './ownerArmContext';
 import {performance} from 'node:perf_hooks';
 import {isDeepStrictEqual} from 'node:util';
@@ -384,16 +385,25 @@ export async function inspectOwnerSignedExchangeReleaseProof(
  // exposed to the authenticated owner diagnostic, never to the collector.
  if(audit && !collecting && exchangeFlat && cashMatch){
   try {
-   const events=(await db.query("SELECT event_id,digest,payload FROM public.v13_production_event WHERE account_id=$1 ORDER BY event_id LIMIT 3001",[account.id])).rows;
-   const accounted=accountingSettlements(history!,mapped);
-   if(accounted!==mapped.settlements)blockedReasons.push('accounting_only_prior_verified_settlement_KXBTC15M-26NOV031000-00');
-   const signed=[...mapped.fills.map(f=>({key:'fill:'+f.id,value:f})),...accounted.map(s=>({key:'settlement:'+s.id,value:s}))];
-   const byKey=new Map(signed.map(e=>[e.key,e.value] as const));
+   const archiveAudit=process.env.STRATA_EXECUTION_RUNTIME_ROLE==='CHAMPION'&&read.historicalCoverageComplete===true&&
+    (history!.retainedZeroFillOrders?.length??0)>=2;
+   const eventSql=archiveAudit
+    ?"SELECT event_id,digest,payload,account_id,intent_id,kind,cash_delta_micros,pnl_micros,occurred_at FROM public.v13_production_event WHERE account_id=$1 ORDER BY event_id LIMIT 3001"
+    :"SELECT event_id,digest,payload FROM public.v13_production_event WHERE account_id=$1 ORDER BY event_id LIMIT 3001";
+   const events=(await db.query(eventSql,[account.id])).rows;
+   const prior=accountingSettlements(history!,mapped);
+   const pairs=archiveAudit
+    ?await readChampionLossPairs(db,ownerId,String(account.id),history!.retainedZeroFillOrders,events):[];
+   const accounted=championAccountingLosses(prior,mapped,pairs);
+   for(const loss of accounted.slice(mapped.settlements.length))
+    blockedReasons.push('accounting_only_prior_verified_settlement_'+loss.market);
+   const compared=[...mapped.fills.map(f=>({key:'fill:'+f.id,value:f})),...accounted.map(s=>({key:'settlement:'+s.id,value:s}))];
+   const byKey=new Map(compared.map(e=>[e.key,e.value] as const));
    const local=new Set(events.map(e=>String(e.event_id)));
    const missing=events.filter(e=>!byKey.has(String(e.event_id)));
-   const extra=signed.filter(e=>!local.has(e.key));
+   const extra=compared.filter(e=>!local.has(e.key));
    const changed=events.filter(e=>byKey.has(String(e.event_id))&&maintenanceDigest(byKey.get(String(e.event_id)))!==e.digest);
-   if(events.length>=3001||missing.length||extra.length||changed.length||byKey.size!==signed.length||local.size!==events.length){
+   if(events.length>=3001||missing.length||extra.length||changed.length||byKey.size!==compared.length||local.size!==events.length){
     blockedReasons.push(`audit_ledger_${events.length}_signed_fills_${mapped.fills.length}_settlements_${mapped.settlements.length}_ledger_only_${missing.length}_signed_only_${extra.length}_changed_${changed.length}`);
     const label=(key:string,p:unknown)=>{
      const m=(p as {market?:unknown}|null)?.market;
