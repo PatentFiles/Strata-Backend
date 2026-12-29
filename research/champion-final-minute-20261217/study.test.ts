@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path';
+import test from 'node:test';import assert from 'node:assert/strict';import {mkdtempSync,writeFileSync,rmSync,truncateSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path';
 import {FinalMinuteReplay} from './engine';import {parsePlan,digest,type Event} from './contract';import {DualReferences} from './references';import {replayCapture} from './journal';
 import {capture,plan,START,CLOSE,TICKER,ref,book,fee} from './fixtures';
 const run=(f:ReturnType<typeof capture>)=>{const e=new FinalMinuteReplay(f.p);for(const row of f.events)e.push(row);return e.finish();};
@@ -330,4 +330,28 @@ test('unrelated event override does not affect matched ticker receipts; a lifecy
  assert.equal(affected.coverage[0]!.eligible,false);
  assert.ok(affected.coverage[0]!.reasons.includes('FEE_LIFECYCLE_CONTINUITY_UNPROVEN'));
  for(const l of affected.lanes)assert.equal(l.trades.length,0);
+});
+
+test('capacity profile is explicit, digest-bound, single-slot and does not admit incomplete journals',async()=>{
+ const tmp=mkdtempSync(join(tmpdir(),'strata-depth-'));
+ try{
+  const q=plan({journalProfile:'DEPTH_768M_V1'}),f=capture({p:q}),p=join(tmp,'plan'),j=join(tmp,'journal');
+  assert.notEqual(digest(q),digest(plan()));
+  for(const change of [{journalProfile:null},{journalProfile:false},{journalProfile:'unbounded'},{maxBytes:1},{captureEndMs:CLOSE+900000},{settlementGraceMs:180001}]){
+   assert.throws(()=>parsePlan({...q,...change}),/PLAN_/);
+  }
+  writeFileSync(p,JSON.stringify(q));writeFileSync(j,f.text);
+  assert.equal((await replayCapture(p,j)).journalIntegrityVerified,true);
+  writeFileSync(p,JSON.stringify(plan()));await assert.rejects(replayCapture(p,j),/CAPTURE_PLAN_BINDING_INVALID/);
+  writeFileSync(p,JSON.stringify(q));
+  writeFileSync(j,f.text.replace('"complete":true','"complete":false'));
+  await assert.rejects(replayCapture(p,j),/CAPTURE_INCOMPLETE/);
+  writeFileSync(j,f.text.trimEnd());await assert.rejects(replayCapture(p,j),/CAPTURE_TRUNCATED/);
+  writeFileSync(j,f.text+'{}\n');await assert.rejects(replayCapture(p,j),/CAPTURE_LINE_OR_END_INVALID/);
+  writeFileSync(j,'x'.repeat(2000001));await assert.rejects(replayCapture(p,j),/CAPTURE_LINE_BUDGET/);
+  truncateSync(j,512000001);writeFileSync(p,JSON.stringify(plan()));
+  await assert.rejects(replayCapture(p,j),/CAPTURE_STORAGE_LIMIT/);
+  writeFileSync(p,JSON.stringify(q));await assert.rejects(replayCapture(p,j),/CAPTURE_LINE_BUDGET/);
+  truncateSync(j,768000001);await assert.rejects(replayCapture(p,j),/CAPTURE_STORAGE_LIMIT/);
+ }finally{rmSync(tmp,{recursive:true,force:true});}
 });
