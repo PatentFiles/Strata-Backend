@@ -105,6 +105,40 @@ function setup(build,waitForQueue){
   return {dispatch,routes,auth,subject,account,keys,issuer,resolve,scope,flags,counts,live,identity};
 }
 
+test('only the confirmed owner receipt exposes the exact persisted policy fingerprint',async()=>{
+  const {dispatch,subject,account}=setup();
+  const initial=await dispatch('current',{});
+  const p=await dispatch('preview',request());
+  assert.equal(initial.code,200);
+  assert.equal(p.code,200);
+  for(const row of [initial.data,p.data])assert.equal(Object.hasOwn(row,'policyHash'),false);
+  const c=await dispatch('confirm',consent(p.data));
+  assert.equal(c.code,200);
+  assert.equal(c.data.view.ownerUserId,subject);
+  assert.equal(c.data.view.executionAccountId,account);
+  assert.equal(c.data.view.policyHash,'9'.repeat(64));
+  assert.equal(c.data.view.policyVersion,9);
+  assert.equal(c.data.view.stakeRevision,4);
+  assert.equal(c.data.executionAuthority,'NONE');
+  assert.equal(c.data.tradingAuthorized,false);
+  assert.equal(c.data.releaseAuthorized,false);
+  for(const k of ['raw','sessionDigest','policy','credential','serviceBinding'])assert.equal(Object.hasOwn(c.data.view,k),false);
+});
+
+test('missing, malformed or changed persisted fingerprints never produce a matching receipt',async()=>{
+  for(const policyHash of [null,'bad','8'.repeat(64)]){
+    const {dispatch,flags,counts}=setup();
+    const p=await dispatch('preview',request());
+    flags.view={policyHash};
+    const c=await dispatch('confirm',consent(p.data));
+    assert.equal(c.code,503);
+    assert.equal(c.data.uncertain,true);
+    assert.equal(c.data.recorded,null);
+    assert.equal(Object.hasOwn(c.data,'view'),false);
+    assert.equal(counts.confirm,1);
+  }
+});
+
 test('one immutable exact $20 preview and a separate confirmation, session verified twice',async()=>{
   const {routes,dispatch,counts,flags}=setup();
   assert.equal(routes.preview.path,'/rounding/direct/owner/held-stake/preview');
