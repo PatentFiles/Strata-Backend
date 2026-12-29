@@ -34,6 +34,7 @@ export type StrikeDecisionEvaluation = {
     grossEdgeMicros: number | null; netEdgeMicros: number | null; feeMicros: number | null;
   };
   diagnostics: {
+    exit?: {netSaleMicros:string|null;holdMicros:string;holdLowMicros:string;holdHighMicros:string;exitFeesMicros:string|null};
     forecastUsd?: number; remainingMs?: number; yesProbability?: number; noProbability?: number;
     uncertainty?: number; yesAskMicros?: number; noAskMicros?: number; sigma?: number;
     book?: { yesBids?: { quantityHundredths: number }[]; noBids?: { quantityHundredths: number }[] };
@@ -185,6 +186,13 @@ export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<s
     yesProbability: numberOrNull(evaluation?.estimate.yesProbability),
     noProbability: numberOrNull(evaluation?.estimate.noProbability),
     modelUncertainty: numberOrNull(evaluation?.estimate.uncertainty),
+    // Keep the economic comparison that actually triggered a sale. These are
+    // model estimates, not realized profit or a calibrated confidence interval.
+    exitNetSaleMicros: evaluation?.diagnostics?.exit?.netSaleMicros ?? null,
+    exitHoldFairMicros: evaluation?.diagnostics?.exit?.holdMicros ?? null,
+    exitHoldLowMicros: evaluation?.diagnostics?.exit?.holdLowMicros ?? null,
+    exitHoldHighMicros: evaluation?.diagnostics?.exit?.holdHighMicros ?? null,
+    exitEstimatedFeesMicros: evaluation?.diagnostics?.exit?.exitFeesMicros ?? null,
     executableYesPriceMicros: numberOrNull(evaluation?.estimate.yesAskMicros),
     executableNoPriceMicros: numberOrNull(evaluation?.estimate.noAskMicros),
     availableLiquidityHundredths: liquidity(input),

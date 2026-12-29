@@ -1,5 +1,6 @@
 import {createHash} from "node:crypto";
 import {attributeHistoryPage} from './historyBotAttribution';
+import {resolveHistorySession} from './historySessions';
 import {pool,type Pool} from "@workspace/db";
 import {parseLiveHistoryQuery,LiveHistoryRequestError,projectHistoryIntentBatchSql,recordedDecisionOutcomeSql} from "./liveHistoryReadModel";
 
@@ -41,7 +42,7 @@ const DECISIONS=`SELECT 'decision:'||d.id::text AS row_id,d.observed_at::text AS
  LEFT JOIN public.profiles p ON p.id=a.owner_user_id
  WHERE a.owner_user_id IS NOT NULL AND a.subaccount=1 AND a.exchange_index=2
  AND ($2::boolean OR a.owner_user_id=$1::uuid) AND ($3::text IS NULL OR a.id=$3)
- AND d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz AND d.recorded_at<=$14::timestamptz
+ AND d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz AND ($15::timestamptz IS NULL OR d.observed_at<$15::timestamptz) AND d.recorded_at<=$14::timestamptz
  AND ($6::text IS NULL OR ${recordedDecisionOutcomeSql('d')}=$6) AND ($7::text IS NULL OR d.direction=$7)
  AND ($8::text IS NULL OR position(upper($8) in upper(d.market_ticker))>0)
  AND ($9::text IS NULL OR d.strategy_version=$9)
@@ -58,7 +59,7 @@ const DECISIONS=`SELECT 'decision:'||d.id::text AS row_id,d.observed_at::text AS
  */
 export async function readLiveHistoryExportBatch(actor:Actor,raw:Record<string,unknown>,db:Pick<Pool,"connect">=pool){
  const q=parseLiveHistoryQuery({...raw,cursor:undefined},actor,Date.now(),"export");
- const binding=createHash('sha256').update(JSON.stringify([actor.subject,q.scope,q.account,q.from,q.to,q.status,q.direction,q.market,q.strategy,q.reason,q.recordType])).digest('hex');
+ const binding=createHash('sha256').update(JSON.stringify([actor.subject,q.scope,q.account,q.from,q.to,q.status,q.direction,q.market,q.strategy,q.reason,q.recordType,q.period,q.sessionId])).digest('hex');
  const saved=decode(raw.cursor,binding);
  const c=await db.connect();let discard:Error|undefined;
  try{
@@ -68,10 +69,11 @@ export async function readLiveHistoryExportBatch(actor:Actor,raw:Record<string,u
    const role=await c.query("SELECT role FROM public.profiles WHERE id=$1::uuid",[actor.subject]);
    if(role.rows.length!==1||role.rows[0]?.role!=="ADMIN")throw new LiveHistoryRequestError(403,"administrator_scope_required");
   }
+  const reporting=await resolveHistorySession(c,actor,q);
   const watermark=saved?.watermark??(await c.query("SELECT clock_timestamp()::text AS cutoff")).rows[0]?.cutoff;
   if(!validDate(watermark))throw Error('live_history_export_cutoff_unavailable');
   const phase=saved?.phase??"decisions";
-  const params=[actor.subject,q.scope==="all",q.account,q.from,q.to,q.status,q.direction,q.market,q.strategy,q.reason,saved?.at??null,saved?.id??null,q.limit+1,watermark];
+  const params=[actor.subject,q.scope==="all",q.account,q.from,q.to,q.status,q.direction,q.market,q.strategy,q.reason,saved?.at??null,saved?.id??null,q.limit+1,watermark,reporting.sessionEnd];
   let rows:ExportRow[],nextCursor:string|null,scannedRows:number;
   if(phase==="decisions"){
    const result=q.recordType==='LEDGER_INTENT'?{rows:[]}:await c.query<ExportRow>(DECISIONS,params);
@@ -86,16 +88,19 @@ export async function readLiveHistoryExportBatch(actor:Actor,raw:Record<string,u
    // are evaluated only for this bounded batch, with the exact screen formulas.
    const result=await c.query<{id:string;at:string}>(`SELECT i.id,i.created_at::text AS at
     FROM public.v13_production_intent i JOIN public.v13_production_account a ON a.id=i.account_id
+    LEFT JOIN public.v13_production_intent parent_entry ON $10::boolean AND i.kind='EXIT'
+      AND parent_entry.id=i.parent_id AND parent_entry.account_id=i.account_id AND parent_entry.kind='ENTRY'
     WHERE a.owner_user_id IS NOT NULL AND a.subaccount=1 AND a.exchange_index=2
     AND ($2::boolean OR a.owner_user_id=$1::uuid) AND ($3::text IS NULL OR a.id=$3)
-    AND i.created_at BETWEEN $4::timestamptz AND $5::timestamptz AND i.created_at<=$6::timestamptz
+    AND coalesce(parent_entry.created_at,i.created_at) BETWEEN $4::timestamptz AND $5::timestamptz
+    AND ($11::timestamptz IS NULL OR coalesce(parent_entry.created_at,i.created_at)<$11::timestamptz) AND i.created_at<=$6::timestamptz
     AND ($7::timestamptz IS NULL OR (i.created_at,i.id)<($7::timestamptz,$8::text))
     ORDER BY i.created_at DESC,i.id DESC LIMIT $9`,
-    [actor.subject,q.scope==="all",q.account,q.from,q.to,watermark,saved?.at??null,saved?.id??null,q.limit+1]);
+    [actor.subject,q.scope==="all",q.account,q.from,q.to,watermark,saved?.at??null,saved?.id??null,q.limit+1,q.period==="session",reporting.sessionEnd]);
    const candidates=result.rows.slice(0,q.limit);scannedRows=candidates.length;rows=[];
    if(candidates.length){
     const projection=await c.query(projectHistoryIntentBatchSql(),[
-     actor.subject,q.scope==="all",q.account,q.from,q.to,q.status,q.direction,q.market,q.strategy,q.reason,null,null,q.limit,candidates.map(v=>v.id),q.recordType]);
+     actor.subject,q.scope==="all",q.account,q.from,q.to,q.status,q.direction,q.market,q.strategy,q.reason,null,null,q.limit,candidates.map(v=>v.id),q.recordType,q.period==="session",reporting.sessionEnd]);
     if(!Array.isArray(projection.rows[0]?.rows))throw Error('live_history_export_projection_unavailable');
     rows=projection.rows[0].rows;
    }
@@ -104,7 +109,7 @@ export async function readLiveHistoryExportBatch(actor:Actor,raw:Record<string,u
   }
   const attributed=await attributeHistoryPage(c,rows);
   await c.query("COMMIT");
-  return {version:"LIVE_HISTORY_EXPORT_V1" as const,scope:q.scope,from:q.from,to:q.to,recordType:q.recordType,watermark,phase,
+  return {version:"LIVE_HISTORY_EXPORT_V1" as const,period:q.period,session:reporting.session,scope:q.scope,from:q.from,to:q.to,recordType:q.recordType,watermark,phase,
    rows:attributed,scannedRows,nextCursor,order:"decisions_then_ledger_desc",
    consistency:"Decision journal is bounded by recording cutoff; ledger values are read per batch, not an atomic whole-account snapshot. Missing historical decisions are not reconstructed."};
  }catch(error){try{await c.query('ROLLBACK');}catch{discard=Error('live_history_export_rollback_failed');}throw error;}
