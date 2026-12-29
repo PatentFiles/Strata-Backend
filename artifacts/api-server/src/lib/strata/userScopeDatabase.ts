@@ -2,6 +2,7 @@ import {recoverOwnerStaleLease,OWNER_STALE_LEASE_CONFIRMATION} from './ownerStal
 import {runtimeAuthSql} from './runtimeAuthRelation';
 import { normalizePrimaryDisplayMoney, normalizeWalletDisplayMoney } from "./primaryDisplayMoney";
 import { ownedCashProjection, realizedPnlProjection } from "./ownedCashPrecision";
+import { settledTradingBalanceJoinSql, settledTradingBalanceProjection } from "./settledTradingBalance";
 import {createWalletDisplayReads} from "./walletDisplayReads";
 import { randomUUID } from "node:crypto";
 import {
@@ -95,6 +96,7 @@ const ACCOUNT_SQL = `
          a.commissioned, a.execution_enabled, a.kill_switch, a.blocked_reason,
          a.cash_micros::text AS cash_micros, a.reserved_micros::text AS reserved_micros,
          a.minimum_exit_micros, a.reconciled_at,
+         settled_display.pending_trade_count, settled_display.pending_trade_cash_delta_micros,
          -- Booked results include fees. Funding, open cost basis and unfilled orders
          -- must never become profit, even if they change available bot cash.
          (SELECT coalesce(sum(e.pnl_micros), 0)::text FROM public.v13_production_event e
@@ -105,6 +107,7 @@ const ACCOUNT_SQL = `
          wl.state AS worker_lease_state, wl.arm_requested AS worker_arm_requested,
          wl.account_kill AS worker_account_kill, wl.heartbeat_at AS worker_heartbeat_at
   FROM v13_production_account a
+  ${settledTradingBalanceJoinSql()}
   LEFT JOIN v13_live_money_policy p ON p.id = a.policy_id
   LEFT JOIN strata_configured_stake s ON s.execution_account_id = a.id
   LEFT JOIN private.kalshi_account_worker_lease wl ON wl.execution_account_id=a.id
@@ -306,6 +309,7 @@ function accountFrom(userId: string, row: Record<string, unknown>): ScopedAccoun
     workerHeartbeatAt: text(row.worker_heartbeat_at),
     killSwitch: row.kill_switch === null || row.kill_switch === undefined ? true : flag(row.kill_switch),
     ...cash,
+    ...settledTradingBalanceProjection(row.cash_micros, row.pending_trade_cash_delta_micros, row.pending_trade_count),
     configuredStakeCents: integer(row.configured_stake_cents),
     stakeRevision: integer(row.stake_revision),
     riskPresetId: text(row.risk_preset_id),

@@ -7,7 +7,7 @@ import { IMPLEMENTATION_SHA256 } from "../../warren-value/v3/implementation";
 export const STRIKE = Object.freeze({
   schema: "STRIKE_CONFIG_V4",
   id: "strike-quantitative-v4",
-  version: "4.1.0",
+  version: "4.1.1",
   mathSource: IMPLEMENTATION_SHA256,
   series: "KXBTC15M",
   roundingDigits: 2,

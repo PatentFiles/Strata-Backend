@@ -1,3 +1,4 @@
+import {ownerArmFence} from './ownerArmContext';
 import {performance} from 'node:perf_hooks';
 import {isDeepStrictEqual} from 'node:util';
 import {createDecisionBrtiReader} from './brtiDecisionFeed';
@@ -36,6 +37,8 @@ export type MaintenanceFlatEvidence = {
 type ProofDeps={
  /** Only the explicit, owner-scoped Wallets read. No internal collectors. */
  compareOrderHistory?:boolean;
+ /** Internal ARM collector only. Never accepted from an HTTP request. */
+ recoverStrikeFeeHold?:true;
  /** Internal read-only capture. Cannot collect commissioning evidence or authorize execution. */
  captureMaintenanceFlat?:(e:MaintenanceFlatEvidence)=>void;
  db?:Db;now?:()=>number;
@@ -219,8 +222,14 @@ export async function inspectOwnerSignedExchangeReleaseProof(
    return no("approved_commissioned_account_required");
   if(account.diagnostic_held!==true||!account.hold_revision)
    return no("account_must_be_killed_or_stopped_and_flat_for_diagnostic");
+  const recoveryFence=ownerArmFence();
+  const recoverableFeeHold=deps.recoverStrikeFeeHold===true&&collecting&&
+    recoveryFence?.phase==="PREPARING"&&recoveryFence.ownerId===ownerId&&
+    recoveryFence.accountId===account.id&&account.commissioned===true&&
+    account.execution_enabled===false&&account.kill_switch===true&&
+    account.blocked_reason==="exit_fee_exceeded_reservation";
   if(account.blocked_reason!=null &&
-    account.blocked_reason!=="awaiting_account_commissioning")
+    account.blocked_reason!=="awaiting_account_commissioning"&&!recoverableFeeHold)
    return no("unresolved_non_provisional_risk_freeze");
   if(!digits(String(account.cash_micros??""))||
      !digits(String(account.reserved_micros??"")))

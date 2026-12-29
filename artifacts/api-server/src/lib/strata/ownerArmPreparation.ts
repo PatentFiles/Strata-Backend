@@ -1,9 +1,11 @@
+import {recoverStrikeExitFeeHold} from './ownerStrikeFeeRecovery';
 import {withApprovedPolicyReleaseRenewal} from './ownerPolicyReleaseRenewal';
 import {createHash} from 'node:crypto';
 import {pool} from '@workspace/db';
 import type {UserScopePort} from '../../routes/userExecutionRouter';
 import {deployedGitSha} from './deployedGitSha';
 import {withOwnerArmFence,type OwnerArmFence} from './ownerArmContext';
+import {withStrikeArmMarketReads} from '../strike/v4/armMarketReads';
 import {type ArmDatabase,armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,readOwnerArmOutcome,
   ownerArmProgress,finishOwnerArm,blockOwnerArm,beginPreparedStart,finishPreparedStart,readCurrentOwnerArm} from './ownerArmStore';
 import {readOwnerArmScope,holdForOwnerArm,unchangedArmMoney,OWNER_ARM_CONFIRM,OWNER_START_CONFIRM,type OwnerArmScope} from './ownerArmScope';
@@ -124,7 +126,7 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
       requireArm(prior.rows.length===1&&prior.rows[0].scope_digest===parsed.scopeDigest,'owner_arm_request_scope_changed');
       return readOwnerArmOutcome(owner,parsed.requestId);
     }
-    const scope=await readOwnerArmScope(owner);
+    const scope=await readOwnerArmScope(owner,{allowRecoverableHold:true});
     requireArm(scope.scopeDigest===parsed.scopeDigest,'owner_arm_review_changed');
     const view=await port.settings(owner);
     requireArm(view.ownerUserId===owner&&view.workerRunning===false,'owner_arm_stop_running_worker_first');
@@ -149,7 +151,7 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
         }
       }
     }
-    await withOwnerArmFence(fence,async()=>{
+    await withOwnerArmFence(fence,()=>withStrikeArmMarketReads(pool,scope,async()=>{
       await runOwnerArmStages({
         progress:async stage=>{
           lastStage=stage;
@@ -162,6 +164,7 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
             const recovery=await port.recoverArmLease(owner);requireArm(recovery.ok,recovery.reason);
           }
           await holdForOwnerArm(started,scope);
+          if(scope.recoveryReason)await recoverStrikeExitFeeHold(scope);
           // The owner has explicitly requested ARM for this exact SHA. Rotate
           // only an unchanged saved Warren release binding; never select a new
           // strategy or alter financial limits. This happens AFTER the local
@@ -207,7 +210,7 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
           await finishOwnerArm(started,{policyHash:next.policyHash,feeDigest:next.feeDigest,fingerprint:next.fingerprint,stakeCents:next.stakeCents});
         },
       });
-    });
+    }));
     const complete=await readOwnerArmOutcome(owner,parsed.requestId);
     console.info(JSON.stringify({event:'owner_arm_finished',stage:lastStage,elapsedMs:Date.now()-armStartedAt,
       status:complete.ok?complete.state:'outcome_unverified'}));

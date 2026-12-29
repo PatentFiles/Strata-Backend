@@ -218,3 +218,13 @@ test("unreportable configured stakes cannot hide a rejected observation", () => 
     assert.equal(row.outcome, "BLOCKED");
   }
 });
+
+test("fresh refusal heartbeats remain awaiting data; only an absent heartbeat is stale", () => {
+  const monitor={accountId:"a",ownerId:"o",phase:"AWAITING_MARKET_DATA" as const,cycles:50,lastEvaluationAtMs:1000,
+    lastSuccessAtMs:1000,lastReason:"market_unavailable",lastOutcome:"ERROR" as const,heartbeatAtMs:39500};
+  assert.equal(strikeWorkerPhase({scheduled:true,monitor,nowMs:40000}),"AWAITING_MARKET_DATA");
+  assert.equal(strikeWorkerPhase({scheduled:true,monitor:{...monitor,phase:"ERROR"},nowMs:40000}),"ERROR");
+  assert.equal(strikeWorkerPhase({scheduled:true,monitor,nowMs:48000}),"STALE");
+  assert.equal(strikeWorkerPhase({scheduled:true,monitor:{...monitor,heartbeatAtMs:41000},nowMs:40000}),"STALE");
+  assert.equal(strikeWorkerPhase({scheduled:false,monitor,nowMs:48000}),"STOPPED");
+});

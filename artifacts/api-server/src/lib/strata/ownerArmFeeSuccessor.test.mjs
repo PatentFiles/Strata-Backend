@@ -22,6 +22,8 @@ async function isolated(){
   export const beginOwnerArm=async input=>({ownerId:input.owner,requestId:input.requestId,
    accountId:input.account,phase:'PREPARING',epoch:'5',sha:input.sha});
   export const holdForOwnerArm=async()=>{},renewWarrenReleaseOnArm=async()=>{};
+  // Champion fee succession must never enter the STRIKE-only hold recovery.
+  export const recoverStrikeExitFeeHold=()=>{throw Error('unexpected_strike_fee_recovery')};
   export const refreshOwnerCommissioningCash=async()=>({ok:true});
   export const durableFeeReauthorizationPreview=async()=>io.preview;
   export const reauthorizeDurableFeeRelease=async(owner,body)=>{
@@ -30,6 +32,12 @@ async function isolated(){
    return {ok:true,reason:'fee_written'};
   };
   export const withApprovedPolicyReleaseRenewal=async(scope,work)=>work();
+  // This fixture tests Champion fee succession only. It cannot impersonate the
+  // independently tested owner-bound STRIKE market-data capability.
+  export const withStrikeArmMarketReads=async(db,scope,work)=>{
+   if(scope.botId!=='v13-champion-2-c52-confirm53')throw Error('unexpected_strike_market_reader');
+   return work();
+  };
   export const REVIEW_PUBLIC_RELEASE='review',CONFIRM_PUBLIC_RELEASE='confirm';
   export const publicReleaseAction=async(owner,body)=>{
    io.releases.push(body.confirmation);

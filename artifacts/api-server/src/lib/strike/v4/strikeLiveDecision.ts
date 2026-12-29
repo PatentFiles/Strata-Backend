@@ -302,7 +302,7 @@ export async function heartbeatStrikeLease(db: Query, ownerId: string, accountId
   try {
     await db.query(`UPDATE private.kalshi_account_worker_lease
       SET heartbeat_at=clock_timestamp()
-      WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND state='owned' AND arm_requested=true AND account_kill=false`,
+      WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND state='owned' AND account_kill=false`,
     [accountId, ownerId]);
   } catch {
     // Heartbeat is monitoring evidence. A missing lease table must not stop evaluation.
