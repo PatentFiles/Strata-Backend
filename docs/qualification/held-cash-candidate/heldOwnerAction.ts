@@ -97,6 +97,8 @@ function publicReceipt(r:Awaited<ReturnType<Issuer['confirm']>>,s:Session){
   const view=Object.freeze({ownerUserId:v.ownerUserId,executionAccountId:v.executionAccountId,executionAccountExists:v.executionAccountExists,
     configuredStakeCents:v.configuredStakeCents,riskCapitalCents:v.riskCapitalCents,riskPresetId:v.riskPresetId,
     riskPresetRevision:v.riskPresetRevision,stakeRevision:v.stakeRevision,policyApproved:v.policyApproved,
+    // Already matched to the committed policy above and visible to this owner in the bot catalog.
+    policyHash:v.policyHash,
     policyVersion:v.policyVersion,approvedMaxEntryStakeCents:v.approvedMaxEntryStakeCents,
     approvedMaxEntryAllInCents:v.approvedMaxEntryAllInCents});
   return Object.freeze({ok:true,...closed,recorded:true,view});
