@@ -26,6 +26,9 @@ export type StrikeWorkerHost = {
   now(): number;
   accounts(): Promise<StrikeWorkerAccount[]>;
   custody(account: StrikeWorkerAccount): PostgresStrikeCustody;
+  recoverAccount?(account: StrikeWorkerAccount, custody: PostgresStrikeCustody): Promise<{
+    reason: string; facts?: Record<string, number | string | boolean | null>;
+  } | null>;
   completeStop?(account: StrikeWorkerAccount, custody: PostgresStrikeCustody): Promise<boolean>;
   observe(account: StrikeWorkerAccount, nowMs: number): Promise<StrikeWorkerObservation>;
   settle(account: StrikeWorkerAccount, custody: PostgresStrikeCustody, observation: Extract<StrikeWorkerObservation, { ok: true }>): Promise<string>;
@@ -137,6 +140,15 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       continue;
     }
     const custody = host.custody(account);
+    // Account recovery and the final STOP read precede signal/market handling.
+    // A temporary fill-history hold must not wait for another qualified entry.
+    const recovery = await host.recoverAccount?.(account, custody);
+    if (recovery) {
+      reason = recovery.reason;
+      await record(account, { nowMs: host.now(), reason, facts: recovery.facts,
+        phase: "RECOVERING", evaluated: false, env });
+      continue;
+    }
     // A completed protective STOP must release even when market data is missing.
     // This checks durable exposure under the same locks as order dispatch.
     if (await host.completeStop?.(account, custody)) {

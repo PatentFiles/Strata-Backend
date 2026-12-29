@@ -389,6 +389,11 @@ function viewFrom(userId: string, account: ScopedAccount | null): UserExecutionV
     reconciledAt: account.reconciledAt,
     realizedPnlCents: account.realizedPnlCents,
     realizedPnlMicros: account.realizedPnlMicros ?? null,
+    // This is the actual dashboard DTO path; calculating the projection in
+    // accountFrom alone does not expose it through /me/bot-settings.
+    settledTradingBalanceCents: account.settledTradingBalanceCents ?? null,
+    settledTradingBalanceMicros: account.settledTradingBalanceMicros ?? null,
+    pendingTradeCount: account.pendingTradeCount ?? null,
     realizedDailyLossCents: 0,
     realizedTotalLossCents: 0,
     minimumExitApproved: account.minimumExitApproved,
@@ -554,10 +559,15 @@ export function createDatabaseUserScopePort(
           const { strikeBrtiDiagnostics } = await import("../strike/v4/liveBrtiBuffer");
           const diagnostics = strikeBrtiDiagnostics(Date.now(), scheduled);
           view.strikeMarketData = diagnostics;
-          if (scheduled && diagnostics.state === "WARMING_UP") view.workerPhase = "AWAITING_MARKET_DATA";
-          else if (scheduled && (diagnostics.state === "SOURCE_UNAVAILABLE" || diagnostics.state === "SOURCE_STALE" || diagnostics.state === "HISTORY_INCOMPLETE" || diagnostics.state === "RECOVERING")) {
+          // Source readiness must not relabel a recovering account as trading,
+          // or conceal a genuinely stale/erroring worker.
+          const active = scheduled && view.workerPhase !== "STALE" && view.workerPhase !== "ERROR";
+          const recovering = active && (view.financialHoldReason !== null || view.workerArmRequested === false || monitor?.phase === "RECOVERING");
+          if (recovering) view.workerPhase = "RECOVERING";
+          else if (active && diagnostics.state === "WARMING_UP") view.workerPhase = "AWAITING_MARKET_DATA";
+          else if (active && (diagnostics.state === "SOURCE_UNAVAILABLE" || diagnostics.state === "SOURCE_STALE" || diagnostics.state === "HISTORY_INCOMPLETE" || diagnostics.state === "RECOVERING")) {
             view.workerPhase = diagnostics.state === "RECOVERING" ? "RECOVERING" : "AWAITING_MARKET_DATA";
-          } else if (scheduled && diagnostics.state === "ACTIVELY_EVALUATING") view.workerPhase = "EVALUATING";
+          } else if (active && diagnostics.state === "ACTIVELY_EVALUATING") view.workerPhase = "EVALUATING";
         } catch {
           view.strikeMarketData = null;
         }
