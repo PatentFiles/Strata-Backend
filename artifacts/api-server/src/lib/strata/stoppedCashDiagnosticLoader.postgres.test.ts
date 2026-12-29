@@ -58,9 +58,9 @@ test('native held owner/Vault/history loader uses read-only RR and mapped local 
   assert.equal(await loader.verifiedMaterial(owner,'elsewhere',fingerprint),null);assert.equal(keys,0);
   const material=await loader.verifiedMaterial(owner,account,fingerprint);assert.equal(material?.keyId,'fixture-key');assert.equal(keys,1);
   const at=Date.now(),clock=()=>at;
-  let requests=0;
+  const requests:string[]=[];
   const bracket=createStoppedCashBracketAdapter({now:clock,get:async(_material,path,_q,_f,_h,bound)=>{
-   assert.equal(bound,owner);requests++;
+   assert.equal(bound,owner);requests.push(path);
    if(path.endsWith('/balance'))return {balance:2500,balance_dollars:'25.0000',updated_ts:7};
    return {[path.split('/').at(-1)!]:[],cursor:''};
   }});
@@ -69,7 +69,9 @@ test('native held owner/Vault/history loader uses read-only RR and mapped local 
    env:()=>({NODE_ENV:'production',RAILWAY_GIT_COMMIT_SHA:sha,STRATA_STOPPED_CASH_DIAGNOSTIC_SHA:sha,
     STRATA_STOPPED_CASH_DIAGNOSTIC_ENABLED:'true',STRATA_STOPPED_CASH_DIAGNOSTIC_REVIEWED:'true'}),
   });
-  assert.equal(proof.ok,true,JSON.stringify(proof));assert.equal(proof.ordersSubmitted,false);assert.equal(requests,8);
+  assert.equal(proof.ok,true,JSON.stringify(proof));assert.equal(proof.ordersSubmitted,false);assert.equal(requests.length,15);
+  assert.deepEqual(requests.flatMap((p,i)=>p.endsWith('/balance')?[i]:[]),[0,7,14]);
+  assert.deepEqual(requests.slice(1,7).sort(),requests.slice(8,14).sort());
   assert.equal((await loader.loadHeld(owner))?.holdFence,first.holdFence);
   assert.equal(keys,2);
 
