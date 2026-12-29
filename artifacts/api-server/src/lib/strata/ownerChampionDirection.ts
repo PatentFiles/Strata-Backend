@@ -1,3 +1,4 @@
+import {readConfirmedDirectionInput} from "./championDirectionIssuerInput";
 import { Router, type RequestHandler } from "express";
 import { V13_CHAMPION_PARAMETER_HASH } from "@workspace/v13-strategy";
 import { authenticatedArmSession } from "./supabaseAuth";
@@ -354,9 +355,11 @@ async function processChoice(
         !d.scheduled(owner, a.id),
       closed,
     );
+    const handoff=await readConfirmedDirectionInput(tx,snap,review,proof,Date.now());
     actor(owner, session);
     requireProof(Date.now() < review.expiresAt && Date.now() - proof.observedAtMs <= 5000, closed);
-    return { ...state, mode: input.mode, directionRevision: prior.directionRevision + 1 };
+    return { ...state, mode: input.mode, directionRevision: prior.directionRevision + 1,
+      directionReviewCommitment:handoff.commitment };
   });
 }
 async function setActor(tx: ArmQuery, owner: string, session: Session) {
