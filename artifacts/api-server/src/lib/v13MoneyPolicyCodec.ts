@@ -32,6 +32,9 @@ export function computeV13LiveMoneyPolicyHash(
     requireFullDepth: policy.requireFullDepth,
     entryTimeInForce: policy.entryTimeInForce,
     entryLimitSource: policy.entryLimitSource,
+    ...(policy.championDirectionMode==null && policy.championDirectionRevision==null ? {} : {
+      championDirectionMode:policy.championDirectionMode,championDirectionRevision:policy.championDirectionRevision,
+    }),
     createdBy: policy.createdBy,
     approvedBy: policy.approvedBy,
     approvedAt: policy.approvedAt?.toISOString() ?? null,
