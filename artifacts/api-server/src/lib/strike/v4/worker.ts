@@ -10,6 +10,8 @@ import {
   heartbeatStrikeLease, noteStrikeAccountMonitor, persistStrikeLiveDecision, strikeDecisionOutcome, strikeReasonCode,
 } from "./strikeLiveDecision";
 import { PARAMETER_HASH, STRIKE } from "./spec";
+import { recoveryObservationRecorder } from "./recoveryObservationRecorder";
+const recoveryRecords = recoveryObservationRecorder();
 
 type WorkerState = { holder: string; fence: number; running: boolean; cycles: number; lastReason: string };
 
@@ -104,7 +106,14 @@ async function record(account: StrikeWorkerAccount, input: {
     ownerId: account.ownerId, accountId: account.accountId, phase: input.phase, reason: input.reason,
     outcome: recordedOutcome, evaluated: input.evaluated, nowMs: input.nowMs,
   });
-  await persistStrikeLiveDecision({
+  const recoveryRecord = recoveryRecords({
+    key: account.ownerId + ":" + account.accountId, nowMs: input.nowMs,
+    reason: input.reason, phase: input.phase, market: input.market ?? null,
+    coalesce: !input.evaluated && (!input.stage || input.stage === "OBSERVATION") &&
+      ["ACCOUNT_RECONCILIATION_PENDING", "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE"].includes(input.reason),
+    facts: input.facts,
+  });
+  try { if (recoveryRecord.persist) await persistStrikeLiveDecision({
     accountId: account.accountId, ownerId: account.ownerId, policyHash: account.policyHash,
     observedAtMs: input.nowMs, stage: input.stage ?? "OBSERVATION", outcome: recordedOutcome,
     reason: input.reason, market: input.market ?? input.evaluation?.estimate.market ?? null,
@@ -113,13 +122,14 @@ async function record(account: StrikeWorkerAccount, input: {
     snapshot: input.snapshot ?? null, evaluation: input.evaluation ?? null,
     orderId: input.orderId ?? null, intentId: input.intentId ?? null,
     fillStatus: input.fillStatus ?? null, settlementStatus: input.settlementStatus ?? null,
-    facts: input.facts,
-  }, input.env);
+    facts: recoveryRecord.facts,
+  }, input.env); } finally {
   try {
     const { pool } = await import("@workspace/db");
     await heartbeatStrikeLease(pool, account.ownerId, account.accountId);
   } catch {
     // Isolated unit tests may evaluate without a database. Production still heartbeats.
+  }
   }
 }
 
@@ -175,7 +185,7 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       reason = observation.reason;
       await record(account, {
         nowMs: host.now(), reason, market: observation.market, facts: observation.facts,
-        phase: "AWAITING_MARKET_DATA", evaluated: false, env,
+        phase: reason === "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE" ? "RECOVERING" : "AWAITING_MARKET_DATA", evaluated: false, env,
       });
       continue;
     }

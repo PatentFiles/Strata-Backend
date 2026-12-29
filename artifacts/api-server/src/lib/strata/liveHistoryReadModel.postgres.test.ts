@@ -715,3 +715,84 @@ test("STRIKE ledger history uses its retained entry identity, source facts and e
  assert.equal(malformed.details.btcPrice,null);
  assert.equal(malformed.strategy_version,"4.1.1");
 });
+
+import {readHistorySessions,startHistorySession} from "./historySessions";
+
+test("testing sessions preserve the ledger, survive controls, and keep a late exit with its opening session",async()=>{
+ await pool.query(readFileSync("../../lib/db/drizzle/0056_strata_history_sessions.sql","utf8"));
+ const financialBefore=await pool.query("SELECT (SELECT count(*) FROM public.v13_production_intent)::int intents,(SELECT count(*) FROM public.v13_production_event)::int events");
+ const request={account:"account-a",name:"STRIKE tuning",requestId:"40000000-0000-4000-8000-000000000001"};
+ const first=await startHistorySession(owner,request),replay=await startHistorySession(owner,request);
+ assert.equal(first.session.id,replay.session.id);assert.equal(replay.replayed,true);
+ assert.deepEqual((await pool.query("SELECT (SELECT count(*) FROM public.v13_production_intent)::int intents,(SELECT count(*) FROM public.v13_production_event)::int events")).rows,financialBefore.rows);
+ const listing=await readHistorySessions(owner,{});
+ assert.equal(listing.sessions.length,2);assert.equal(listing.currentSessionId,first.session.id);
+ const archive=listing.sessions.find(s=>s.endedAt!==null)!;
+ assert.equal(archive.startedAt,"1970-01-01T00:00:00.000Z");assert.equal(archive.endedAt,first.session.startedAt);
+ const before=new Date(Date.parse(first.session.startedAt)-1).toISOString(),after=new Date(Date.parse(first.session.startedAt)+1).toISOString();
+ await pool.query(`INSERT INTO public.v13_production_intent
+  (id,account_id,market,side,kind,state,terminal,created_at,filled_hundredths,exchange_order_id,parent_id,decision,request,policy_hash)
+  VALUES('session-old-entry','account-a','KXBTC15M-SESSION','YES','ENTRY','TERMINAL',true,$1,200,'session-buy',NULL,'{}','{}','policy-hash'),
+  ('session-late-exit','account-a','KXBTC15M-SESSION','YES','EXIT','TERMINAL',true,$3,200,'session-sell','session-old-entry','{}','{}','policy-hash'),
+  ('session-boundary-entry','account-a','KXBTC15M-SESSION','YES','ENTRY','BLOCKED',true,$2,0,NULL,NULL,'{}','{}','policy-hash')`,
+  [before,first.session.startedAt,after]);
+ await pool.query("INSERT INTO public.v13_production_position VALUES('session-old-entry','account-a',0,760000)");
+ await pool.query(`INSERT INTO public.v13_production_event VALUES
+ ('account-a','session-buy-event','session-old-entry','FILL','{"action":"BUY","feeMicros":"20000","grossMicros":"1000000","priceMicros":500000,"quantityHundredths":"200"}',-1020000,0,$1),
+ ('account-a','session-sell-event','session-late-exit','FILL','{"action":"SELL","feeMicros":"20000","grossMicros":"1800000","priceMicros":900000,"quantityHundredths":"200"}',1780000,760000,$2)`,[before,after]);
+ const old=await readLiveHistory(owner,{period:"session",sessionId:archive.id,market:"KXBTC15M-SESSION"});
+ const current=await readLiveHistory(owner,{period:"session",sessionId:first.session.id,market:"KXBTC15M-SESSION"});
+ assert.deepEqual(old.rows.map(r=>r.row_id).sort(),["intent:session-late-exit","intent:session-old-entry"]);
+ assert.deepEqual(current.rows.map(r=>r.row_id),["intent:session-boundary-entry"]);
+ assert.equal(old.summary.wins,1);assert.equal(old.summary.netPnlMicros,"760000");assert.equal(old.summary.feeMicros,"40000");
+ assert.equal(current.summary.wins,0);assert.equal(current.summary.losses,0);
+ const entire=await readLiveHistory(owner,{period:"all",market:"KXBTC15M-SESSION"});
+ assert.equal(entire.rows.length,3);assert.equal(entire.summary.netPnlMicros,"760000");
+ assert.doesNotThrow(()=>parseLiveHistoryQuery({period:"session",sessionId:first.session.id,from:"2020-01-01T00:00:00.000Z"},owner));
+ assert.doesNotThrow(()=>parseLiveHistoryQuery({period:"all",from:"2020-01-01T00:00:00.000Z"},owner));
+ assert.throws(()=>parseLiveHistoryQuery({period:"range",from:"2020-01-01T00:00:00.000Z"},owner),LiveHistoryRequestError);
+ const params={period:"session",sessionId:archive.id,market:"KXBTC15M-SESSION",from:"1970-01-01T00:00:00.000Z",to:new Date().toISOString(),limit:"1"};
+ let batch=await readLiveHistoryExportBatch(owner,params),rows=[...batch.rows],rounds=0;
+ const firstCursor=batch.nextCursor!;
+ await assert.rejects(readLiveHistoryExportBatch(owner,{...params,sessionId:first.session.id,cursor:firstCursor}),LiveHistoryRequestError);
+ while(batch.nextCursor){assert.ok(++rounds<200);batch=await readLiveHistoryExportBatch(owner,{...params,cursor:batch.nextCursor});rows.push(...batch.rows);}
+ assert.deepEqual(rows.map(r=>r.row_id).sort(),old.rows.map(r=>r.row_id).sort());
+ await assert.rejects(pool.query("UPDATE private.strata_history_session_v1 SET name='rewritten' WHERE id=$1",[archive.id]),/history_session_immutable/);
+ await assert.rejects(pool.query("DELETE FROM private.strata_history_session_v1 WHERE id=$1",[archive.id]),/history_session_delete_forbidden/);
+ const concurrent={account:"account-a",name:"Second experiment",requestId:"40000000-0000-4000-8000-000000000002"};
+ const both=await Promise.all([startHistorySession(owner,concurrent),startHistorySession(owner,concurrent)]);
+ assert.equal(both[0].session.id,both[1].session.id);
+ const saved=await readHistorySessions(owner,{});
+ assert.equal(saved.sessions.length,3);assert.equal(saved.sessions.filter(s=>s.endedAt===null).length,1);
+ for(let n=1;n<saved.sessions.length;n++)assert.equal(saved.sessions[n].endedAt,saved.sessions[n-1].startedAt);
+ assert.equal((await readLiveHistory(owner,{period:"all",market:"KXBTC15M-SESSION"})).summary.netPnlMicros,"760000");
+});
+
+test("session resets are owner-only, administrators can read, and runtime RLS does not expose another owner",async()=>{
+ const other={subject:B,role:"STANDARD"};
+ const created=await startHistorySession(other,{account:"account-b",name:"Owner B",requestId:"50000000-0000-4000-8000-000000000001"});
+ await assert.rejects(startHistorySession(owner,{account:"account-b",name:"forged",requestId:"50000000-0000-4000-8000-000000000002"}),e=>e instanceof LiveHistoryRequestError&&e.status===403);
+ await assert.rejects(readHistorySessions(owner,{account:"account-b"}),LiveHistoryRequestError);
+ await assert.rejects(readLiveHistory(owner,{period:"session",sessionId:created.session.id}),LiveHistoryRequestError);
+ await assert.rejects(readLiveHistory({...owner,role:"ADMIN"},{scope:"all",period:"session",sessionId:created.session.id}),LiveHistoryRequestError);
+ const administrative=await readHistorySessions(admin,{scope:"all",account:"account-b"});
+ assert.equal(administrative.canReset,false);assert.equal(administrative.currentSessionId,created.session.id);
+ await assert.rejects(startHistorySession(admin,{account:"account-b",name:"not owner",requestId:"50000000-0000-4000-8000-000000000003"}),LiveHistoryRequestError);
+ assert.equal((await readHistorySessions(owner,{})).sessions.every(s=>s.accountId==="account-a"),true);
+ await pool.query(`CREATE ROLE history_session_runtime NOLOGIN;
+  GRANT USAGE ON SCHEMA private,public TO history_session_runtime;
+  GRANT SELECT ON public.v13_production_account TO history_session_runtime;
+  GRANT SELECT,INSERT ON private.strata_history_session_v1 TO history_session_runtime;
+  GRANT UPDATE(ended_at) ON private.strata_history_session_v1 TO history_session_runtime;`);
+ const c=await pool.connect();
+ try{
+  await c.query("BEGIN");await c.query("SET LOCAL ROLE history_session_runtime");
+  assert.equal((await c.query("SELECT * FROM private.strata_history_session_v1")).rowCount,0);
+  await c.query("SELECT set_config('strata.history_owner',$1,true),set_config('strata.history_admin','false',true)",[A]);
+  const mine=(await c.query("SELECT owner_user_id::text FROM private.strata_history_session_v1")).rows;
+  assert.ok(mine.length>0);assert.ok(mine.every(r=>r.owner_user_id===A));
+  await assert.rejects(c.query(`INSERT INTO private.strata_history_session_v1(execution_account_id,owner_user_id,name,started_at)
+   VALUES('account-b',$1,'forged',clock_timestamp())`,[B]),/row-level security/);
+ }finally{await c.query("ROLLBACK");c.release();}
+ assert.equal((await pool.query("SELECT has_table_privilege('anon','private.strata_history_session_v1','SELECT') a,has_table_privilege('authenticated','private.strata_history_session_v1','SELECT') b,has_table_privilege('service_role','private.strata_history_session_v1','SELECT') c")).rows.every(r=>!r.a&&!r.b&&!r.c),true);
+});

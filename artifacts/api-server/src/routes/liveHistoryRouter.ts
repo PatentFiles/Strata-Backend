@@ -1,8 +1,9 @@
+import {readHistorySessions,startHistorySession} from "../lib/strata/historySessions";
 import {readLiveHistoryExportBatch} from "../lib/strata/liveHistoryExport";
 import { Router, type IRouter, type RequestHandler } from "express";
 import {readLiveHistory,readLiveHistoryAccounts,LiveHistoryRequestError} from "../lib/strata/liveHistoryReadModel";
 
-/** Read-only authenticated ledger and live decision projection. */
+/** Authenticated history. The only write creates reporting metadata; the ledger is immutable. */
 export function createLiveHistoryRouter(requireUser: RequestHandler): IRouter {
   const router: IRouter = Router();
   const directoryReads=new Set<string>();
@@ -22,6 +23,24 @@ export function createLiveHistoryRouter(requireUser: RequestHandler): IRouter {
     finally{directoryReads.delete(actor.subject);}
   });
   const acquire=(subject:string)=>{if(budgetBusy()||active.has(subject)||active.size>=2)return false;active.add(subject);return true;};
+  router.get("/live-history/sessions",requireUser,async(req,res)=>{
+    res.setHeader("Cache-Control","private, no-store");
+    const actor=res.locals.strata as {subject:string;role:string|null}|undefined;
+    if(!actor){res.status(401).json({error:"Unauthorized"});return;}
+    if(!acquire(actor.subject)){res.setHeader("Retry-After","2");res.status(429).json({error:"history_read_busy"});return;}
+    try{res.json(await readHistorySessions(actor,req.query));}
+    catch(e){res.status(e instanceof LiveHistoryRequestError?e.status:503).json({error:e instanceof LiveHistoryRequestError?e.message:"history_sessions_unavailable"});}
+    finally{active.delete(actor.subject);}
+  });
+  router.post("/live-history/sessions",requireUser,async(req,res)=>{
+    res.setHeader("Cache-Control","private, no-store");
+    const actor=res.locals.strata as {subject:string;role:string|null}|undefined;
+    if(!actor){res.status(401).json({error:"Unauthorized"});return;}
+    if(!acquire(actor.subject)){res.setHeader("Retry-After","2");res.status(429).json({error:"history_read_busy"});return;}
+    try{res.json(await startHistorySession(actor,req.body));}
+    catch(e){res.status(e instanceof LiveHistoryRequestError?e.status:503).json({error:e instanceof LiveHistoryRequestError?e.message:"history_session_start_unconfirmed"});}
+    finally{active.delete(actor.subject);}
+  });
   router.get("/live-history", requireUser, async (req,res)=>{
     res.setHeader("Cache-Control","private, no-store");
     const actor=res.locals.strata as {subject:string;role:string|null}|undefined;

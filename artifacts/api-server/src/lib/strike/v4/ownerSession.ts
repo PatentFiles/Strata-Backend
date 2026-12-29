@@ -178,7 +178,13 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
       return { workerStopped: true, managingExposure: started.has(key(input.userId, input.accountId)) };
     },
     async stopOwner(owner, action = "STOP") {
-      const accounts = [...started.values()].filter(row => row.ownerId === owner);
+      const durable=(await pool.query(`SELECT a.id FROM public.v13_production_account a
+        JOIN private.strata_owner_bot_selection s ON s.execution_account_id=a.id AND s.owner_user_id=a.owner_user_id
+        JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
+        WHERE a.owner_user_id=$1::uuid AND s.bot_id=$2 AND w.state='owned'`,[owner,STRIKE_WARREN_BOT])).rows;
+      const ids=new Set([...started.values()].filter(row=>row.ownerId===owner).map(row=>row.accountId));
+      for(const row of durable)ids.add(String(row.id));
+      const accounts=[...ids].map(accountId=>({accountId}));
       const results = await Promise.all(accounts.map(row => this.stop({ userId: owner, accountId: row.accountId, action })));
       return { workerStopped: results.every(row => row.workerStopped), managingExposure: results.some(row => row.managingExposure) };
     },
@@ -205,7 +211,16 @@ export async function recoverStartedStrikeSessions(pool: Pool, env: NodeJS.Proce
     JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
     WHERE s.bot_id=$1 AND w.account_kill=false AND a.kill_switch=false
       AND ((w.state='owned' AND (w.arm_requested=false OR a.execution_enabled=true))
-        OR (w.state='released' AND w.arm_requested=false AND a.blocked_reason=$2))`,
+        OR (w.state='released' AND w.arm_requested=false AND (a.blocked_reason=$2 OR EXISTS (
+          -- A former generic STOP could release a flat lease before its signed
+          -- history check. Restore only an explicit retained recovery observation.
+          SELECT 1 FROM (
+            SELECT d.reason_code,d.observed_at FROM private.strata_live_decision_log_v1 d
+            WHERE d.execution_account_id=a.id AND d.owner_user_id=a.owner_user_id
+            ORDER BY d.observed_at DESC,d.id DESC LIMIT 1
+          ) last_decision WHERE last_decision.reason_code='account_reconciliation_pending'
+            AND last_decision.observed_at>coalesce(a.reconciled_at,'1970-01-01 UTC'::timestamptz)
+        ))))`,
     [STRIKE_WARREN_BOT, STRIKE_FILL_HISTORY_HOLD])).rows;
   for (const row of rows) {
     started.set(key(String(row.owner_user_id), String(row.id)), {

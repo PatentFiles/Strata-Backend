@@ -7,7 +7,7 @@ import {
   buildMarketInput, executableBookPrices, fetchPublicMarket, recentBrtiGapsIncomplete, type BrtiTick,
 } from "./marketFeed";
 import { strikeImplementationHash } from "./implementationIdentity";
-import { openStrikeOwnedExchange } from "./ownedExchange";
+import { openStrikeOwnedExchange, strikeHistoryFailureFacts } from "./ownedExchange";
 import type {StrikeMarketJsonReader} from "./authenticatedMarketRead";
 import { strikeEntriesBlocked, strikeScheduledAccounts, finalizeStoppedStrikeSession } from "./ownerSession";
 import { approvedStrikeStakeMicros } from "./stakeBudget";
@@ -60,7 +60,8 @@ function refusal(reason: string, market: {
  * No Coinbase substitution. ARM/START/STOP never clear genuine market history. */
 export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env, exchangeFor?: (account: StrikeWorkerAccount) => Promise<{ exchange: Exchange; identity: Identity; readJson?: StrikeMarketJsonReader } | null>, clock: () => number = Date.now): StrikeWorkerHost {
   const recoveryReads = new Map<string, { nextAtMs: number; failures: number; pending: boolean; reason: string;
-    session: ReturnType<typeof strikeScheduledAccounts>[number] | undefined }>();
+    session: ReturnType<typeof strikeScheduledAccounts>[number] | undefined; facts?: Record<string, number|string|boolean|null> }>();
+  const evidenceRetries = new Map<string, { nextAtMs: number; failures: number; reason: string; facts: Record<string, number|string|boolean|null>; session: ReturnType<typeof strikeScheduledAccounts>[number] | undefined }>();
   const boundExchange = async (account: StrikeWorkerAccount) => exchangeFor
     ? exchangeFor(account)
     : openStrikeOwnedExchange(pool, account.accountId, account.ownerId)
@@ -69,6 +70,9 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
     now: () => clock(),
     async accounts() {
       const scheduled = strikeScheduledAccounts();
+      const activeKeys=new Set(scheduled.map(s=>s.ownerId+":"+s.accountId));
+      for(const key of recoveryReads.keys())if(!activeKeys.has(key))recoveryReads.delete(key);
+      for(const key of evidenceRetries.keys())if(!activeKeys.has(key))evidenceRetries.delete(key);
       if (!scheduled.length) return [];
       try {
         const rows = (await pool.query(`SELECT s.execution_account_id, s.owner_user_id::text, p.policy_hash
@@ -101,7 +105,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       const at = clock();
       if (previous && previous.session === session && at < previous.nextAtMs && (!current.blocked_reason || previous.pending)) {
         return previous.pending
-          ? { reason: "ACCOUNT_RECONCILIATION_PENDING", facts: { refusalReason: previous.reason } }
+          ? { reason: "ACCOUNT_RECONCILIATION_PENDING", facts: { ...previous.facts, refusalReason: previous.reason, nextRetryAtMs: previous.nextAtMs } }
           : null;
       }
       try {
@@ -116,8 +120,8 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
         const reason = error instanceof Error && /^[a-z][a-z0-9_]{0,127}$/.test(error.message)
           ? error.message : "signed_account_reconciliation_unavailable";
         recoveryReads.set(key, { nextAtMs: clock() + Math.min(30_000, 1_000 * 2 ** failures),
-          failures, pending: true, reason, session });
-        return { reason: "ACCOUNT_RECONCILIATION_PENDING", facts: { refusalReason: reason } };
+          failures, pending: true, reason, session, facts: strikeHistoryFailureFacts(error) });
+        return { reason: "ACCOUNT_RECONCILIATION_PENDING", facts: { ...strikeHistoryFailureFacts(error), refusalReason: reason, nextRetryAtMs: recoveryReads.get(key)!.nextAtMs } };
       }
     },
     async completeStop(account, custody) {
@@ -135,6 +139,14 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
     async observe(account, nowMs): Promise<StrikeWorkerObservation> {
       const implementationHash = strikeImplementationHash();
       if (!implementationHash) return { ok: false, reason: "IMPLEMENTATION_HASH_UNAVAILABLE", market: null };
+      const retryKey = account.ownerId + ":" + account.accountId;
+      const session = strikeScheduledAccounts().find(s => s.accountId === account.accountId && s.ownerId === account.ownerId);
+      const previous = evidenceRetries.get(retryKey);
+      // Back off failed signed-history reads, never reuse a snapshot as order
+      // authority. Every successful retry starts with fresh exchange evidence.
+      if (previous && previous.session === session && clock() < previous.nextAtMs)
+        return { ok: false, reason: "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE", market: null,
+          facts: { ...previous.facts, refusalStage: "ACCOUNT_HISTORY", refusalReason: previous.reason, nextRetryAtMs: previous.nextAtMs } };
       const bound = await boundExchange(account);
       if (!bound) return { ok: false, reason: "OWNER_EXCHANGE_UNAVAILABLE", market: null };
       const custody = new PostgresStrikeCustody(pool, account.accountId, account.policyHash);
@@ -146,11 +158,16 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       let economicEvidence: StrikeEconomicEvidence | undefined;
       try {
         economicEvidence = await custody.captureEconomicEvidence(bound.exchange, bound.identity, account.ownerId, () => clock());
+        evidenceRetries.delete(retryKey);
       } catch (error) {
         const code = error instanceof Error && /^[a-zA-Z][a-zA-Z0-9_]{0,127}$/.test(error.message)
           ? error.message : "signed_account_lookup_failed";
+        const failures = Math.min(5, (previous && previous.session === session ? previous.failures : 0) + 1);
+        const facts = strikeHistoryFailureFacts(error);
+        const nextAtMs = clock() + Math.min(30_000, 1_000 * 2 ** failures);
+        evidenceRetries.set(retryKey, { nextAtMs, failures, reason: code, facts, session });
         return { ok: false, reason: "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE", market: held?.market ?? null,
-          facts: { refusalStage: "ACCOUNT_HISTORY", refusalReason: code } };
+          facts: { ...facts, refusalStage: "ACCOUNT_HISTORY", refusalReason: code, nextRetryAtMs: nextAtMs } };
       }
       const market = await fetchPublicMarket(globalThis.fetch,{readJson:bound.readJson});
       const observedAt = clock();

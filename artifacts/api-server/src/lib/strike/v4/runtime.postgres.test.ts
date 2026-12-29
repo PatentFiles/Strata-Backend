@@ -1904,3 +1904,60 @@ test("a newer STOP cannot reuse a previous request's successful reconciliation",
   assert.equal(exchange.posts.length,0);
  }finally{await session.quiesce?.();}
 });
+
+test("generic STOP and DISARM cannot retire STRIKE's pending flat reconciliation",async()=>{
+ const {operateAccountWorker}=await import("../../strata/accountScopedExecution");
+ for(const action of ["STOP","DISARM"] as const){
+  await seed();const owner="11111111-1111-4111-8111-111111111111",session=createStrikeOwnerSession(pool,{});
+  try{
+   await session.stop({userId:owner,accountId:"strike-account",action:"STOP"});
+   const deps:Parameters<typeof operateAccountWorker>[0]={
+    commissioning:{listOwnedConnections:async()=>[],listCredentialRefs:async()=>[],readExecutionTarget:async()=>null,
+     readSnapshot:async()=>{throw Error("no credential reads");},openCredential:async()=>{throw Error("no credential reads");}},
+    activity:{readOwnedAccount:async()=>null},globalKill:async()=>false,now:()=>Date.now(),
+    leases:{query:pool.query.bind(pool),transaction:async fn=>{const c=await pool.connect();try{await c.query("BEGIN");const r=await fn(c);await c.query("COMMIT");return r;}catch(e){await c.query("ROLLBACK");throw e;}finally{c.release();}}},
+    safety:{listAccounts:async()=>[],markKilled:async()=>{throw Error("no KILL requested");}},
+   };
+   const stopped=await operateAccountWorker(deps,{authenticatedUserId:owner,holderId:"generic-control",action});
+   assert.equal(stopped.state,"owned");
+   assert.equal((await pool.query("SELECT arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0].arm_requested,false);
+   const exchange=new FixtureExchange(fixture().costs.fees),host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+   assert.equal((await runStrikeWorkerCycle(host)).reason,"STOP_COMPLETED");
+   assert.equal(exchange.posts.length,0);assert.equal(session.isScheduled(owner,"strike-account"),false);
+  }finally{await session.quiesce?.();}
+ }
+});
+test("restart completes a legacy released reconciliation observation without granting entry authority",async()=>{
+ await seed();const owner="11111111-1111-4111-8111-111111111111",session=createStrikeOwnerSession(pool,{});
+ const exchange=new FixtureExchange(fixture().costs.fees);
+ await pool.query("UPDATE private.kalshi_account_worker_lease SET state='released',arm_requested=false WHERE execution_account_id='strike-account'");
+ await persistStrikeLiveDecision({accountId:"strike-account",ownerId:owner,observedAtMs:exchange.now+1,stage:"OBSERVATION",outcome:"BLOCKED",reason:"ACCOUNT_RECONCILIATION_PENDING"},process.env);
+ const host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+ try{
+  assert.equal((await recoverStartedStrikeSessions(pool)).resumed,1);
+  assert.equal(strikeEntriesBlocked("strike-account"),true);
+  assert.equal((await runStrikeWorkerCycle(host)).reason,"STOP_COMPLETED");
+  assert.equal(exchange.posts.length,0);
+  assert.equal((await pool.query("SELECT arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0].arm_requested,false);
+ }finally{await session.quiesce?.();}
+});
+test("running signed-history failures retry at bounded intervals and retain their exact diagnostic",async t=>{
+ await seed();const owner="11111111-1111-4111-8111-111111111111",exchange=new FixtureExchange(fixture().costs.fees);
+ const {StrikeHistoryReadError}=await import("./ownedExchange");
+ let reads=0;
+ t.mock.method(PostgresStrikeCustody.prototype,"captureEconomicEvidence",async()=>{reads++;throw new StrikeHistoryReadError("personal_exchange_history_unreconciled",
+  {version:1,stage:"settlement_both_sides_open",orderRows:4,fillRows:4,positionRows:1,settlementRows:1});});
+ const account={ownerId:owner,accountId:"strike-account",policyHash:scope.policyHash};
+ const host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+ for(let n=0;n<5;n++){
+  const observation=await host.observe(account,exchange.now);
+  assert.equal(observation.ok,false);if(observation.ok)throw Error("unexpected execution authority");
+  assert.equal(observation.reason,"SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE");
+  assert.equal(observation.facts?.historyMappingStage,"settlement_both_sides_open");
+  assert.equal(reads,n+1);
+  for(let cycle=0;cycle<10;cycle++)await host.observe(account,exchange.now);
+  assert.equal(reads,n+1);
+  exchange.now+=Math.min(30_000,1000*2**(n+1));
+ }
+ assert.equal(exchange.posts.length,0);
+});

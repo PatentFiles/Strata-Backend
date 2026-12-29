@@ -696,7 +696,7 @@ function fillOccurredAtMs(record: Record<string, unknown>): number {
 
 /** Narrow compatibility proof. This removes no financial obligation:
  * no position, no outstanding order, zero payout, and exact linked own
- * fills on equally sized buy/reduce-only sell legs, with exact venue fees.
+ * fills on balanced buy/reduce-only sell legs, with exact venue fees.
  * All mapped orders and fills still reach the ledger's cash and position checks.
  */
 function closedSettlementNoOp(
@@ -716,27 +716,36 @@ function closedSettlementNoOp(
  const linked=marketOrders.filter(o=>o.filledHundredths!=="0");
  const buy=linked.filter(o=>o.request.action==="BUY"&&!o.request.reduceOnly);
  const sell=linked.filter(o=>o.request.action==="SELL"&&o.request.reduceOnly);
- // A single entry can close in two independently linked terminal exit
- // orders. Never use the aggregate count as proof of either exit's fills.
- if(buy.length!==1||sell.length<1||sell.length>2||linked.length!==1+sell.length)return false;
- const entry=buy[0]!;
- if(BigInt(entry.filledHundredths)!==yes||
-    sell.some(o=>o.request.side!==entry.request.side)||
+ // A market may contain many completed entries and split exits. Prove each
+ // order's fill total, then replay inventory; an aggregate venue count alone
+ // cannot prove either the cash movement or a closed position.
+ if(!buy.length||!sell.length||linked.length!==buy.length+sell.length)return false;
+ const side=buy[0]!.request.side;
+ if(linked.some(o=>o.request.side!==side)||
+    buy.reduce((n,o)=>n+BigInt(o.filledHundredths),0n)!==yes||
     sell.reduce((n,o)=>n+BigInt(o.filledHundredths),0n)!==no)return false;
  const byOrder=new Map(linked.map(o=>[o.orderId,o]));
  const filledByOrder=new Map<string,bigint>();
- let lastBuy=-Infinity,firstSale=Infinity,fees=0n;
- for(const f of fills){
-  if(f.market!==market)continue;
+ const marketFills=fills.filter(f=>f.market===market);
+ let fees=0n;
+ for(const f of marketFills){
   const order=byOrder.get(f.orderId);
-  if(!order||f.occurredAtMs>settledAt)return false;
+  if(!order||f.occurredAtMs>settledAt||f.side!==side||
+     f.action!==order.request.action||f.clientOrderId!==order.request.clientOrderId)return false;
   filledByOrder.set(f.orderId,(filledByOrder.get(f.orderId)??0n)+BigInt(f.quantityHundredths));
   fees+=BigInt(f.feeMicros);
-  if(order===entry)lastBuy=Math.max(lastBuy,f.occurredAtMs);
-  else firstSale=Math.min(firstSale,f.occurredAtMs);
  }
  if(linked.some(o=>filledByOrder.get(o.orderId)!==BigInt(o.filledHundredths)||
-   BigInt(o.filledHundredths)>requestQuantityHundredths(o.request))||lastBuy>firstSale)return false;
+   BigInt(o.filledHundredths)>requestQuantityHundredths(o.request)))return false;
+ // A reduce-only sale must be funded by inventory already bought. Process
+ // sales first at an equal millisecond: ambiguous timing cannot invent stock.
+ let inventory=0n;
+ for(const f of [...marketFills].sort((a,b)=>a.occurredAtMs-b.occurredAtMs||
+   (a.action===b.action?0:a.action==="SELL"?-1:1))){
+  inventory+=(f.action==="BUY"?1n:-1n)*BigInt(f.quantityHundredths);
+  if(inventory<0n)return false;
+ }
+ if(inventory!==0n)return false;
  const ofRecord=feeMicros(row.fee_cost);
  return ofRecord!==null&&BigInt(ofRecord)===fees;
 }

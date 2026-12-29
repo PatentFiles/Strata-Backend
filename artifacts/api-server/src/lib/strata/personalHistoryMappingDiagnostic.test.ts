@@ -274,12 +274,12 @@ test("split settlement proof still rejects incomplete, conflicting or economic a
     rs[2]={...splitClose2,side:"NO"};
     update(x.orders[2],{book_side:"bid",yes_price_dollars:"0.4500"});
     update(x.fills[2],{yes_price_dollars:"0.4400",no_price_dollars:"0.5600"});}],
-  ["third filled exit outside the narrow supported proof",(x,rs)=>{
+  ["third filled exit with a missing fee amount",(x,rs)=>{
     rs[2]={...splitClose2,quantityHundredths:"100"};rs[3]={...splitZero,quantityHundredths:"75"};
     update(x.orders[2],{initial_count_fp:"1.00",fill_count_fp:"1.00"});
     update(x.orders[3],{initial_count_fp:"0.75",fill_count_fp:"0.75"});
     update(x.fills[2],{count_fp:"1.00",fee_cost:"0.017200"});
-    x.fills.push({...x.fills[2] as object,order_id:"split-zero",trade_id:"split-fill-3",count_fp:"0.75",fee_cost:"0.012900"});}],
+    x.fills.push({...x.fills[2] as object,order_id:"split-zero",trade_id:"split-fill-3",count_fp:"0.75",fee_cost:null});}],
   ["duplicate client-order proof",x=>x.orders.push({...x.orders[2] as object,order_id:"split-close-2-duplicate"})],
   ["duplicate venue settlement",x=>x.settlements.push(structuredClone(x.settlements[0]))],
   ["incomplete archive coverage",x=>{x.historicalCoverageComplete=false;}],
