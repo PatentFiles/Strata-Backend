@@ -131,9 +131,9 @@ async function processChoice(
     const args = [a.id, owner];
     const attempts = await tx.query(
       `SELECT state FROM private.strata_owner_arm_attempt
-   WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND control_epoch>=$3::bigint
-    AND state IN ('PREPARING','READY','STARTING') LIMIT 1${locks}`,
-      [...args, a.epoch],
+   WHERE execution_account_id=$1 AND (control_epoch>$2::bigint OR
+    (control_epoch=$2::bigint AND state IN ('PREPARING','READY','STARTING','STARTED'))) LIMIT 1${locks}`,
+      [a.id, a.epoch],
     );
     const lease = await tx.query(
       `SELECT state,arm_requested,account_kill,credential_fingerprint
@@ -178,7 +178,7 @@ async function processChoice(
         Number(s.risk_preset_revision) === 1 &&
         Number(s.risk_capital_cents) === stakeCents &&
         Number.isSafeInteger(stakeRevision) &&
-        stakeRevision > 0 &&
+        stakeRevision >= 2 &&
         hold?.name === "HOLD_TO_SETTLEMENT_V1" &&
         hold.ownerId === owner &&
         hold.accountId === a.id &&
@@ -196,7 +196,18 @@ async function processChoice(
     AND cr.confirmed_at=p.approved_at AND cr.predecessor=p.supersedes_policy_id
     AND cr.policy_id='class-v2-'||cr.release_sha||'-'||cr.decision
     AND cr.decision=encode(sha256(convert_to(cr.evidence::text,'UTF8')),'hex')
-    AND cr.evidence->'entryCents'=to_jsonb($5::int) AND cr.evidence->'capitalCents'=to_jsonb($5::int)
+    AND cr.evidence @> jsonb_build_object('owner',cr.owner_id,'account',cr.account_id,'sha',cr.release_sha,
+      'champion',p.strategy_parameter_set_id,'parameters',p.strategy_parameter_hash,
+      'action','approve','aal','aal2','hold','HOLD_TO_SETTLEMENT_V1',
+      'confirmation','APPROVE_CHAMPION_CEILING_V2_WITH_HOLD',
+      'stakeConsent','APPROVE_HELD_CHAMPION_CASH_ALL_IN_V1',
+      'policyConfirmation','I_APPROVE_MY_OWN_STAKE_RISK_POLICY_REVISION',
+      'modelConsent','BIND_SAME_HISTORICAL_FEE_SOURCE_TO_CHAMPION_POLICY_V1',
+      'entryCents',$5::int,'allInCents',$5::int,'capitalCents',$5::int,
+      'selectedPresetId',$8::text,'allocationPercent',100,'marketFeeCheckRequired',true,
+      'genuineSourceVerified',false,'sourceCaptureId',NULL)
+    AND p.fee_policy_version='owner_attested_historical_terms_v1'
+    AND p.fee_source_url='strata-durable-owner-fee://'||(cr.evidence->>'successorModel')
     AND cr.evidence->'stakeRevision'=to_jsonb($6::bigint)
     AND cr.evidence->>'execution'=$7 AND cr.evidence->>'presetId'=$8
     AND cr.evidence->'presetRevision'=to_jsonb(1) AND cr.evidence->>'version'=p.entry_limit_source`,
@@ -210,9 +221,14 @@ async function processChoice(
     );
     const l = lease.rows[0],
       prior = await lastDirection(tx, owner, a.id);
+    // Held-cash amendments leave the account disabled. Ordinary STOP can retain
+    // eligibility. Neither state permits changing a killed or owned lease.
+    const stoppedState =
+      a.kill_switch === true && a.execution_enabled === false ? "STOPPED_DISABLED" :
+      a.kill_switch === false && a.execution_enabled === true ? "STOPPED_ELIGIBLE" : null;
     const idle =
       a.clear === true &&
-      a.kill_switch === false &&
+      stoppedState !== null &&
       lease.rows.length === 1 &&
       l?.state === "released" &&
       l.arm_requested === false &&
@@ -226,7 +242,9 @@ async function processChoice(
           `SELECT 1 WHERE EXISTS (SELECT FROM private.kalshi_owner_topups WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND state='active')
     OR EXISTS (SELECT FROM private.strata_manual_profit_withdrawals WHERE execution_account_id=$1 AND
      (state IN ('attempted','pending','uncertain') OR state='prepared' AND expires_at>clock_timestamp()))
-    OR EXISTS (SELECT FROM private.strata_auto_withdrawal_maintenance WHERE execution_account_id=$1 AND state<>'completed')`,
+    OR EXISTS (SELECT FROM private.kalshi_owner_shard_allocations WHERE execution_account_id=$1 AND state IN ('prepared','attempted','uncertain'))
+    OR EXISTS (SELECT FROM private.kalshi_owner_pilot_transfers WHERE execution_account_id=$1 AND state IN ('prepared','attempted','uncertain'))
+    OR EXISTS (SELECT FROM private.strata_auto_withdrawal_maintenance WHERE execution_account_id=$1 AND state IS DISTINCT FROM 'completed')`,
           args,
         )
       ).rows.length;
@@ -242,6 +260,7 @@ async function processChoice(
     if (input.action === "status") return state;
     requireProof(
       idle &&
+        stoppedState !== null &&
         input.mode !== prior.mode &&
         proof &&
         proof.ownerId === owner &&
@@ -269,6 +288,8 @@ async function processChoice(
       releaseSha: sha,
       credentialFingerprint: a.key_fingerprint,
       controlEpoch: a.epoch,
+      stoppedState,
+      classDecision: approvals.rows[0].decision,
       signedFlatAt: proof.observedAtMs,
       availableMicros: Number(a.cash),
       stopped: idle,

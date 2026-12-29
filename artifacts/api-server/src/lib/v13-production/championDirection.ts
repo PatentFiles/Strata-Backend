@@ -48,6 +48,8 @@ export type OwnerSnapshot = Readonly<{
   releaseSha: string;
   credentialFingerprint: string;
   controlEpoch: string;
+  stoppedState: "STOPPED_ELIGIBLE" | "STOPPED_DISABLED";
+  classDecision: string;
   signedFlatAt: number;
   availableMicros: number;
   stopped: boolean;
@@ -87,6 +89,8 @@ export function previewDirection(s: OwnerSnapshot, next: Mode, now: number) {
       s.selectionRevision >= 0 &&
       /^[a-f0-9]{40}$/.test(s.releaseSha) &&
       /^[1-9][0-9]*$/.test(s.controlEpoch) &&
+      hash(s.classDecision) &&
+      (s.stoppedState === "STOPPED_ELIGIBLE" || s.stoppedState === "STOPPED_DISABLED") &&
       s.stopped === true &&
       s.released === true &&
       s.armed === false &&
@@ -117,6 +121,9 @@ export function previewDirection(s: OwnerSnapshot, next: Mode, now: number) {
     hold: "HOLD_TO_SETTLEMENT_V1",
     revision: s.directionRevision + 1,
     predecessor: s.policyHash,
+    classDecision: s.classDecision,
+    selectionRevision: s.selectionRevision,
+    selectedOn: s.releaseSha,
   });
   return Object.freeze({
     terms,

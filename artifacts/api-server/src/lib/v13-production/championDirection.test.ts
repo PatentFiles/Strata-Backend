@@ -386,6 +386,8 @@ const stopped: OwnerSnapshot = {
   releaseSha: release,
   credentialFingerprint: "a".repeat(64),
   controlEpoch: "7",
+  stoppedState: "STOPPED_ELIGIBLE",
+  classDecision: "2".repeat(64),
   signedFlatAt: 4600,
   availableMicros: 5000000,
   stopped: true,
@@ -886,6 +888,11 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
     amount = 500,
     selected = "Champion",
     busy = false,
+    killed = false,
+    enabled = true,
+    accountKill = false,
+    funding = false,
+    classDecision = "2".repeat(64),
     revoked = false;
   let signedReads = 0;
   const dbFor = (who: string) => {
@@ -926,18 +933,22 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
           cash: "40000000",
           commissioned: true,
           cash_precision_verified: true,
-          execution_enabled: true,
-          kill_switch: false,
+          execution_enabled: enabled,
+          kill_switch: killed,
           clear: true,
         });
       }
-      if (q.startsWith("SELECT state FROM private.strata_owner_arm_attempt"))
-        return busy ? rows({ state: "READY" }) : rows();
+      if (q.startsWith("SELECT state FROM private.strata_owner_arm_attempt")) {
+        assert.match(q, /control_epoch>\$2::bigint/);
+        assert.match(q, /'PREPARING','READY','STARTING','STARTED'/);
+        assert.deepEqual(args, [account, epoch]);
+        return busy ? rows({ state: "STARTED" }) : rows();
+      }
       if (q.startsWith("SELECT state,arm_requested"))
         return rows({
           state: releaseLease ? "released" : "owned",
           arm_requested: !releaseLease,
-          account_kill: false,
+          account_kill: accountKill,
           credential_fingerprint: "a".repeat(64),
         });
       if (q.startsWith("SELECT revision,bot_id"))
@@ -957,9 +968,9 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
       }
       if (q.startsWith("SELECT (SELECT count"))
         return rows({ positions: flat ? 0 : 1, orders: 0, unresolved: 0 });
-      if (q.startsWith("SELECT 1 WHERE EXISTS")) return rows();
+      if (q.startsWith("SELECT 1 WHERE EXISTS")) return funding ? rows({}) : rows();
       if (q.startsWith("SELECT cr.decision"))
-        return revoked ? rows() : rows({ decision: "2".repeat(64) });
+        return revoked ? rows() : rows({ decision: classDecision });
       if (q.startsWith("INSERT INTO private.strata_champion_direction_review")) {
         writes.push("preview");
         assert.equal(args[0], account);
@@ -985,13 +996,15 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
   };
   const session1 = "00000000-0000-4000-8000-000000000003",
     session2 = "00000000-0000-4000-8000-000000000004";
-  const run = async (who: string, path: string, body?: unknown, sid = session1, aal = "aal2") => {
+  // One sign-in has one expiry across preview and confirmation, including a second boundary.
+  const expires = Math.floor(Date.now() / 1000) + 600;
+  const run = async (who: string, path: string, body?: unknown, sid = session1, aal = "aal2", exp = expires) => {
     const token = await new SignJWT({ aal, session_id: sid, role: "authenticated" })
       .setProtectedHeader({ alg: "ES256" })
       .setSubject(who)
       .setAudience("authenticated")
       .setIssuer(host + "/auth/v1")
-      .setExpirationTime("10m")
+      .setExpirationTime(exp)
       .sign(pair.privateKey);
     const router = championDirectionRouter({
       db: dbFor(who),
@@ -1070,6 +1083,8 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
     assert.equal((await run(second, "/confirm", ticket)).status, 409);
     assert.equal((await run(first, "/confirm", ticket, session2)).status, 409);
     assert.equal(signedReads, 1);
+    assert.equal((await run(first, "/confirm", ticket, session1, "aal2", expires + 1)).status, 409);
+    assert.deepEqual(writes, ["preview"]);
     revoked = true;
     assert.equal((await confirm()).status, 409);
     revoked = false;
@@ -1094,6 +1109,25 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
     busy = true;
     assert.equal((await confirm()).status, 409);
     busy = false;
+    classDecision = "3".repeat(64);
+    assert.equal((await confirm()).status, 409);
+    classDecision = "2".repeat(64);
+    funding = true;
+    assert.equal((await confirm()).status, 409);
+    funding = false;
+    accountKill = true;
+    assert.equal((await confirm()).status, 409);
+    accountKill = false;
+    enabled = false;
+    assert.equal((await run(first, "/")).body.canChange, false);
+    assert.equal((await confirm()).status, 409);
+    killed = true;
+    assert.equal((await run(first, "/")).body.canChange, true);
+    // A different coherent stopped state still needs a fresh review.
+    assert.equal((await confirm()).status, 409);
+    enabled = true;
+    assert.equal((await run(first, "/")).body.canChange, false);
+    killed = false;
     releaseLease = false;
     assert.equal((await confirm()).status, 409);
     releaseLease = true;
@@ -1123,6 +1157,8 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
     assert.equal((await run(second, "/")).body.mode, "ORIGINAL");
     // A separate saved policy changes only the amount. No review request accepts an amount.
     amount = 2000;
+    enabled = false;
+    killed = true;
     rev++;
     const original = await run(first, "/review", { mode: "ORIGINAL" });
     assert.equal(original.status, 200);
