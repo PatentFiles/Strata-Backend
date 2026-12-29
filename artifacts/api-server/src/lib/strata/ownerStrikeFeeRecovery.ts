@@ -1,7 +1,7 @@
 import {pool,type Pool,type PoolClient} from '@workspace/db';
 import {ProductionLedger,type Account} from '../v13-production/ledger';
 import {digest,requireProof} from '../v13-production/types';
-import {STRIKE_WARREN_BOT} from '../strategies/warrenStrikeIdentity';
+import {STRIKE_WARREN_BOT,STRIKE_WARREN_BOT_HASH} from '../strategies/warrenStrikeIdentity';
 import {assertOwnerArmFence,ownerArmFence} from './ownerArmContext';
 import type {OwnerArmScope} from './ownerArmScope';
 import {collectCommissioningCashEvidence,OWNER_SIGNED_PROOF_ACCOUNT_SQL,type MatchingCommissioningEvidence} from './ownerSignedExchangeReleaseProof';
@@ -70,9 +70,13 @@ export async function commitStrikeFeeRecovery(scope:OwnerArmScope,evidence:Match
    FOR SHARE OF p,s,b`,[id,owner,scope.policyId])).rows;
   demand(policies.length===1,'policy_changed');
   const p=policies[0]!;
+  // The saved catalog fingerprint is immutable across STRIKE runtime releases.
+  // It is neither a digest of the bot name nor the current execution-parameter
+  // hash. Bind the stored selection to that identity and the reviewed ARM scope.
   demand(p.policy_hash===scope.policyHash&&Number(p.configured_stake_cents)===scope.stakeCents&&
    Object.entries(scope.limits).every(([key,value])=>Number(p[key])===value)&&
-   p.bot_id===STRIKE_WARREN_BOT&&p.bot_fingerprint===digest(STRIKE_WARREN_BOT)&&
+   p.bot_id===STRIKE_WARREN_BOT&&scope.botSpecHash===STRIKE_WARREN_BOT_HASH&&
+   p.bot_fingerprint===scope.botSpecHash&&
    Number(p.bot_revision)===scope.recoveryBotRevision,'saved_terms_changed');
   const pins=await tx.query(`SELECT c.key_fingerprint FROM public.financial_accounts f
    JOIN private.provider_connections pc ON pc.financial_account_id=f.id
