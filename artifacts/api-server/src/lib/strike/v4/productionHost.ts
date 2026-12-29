@@ -11,6 +11,7 @@ import { openStrikeOwnedExchange } from "./ownedExchange";
 import type {StrikeMarketJsonReader} from "./authenticatedMarketRead";
 import { strikeEntriesBlocked, strikeScheduledAccounts, finalizeStoppedStrikeSession } from "./ownerSession";
 import { approvedStrikeStakeMicros } from "./stakeBudget";
+import { STRIKE_FILL_HISTORY_HOLD } from "./fillHistoryRecovery";
 import type { Snapshot } from "./engine";
 import type { StrikeWorkerAccount, StrikeWorkerHost, StrikeWorkerObservation } from "./worker";
 import {
@@ -57,9 +58,15 @@ function refusal(reason: string, market: {
 /** Production host evaluates the same STRIKE core as the recorder. BRTI samples
  * come from the independent rolling buffer. Missing fees, books, or BRTI abstain.
  * No Coinbase substitution. ARM/START/STOP never clear genuine market history. */
-export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env, exchangeFor?: (account: StrikeWorkerAccount) => Promise<{ exchange: Exchange; identity: Identity; readJson?: StrikeMarketJsonReader } | null>): StrikeWorkerHost {
+export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env, exchangeFor?: (account: StrikeWorkerAccount) => Promise<{ exchange: Exchange; identity: Identity; readJson?: StrikeMarketJsonReader } | null>, clock: () => number = Date.now): StrikeWorkerHost {
+  const recoveryReads = new Map<string, { nextAtMs: number; failures: number; pending: boolean; reason: string;
+    session: ReturnType<typeof strikeScheduledAccounts>[number] | undefined }>();
+  const boundExchange = async (account: StrikeWorkerAccount) => exchangeFor
+    ? exchangeFor(account)
+    : openStrikeOwnedExchange(pool, account.accountId, account.ownerId)
+      .then(exchange => exchange ? { exchange, identity: exchange.identity, readJson: exchange.readMarketJson } : null);
   return {
-    now: () => Date.now(),
+    now: () => clock(),
     async accounts() {
       const scheduled = strikeScheduledAccounts();
       if (!scheduled.length) return [];
@@ -78,15 +85,57 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
     custody(account) {
       return new PostgresStrikeCustody(pool, account.accountId, account.policyHash);
     },
-    completeStop(account, custody) {
-      return finalizeStoppedStrikeSession(custody.pool, account.ownerId, account.accountId);
+    async recoverAccount(account, custody) {
+      const current = await custody.ledger.readAccount();
+      const session = strikeScheduledAccounts().find(s => s.accountId === account.accountId && s.ownerId === account.ownerId);
+      const stopping = session?.stoppingEntries === true;
+      if (!stopping && !current.blocked_reason) {
+        recoveryReads.delete(account.ownerId + ":" + account.accountId);
+        return null;
+      }
+      if (current.kill_switch) return { reason: "KILL" };
+      if (current.blocked_reason && current.blocked_reason !== STRIKE_FILL_HISTORY_HOLD)
+        return { reason: "ACCOUNT_HOLD", facts: { refusalReason: current.blocked_reason } };
+      const key = account.ownerId + ":" + account.accountId;
+      const previous = recoveryReads.get(key);
+      const at = clock();
+      if (previous && previous.session === session && at < previous.nextAtMs && (!current.blocked_reason || previous.pending)) {
+        return previous.pending
+          ? { reason: "ACCOUNT_RECONCILIATION_PENDING", facts: { refusalReason: previous.reason } }
+          : null;
+      }
+      try {
+        const bound = await boundExchange(account);
+        if (!bound) throw new Error("owner_exchange_unavailable");
+        const snapshot = await bound.exchange.snapshot(bound.identity, 0);
+        await custody.reconcile(snapshot, clock());
+        recoveryReads.set(key, { nextAtMs: clock() + 5_000, failures: 0, pending: false, reason: "reconciled", session });
+        return null;
+      } catch (error) {
+        const failures = Math.min(5, (previous?.failures ?? 0) + 1);
+        const reason = error instanceof Error && /^[a-z][a-z0-9_]{0,127}$/.test(error.message)
+          ? error.message : "signed_account_reconciliation_unavailable";
+        recoveryReads.set(key, { nextAtMs: clock() + Math.min(30_000, 1_000 * 2 ** failures),
+          failures, pending: true, reason, session });
+        return { reason: "ACCOUNT_RECONCILIATION_PENDING", facts: { refusalReason: reason } };
+      }
+    },
+    async completeStop(account, custody) {
+      // An in-memory successful read is never restored after a restart. The
+      // first recovery cycle must obtain fresh signed history again.
+      const key = account.ownerId + ":" + account.accountId;
+      const proof = recoveryReads.get(key);
+      const session = strikeScheduledAccounts().find(s => s.accountId === account.accountId && s.ownerId === account.ownerId);
+      // Every newer STOP, restart or expired read needs its own fresh proof.
+      if (!proof || proof.pending || proof.session !== session || clock() >= proof.nextAtMs) return false;
+      const completed = await finalizeStoppedStrikeSession(custody.pool, account.ownerId, account.accountId);
+      if (completed) recoveryReads.delete(key);
+      return completed;
     },
     async observe(account, nowMs): Promise<StrikeWorkerObservation> {
       const implementationHash = strikeImplementationHash();
       if (!implementationHash) return { ok: false, reason: "IMPLEMENTATION_HASH_UNAVAILABLE", market: null };
-      const bound = exchangeFor
-        ? await exchangeFor(account)
-        : await openStrikeOwnedExchange(pool, account.accountId, account.ownerId).then(exchange => exchange ? { exchange, identity: exchange.identity, readJson: exchange.readMarketJson } : null);
+      const bound = await boundExchange(account);
       if (!bound) return { ok: false, reason: "OWNER_EXCHANGE_UNAVAILABLE", market: null };
       const custody = new PostgresStrikeCustody(pool, account.accountId, account.policyHash);
       const held = await custody.held();
@@ -96,7 +145,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       // before the market-rollover branch can reach the normal reconciler.
       let economicEvidence: StrikeEconomicEvidence | undefined;
       try {
-        economicEvidence = await custody.captureEconomicEvidence(bound.exchange, bound.identity, account.ownerId, () => Date.now());
+        economicEvidence = await custody.captureEconomicEvidence(bound.exchange, bound.identity, account.ownerId, () => clock());
       } catch (error) {
         const code = error instanceof Error && /^[a-zA-Z][a-zA-Z0-9_]{0,127}$/.test(error.message)
           ? error.message : "signed_account_lookup_failed";
@@ -104,7 +153,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
           facts: { refusalStage: "ACCOUNT_HISTORY", refusalReason: code } };
       }
       const market = await fetchPublicMarket(globalThis.fetch,{readJson:bound.readJson});
-      const observedAt = Date.now();
+      const observedAt = clock();
       if (held && (!market.ok || market.ticker !== held.market)) {
         return {
           ok: true, marketFinal: true, implementationHash, exchange: bound.exchange, identity: bound.identity,
@@ -163,7 +212,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
     async settle(_account, custody, observation) {
       const snapshot = await observation.exchange.snapshot(observation.identity, 0);
       if (!snapshot.complete || !snapshot.authenticated) return "SETTLEMENT_EVIDENCE_UNAVAILABLE";
-      await custody.reconcile(snapshot, Date.now());
+      await custody.reconcile(snapshot, clock());
       // A complete history read can precede the venue publishing its payout.
       // Reconciliation success alone does not mean the held trade is complete.
       const held = await custody.held();
