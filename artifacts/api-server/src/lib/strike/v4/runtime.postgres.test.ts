@@ -12,7 +12,8 @@ import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgre
 import { applyAckAbsentRecovery, previewAckAbsentRecovery } from "./historicalRecovery";
 import { digest, PARAMETER_HASH } from "./spec";
 import { runStrikeWorkerCycle, startStrikeWorker, stopStrikeWorker, type StrikeWorkerHost } from "./worker";
-import { createStrikeOwnerSession,stopStrikeWhenStakeExhausted } from "./ownerSession";
+import { createStrikeOwnerSession,stopStrikeWhenStakeExhausted,finalizeStoppedStrikeSession,recoverStartedStrikeSessions,strikeEntriesBlocked } from "./ownerSession";
+import { settledTradingBalanceJoinSql, settledTradingBalanceProjection } from "../../strata/settledTradingBalance";
 import { createProductionStrikeHost } from "./productionHost";
 import { ingestStrikeLiveBrti, resetStrikeLiveBrtiBuffer } from "./liveBrtiBuffer";
 import { strikeRiskClockRefusalFacts } from "./riskClock";
@@ -109,6 +110,42 @@ class FixtureExchange implements Exchange {
   async cancel() {}
 }
 
+async function seedOwnerLease(armed = true) {
+  await pool.query(`CREATE TABLE IF NOT EXISTS private.strata_owner_bot_selection (
+    execution_account_id text PRIMARY KEY, owner_user_id uuid NOT NULL, bot_id text NOT NULL,
+    bot_fingerprint text NOT NULL, policy_hash text NOT NULL, release_sha text NOT NULL,
+    revision bigint NOT NULL DEFAULT 1, request_id uuid NOT NULL, approved_at timestamptz NOT NULL DEFAULT now())`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS private.kalshi_account_worker_lease (
+    execution_account_id text PRIMARY KEY, owner_user_id uuid NOT NULL, holder_id text, fencing_token bigint NOT NULL DEFAULT 1,
+    state text NOT NULL, account_kill boolean NOT NULL DEFAULT false, arm_requested boolean NOT NULL DEFAULT false,
+    credential_fingerprint text, heartbeat_at timestamptz, released_at timestamptz)`);
+  await pool.query(`INSERT INTO private.strata_owner_bot_selection(execution_account_id, owner_user_id, bot_id, bot_fingerprint, policy_hash, release_sha, request_id)
+    VALUES('strike-account','11111111-1111-4111-8111-111111111111','strike-quantitative-v4',$1,$2,$3,$4) ON CONFLICT (execution_account_id) DO UPDATE SET bot_id=EXCLUDED.bot_id,owner_user_id=EXCLUDED.owner_user_id`,
+  ["d".repeat(64), scope.policyHash, "e".repeat(40), randomUUID()]);
+  const leaseColumns = (await pool.query(`SELECT column_name, is_nullable FROM information_schema.columns
+    WHERE table_schema='private' AND table_name='kalshi_account_worker_lease'`)).rows;
+  const required = new Set(leaseColumns.filter(row => row.is_nullable === "NO").map(row => String(row.column_name)));
+  if (required.has("financial_account_id") || required.has("vault_secret_id")) {
+    // Disposable v13 schema may omit the production lease parents. The owner
+    // session only reads and updates the lease identity columns.
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease DROP CONSTRAINT IF EXISTS kalshi_account_worker_lease_account_owner_fk");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease DROP CONSTRAINT IF EXISTS kalshi_account_worker_lease_connection_fk");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN financial_account_id DROP NOT NULL");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN provider_connection_id DROP NOT NULL");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN vault_secret_id DROP NOT NULL");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN credential_fingerprint DROP NOT NULL");
+    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN heartbeat_at DROP NOT NULL");
+  }
+  await pool.query(`INSERT INTO private.kalshi_account_worker_lease(execution_account_id, owner_user_id, holder_id, fencing_token, state, account_kill, arm_requested, credential_fingerprint, heartbeat_at, released_at)
+    VALUES('strike-account','11111111-1111-4111-8111-111111111111','fixture',1,'released',false,false,$1,now(),now())
+    ON CONFLICT (execution_account_id) DO UPDATE SET state='released', arm_requested=false, account_kill=false, released_at=now()`, [identity.keyFingerprint]);
+  // STOP refuses to release a lease unless exposure can be verified. The
+  // disposable v13 schema does not install the emergency-exit reservation table.
+  await pool.query(`CREATE TABLE IF NOT EXISTS private.strata_emergency_exit_reservations (
+    execution_account_id text NOT NULL, client_order_id text, state text NOT NULL)`);
+  await pool.query("UPDATE private.kalshi_account_worker_lease SET state=$1,arm_requested=$2,released_at=CASE WHEN $2 THEN NULL ELSE now() END WHERE execution_account_id='strike-account'", [armed ? "owned" : "released", armed]);
+}
+
 let sourceSchemaReady=false;
 async function seed() {
   await pool.query("CREATE SCHEMA IF NOT EXISTS private");
@@ -141,6 +178,7 @@ async function seed() {
   const { clearMemoryRecoveryProgress } = await import("./recoveryProgress");
   clearMemoryRecoveryProgress();
   setStrikeLiveDecisionWriter(pool);
+  await seedOwnerLease();
 }
 
 test("authorized disposable postgres lifecycle reserves, fills, reconciles and refuses a replay", async () => {
@@ -478,38 +516,7 @@ test("96 quarter-hour rollovers keep reservations closed and never resubmit", as
 
 test("owner START claims lease and a flat cash-depleted account auto-STOPS without financial writes", async () => {
   await seed();
-  await pool.query(`CREATE TABLE IF NOT EXISTS private.strata_owner_bot_selection (
-    execution_account_id text PRIMARY KEY, owner_user_id uuid NOT NULL, bot_id text NOT NULL,
-    bot_fingerprint text NOT NULL, policy_hash text NOT NULL, release_sha text NOT NULL,
-    revision bigint NOT NULL DEFAULT 1, request_id uuid NOT NULL, approved_at timestamptz NOT NULL DEFAULT now())`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS private.kalshi_account_worker_lease (
-    execution_account_id text PRIMARY KEY, owner_user_id uuid NOT NULL, holder_id text, fencing_token bigint NOT NULL DEFAULT 1,
-    state text NOT NULL, account_kill boolean NOT NULL DEFAULT false, arm_requested boolean NOT NULL DEFAULT false,
-    credential_fingerprint text, heartbeat_at timestamptz, released_at timestamptz)`);
-  await pool.query(`INSERT INTO private.strata_owner_bot_selection(execution_account_id, owner_user_id, bot_id, bot_fingerprint, policy_hash, release_sha, request_id)
-    VALUES('strike-account','11111111-1111-4111-8111-111111111111','strike-quantitative-v4',$1,$2,$3,$4)`,
-  ["d".repeat(64), scope.policyHash, "e".repeat(40), randomUUID()]);
-  const leaseColumns = (await pool.query(`SELECT column_name, is_nullable FROM information_schema.columns
-    WHERE table_schema='private' AND table_name='kalshi_account_worker_lease'`)).rows;
-  const required = new Set(leaseColumns.filter(row => row.is_nullable === "NO").map(row => String(row.column_name)));
-  if (required.has("financial_account_id") || required.has("vault_secret_id")) {
-    // Disposable v13 schema may omit the production lease parents. The owner
-    // session only reads and updates the lease identity columns.
-    await pool.query("ALTER TABLE private.kalshi_account_worker_lease DROP CONSTRAINT IF EXISTS kalshi_account_worker_lease_account_owner_fk");
-    await pool.query("ALTER TABLE private.kalshi_account_worker_lease DROP CONSTRAINT IF EXISTS kalshi_account_worker_lease_connection_fk");
-    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN financial_account_id DROP NOT NULL");
-    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN provider_connection_id DROP NOT NULL");
-    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN vault_secret_id DROP NOT NULL");
-    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN credential_fingerprint DROP NOT NULL");
-    await pool.query("ALTER TABLE private.kalshi_account_worker_lease ALTER COLUMN heartbeat_at DROP NOT NULL");
-  }
-  await pool.query(`INSERT INTO private.kalshi_account_worker_lease(execution_account_id, owner_user_id, holder_id, fencing_token, state, account_kill, arm_requested, credential_fingerprint, heartbeat_at, released_at)
-    VALUES('strike-account','11111111-1111-4111-8111-111111111111','fixture',1,'released',false,false,$1,now(),now())
-    ON CONFLICT (execution_account_id) DO UPDATE SET state='released', arm_requested=false, account_kill=false, released_at=now()`, [identity.keyFingerprint]);
-  // STOP refuses to release a lease unless exposure can be verified. The
-  // disposable v13 schema does not install the emergency-exit reservation table.
-  await pool.query(`CREATE TABLE IF NOT EXISTS private.strata_emergency_exit_reservations (
-    execution_account_id text NOT NULL, client_order_id text, state text NOT NULL)`);
+  await seedOwnerLease(false);
   const before = (await pool.query("SELECT cash_micros::text, reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
   const session = createStrikeOwnerSession(pool);
   try {
@@ -931,6 +938,7 @@ async function seedEconomicDischarge(recordReceipt = true) {
     // Synthetic owner authorization for the next independent simulated cycle.
     // Historical intent, receipt, marker, accounting and worker fence stay intact.
     await pool.query("UPDATE public.v13_production_account SET execution_enabled=true,kill_switch=false WHERE id=$1",[a.id]);
+    await pool.query("UPDATE private.kalshi_account_worker_lease SET state='owned', arm_requested=true, account_kill=false, released_at=NULL WHERE execution_account_id=$1", [a.id]);
   }
   const custody = new PostgresStrikeCustody(pool,a.id,scope.policyHash);
   const exchange = new FixtureExchange(fixture().costs.fees,f.snapshot.identity);
@@ -1358,7 +1366,9 @@ test("STRIKE honors canonical economic discharge only with current signed eviden
       if(x.exchange.posts.length&&firstPostLookup){firstPostLookup=false;throw new Error("simulated_lookup_failure_after_acceptance");}
       return read();
     });
-    await assert.rejects(()=>runStrikeWorkerCycle(x.host),/simulated_lookup_failure_after_acceptance/);
+    const pending = await runStrikeWorkerCycle(x.host);
+    assert.equal(pending.reason, "RECONCILIATION_PENDING");
+    assert.equal(pending.ordersSubmitted, 1);
     assert.equal(x.exchange.posts.length,1);
     assert.ok(await x.custody.unresolved());
     // The venue has a new fill/cash delta which is not yet in the local ledger.
@@ -1382,6 +1392,10 @@ test("STRIKE honors canonical economic discharge only with current signed eviden
     assert.equal(held.side,"YES");
     const payout=BigInt(held.quantity_hundredths)*10_000n;
     x.setClock(closeMs+100);
+    x.closePublicMarket();
+    const pending = await runStrikeWorkerCycle(x.host);
+    assert.equal(pending.reason, "SETTLEMENT_PENDING");
+    assert.ok(await x.custody.held(), "a complete read without a payout is still an open trade");
     x.exchange.settlements.push({
       id:"strike-rollover-settlement",market:held.market,side:held.side,result:held.side,
       quantityHundredths:held.quantity_hundredths,payoutMicros:String(payout),feeMicros:"0",occurredAtMs:closeMs,
@@ -1552,4 +1566,175 @@ test("STRIKE native round trip pays full exit fees without a false hold, includi
   assert.deepEqual((await pool.query("SELECT event_id,cash_delta_micros,pnl_micros FROM v13_production_event WHERE account_id='strike-account' ORDER BY event_id")).rows,before);
   assert.equal((await custody.ledger.readAccount()).cash_micros,account.cash_micros);
  }
+});
+
+
+test("accepted POST survives an incomplete first history read without a duplicate order", async t => {
+  for (const fault of ["incomplete", "late_fill", "read_failure"] as const) await t.test(fault, async t => {
+    await seed(); const x=fixture(), exchange=new FixtureExchange(x.costs.fees);
+    const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+    const read=exchange.snapshot.bind(exchange);let first=true;
+    t.mock.method(exchange,"snapshot",async()=>{
+      if(first){first=false;if(fault==="read_failure")throw Error("temporary_history_timeout");
+        const s=await read();if(fault==="incomplete")s.complete=false;else s.observedAtMs-=1;return s;}
+      return read();
+    });
+    const result=await runStrikePostgresCycle({snapshot:x,implementationHash:implementation,custody,exchange,identity,
+      fees:x.costs.fees,nowMs:exchange.now,now:()=>exchange.now});
+    assert.equal(result.reason,"RECONCILIATION_PENDING");assert.equal(result.ordersSubmitted,1);
+    assert.ok(await custody.unresolved());assert.equal(exchange.posts.length,1);
+    const recovered=await recoverStrikePostgresDispatch({custody,exchange,identity,nowMs:exchange.now+1,
+      now:()=>exchange.now+1,marketFinalized:false});
+    assert.equal(recovered.reason,"RECOVERED");assert.equal(exchange.posts.length,1);
+    assert.ok(await custody.held());assert.equal(await custody.unresolved(),undefined);
+    const again=await recoverStrikePostgresDispatch({custody,exchange,identity,nowMs:exchange.now+2,
+      now:()=>exchange.now+2,marketFinalized:false});
+    assert.equal(again.reason,"NO_UNRESOLVED_INTENT");assert.equal(exchange.posts.length,1);
+  });
+});
+
+test("durable owner STOP at the final send boundary refuses BUY and releases only the unsent reservation", async t => {
+  await seed();const x=fixture(),exchange=new FixtureExchange(x.costs.fees);
+  const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+  const mark=custody.markDispatched.bind(custody);
+  t.mock.method(custody,"markDispatched",async(id:string,now:number)=>{
+    const result=await mark(id,now);
+    await pool.query("UPDATE private.kalshi_account_worker_lease SET arm_requested=false WHERE execution_account_id='strike-account'");
+    return result;
+  });
+  const result=await runStrikePostgresCycle({snapshot:x,implementationHash:implementation,custody,exchange,identity,
+    fees:x.costs.fees,nowMs:exchange.now,now:()=>exchange.now});
+  assert.equal(result.reason,"strike_owner_stop_before_send");assert.equal(result.ordersSubmitted,0);
+  assert.equal(exchange.posts.length,0);
+  assert.equal((await custody.ledger.readAccount()).cash_micros,"100000000");
+  assert.equal((await custody.ledger.readAccount()).reserved_micros,"0");
+});
+
+test("STOP automatically releases after signed settlement without market data or financial rewrites", async () => {
+  await seed();const owner="11111111-1111-4111-8111-111111111111";
+  const x=fixture(),exchange=new FixtureExchange(x.costs.fees);
+  const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+  await runStrikePostgresCycle({snapshot:x,implementationHash:implementation,custody,exchange,identity,
+    fees:x.costs.fees,nowMs:exchange.now,now:()=>exchange.now});
+  // Inert scheduler; the native worker cycle below is driven explicitly.
+  const session=createStrikeOwnerSession(pool,{});
+  try {
+    assert.equal((await session.stop({userId:owner,accountId:"strike-account",action:"STOP"})).managingExposure,true);
+    assert.equal(strikeEntriesBlocked("strike-account"),true);
+    assert.equal(await finalizeStoppedStrikeSession(pool,owner,"strike-account"),false);
+    assert.equal(await finalizeStoppedStrikeSession(pool,"22222222-2222-4222-8222-222222222222","strike-account"),false);
+    const held=await custody.held();assert.ok(held);
+    const payout=BigInt(held.quantity_hundredths)*10_000n;
+    exchange.now+=1000;exchange.cash+=payout;exchange.positions=[];
+    exchange.settlements.push({id:"stop-final-payout",market:held.market,side:held.side,result:held.side,
+      quantityHundredths:held.quantity_hundredths,payoutMicros:String(payout),feeMicros:"0",occurredAtMs:exchange.now});
+    await custody.reconcile(await exchange.snapshot(),exchange.now);
+    const before=await custody.ledger.readAccount();
+    const account={ownerId:owner,accountId:"strike-account",policyHash:scope.policyHash};
+    const result=await runStrikeWorkerCycle({now:()=>exchange.now,accounts:async()=>[account],custody:()=>custody,
+      completeStop:(account,custody)=>finalizeStoppedStrikeSession(custody.pool,account.ownerId,account.accountId),
+      observe:async()=>{throw Error("market_read_must_not_be_needed");},settle:async()=>{throw Error("already_settled");}});
+    assert.equal(result.reason,"STOP_COMPLETED");assert.equal(result.ordersSubmitted,0);
+    const lease=(await pool.query("SELECT state,arm_requested,account_kill FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0];
+    assert.deepEqual(lease,{state:"released",arm_requested:false,account_kill:false});
+    assert.equal(session.isScheduled(owner,"strike-account"),false);
+    assert.deepEqual(await custody.ledger.readAccount(),before);
+    assert.equal(await finalizeStoppedStrikeSession(pool,owner,"strike-account"),false);
+    assert.equal(exchange.posts.length,1);
+  } finally {await session.quiesce?.();}
+});
+
+test("restart restores an unfinished STOP as protective work with entries still blocked", async () => {
+  await seed();const owner="11111111-1111-4111-8111-111111111111";
+  const x=fixture(),exchange=new FixtureExchange(x.costs.fees),custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+  await runStrikePostgresCycle({snapshot:x,implementationHash:implementation,custody,exchange,identity,
+    fees:x.costs.fees,nowMs:exchange.now,now:()=>exchange.now});
+  const session=createStrikeOwnerSession(pool,{});
+  await session.stop({userId:owner,accountId:"strike-account",action:"STOP"});
+  await session.quiesce?.();
+  const before=await custody.ledger.readAccount();
+  try {
+    assert.equal((await recoverStartedStrikeSessions(pool)).resumed,1);
+    assert.equal(strikeEntriesBlocked("strike-account"),true);
+    assert.equal((await pool.query("SELECT arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0].arm_requested,false);
+    assert.equal(await finalizeStoppedStrikeSession(pool,owner,"strike-account"),false);
+    assert.deepEqual(await custody.ledger.readAccount(),before);
+    assert.equal(exchange.posts.length,1);
+  } finally {await session.quiesce?.();}
+});
+
+test("settled trading balance keeps open debits pending and books a win or loss once", async t => {
+  assert.deepEqual(settledTradingBalanceProjection("33827300","-18799600","1"),
+    {settledTradingBalanceCents:5262,settledTradingBalanceMicros:"52626900",pendingTradeCount:1});
+  assert.equal(settledTradingBalanceProjection("63827300","0","0").settledTradingBalanceMicros,"63827300");
+  assert.equal(settledTradingBalanceProjection("invalid","0","0").settledTradingBalanceMicros,null);
+  for(const win of [true,false])await t.test(win?"win":"loss",async()=>{
+    await seed();const x=fixture(),exchange=new FixtureExchange(x.costs.fees);
+    const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+    const view=async(owner="11111111-1111-4111-8111-111111111111")=>{
+      const row=(await pool.query("SELECT a.cash_micros::text,settled_display.* FROM public.v13_production_account a "+
+        settledTradingBalanceJoinSql()+" WHERE a.owner_user_id=$1::uuid",[owner])).rows[0];
+      return row?settledTradingBalanceProjection(row.cash_micros,row.pending_trade_cash_delta_micros,row.pending_trade_count):null;
+    };
+    const before=await view();
+    await runStrikePostgresCycle({snapshot:x,implementationHash:implementation,custody,exchange,identity,
+      fees:x.costs.fees,nowMs:exchange.now,now:()=>exchange.now});
+    assert.equal((await view())?.settledTradingBalanceMicros,before?.settledTradingBalanceMicros);
+    assert.equal((await view())?.pendingTradeCount,1);
+    assert.equal(await view("22222222-2222-4222-8222-222222222222"),null);
+    assert.notEqual((await custody.ledger.readAccount()).cash_micros,before?.settledTradingBalanceMicros);
+    const held=await custody.held();assert.ok(held);
+    const payout=win?BigInt(held.quantity_hundredths)*10_000n:0n;
+    exchange.now+=1000;exchange.cash+=payout;exchange.positions=[];
+    exchange.settlements.push({id:"balance-payout",market:held.market,side:held.side,
+      result:win?held.side:held.side==="YES"?"NO":"YES",quantityHundredths:held.quantity_hundredths,
+      payoutMicros:String(payout),feeMicros:"0",occurredAtMs:exchange.now});
+    await custody.reconcile(await exchange.snapshot(),exchange.now);
+    const completed=await view();
+    assert.equal(completed?.pendingTradeCount,0);
+    assert.equal(completed?.settledTradingBalanceMicros,String(exchange.cash));
+    await custody.reconcile(await exchange.snapshot(),exchange.now);
+    assert.deepEqual(await view(),completed);
+  });
+});
+
+
+test("an immediate STOP then START waits for the old loop instead of returning worker unavailable",async()=>{
+ await seed();const owner="11111111-1111-4111-8111-111111111111",session=createStrikeOwnerSession(pool);
+ try{
+  for(let i=0;i<3;i++){
+   const result=await session.start({userId:owner,accountId:"strike-account",action:"START"});
+   assert.equal(result.ok,true,result.reason);
+   assert.equal(session.isScheduled(owner,"strike-account"),true);
+   const stopped=await session.stop({userId:owner,accountId:"strike-account",action:"STOP"});
+   assert.equal(stopped.workerStopped,true);assert.equal(stopped.managingExposure,false);
+  }
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM public.v13_production_intent")).rows[0].n,0);
+ }finally{await session.quiesce?.();}
+});
+
+test("one owner's cycle failure cannot skip or label another owner's completed observation",async()=>{
+ await seed();const x=fixture(),owner="11111111-1111-4111-8111-111111111111";
+ const other="22222222-2222-4222-8222-222222222222";
+ const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+ let observed=0;
+ const result=await runStrikeWorkerCycle({now:()=>x.market.settlement.nowMs,
+  accounts:async()=>[{ownerId:other,accountId:"failing-account",policyHash:scope.policyHash},
+    {ownerId:owner,accountId:"strike-account",policyHash:scope.policyHash}],
+  custody:account=>{if(account.accountId==="failing-account")throw Error("isolated_account_read_failed");return custody;},
+  observe:async()=>{observed++;return {ok:false,reason:"HISTORY_INCOMPLETE",market:ticker};},
+  settle:async()=>{throw Error("no_settlement_expected");}});
+ assert.equal(observed,1);assert.equal(result.ordersSubmitted,0);
+ assert.equal(strikeAccountMonitor(other,"failing-account")?.lastReason,"strike_cycle_failed");
+ assert.equal(strikeAccountMonitor(owner,"strike-account")?.lastReason,"history_incomplete");
+});
+
+test("cold STOP does not require the former entry policy to remain approved",async()=>{
+ await seed();const owner="11111111-1111-4111-8111-111111111111",session=createStrikeOwnerSession(pool,{});
+ await pool.query("UPDATE public.v13_live_money_policy SET state='DRAFT' WHERE id='strike-policy'");
+ const before=(await pool.query("SELECT cash_micros::text,reserved_micros::text FROM public.v13_production_account WHERE id='strike-account'")).rows[0];
+ const result=await session.stop({userId:owner,accountId:"strike-account",action:"STOP"});
+ assert.equal(result.workerStopped,true);assert.equal(result.managingExposure,false);
+ assert.equal((await pool.query("SELECT state FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0].state,"released");
+ assert.deepEqual((await pool.query("SELECT cash_micros::text,reserved_micros::text FROM public.v13_production_account WHERE id='strike-account'")).rows[0],before);
 });

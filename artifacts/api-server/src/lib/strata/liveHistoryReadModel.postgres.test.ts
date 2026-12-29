@@ -31,6 +31,8 @@ before(async()=>{
  await pool.query(readFileSync("../../lib/db/drizzle/0050_strata_live_decision_history.sql","utf8"));
  // The exact live-history read model requires historical owner selection evidence.
  // Disposable fixture creates only the read columns; production migrations own the actual table.
+ await pool.query(`CREATE TABLE private.strata_strike_v4_live_source(
+  id uuid PRIMARY KEY,execution_account_id text,owner_user_id uuid,market_ticker text,original_evidence jsonb)`);
  await pool.query(`CREATE TABLE private.strata_protective_exit_local_no_send(
   reservation_id uuid PRIMARY KEY,owner_user_id uuid NOT NULL,execution_account_id text NOT NULL,
   client_order_id text NOT NULL,market_ticker text NOT NULL,reducing_side text NOT NULL,reason text NOT NULL,
@@ -675,4 +677,41 @@ test("STRIKE V4.1 waiting reports PASS consistently without rewriting history or
  const financialAfter=(await readLiveHistory(owner,{})).summary;
  for(const key of ["submittedOrders","fills","netPnlMicros","feeMicros"] as const)
   assert.equal(financialAfter[key],financialBefore[key]);
+});
+
+
+test("STRIKE ledger history uses its retained entry identity, source facts and exact stake",async()=>{
+ const id="40000000-0000-4000-8000-000000000004",market="KXBTC15M-STRIKE-HISTORY";
+ const source={strategyId:"strike-quantitative-v4",version:"4.1.1",parameterHash:STRIKE_PARAMETER_HASH,
+  implementationHash:"b".repeat(64),snapshot:{risk:{stakeLimit:"20000000"},
+   market:{settlement:{targetUsd:"49064.48",openMs:now-900000,closeMs:now,ticks:[{priceUsd:"49018.81"}]}}}};
+ const decision={strategyId:source.strategyId,version:source.version,parameterHash:source.parameterHash,
+  source:{bot_strategy_id:source.strategyId,strike_source_id:id,evaluated_at:new Date(now-1000).toISOString()}};
+ await pool.query("INSERT INTO public.v13_production_intent (id,account_id,market,side,kind,state,terminal,created_at,filled_hundredths,exchange_order_id,decision,request,policy_hash) VALUES($1,'account-a',$2,'NO','ENTRY','TERMINAL',true,$3,3000,'strike-history-order',$4,'{\"limitMicros\":610000}','policy-hash')",
+ [id,market,new Date(now-1000),decision]);
+ await pool.query("INSERT INTO private.strata_strike_v4_live_source VALUES($1,'account-a',$2,$3,$4)",[id,A,market,source]);
+ const page=await readLiveHistory(owner,{market,recordType:"LEDGER_INTENT"});
+ assert.equal(page.rows.length,1);const row=page.rows[0]!;
+ assert.equal(row.strategy_version,"4.1.1");
+ assert.equal(row.details.strategyParameterHash,STRIKE_PARAMETER_HASH);
+ assert.equal(row.details.sourceProvenance,"STRIKE_LIVE_SOURCE");
+ assert.equal(Number(row.details.configuredStakeCents),2000);
+ assert.equal(row.details.btcPrice,"49018.81");assert.equal(row.details.target,"49064.48");
+ assert.equal(row.details.releaseSha,null,"missing historical release identity stays unavailable");
+ assert.equal(row.details.directSourceId,id);
+ assert.equal((await readLiveHistory({subject:B,role:"STANDARD"},{market})).rows.length,0);
+ // A mismatched owner can never contribute evidence to a ledger row.
+ await pool.query("UPDATE private.strata_strike_v4_live_source SET owner_user_id=$2 WHERE id=$1",[id,B]);
+ const mismatched=(await readLiveHistory(owner,{market,recordType:"LEDGER_INTENT"})).rows[0]!;
+ assert.equal(mismatched.details.sourceProvenance,"HISTORICAL_LEDGER_INTENT");
+ assert.equal(mismatched.details.btcPrice,null);
+ assert.equal(mismatched.strategy_version,"4.1.1","ledger identity never falls back to the Champion policy");
+ // The production source primary key is UUID. Invalid legacy JSON must not
+ // throw a UUID cast error or make every history page unavailable.
+ await pool.query("UPDATE private.strata_strike_v4_live_source SET owner_user_id=$2 WHERE id=$1",[id,A]);
+ await pool.query("UPDATE public.v13_production_intent SET decision=jsonb_set(decision,'{source,strike_source_id}',to_jsonb($2::text)) WHERE id=$1",[id,"invalid-source-id"]);
+ const malformed=(await readLiveHistory(owner,{market,recordType:"LEDGER_INTENT"})).rows[0]!;
+ assert.equal(malformed.details.sourceProvenance,"HISTORICAL_LEDGER_INTENT");
+ assert.equal(malformed.details.btcPrice,null);
+ assert.equal(malformed.strategy_version,"4.1.1");
 });
