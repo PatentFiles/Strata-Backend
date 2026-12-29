@@ -29,6 +29,32 @@ def reference(channel='cfbenchmarks_value_5hz',t=OPEN,seq=1,sid=2):
              'source_ts_ms':t,'value_usd':'50000.00000000','subaccount':'NEVER_RETAIN'}}
 
 class CaptureTests(unittest.TestCase):
+    def test_receipt_gap_without_source_or_sequence_gap(self):
+        for channel, cadence, limit in [(c.CHANNELS[0],1000,1500),(c.CHANNELS[1],200,1000)]:
+            for interval in (limit,limit+1):
+                with self.subTest(channel=channel,interval=interval):
+                    cursor=c.StreamCursor()
+                    def observe(seq,elapsed):
+                        source=OPEN+cadence*(seq-1)
+                        return cursor.check(c.public_reference(reference(channel,source,seq)),channel,OPEN+20+elapsed)
+                    self.assertFalse(observe(1,0))
+                    self.assertEqual(observe(2,interval),interval>limit)
+                    self.assertFalse(observe(3,max(interval,2*cadence)))
+    def test_receipt_history_is_subscription_and_connection_local(self):
+        cursor=c.StreamCursor()
+        slow,fast=c.CHANNELS[:2]
+        self.assertFalse(cursor.check(c.public_reference(reference(slow,OPEN,1,1)),slow,OPEN+5))
+        self.assertFalse(cursor.check(c.public_reference(reference(fast,OPEN+1800,1,2)),fast,OPEN+1810))
+        self.assertTrue(cursor.check(c.public_reference(reference(slow,OPEN+1000,2,1)),slow,OPEN+1811))
+        self.assertFalse(cursor.check(c.public_reference(reference(fast,OPEN+2000,2,2)),fast,OPEN+2010))
+        self.assertFalse(c.StreamCursor().check(c.public_reference(reference(slow,OPEN+5000,1,1)),slow,OPEN+5010))
+    def test_receipt_guard_keeps_provider_and_stale_checks(self):
+        cursor=c.StreamCursor()
+        slow=c.CHANNELS[0]
+        self.assertFalse(cursor.check(c.public_reference(reference(slow,OPEN,1,1)),slow,OPEN+1200))
+        self.assertTrue(cursor.check(c.public_reference(reference(slow,OPEN+2000,2,1)),slow,OPEN+2010))
+        with self.assertRaisesRegex(c.CaptureError,'REFERENCE_CLOCK_INVALID'):
+            cursor.check(c.public_reference(reference(slow,OPEN+3000,3,1)),slow,OPEN+6001)
     def test_scout11_plan_requires_both_modes_and_explicit_selection(self):
         p={**plan(), 'feeModes':['REVIEWED','DURABLE'], 'scoutChallengerUsd':11}
         self.assertEqual(c.validate_plan(p),p)
@@ -97,6 +123,39 @@ class CaptureTests(unittest.TestCase):
             with self.assertRaises(c.CaptureError):c.base.allowed_get(path)
 
 class AsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_passive_file_io_drains_cancel_and_propagates_disk_errors(self):
+        import threading
+        from passive_io import file_operation, write_line
+        loop=asyncio.get_running_loop()
+        started=asyncio.Event()
+        finish=threading.Event()
+        def blocked():
+            loop.call_soon_threadsafe(started.set)
+            if not finish.wait(3):
+                raise TimeoutError('test worker not released')
+            raise OSError('test flush failure')
+        task=asyncio.create_task(file_operation(blocked))
+        try:
+            await asyncio.wait_for(started.wait(),2)
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+        finally:
+            finish.set()
+        with self.assertRaisesRegex(OSError,'test flush failure'):
+            await task
+        with self.assertRaisesRegex(OSError,'short observation write'):
+            await file_operation(write_line,types.SimpleNamespace(write=lambda line:0),'event')
+    async def test_passive_file_io_preserves_order_and_flush(self):
+        from passive_io import file_operation, write_line
+        calls=[]
+        def append(line):
+            calls.append(line)
+            return len(line)
+        stream=types.SimpleNamespace(write=append,flush=lambda:calls.append('flush'))
+        for line in ('first','second'):
+            await file_operation(write_line,stream,line)
+        self.assertEqual(calls,['first','flush','second','flush'])
     async def test_existing_journal_has_original_byte_hash_and_exclusive_creation(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'captured.ndjson';journal=c.Journal(path)

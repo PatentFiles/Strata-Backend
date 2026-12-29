@@ -22,6 +22,14 @@ The handoff did not prescribe an add-on price ceiling or runtime observation cad
 
 ## Evidence and data gaps
 
+The recorder checks adjacent source and application receipt timestamps per
+reference subscription. When either interval exceeds 1,500 ms at 1 Hz or
+1,000 ms at 5 Hz, the recorder emits a channel-specific GAP before preserving
+the original reference. Readiness still requires a fresh sequential observation.
+Sequence, stale-data, book and fee checks remain independent. Compare intervals
+within each clock. A WebSocket dequeue timestamp cannot isolate network delay
+from local scheduling.
+
 Both `cfbenchmarks_value` (roughly 1 Hz) and `cfbenchmarks_value_5hz` must carry authenticated BRTI identity and agreeing raw/parsed source values. Original provider, relay, sending, local receipt and ingestion timestamps are retained. Each subscription has its own SID/sequence and provider clock. The collector retains no auth headers, key-list response, private order IDs or arbitrary upstream text.
 
 The 1-Hz `last_60s_windowed_average_15min` is distinct from the trailing `avg_60s_data`. Its final-minute window is `(close − 60 seconds, close]`; the boundary tick is excluded and the close tick included. Replay verifies the original published count/window against separately received one-second samples before using the running estimate. A missing earlier sample cannot be repaired by a later price, the 5-Hz feed, REST history or Coinbase.
