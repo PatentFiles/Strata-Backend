@@ -31,6 +31,28 @@ async function main() {
     let check=managed?await serviceReadiness(db,config.scope):await preflight(db,config.scope);
     console.info(JSON.stringify(managed?{...check,reviewRecorded:false,executionAuthority:"NONE"}:{ok:check.ok,reason:check.reason,reviewRecorded:false,executionAuthority:"NONE"}));
     if (!check.ok) { process.exitCode=1; return; }
+    const allowStandby=process.env.STRATA_DIRECT_PRIVATE_STANDBY_ENABLED==="true";
+    if(mode==="--service-preflight"&&process.env.STRATA_DIRECT_HELD_CASH_SHA!==undefined){
+      // Healthy infrastructure alone cannot admit a held editor deployment.
+      // Read only. Never load a writer, start a listener or rebind custody here.
+      const ownerReady="ownerReviewReady" in check && check.ownerReviewReady===true &&
+        "ownerReviewReason" in check && check.ownerReviewReason==="issuer_preflight_only";
+      // An explicit private standby selection admits only the health host.
+      // All image, configuration and database checks still apply to it.
+      const standby=allowStandby && "ownerReviewReady" in check && waitingForCustody(check);
+      if(flexConnection||(!ownerReady&&!standby)||
+          process.env.STRATA_DIRECT_HELD_CASH_ENABLED!=="true"||
+          process.env.STRATA_DIRECT_HELD_CASH_SHA!==b.issuerRevision||
+          process.env.STRATA_DIRECT_OWNER_REVIEW_ENABLED!=="true"||
+          !process.env.STRATA_DIRECT_OWNER_PUBLISHABLE_KEY){
+        console.error("private_held_preflight_refused");
+        process.exitCode=1;
+      }else if(standby){
+        console.info(JSON.stringify({event:"direct_review_standby_preflight",ownerReviewReady:false,
+          portalReady:false,heldEditorReady:false,executionAuthority:"NONE",tradingAuthorized:false}));
+      }
+      return;
+    }
     if(flexConnection){
       const dedicated=new Pool(flexConnection.poolConfig);
       dedicated.on("error",()=>console.error("flex_owner_readiness_connection_closed"));
@@ -49,7 +71,7 @@ async function main() {
       process.env.STRATA_DIRECT_HELD_CASH_ENABLED!=="true"||process.env.STRATA_DIRECT_HELD_CASH_SHA!==b.issuerRevision))
       throw Error("private_held_service_not_ready");
     if(held && 'ownerReviewReady' in check && check.ownerReviewReady!==true){
-      if(!waitingForCustody(check))throw Error('private_held_service_not_ready');
+      if(!allowStandby||!waitingForCustody(check))throw Error('private_held_service_not_ready');
       const stopping=new AbortController();
       const stop=()=>stopping.abort();
       process.once('SIGTERM',stop);
@@ -66,7 +88,8 @@ async function main() {
       }
     }
     // Never construct the writer or portal without verified current scope.
-    if(held&&(!check.ok||!('ownerReviewReady' in check)||check.ownerReviewReady!==true))
+    if(held&&(!check.ok||!('ownerReviewReady' in check)||check.ownerReviewReady!==true||
+        !('ownerReviewReason' in check)||check.ownerReviewReason!=='issuer_preflight_only'))
       throw Error('private_held_service_not_ready');
     // The launcher's separate manifest check covers this fixed sibling artifact.
     // The one-shot and ordinary owner service never load the stake writer.
