@@ -23,7 +23,9 @@ test('recorder stores public observations without credentials or orders', async 
   assert.equal(saved.records.some(row => row.kind === 'BRTI' && row.missing), true);
   assert.equal(saved.markets[0].floorStrike, 100000);
   assert.equal(saved.missing.brti, true);
-  assert.equal(saved.records.some(row => row.kind === 'DECISION' && row.missing), true);
+  assert.equal(saved.collectionMode, 'PUBLIC_MARKET_DATA_ONLY');
+  assert.equal(saved.records.some(row => row.kind === 'DECISION'), false);
+  assert.equal(saved.records.some(row => row.cash != null || row.stakeLimit != null), false);
   assert.equal(saved.ordersSubmitted, 0);
   const book = saved.records.find(row => row.kind === 'ORDERBOOK');
   assert.equal(book.yesBid, 0.4);

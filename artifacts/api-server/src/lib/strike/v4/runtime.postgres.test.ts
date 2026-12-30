@@ -198,6 +198,13 @@ test("authorized disposable postgres lifecycle reserves, fills, reconciles and r
   const intent = await custody.intent(entry.intentId!);
   assert.equal(intent?.terminal, true);
   assert.match(intent!.client_order_id, /^v13p-/);
+  const audit = (await pool.query("SELECT decision->'economics' AS audit FROM v13_production_intent WHERE id=$1", [entry.intentId])).rows[0].audit;
+  assert.deepEqual(audit, evaluate(x, implementation).decisionEconomics);
+  // A second evaluation constructed before the fill cannot override a locked position.
+  await assert.rejects(() => runStrikePostgresCycle({ snapshot:x, implementationHash:implementation,
+    custody,exchange,identity,fees:x.costs.fees,nowMs:x.market.settlement.nowMs,now:()=>x.market.settlement.nowMs }),
+    /strike_open_exposure/);
+  assert.equal(exchange.posts.length,1);
   x.risk.held = { ...scope, strategyId: "strike-quantitative-v4", parameterHash: PARAMETER_HASH, market: ticker,
     side: position.side, centicontracts: Number(position.quantity_hundredths) };
   x.risk.cash = account.cash_micros;
@@ -218,11 +225,19 @@ test("authorized disposable postgres lifecycle reserves, fills, reconciles and r
   x.costs.fees = { ...feeBody, verifiedAtMs: exchange.now, validUntilMs: exchange.now + 5000, termsDigest: feeTermsDigest({ ...feeBody, verifiedAtMs: exchange.now, validUntilMs: exchange.now + 5000 }) };
   x.assumptions.observedMs = exchange.now;
   x.assumptions.receivedMs = exchange.now;
+  // A forced reversal exercises the actual strategy-to-custody SELL path.
+  for (const tick of x.market.settlement.ticks) tick.priceUsd = position.side === "YES" ? "99700" : "100300";
   const exitEval = evaluate(x, implementation);
+  assert.equal(exitEval.intent?.action, "SELL");
   if (exitEval.intent?.action === "SELL") {
     const exit = await runStrikePostgresCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
       fees: x.costs.fees, parentId: position.id, nowMs: exchange.now, now: () => exchange.now });
     assert.equal(exit.submitted, true);
+    const sale = (await pool.query("SELECT decision->'economics' AS audit FROM v13_production_intent WHERE id=$1", [exit.intentId])).rows[0].audit;
+    assert.deepEqual(sale, exitEval.decisionEconomics);
+    assert.ok(sale.exit && sale.exit.advantageMicros !== null && sale.exit.exitFeesMicros !== null);
+    assert.ok(BigInt(sale.exit.advantageMicros) > BigInt(sale.exit.thresholdMicros));
+    assert.ok(BigInt(sale.exit.exitFeesMicros) > 0n);
   }
   const open = (await pool.query("SELECT quantity_hundredths FROM v13_production_position WHERE account_id='strike-account' AND quantity_hundredths>0")).rows[0];
   if (open) {
@@ -586,7 +601,7 @@ test("running STRIKE worker persists PASS and BLOCKED history even with zero ord
   const rows = (await pool.query(`SELECT outcome, reason_code, strategy_version, facts->>'botId' AS bot_id, facts->>'previousBuffer' AS previous_buffer
     FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
   assert.ok(rows.length >= 5);
-  assert.ok(rows.every(row => row.strategy_version === "4.1.1" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
+  assert.ok(rows.every(row => row.strategy_version === "4.2.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
   assert.ok(rows.some(row => row.reason_code !== "no_intent"));
   assert.ok(rows.some(row => row.reason_code === "brti_unavailable" && row.outcome === "BLOCKED"));
   assert.ok(rows.some(row => row.reason_code === "book_unavailable"));
@@ -706,6 +721,9 @@ test("historical ACK absence keeps evaluation alive, never resubmits, and stays 
   assert.ok(rows.some(row => row.stage === "OBSERVATION" && row.yes_probability !== null));
   assert.ok(rows.some(row => row.recovery_market === "KXBTC15M-26NOV271745-45" && row.current_market === ticker));
   assert.ok(rows.every(row => row.recovery_flag !== "true"));
+  assert.ok(rows.filter(row => row.stage==="OBSERVATION" && row.recovery_market)
+    .every(row => row.reason_code==="reconciliation_pending"),
+    "an outstanding order cannot emit a second qualified entry or exit");
   const preview = await previewAckAbsentRecovery(pool, {
     ownerUserId: "11111111-1111-4111-8111-111111111111", accountId: "strike-account",
     intentId: "b34b4059-27ce-4894-a160-989815657ec9", clientOrderId: "v13p-b34b4059-27ce-4894-a160-989815657ec9",

@@ -1,7 +1,7 @@
 import { dollars, fresh, hash, int } from "../../warren-value/v3/spec";
 import { capital, entries, manage, type Costs, type Risk } from "./economics";
 import { candidates } from "./models";
-import { appendLifecycle, clientOrderId, replayLifecycle, type LifecycleScope, type OrderIntent } from "./lifecycle";
+import { type LifecycleScope, type OrderIntent } from "./lifecycle";
 import { classifyRead, intelligence, type MarketInput } from "./market";
 import { check, digest, PARAMETER_HASH, STRIKE as S } from "./spec";
 
@@ -32,7 +32,7 @@ export function evaluate(x: Snapshot, implementationHash: string) {
   const funds = capital(scope, risk, costs, m, now);
   const yes = entries(m, costs, risk, funds, "YES");
   const no = entries(m, costs, risk, funds, "NO");
-  const exit = risk.held ? manage(m, costs, risk.held) : null;
+  const exit = risk.held ? manage(m, costs, risk.held, risk.stop) : null;
   // Incremental same-side exposure is a new qualification, not an automatic add.
   // Recorded market risk must already include the open position.
   // Fixed stake: no second BUY while a position is held. The remaining
@@ -80,55 +80,11 @@ export function evaluate(x: Snapshot, implementationHash: string) {
       quantity: buy.quantity, expectedNetCents: buy.expectedNetMicros / 10_000 } : {}),
   };
   const { book: _book, ...diagnostics } = m;
-  return { executionAuthority: S.executionAuthority, decisionDigest, intent, observation, estimate, exit,
+  const decisionEconomics = {
+    evaluatedAtMs: now, uncertainty: m.uncertainty, pYes: m.yesProbability, regime: m.regime,
+    entry: buy, exit, previousSaleAtMs: risk.previousSale?.filledAtMs ?? null,
+  };
+  return { executionAuthority: S.executionAuthority, decisionDigest, intent, observation, estimate, exit, decisionEconomics,
     sides: [yes, no], reserveMicros: buy?.reserveMicros ?? "0",
     diagnostics: { ...diagnostics, candidates: candidates(m) }, profitabilityEstablished: false };
-}
-
-// Re-evaluate from the exact, still-current evidence before a simulated claim.
-// A changed snapshot requires a new plan. This is NOT a venue order payload.
-export function claimQuote(x: Snapshot, implementationHash: string, intent: OrderIntent, atMs: number) {
-  const current = evaluate(x, implementationHash);
-  check(current.intent && digest(current.intent) === digest(intent) &&
-    fresh(intent.decisionAtMs, atMs, 0), "decision_changed");
-  const book = intelligence(x.market).book;
-  // Evaluation may use a book up to 1 s old. A claim still requires the book
-  // observed at the claim millisecond, matching the one-ms IOC custody rule.
-  check(book.observedAtMs === atMs, "refresh_book_before_claim");
-  const takeYes = (intent.action === "SELL") === (intent.side === "YES");
-  const ladder = takeYes ? book.yesBids : book.noBids;
-  const sweep = [];
-  let left = intent.centicontracts;
-  for (const l of ladder) {
-    sweep.push({ priceMicros: intent.action === "BUY" ? 1e6 - l.priceMicros : l.priceMicros,
-      centicontracts: l.quantityHundredths });
-    left -= l.quantityHundredths;
-    if (left <= 0) break;
-  }
-  check(left <= 0 && sweep.at(-1)?.priceMicros === intent.priceMicros, "depth_changed");
-  return { bookAtMs: book.observedAtMs, bestOppositeMicros: sweep[0]!.priceMicros, sweep };
-}
-
-/** Single research admission path. No claim can escape the caller's journal,
- * and no response ever contains a signing handle or permission to transmit. */
-export function admit(dir: string, x: Snapshot, implementationHash: string,
-  worker: { holder: string; fence: number }, atMs: number) {
-  const decision = evaluate(x, implementationHash);
-  const { intent } = decision;
-  if (!intent) return { decision, claimed: false };
-  const quote = claimQuote(x, implementationHash, intent, atMs);
-  const client = clientOrderId(x.scope, intent);
-  const event = { holder: worker.holder, fence: worker.fence, atMs };
-  const prior = replayLifecycle(dir, x.scope);
-  if (prior.order?.clientOrderId === client && prior.order.claimedAtMs !== null) return { decision, claimed: false };
-  if (!prior.order) {
-    const plan = appendLifecycle(dir, x.scope, { ...event, type: "PLAN", id: `plan:${client}`, intent,
-      ...(intent.action === "BUY" ? { reserveMicros: decision.reserveMicros } : {}) });
-    if (plan.duplicate && replayLifecycle(dir, x.scope).order?.claimedAtMs !== null) return { decision, claimed: false };
-  } else if (prior.order.clientOrderId !== client || prior.phase !== "PREPARED") {
-    return { decision, claimed: false };
-  }
-  const result = appendLifecycle(dir, x.scope, { ...event, type: "CLAIM", id: `claim:${client}`,
-    clientOrderId: client, ...quote });
-  return { decision, claimed: result.claimed };
 }
