@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rootCertificates } from 'node:tls';
 import type { Pool } from 'pg';
+import { privateReaderDirectory, readerMountRecord } from './readerMount';
 import { trustedPlan, readerPoolConfig, providerBound, mountPrivateReader } from './trustedReaderHost';
 
 const release = {
@@ -156,4 +157,51 @@ test('documented volume name and mount path alone cannot attest a volume UUID', 
   delete env.RAILWAY_VOLUME_ID;
   env.RAILWAY_VOLUME_NAME = 'reader-store';
   assert.throws(() => trustedPlan(env, release), /reader_host_unavailable/);
+});
+
+test('only a distinct, writable mount at the exact reader path passes the Linux record check', () => {
+  const parent = 'pos:\t0\nmnt_id:\t101\n';
+  const child = 'pos:\t0\nmnt_id:\t102\n';
+  const volume = '102 101 8:16 / /fixture rw,nosuid shared:37 - ext4 /dev/example rw,data=ordered';
+  const base = '101 77 0:1 / / rw - overlay overlay rw';
+  const valid = base + '\n' + volume + '\n';
+  assert.equal(readerMountRecord('/fixture', child, parent, valid), '102');
+  for (const table of [
+    '', base, valid + volume, valid + volume.replace('102 ', '201 '),
+    valid.replace('/fixture', '/fixture-sub'), valid.replace('/fixture', '/parent/fixture'),
+    valid.replace('102 101', '102 99'), valid.replace('102 101', '103 101'),
+    valid.replace('rw,nosuid', 'ro,nosuid'), valid.replace('rw,data', 'ro,data'),
+    valid.replace(' - ext4', ' ext4'), valid.replace('8:16', 'bad'),
+  ]) assert.equal(readerMountRecord('/fixture', child, parent, table), null);
+  assert.equal(readerMountRecord('/fixture', parent, parent, valid), null);
+  for (const info of ['', 'mnt_id: fake\n', child + child]) {
+    assert.equal(readerMountRecord('/fixture', info, parent, valid), null);
+    assert.equal(readerMountRecord('/fixture', child, info, valid), null);
+  }
+  for (const path of ['/', '../fixture', '/fixture/', '/fixture/../fixture']) {
+    assert.equal(readerMountRecord(path, child, parent, valid), null);
+  }
+});
+
+test('reader directory requires non-root owner access only', () => {
+  assert.equal(privateReaderDirectory(1001, 1001, 0o40700), true);
+  for (const uid of [0, undefined, 1002]) assert.equal(privateReaderDirectory(uid, 1001, 0o40700), false);
+  assert.equal(privateReaderDirectory(0, 0, 0o40700), false);
+  for (const mode of [0o40750, 0o40701, 0o40777, 0o40500, 0o42700]) {
+    assert.equal(privateReaderDirectory(1001, 1001, mode), false);
+  }
+});
+
+test('missing runtime mount refuses before reading any database or custody configuration', async () => {
+  const env = mock();
+  env.RAILWAY_VOLUME_MOUNT_PATH = '/' + randomUUID();
+  let reads = 0;
+  const probe = new Proxy(env, {
+    get(target, name, receiver) {
+      if (/DB_CA|PASSWORD|PROVISIONING|_KEY$/.test(String(name))) reads++;
+      return Reflect.get(target, name, receiver);
+    },
+  });
+  await assert.rejects(mountPrivateReader(probe, release, {}), /reader_host_unavailable/);
+  assert.equal(reads, 0);
 });

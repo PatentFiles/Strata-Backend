@@ -2,7 +2,7 @@ import {isolatedHostRoles} from './pg17RoleIsolation';
 import { recoveryCatalog } from './readerGapRecovery';
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { X509Certificate } from 'node:crypto';
-import { lstat, realpath } from 'node:fs/promises';
+import { readerMountPin } from './readerMount';
 import { join, resolve } from 'node:path';
 import { bindPrivatePairProbe, socketIdentity } from './privatePairProbe';
 import { reconciledPairScope } from './reconciledPairScope';
@@ -226,6 +226,8 @@ export async function startVerifiedHost(
 
 export async function mountPrivateReader(env: NodeJS.ProcessEnv, build: Identity, gates: Gates) {
   const plan = trustedPlan(env, build);
+  const mount = readerMountPin(plan.root);
+  if (mount === null) return fail();
   const pool = new Pool(readerPoolConfig(plan, env));
   let handedOff = false;
   let stopped = false;
@@ -251,15 +253,7 @@ export async function mountPrivateReader(env: NodeJS.ProcessEnv, build: Identity
   });
   try {
     if (!(await checkHostCatalog(pool, gates))) return fail();
-    const path = plan.root;
-    const dir = await lstat(path);
-    if (
-      !dir.isDirectory() ||
-      dir.uid !== process.getuid?.() ||
-      (dir.mode & 0o077) !== 0 ||
-      (await realpath(path)) !== path
-    )
-      return fail();
+    if (readerMountPin(plan.root) !== mount) return fail();
     const out = await startVerifiedHost(env, plan, pool, remoteJwks(plan.supabaseUrl));
     if (!out.ok) return fail();
     if (closing) {
