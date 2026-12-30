@@ -29,6 +29,7 @@ export function reviewEnvironment(env,manifest,bundle,target){
  assert.ok(env.STRATA_DIRECT_CHAMPION_IOC_V2_ENABLED!=='true'||env.STRATA_DIRECT_OWNER_RUN_ENABLED==='true');
  const held=env.STRATA_DIRECT_HELD_CASH_ENABLED;
  assert.ok(held===undefined||held==='false'||held==='true','invalid_held_selection');
+ if(env.STRATA_C52_OWNER_PORTAL_ENABLED==='true')assert.equal(held,'true','portal_needs_held_editor');
  const supplied=env.STRATA_DIRECT_HELD_CASH_SHA;
  assert.ok(supplied===undefined||(held==='true'&&supplied===b.revision),'conflicting_held_revision');
  if(held==='true'){
@@ -55,14 +56,20 @@ export async function runReview(mode,env=process.env){
  const file=resolve(root,'artifacts/api-server/dist',stem+'.cjs');
  const manifest=JSON.parse(readFileSync(resolve(root,'artifacts/api-server/dist',stem+'-manifest.json'),'utf8'));
  const derived=reviewEnvironment(env,manifest,readFileSync(file),target);
- if(mode==='serve'){
-  assert.equal(env.STRATA_DIRECT_OWNER_REVIEW_ENABLED,'true');
-  if(derived.STRATA_DIRECT_HELD_CASH_SHA){
-   const dir=resolve(root,'artifacts/api-server/dist');
-   verifyHeldModule(manifest,
-    JSON.parse(readFileSync(resolve(dir,'direct-held-private-manifest.json'),'utf8')),
-    readFileSync(resolve(dir,'direct-held-private.cjs')));
+ if(mode==='serve')assert.equal(env.STRATA_DIRECT_OWNER_REVIEW_ENABLED,'true');
+ // Check the private siblings before promoting a held release. Check never
+ // imports either executable. Serve verifies the bytes independently again.
+ if(derived.STRATA_DIRECT_HELD_CASH_SHA){
+  const dir=resolve(root,'artifacts/api-server/dist');
+  const owner=mode==='serve'?manifest:
+    JSON.parse(readFileSync(resolve(dir,'direct-owner-private-manifest.json'),'utf8'));
+  if(mode==='check'){
+   reviewEnvironment(env,owner,readFileSync(resolve(dir,'direct-owner-private.cjs')),'private-owner');
+   assert.deepEqual(owner.build,manifest.build);
   }
+  verifyHeldModule(owner,
+   JSON.parse(readFileSync(resolve(dir,'direct-held-private-manifest.json'),'utf8')),
+   readFileSync(resolve(dir,'direct-held-private.cjs')));
  }
  console.log(JSON.stringify({event:'direct_review_runtime_source',revision:manifest.build.revision,tree:manifest.build.tree,
   sourceDigest:manifest.build.sourceSha256,target,fixedCommitPin:false,executionAuthority:'NONE',workerStarted:false}));

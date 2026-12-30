@@ -7,10 +7,11 @@ import {
   buildMarketInput, executableBookPrices, fetchPublicMarket, recentBrtiGapsIncomplete, type BrtiTick,
 } from "./marketFeed";
 import { strikeImplementationHash } from "./implementationIdentity";
-import { openStrikeOwnedExchange } from "./ownedExchange";
+import { openStrikeOwnedExchange, strikeHistoryFailureFacts } from "./ownedExchange";
 import type {StrikeMarketJsonReader} from "./authenticatedMarketRead";
 import { strikeEntriesBlocked, strikeScheduledAccounts, finalizeStoppedStrikeSession } from "./ownerSession";
 import { approvedStrikeStakeMicros } from "./stakeBudget";
+import { STRIKE_FILL_HISTORY_HOLD } from "./fillHistoryRecovery";
 import type { Snapshot } from "./engine";
 import type { StrikeWorkerAccount, StrikeWorkerHost, StrikeWorkerObservation } from "./worker";
 import {
@@ -57,11 +58,21 @@ function refusal(reason: string, market: {
 /** Production host evaluates the same STRIKE core as the recorder. BRTI samples
  * come from the independent rolling buffer. Missing fees, books, or BRTI abstain.
  * No Coinbase substitution. ARM/START/STOP never clear genuine market history. */
-export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env, exchangeFor?: (account: StrikeWorkerAccount) => Promise<{ exchange: Exchange; identity: Identity; readJson?: StrikeMarketJsonReader } | null>): StrikeWorkerHost {
+export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env, exchangeFor?: (account: StrikeWorkerAccount) => Promise<{ exchange: Exchange; identity: Identity; readJson?: StrikeMarketJsonReader } | null>, clock: () => number = Date.now): StrikeWorkerHost {
+  const recoveryReads = new Map<string, { nextAtMs: number; failures: number; pending: boolean; reason: string;
+    session: ReturnType<typeof strikeScheduledAccounts>[number] | undefined; facts?: Record<string, number|string|boolean|null> }>();
+  const evidenceRetries = new Map<string, { nextAtMs: number; failures: number; reason: string; facts: Record<string, number|string|boolean|null>; session: ReturnType<typeof strikeScheduledAccounts>[number] | undefined }>();
+  const boundExchange = async (account: StrikeWorkerAccount) => exchangeFor
+    ? exchangeFor(account)
+    : openStrikeOwnedExchange(pool, account.accountId, account.ownerId)
+      .then(exchange => exchange ? { exchange, identity: exchange.identity, readJson: exchange.readMarketJson } : null);
   return {
-    now: () => Date.now(),
+    now: () => clock(),
     async accounts() {
       const scheduled = strikeScheduledAccounts();
+      const activeKeys=new Set(scheduled.map(s=>s.ownerId+":"+s.accountId));
+      for(const key of recoveryReads.keys())if(!activeKeys.has(key))recoveryReads.delete(key);
+      for(const key of evidenceRetries.keys())if(!activeKeys.has(key))evidenceRetries.delete(key);
       if (!scheduled.length) return [];
       try {
         const rows = (await pool.query(`SELECT s.execution_account_id, s.owner_user_id::text, p.policy_hash
@@ -78,15 +89,65 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
     custody(account) {
       return new PostgresStrikeCustody(pool, account.accountId, account.policyHash);
     },
-    completeStop(account, custody) {
-      return finalizeStoppedStrikeSession(custody.pool, account.ownerId, account.accountId);
+    async recoverAccount(account, custody) {
+      const current = await custody.ledger.readAccount();
+      const session = strikeScheduledAccounts().find(s => s.accountId === account.accountId && s.ownerId === account.ownerId);
+      const stopping = session?.stoppingEntries === true;
+      if (!stopping && !current.blocked_reason) {
+        recoveryReads.delete(account.ownerId + ":" + account.accountId);
+        return null;
+      }
+      if (current.kill_switch) return { reason: "KILL" };
+      if (current.blocked_reason && current.blocked_reason !== STRIKE_FILL_HISTORY_HOLD)
+        return { reason: "ACCOUNT_HOLD", facts: { refusalReason: current.blocked_reason } };
+      const key = account.ownerId + ":" + account.accountId;
+      const previous = recoveryReads.get(key);
+      const at = clock();
+      if (previous && previous.session === session && at < previous.nextAtMs && (!current.blocked_reason || previous.pending)) {
+        return previous.pending
+          ? { reason: "ACCOUNT_RECONCILIATION_PENDING", facts: { ...previous.facts, refusalReason: previous.reason, nextRetryAtMs: previous.nextAtMs } }
+          : null;
+      }
+      try {
+        const bound = await boundExchange(account);
+        if (!bound) throw new Error("owner_exchange_unavailable");
+        const snapshot = await bound.exchange.snapshot(bound.identity, 0);
+        await custody.reconcile(snapshot, clock());
+        recoveryReads.set(key, { nextAtMs: clock() + 5_000, failures: 0, pending: false, reason: "reconciled", session });
+        return null;
+      } catch (error) {
+        const failures = Math.min(5, (previous?.failures ?? 0) + 1);
+        const reason = error instanceof Error && /^[a-z][a-z0-9_]{0,127}$/.test(error.message)
+          ? error.message : "signed_account_reconciliation_unavailable";
+        recoveryReads.set(key, { nextAtMs: clock() + Math.min(30_000, 1_000 * 2 ** failures),
+          failures, pending: true, reason, session, facts: strikeHistoryFailureFacts(error) });
+        return { reason: "ACCOUNT_RECONCILIATION_PENDING", facts: { ...strikeHistoryFailureFacts(error), refusalReason: reason, nextRetryAtMs: recoveryReads.get(key)!.nextAtMs } };
+      }
+    },
+    async completeStop(account, custody) {
+      // An in-memory successful read is never restored after a restart. The
+      // first recovery cycle must obtain fresh signed history again.
+      const key = account.ownerId + ":" + account.accountId;
+      const proof = recoveryReads.get(key);
+      const session = strikeScheduledAccounts().find(s => s.accountId === account.accountId && s.ownerId === account.ownerId);
+      // Every newer STOP, restart or expired read needs its own fresh proof.
+      if (!proof || proof.pending || proof.session !== session || clock() >= proof.nextAtMs) return false;
+      const completed = await finalizeStoppedStrikeSession(custody.pool, account.ownerId, account.accountId);
+      if (completed) recoveryReads.delete(key);
+      return completed;
     },
     async observe(account, nowMs): Promise<StrikeWorkerObservation> {
       const implementationHash = strikeImplementationHash();
       if (!implementationHash) return { ok: false, reason: "IMPLEMENTATION_HASH_UNAVAILABLE", market: null };
-      const bound = exchangeFor
-        ? await exchangeFor(account)
-        : await openStrikeOwnedExchange(pool, account.accountId, account.ownerId).then(exchange => exchange ? { exchange, identity: exchange.identity, readJson: exchange.readMarketJson } : null);
+      const retryKey = account.ownerId + ":" + account.accountId;
+      const session = strikeScheduledAccounts().find(s => s.accountId === account.accountId && s.ownerId === account.ownerId);
+      const previous = evidenceRetries.get(retryKey);
+      // Back off failed signed-history reads, never reuse a snapshot as order
+      // authority. Every successful retry starts with fresh exchange evidence.
+      if (previous && previous.session === session && clock() < previous.nextAtMs)
+        return { ok: false, reason: "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE", market: null,
+          facts: { ...previous.facts, refusalStage: "ACCOUNT_HISTORY", refusalReason: previous.reason, nextRetryAtMs: previous.nextAtMs } };
+      const bound = await boundExchange(account);
       if (!bound) return { ok: false, reason: "OWNER_EXCHANGE_UNAVAILABLE", market: null };
       const custody = new PostgresStrikeCustody(pool, account.accountId, account.policyHash);
       const held = await custody.held();
@@ -96,15 +157,20 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       // before the market-rollover branch can reach the normal reconciler.
       let economicEvidence: StrikeEconomicEvidence | undefined;
       try {
-        economicEvidence = await custody.captureEconomicEvidence(bound.exchange, bound.identity, account.ownerId, () => Date.now());
+        economicEvidence = await custody.captureEconomicEvidence(bound.exchange, bound.identity, account.ownerId, () => clock());
+        evidenceRetries.delete(retryKey);
       } catch (error) {
         const code = error instanceof Error && /^[a-zA-Z][a-zA-Z0-9_]{0,127}$/.test(error.message)
           ? error.message : "signed_account_lookup_failed";
+        const failures = Math.min(5, (previous && previous.session === session ? previous.failures : 0) + 1);
+        const facts = strikeHistoryFailureFacts(error);
+        const nextAtMs = clock() + Math.min(30_000, 1_000 * 2 ** failures);
+        evidenceRetries.set(retryKey, { nextAtMs, failures, reason: code, facts, session });
         return { ok: false, reason: "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE", market: held?.market ?? null,
-          facts: { refusalStage: "ACCOUNT_HISTORY", refusalReason: code } };
+          facts: { ...facts, refusalStage: "ACCOUNT_HISTORY", refusalReason: code, nextRetryAtMs: nextAtMs } };
       }
       const market = await fetchPublicMarket(globalThis.fetch,{readJson:bound.readJson});
-      const observedAt = Date.now();
+      const observedAt = clock();
       if (held && (!market.ok || market.ticker !== held.market)) {
         return {
           ok: true, marketFinal: true, implementationHash, exchange: bound.exchange, identity: bound.identity,
@@ -125,9 +191,16 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       });
       if (!built.ok) return refusal(built.reason, market, observedAt, "SNAPSHOT");
       const accountRow = (await pool.query(`SELECT a.cash_micros::text, a.reserved_micros::text, a.execution_enabled, a.kill_switch,
-          a.fee_artifact_digest, p.max_entry_stake_cents, p.max_entry_all_in_cents, p.policy_hash
+          a.fee_artifact_digest, p.max_entry_stake_cents, p.max_entry_all_in_cents, p.policy_hash,
+          (SELECT jsonb_build_object('market', i.market, 'side', i.side,
+                    'filledAtMs', floor(extract(epoch FROM e.occurred_at)*1000)::bigint)
+            FROM v13_production_intent i JOIN v13_production_event e
+              ON e.account_id=i.account_id AND e.intent_id=i.id AND e.kind='FILL'
+            WHERE i.account_id=a.id AND i.market=$3 AND i.kind='EXIT' AND i.terminal
+              AND i.filled_hundredths>0 AND i.decision->>'strategyId'=$4
+            ORDER BY e.occurred_at DESC, e.event_id DESC LIMIT 1) AS last_sale
         FROM v13_production_account a JOIN v13_live_money_policy p ON p.id=a.policy_id
-        WHERE a.id=$1 AND a.owner_user_id=$2::uuid`, [account.accountId, account.ownerId])).rows[0];
+        WHERE a.id=$1 AND a.owner_user_id=$2::uuid`, [account.accountId, account.ownerId, market.ticker, STRIKE.id])).rows[0];
       if (!accountRow || !/^[a-f0-9]{64}$/.test(String(accountRow.fee_artifact_digest))) {
         return refusal("FEE_EVIDENCE_UNAVAILABLE", market, observedAt, "FEES");
       }
@@ -147,6 +220,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
         costs: { receivedMs: observedAt, fees, friction: { YES: friction, NO: friction }, feeClass: "quadratic", multiplier: 1, override: false },
         risk: {
           ...scope, observedMs: observedAt, receivedMs: observedAt, cash: String(cash), equity: String(cash), reserved: String(reserved),
+          previousSale: held ? null : accountRow.last_sale ?? null,
           stakeLimit: String(stakeMicros), allocationRemaining: String(allocation), marketRisk: "0", correlatedRisk: "0",
           // Exchange transport validates the actual venue order limits. Here we bound
           // the local strategy by owner-approved cash and a finite contract cap,
@@ -163,7 +237,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
     async settle(_account, custody, observation) {
       const snapshot = await observation.exchange.snapshot(observation.identity, 0);
       if (!snapshot.complete || !snapshot.authenticated) return "SETTLEMENT_EVIDENCE_UNAVAILABLE";
-      await custody.reconcile(snapshot, Date.now());
+      await custody.reconcile(snapshot, clock());
       // A complete history read can precede the venue publishing its payout.
       // Reconciliation success alone does not mean the held trade is complete.
       const held = await custody.held();

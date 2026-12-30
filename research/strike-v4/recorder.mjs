@@ -2,10 +2,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { quoteBook } from './bookQuotes.mjs';
-import { evaluateRecordedMarket } from './decisionCapture.mjs';
 import { RAW_RETENTION_DAYS } from './evidence.mjs';
 
-const KALSHI = 'https://external-api.kalshi.com/trade-api/v2';
+const KALSHI = 'https://external-api-read.kalshi.com/trade-api/v2';
 const COINBASE = 'https://api.exchange.coinbase.com/products/BTC-USD/ticker';
 const sha = value => createHash('sha256').update(value).digest('hex');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -131,7 +130,6 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
     kind: 'MARKET_PAGE', observedMs: started, receivedMs: open.receivedMs, sha256: open.sha256,
     source: open.url, reconstructed: false, ticker: market?.ticker ?? null, openMarkets: selected.length,
   }];
-  let seq = 0;
   for (const row of selected) {
     records.push({
       kind: 'MARKET', ticker: row.ticker, observedMs: open.receivedMs, receivedMs: open.receivedMs,
@@ -153,10 +151,6 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
         executablePriceMethod: quotes.executableMethod,
         yesLiquidityContracts: quotes.yesLiquidityContracts, noLiquidityContracts: quotes.noLiquidityContracts,
         liquidityContracts: quotes.liquidityContracts },
-      evaluateRecordedMarket({
-        root, market: { ticker: row.ticker, openTime: row.open_time, closeTime: row.close_time, floorStrike: row.floor_strike },
-        book: book.json, bookReceivedMs: book.receivedMs, nowMs: now(), seq: ++seq,
-      }),
       { kind: 'TRADES', ticker: row.ticker, observedMs: trades.receivedMs, receivedMs: trades.receivedMs,
         sha256: trades.sha256, source: trades.url, reconstructed: false,
         count: Array.isArray(trades.json.trades) ? trades.json.trades.length : 0,
@@ -190,12 +184,8 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
     records.push({ kind: 'SETTLEMENT', missing: true, reconstructed: false });
   }
   records.push(readBrti(now(), root));
-  if (!selected.length) {
-    records.push({
-      kind: 'DECISION', missing: true, reconstructed: false,
-      reason: 'NO_OPEN_MARKET', ordersSubmitted: 0, financialWrites: 0,
-    });
-  }
+  // Market collection has no balance, policy or trading account. Only
+  // authenticated worker telemetry may supply new STRIKE decisions.
   const receivedMs = now();
   for (const row of records) {
     if (row.observedMs != null) clock(row.observedMs, row.receivedMs ?? receivedMs);
@@ -212,7 +202,7 @@ export async function captureOnce({ root, fetchImpl = fetch, now = Date.now } = 
   const body = {
     schema: 'STRIKE_MARKET_INTELLIGENCE_V1', strategyId: 'strike-quantitative-v4',
     recordedMs: receivedMs, credentialsStored: false, ordersSubmitted: 0, financialWrites: 0,
-    missing,
+    missing, collectionMode: 'PUBLIC_MARKET_DATA_ONLY',
     market: market && {
       ticker: market.ticker, openTime: market.open_time ?? null, closeTime: market.close_time ?? null,
       floorStrike: market.floor_strike ?? null, status: market.status ?? null, result: market.result ?? null,

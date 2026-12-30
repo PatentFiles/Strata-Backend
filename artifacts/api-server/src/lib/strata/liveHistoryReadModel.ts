@@ -1,5 +1,6 @@
 import {pool,type Pool} from "@workspace/db";
 import {attributeHistoryPage} from './historyBotAttribution';
+import {resolveHistorySession} from './historySessions';
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET} from '@workspace/v13-strategy';
 
 // Legacy Champion sources omit bot_strategy_id but seal their exact parameter
@@ -32,11 +33,11 @@ export class LiveHistoryRequestError extends Error {
  constructor(readonly status:400|403,reason:string){super(reason);}
 }
 type Actor={subject:string;role:string|null};
-type Query={scope:"own"|"all";account:string|null;from:string;to:string;status:string|null;direction:string|null;market:string|null;strategy:string|null;reason:string|null;recordType:"LIVE_DECISION"|"LEDGER_INTENT"|null;beforeAt:string|null;beforeId:string|null;limit:number};
+type Query={period:"range"|"all"|"session";sessionId:string|null;scope:"own"|"all";account:string|null;from:string;to:string;status:string|null;direction:string|null;market:string|null;strategy:string|null;reason:string|null;recordType:"LIVE_DECISION"|"LEDGER_INTENT"|null;beforeAt:string|null;beforeId:string|null;limit:number};
 function invalid():never{throw new LiveHistoryRequestError(400,"invalid_live_history_filters");}
 export function parseLiveHistoryQuery(raw:Record<string,unknown>,actor:Actor,now=Date.now(),mode:"screen"|"export"="screen"):Query {
  if(!UUID.test(actor.subject))throw new LiveHistoryRequestError(403,"live_history_owner_required");
- const keys=["scope","account","from","to","status","direction","market","strategy","reason","recordType","cursor","limit"];
+ const keys=["period","sessionId","scope","account","from","to","status","direction","market","strategy","reason","recordType","cursor","limit"];
  if(Object.keys(raw).some(k=>!keys.includes(k)))invalid();
  const get=(k:string,max=200):string|null=>{
   const x=raw[k];
@@ -47,11 +48,13 @@ export function parseLiveHistoryQuery(raw:Record<string,unknown>,actor:Actor,now
  const scope=get("scope")??"own";
  if(scope!=="own"&&scope!=="all")invalid();
  if(scope==="all"&&actor.role!=="ADMIN")throw new LiveHistoryRequestError(403,"administrator_scope_required");
+ const period=get("period")??"range",sessionId=get("sessionId");
+ if(!["range","all","session"].includes(period)||(period==="session"?(!sessionId||!UUID.test(sessionId)):sessionId!==null))invalid();
  const to=get("to")??new Date(now).toISOString();
  if(!Number.isFinite(Date.parse(to)))invalid();
- const from=get("from")??new Date(Date.parse(to)-30*DAY).toISOString();
+ const from=get("from")??new Date(period==="range"?Date.parse(to)-30*DAY:0).toISOString();
  const start=Date.parse(from),end=Date.parse(to);
- if(!Number.isFinite(start)||!Number.isFinite(end)||end<start||(mode==="screen"&&end-start>90*DAY)||start<0||end>now+60000)invalid();
+ if(!Number.isFinite(start)||!Number.isFinite(end)||end<start||(mode==="screen"&&period==="range"&&end-start>90*DAY)||start<0||end>now+60000)invalid();
  const status=get("status"),direction=get("direction"),account=get("account");
  const recordType=get('recordType');
  if(recordType!==null&&!['LIVE_DECISION','LEDGER_INTENT'].includes(recordType))invalid();
@@ -69,7 +72,7 @@ export function parseLiveHistoryQuery(raw:Record<string,unknown>,actor:Actor,now
    beforeAt=v[0];beforeId=v[1];
   }catch{invalid();}
  }
- return {scope:scope as Query["scope"],recordType:recordType as Query["recordType"],account,from:new Date(start).toISOString(),to:new Date(end).toISOString(),
+ return {period:period as Query["period"],sessionId,scope:scope as Query["scope"],recordType:recordType as Query["recordType"],account,from:new Date(start).toISOString(),to:new Date(end).toISOString(),
   status,direction,market:get("market",128),strategy:get("strategy",80),reason:get("reason",128),beforeAt,beforeId,limit};
 }
 
@@ -90,7 +93,11 @@ WITH accounts AS MATERIALIZED (
   CASE WHEN i.kind='EXIT' THEN i.decision->'ownedEvaluation'->'source'
     ELSE i.decision->'source' END AS history_source
  FROM public.v13_production_intent i JOIN accounts a ON a.id=i.account_id
- WHERE i.created_at BETWEEN $4::timestamptz AND $5::timestamptz
+ LEFT JOIN public.v13_production_intent parent_entry ON $16::boolean AND i.kind='EXIT'
+   AND parent_entry.id=i.parent_id AND parent_entry.account_id=i.account_id AND parent_entry.kind='ENTRY'
+ -- Session ownership follows the opening trade, including exits after a reset.
+ WHERE coalesce(parent_entry.created_at,i.created_at) BETWEEN $4::timestamptz AND $5::timestamptz
+ AND ($17::timestamptz IS NULL OR coalesce(parent_entry.created_at,i.created_at)<$17::timestamptz)
  AND ($15::text IS DISTINCT FROM 'LIVE_DECISION')
  AND ($14::text[] IS NULL OR i.id=ANY($14::text[]))
 ), exit_refusals AS MATERIALIZED (
@@ -378,7 +385,7 @@ WITH accounts AS MATERIALIZED (
  SELECT 'decision:'||d.id::text,d.observed_at,${recordedDecisionOutcomeSql('d')},d.reason_code,'LIVE_DECISION',0,0::bigint,NULL::numeric,NULL::numeric,
    d.stage,d.id,d.direction,d.market_ticker,d.strategy_version,d.reason_detail
  FROM private.strata_live_decision_log_v1 d JOIN accounts a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id
- WHERE d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz
+ WHERE d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz AND ($17::timestamptz IS NULL OR d.observed_at<$17::timestamptz)
  ${intentIdsOnly?"AND false":""}
 ), filtered AS NOT MATERIALIZED (
  -- Let PostgreSQL push page limits and narrow aggregate projections through
@@ -419,7 +426,7 @@ WITH accounts AS MATERIALIZED (
     -- index can stop at one page instead of sorting every account's history.
     SELECT d.id,d.observed_at FROM private.strata_live_decision_log_v1 d
     WHERE d.execution_account_id=a.id AND d.owner_user_id=a.owner_user_id
-     AND d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz
+     AND d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz AND ($17::timestamptz IS NULL OR d.observed_at<$17::timestamptz)
      AND ($15::text IS NULL OR $15='LIVE_DECISION')
      AND ($6::text IS NULL OR ${recordedDecisionOutcomeSql('d')}=$6)
      AND ($7::text IS NULL OR d.direction=$7)
@@ -483,18 +490,19 @@ export async function readLiveHistory(actor:Actor,raw:Record<string,unknown>,db:
    const role=await c.query("SELECT role FROM public.profiles WHERE id=$1::uuid",[actor.subject]);
    if(role.rows.length!==1||role.rows[0]?.role!=="ADMIN")throw new LiveHistoryRequestError(403,"administrator_scope_required");
   }
+  const reporting=await resolveHistorySession(c,actor,q);
   const accounts=await c.query(`SELECT a.id,COALESCE(NULLIF(btrim(p.display_name),''),'Unnamed account') AS name
    FROM public.v13_production_account a LEFT JOIN public.profiles p ON p.id=a.owner_user_id
    WHERE a.owner_user_id IS NOT NULL AND a.subaccount=1 AND a.exchange_index=2
    AND ($2::boolean OR a.owner_user_id=$1::uuid) ORDER BY name,a.id LIMIT 1000`,[actor.subject,q.scope==="all"]);
-  const r=await c.query(historySql(),[actor.subject,q.scope==="all",q.account,q.from,q.to,q.status,q.direction,q.market,q.strategy,q.reason,q.beforeAt,q.beforeId,q.limit+1,null,q.recordType]);
+  const r=await c.query(historySql(),[actor.subject,q.scope==="all",q.account,q.from,q.to,q.status,q.direction,q.market,q.strategy,q.reason,q.beforeAt,q.beforeId,q.limit+1,null,q.recordType,q.period==="session",reporting.sessionEnd]);
   const row=r.rows[0];
   if(!row||!Array.isArray(row.rows))throw Error("live_history_projection_unavailable");
   const rows=(row.rows as HistoryPageRow[]).slice(0,q.limit),last=rows.at(-1);
   const attributed=await attributeHistoryPage(c,rows as (HistoryPageRow&{
     account_id:string;record_type:string;reason_code:string|null;details:Record<string,unknown>})[]);
   await c.query("COMMIT");
-  return {version:"LIVE_HISTORY_V1",scope:q.scope,recordType:q.recordType,accounts:accounts.rows,rows:attributed,summary:row.summary,reasons:row.reasons,
+  return {version:"LIVE_HISTORY_V1",period:q.period,session:reporting.session,scope:q.scope,recordType:q.recordType,accounts:accounts.rows,rows:attributed,summary:row.summary,reasons:row.reasons,
    from:q.from,to:q.to,nextCursor:last&&row.rows.length>q.limit?Buffer.from(JSON.stringify([last.observed_at,last.row_id])).toString("base64url"):null,
    coverage:{firstRecordedLiveDecisionAt:row.earliest_recorded_live_decision??null,
     historicalPassesBackfilled:false,complete:false,recordingMode:"bounded_retried_async_live_observation",

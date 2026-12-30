@@ -60,7 +60,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm run typecheck
+      - run: pnpm --dir artifacts/api-server run test:strike-recovery-unit
       - run: node research/strike-v4/run.mjs identity
+      - run: node research/strike-v4/run.mjs active-identity
+      - run: python3 -B -m unittest discover -s research/strike-v4 -p test_archive.py
       - run: node research/strike-v4/run.mjs test
       - run: pnpm --dir artifacts/api-server run test:warren-runtime-isolation
       - name: Install disposable PostgreSQL tools

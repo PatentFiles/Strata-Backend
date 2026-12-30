@@ -1,3 +1,4 @@
+import {retainStrikeStopTask} from "./strikeStopRetention";
 import {lockStopAccount,lockStopOwnerAccounts,readStopExposure} from "./stopExposure";
 import {unresolvedEconomicExposureSQL} from "./economicExitDischargeScope";
 import {
@@ -570,7 +571,8 @@ async function unboundSafety(
       // exposure proof. DISARM must never strand a flat owned lease, nor
       // release an owned worker with a live position or uncertain transport.
       const exposure = !lockedAccounts!.has(String(row.execution_account_id)) ||
-        await readStopExposure(client,String(row.execution_account_id));
+        await readStopExposure(client,String(row.execution_account_id)) ||
+        await retainStrikeStopTask(client,input.authenticatedUserId,row);
       if (row.state === "owned" && exposure) {
         await client.query(HOLD_LEASE_SQL, [row.execution_account_id, input.authenticatedUserId]);
         stillOwned = true;
@@ -682,6 +684,8 @@ async function applyLeaseAction(
     }
     return refused("account_kill_switch");
   }
+  if (stopExposure===false && current && (input.action==="STOP"||input.action==="DISARM"))
+    stopExposure=await retainStrikeStopTask(client,input.account.ownerUserId,current);
   if (input.action === "ARM") return armLease(client, input, current);
   if (input.action === "DISARM") return disarmLease(client, input, current, stopExposure!);
   if (input.action === "STOP") return releaseLease(client, input, current, stopExposure!);

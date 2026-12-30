@@ -198,6 +198,13 @@ test("authorized disposable postgres lifecycle reserves, fills, reconciles and r
   const intent = await custody.intent(entry.intentId!);
   assert.equal(intent?.terminal, true);
   assert.match(intent!.client_order_id, /^v13p-/);
+  const audit = (await pool.query("SELECT decision->'economics' AS audit FROM v13_production_intent WHERE id=$1", [entry.intentId])).rows[0].audit;
+  assert.deepEqual(audit, evaluate(x, implementation).decisionEconomics);
+  // A second evaluation constructed before the fill cannot override a locked position.
+  await assert.rejects(() => runStrikePostgresCycle({ snapshot:x, implementationHash:implementation,
+    custody,exchange,identity,fees:x.costs.fees,nowMs:x.market.settlement.nowMs,now:()=>x.market.settlement.nowMs }),
+    /strike_open_exposure/);
+  assert.equal(exchange.posts.length,1);
   x.risk.held = { ...scope, strategyId: "strike-quantitative-v4", parameterHash: PARAMETER_HASH, market: ticker,
     side: position.side, centicontracts: Number(position.quantity_hundredths) };
   x.risk.cash = account.cash_micros;
@@ -218,11 +225,19 @@ test("authorized disposable postgres lifecycle reserves, fills, reconciles and r
   x.costs.fees = { ...feeBody, verifiedAtMs: exchange.now, validUntilMs: exchange.now + 5000, termsDigest: feeTermsDigest({ ...feeBody, verifiedAtMs: exchange.now, validUntilMs: exchange.now + 5000 }) };
   x.assumptions.observedMs = exchange.now;
   x.assumptions.receivedMs = exchange.now;
+  // A forced reversal exercises the actual strategy-to-custody SELL path.
+  for (const tick of x.market.settlement.ticks) tick.priceUsd = position.side === "YES" ? "99700" : "100300";
   const exitEval = evaluate(x, implementation);
+  assert.equal(exitEval.intent?.action, "SELL");
   if (exitEval.intent?.action === "SELL") {
     const exit = await runStrikePostgresCycle({ snapshot: x, implementationHash: implementation, custody, exchange, identity,
       fees: x.costs.fees, parentId: position.id, nowMs: exchange.now, now: () => exchange.now });
     assert.equal(exit.submitted, true);
+    const sale = (await pool.query("SELECT decision->'economics' AS audit FROM v13_production_intent WHERE id=$1", [exit.intentId])).rows[0].audit;
+    assert.deepEqual(sale, exitEval.decisionEconomics);
+    assert.ok(sale.exit && sale.exit.advantageMicros !== null && sale.exit.exitFeesMicros !== null);
+    assert.ok(BigInt(sale.exit.advantageMicros) > BigInt(sale.exit.thresholdMicros));
+    assert.ok(BigInt(sale.exit.exitFeesMicros) > 0n);
   }
   const open = (await pool.query("SELECT quantity_hundredths FROM v13_production_position WHERE account_id='strike-account' AND quantity_hundredths>0")).rows[0];
   if (open) {
@@ -526,15 +541,17 @@ test("owner START claims lease and a flat cash-depleted account auto-STOPS witho
   assert.equal(started.ok === true && started.workerStarted === true, true, JSON.stringify(started));
   assert.equal(session.isScheduled("11111111-1111-4111-8111-111111111111", "strike-account"), true);
   assert.equal((await pool.query("SELECT state, arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0].state, "owned");
-  // Disposable ledger only: model settled losses reducing spendable funds
-  // below the saved $5 stake; no exchange call, transfer or live order.
-  await pool.query("UPDATE v13_production_account SET cash_micros=4000000,reserved_micros=0 WHERE id='strike-account'");
+  // Disposable funded account below the saved $5 stake. Keep the funding
+  // basis consistent so the final signed cash reconciliation is exercised.
+  await pool.query("UPDATE v13_production_account SET cash_micros=4000000,initial_cash_micros=4000000,reserved_micros=0 WHERE id='strike-account'");
   const priorAuto=(await pool.query("SELECT cash_micros::text,reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
   const didStop=await stopStrikeWhenStakeExhausted(pool,"11111111-1111-4111-8111-111111111111","strike-account");
-  assert.equal(didStop,true,"the worker must release a flat depleted account automatically");
-  const stopped={workerStopped:true,managingExposure:false};
-  assert.equal(stopped.workerStopped, true, JSON.stringify(stopped));
-  assert.equal(stopped.managingExposure, false);
+  assert.equal(didStop,true,"the worker blocks entries immediately");
+  assert.equal(session.isScheduled("11111111-1111-4111-8111-111111111111","strike-account"),true);
+  assert.equal(strikeEntriesBlocked("strike-account"),true);
+  const exchange=new FixtureExchange(fixture().costs.fees);exchange.cash=4_000_000n;
+  const host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+  assert.equal((await runStrikeWorkerCycle(host)).reason,"STOP_COMPLETED");
   assert.equal(session.isScheduled("11111111-1111-4111-8111-111111111111", "strike-account"), false);
   const lease = (await pool.query("SELECT state, arm_requested, account_kill FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0];
   assert.equal(lease.state, "released");
@@ -584,7 +601,7 @@ test("running STRIKE worker persists PASS and BLOCKED history even with zero ord
   const rows = (await pool.query(`SELECT outcome, reason_code, strategy_version, facts->>'botId' AS bot_id, facts->>'previousBuffer' AS previous_buffer
     FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
   assert.ok(rows.length >= 5);
-  assert.ok(rows.every(row => row.strategy_version === "4.1.1" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
+  assert.ok(rows.every(row => row.strategy_version === "4.2.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
   assert.ok(rows.some(row => row.reason_code !== "no_intent"));
   assert.ok(rows.some(row => row.reason_code === "brti_unavailable" && row.outcome === "BLOCKED"));
   assert.ok(rows.some(row => row.reason_code === "book_unavailable"));
@@ -704,6 +721,9 @@ test("historical ACK absence keeps evaluation alive, never resubmits, and stays 
   assert.ok(rows.some(row => row.stage === "OBSERVATION" && row.yes_probability !== null));
   assert.ok(rows.some(row => row.recovery_market === "KXBTC15M-26NOV271745-45" && row.current_market === ticker));
   assert.ok(rows.every(row => row.recovery_flag !== "true"));
+  assert.ok(rows.filter(row => row.stage==="OBSERVATION" && row.recovery_market)
+    .every(row => row.reason_code==="reconciliation_pending"),
+    "an outstanding order cannot emit a second qualified entry or exit");
   const preview = await previewAckAbsentRecovery(pool, {
     ownerUserId: "11111111-1111-4111-8111-111111111111", accountId: "strike-account",
     intentId: "b34b4059-27ce-4894-a160-989815657ec9", clientOrderId: "v13p-b34b4059-27ce-4894-a160-989815657ec9",
@@ -1699,7 +1719,7 @@ test("settled trading balance keeps open debits pending and books a win or loss 
 });
 
 
-test("an immediate STOP then START waits for the old loop instead of returning worker unavailable",async()=>{
+test("an immediate STOP then START waits for signed completion before reusing the loop",async()=>{
  await seed();const owner="11111111-1111-4111-8111-111111111111",session=createStrikeOwnerSession(pool);
  try{
   for(let i=0;i<3;i++){
@@ -1707,7 +1727,12 @@ test("an immediate STOP then START waits for the old loop instead of returning w
    assert.equal(result.ok,true,result.reason);
    assert.equal(session.isScheduled(owner,"strike-account"),true);
    const stopped=await session.stop({userId:owner,accountId:"strike-account",action:"STOP"});
-   assert.equal(stopped.workerStopped,true);assert.equal(stopped.managingExposure,false);
+   assert.equal(stopped.workerStopped,true);assert.equal(stopped.managingExposure,true);
+   const premature=await session.start({userId:owner,accountId:"strike-account",action:"START"});
+   assert.equal(premature.ok,false);assert.equal(premature.reason,"strike_stop_reconciliation_pending");
+   const exchange=new FixtureExchange(fixture().costs.fees);
+   const host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+   assert.equal((await runStrikeWorkerCycle(host)).reason,"STOP_COMPLETED");
   }
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM public.v13_production_intent")).rows[0].n,0);
  }finally{await session.quiesce?.();}
@@ -1734,7 +1759,223 @@ test("cold STOP does not require the former entry policy to remain approved",asy
  await pool.query("UPDATE public.v13_live_money_policy SET state='DRAFT' WHERE id='strike-policy'");
  const before=(await pool.query("SELECT cash_micros::text,reserved_micros::text FROM public.v13_production_account WHERE id='strike-account'")).rows[0];
  const result=await session.stop({userId:owner,accountId:"strike-account",action:"STOP"});
- assert.equal(result.workerStopped,true);assert.equal(result.managingExposure,false);
+ assert.equal(result.workerStopped,true);assert.equal(result.managingExposure,true);
+ const exchange=new FixtureExchange(fixture().costs.fees);
+ const host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+ assert.equal((await runStrikeWorkerCycle(host)).reason,"STOP_COMPLETED");
  assert.equal((await pool.query("SELECT state FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0].state,"released");
+ await session.quiesce?.();
  assert.deepEqual((await pool.query("SELECT cash_micros::text,reserved_micros::text FROM public.v13_production_account WHERE id='strike-account'")).rows[0],before);
+});
+
+
+// The venue may publish an order's filled total before publishing its fills.
+// This is an account recovery test, using the real ledger and PostgreSQL.
+async function delayedFillFixture(t: TestContext) {
+  await seed(); const x=fixture(),exchange=new FixtureExchange(x.costs.fees);
+  const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+  const read=exchange.snapshot.bind(exchange);let first=true;
+  t.mock.method(exchange,"snapshot",async()=>{
+    const s=await read();
+    if(first){first=false;s.fills=[];}
+    return s;
+  });
+  const result=await runStrikePostgresCycle({snapshot:x,implementationHash:implementation,custody,exchange,identity,
+    fees:x.costs.fees,nowMs:exchange.now,now:()=>exchange.now});
+  assert.equal(result.reason,"RECONCILIATION_PENDING");
+  assert.equal((await custody.ledger.readAccount()).blocked_reason,"production_order_fill_total_incomplete");
+  assert.equal(exchange.posts.length,1);
+  return {x,exchange,custody};
+}
+
+test("delayed signed fills recover their exact hold, book once, and settle once",async t=>{
+  const {exchange,custody}=await delayedFillFixture(t);
+  await custody.reconcile(await exchange.snapshot(),exchange.now);
+  assert.equal((await custody.ledger.readAccount()).blocked_reason,null);
+  const held=await custody.held();assert.ok(held);
+  const eventCount=async()=>(await pool.query("SELECT count(*)::int AS n FROM public.v13_production_event WHERE account_id='strike-account'")).rows[0].n;
+  const count=await eventCount(),cash=(await custody.ledger.readAccount()).cash_micros;
+  await custody.reconcile(await exchange.snapshot(),exchange.now);
+  assert.equal(await eventCount(),count);assert.equal((await custody.ledger.readAccount()).cash_micros,cash);
+  const payout=BigInt(held.quantity_hundredths)*10_000n;
+  exchange.now+=1000;exchange.cash+=payout;exchange.positions=[];
+  exchange.settlements.push({id:"delayed-fill-payout",market:held.market,side:held.side,result:held.side,
+    quantityHundredths:held.quantity_hundredths,payoutMicros:String(payout),feeMicros:"0",occurredAtMs:exchange.now});
+  await custody.reconcile(await exchange.snapshot(),exchange.now);
+  const finalCount=await eventCount(),final=await custody.ledger.readAccount();
+  await custody.reconcile(await exchange.snapshot(),exchange.now);
+  assert.equal(await eventCount(),finalCount);assert.equal(final.cash_micros,String(exchange.cash));
+  assert.equal(final.reserved_micros,"0");assert.equal(final.blocked_reason,null);
+  assert.equal((await custody.ledger.readAccount()).cash_micros,final.cash_micros);
+  assert.equal(exchange.posts.length,1);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM public.v13_production_observation WHERE kind='STRIKE_FILL_HISTORY_RECOVERED'")).rows[0].n,1);
+});
+
+test("fill hold recovery cannot certify incomplete, contradictory, wrong-owner or killed evidence",async t=>{
+  for(const fault of ["still_missing","cash","identity","incomplete","kill","lease_kill","other_bot","other_owner"] as const)
+    await t.test(fault,async t=>{
+      const {exchange,custody}=await delayedFillFixture(t);
+      const s=await exchange.snapshot();
+      if(fault==="still_missing")s.fills=[];
+      if(fault==="cash")s.cashMicros=String(BigInt(s.cashMicros)+1n);
+      if(fault==="identity")s.identity={...s.identity,subaccount:2};
+      if(fault==="incomplete")s.complete=false;
+      if(fault==="kill")await pool.query("UPDATE public.v13_production_account SET kill_switch=true WHERE id='strike-account'");
+      if(fault==="lease_kill")await pool.query("UPDATE private.kalshi_account_worker_lease SET account_kill=true WHERE execution_account_id='strike-account'");
+      if(fault==="other_bot")await pool.query("UPDATE private.strata_owner_bot_selection SET bot_id='v13-champion-2-c52-confirm53' WHERE execution_account_id='strike-account'");
+      if(fault==="other_owner")await pool.query("UPDATE private.strata_owner_bot_selection SET owner_user_id='22222222-2222-4222-8222-222222222222' WHERE execution_account_id='strike-account'");
+      const before=await custody.ledger.readAccount();
+      await assert.rejects(()=>custody.reconcile(s,exchange.now));
+      const after=await custody.ledger.readAccount();
+      assert.equal(after.blocked_reason,before.blocked_reason);
+      assert.equal(after.cash_micros,before.cash_micros);assert.equal(after.reserved_micros,before.reserved_micros);
+      assert.equal(exchange.posts.length,1);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM public.v13_production_observation WHERE kind='STRIKE_FILL_HISTORY_RECOVERED'")).rows[0].n,0);
+    });
+});
+
+test("a new hold or KILL after the receipt cannot be cleared by the recovery commit",async t=>{
+  for(const fault of ["new_hold","kill","revision"] as const)await t.test(fault,async t=>{
+    const {exchange,custody}=await delayedFillFixture(t);
+    const reconcile=custody.ledger.reconcileHeld.bind(custody.ledger);
+    t.mock.method(custody.ledger,"reconcileHeld",async(...args:Parameters<typeof reconcile>)=>{
+      const receipt=await reconcile(...args);
+      await pool.query("UPDATE public.v13_production_account SET revision=revision+1"+
+        (fault==="new_hold"?",blocked_reason='unexplained_cash_activity'":fault==="kill"?",kill_switch=true":"")+
+        " WHERE id='strike-account'");
+      return receipt;
+    });
+    const snapshot=await exchange.snapshot();
+    await assert.rejects(()=>custody.reconcile(snapshot,exchange.now));
+    const account=await custody.ledger.readAccount();
+    assert.equal(account.blocked_reason,fault==="new_hold"?"unexplained_cash_activity":"production_order_fill_total_incomplete");
+    assert.equal(account.kill_switch,fault==="kill");
+    assert.equal(exchange.posts.length,1);
+  });
+});
+
+
+test("STOP waits for a fresh signed read, retries with backoff, and completes without any market request",async t=>{
+  await seed();const owner="11111111-1111-4111-8111-111111111111";
+  const x=fixture(),exchange=new FixtureExchange(x.costs.fees);
+  const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash),session=createStrikeOwnerSession(pool,{});
+  const account={ownerId:owner,accountId:"strike-account",policyHash:scope.policyHash};
+  let reads=0,offline=true;const read=exchange.snapshot.bind(exchange);
+  t.mock.method(exchange,"snapshot",async()=>{reads++;if(offline)throw Error("temporary_history_timeout");return read();});
+  const host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+  const observed=t.mock.method(host,"observe",async()=>{throw Error("market_read_must_not_be_needed");});
+  try{
+    assert.equal((await session.stop({userId:owner,accountId:account.accountId,action:"STOP"})).managingExposure,true);
+    assert.equal(await host.completeStop!(account,custody),false);
+    assert.equal((await runStrikeWorkerCycle(host)).reason,"ACCOUNT_RECONCILIATION_PENDING");
+    assert.equal(session.isScheduled(owner,account.accountId),true);
+    assert.equal((await runStrikeWorkerCycle(host)).reason,"ACCOUNT_RECONCILIATION_PENDING");
+    assert.equal(reads,1);
+    offline=false;exchange.now+=2001;
+    assert.equal((await runStrikeWorkerCycle(host)).reason,"STOP_COMPLETED");
+    assert.equal(session.isScheduled(owner,account.accountId),false);
+    assert.equal(observed.mock.callCount(),0);assert.equal(exchange.posts.length,0);
+    const lease=(await pool.query("SELECT state,arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0];
+    assert.deepEqual(lease,{state:"released",arm_requested:false});
+  }finally{await session.quiesce?.();}
+});
+
+test("restart repairs the legacy released fill hold without restarting entries or another owner's account",async t=>{
+  const {exchange,custody}=await delayedFillFixture(t),owner="11111111-1111-4111-8111-111111111111";
+  await custody.reconcile(await exchange.snapshot(),exchange.now);
+  const held=await custody.held();assert.ok(held);
+  const payout=BigInt(held.quantity_hundredths)*10_000n;
+  exchange.now+=1000;exchange.cash+=payout;exchange.positions=[];
+  exchange.settlements.push({id:"legacy-stop-payout",market:held.market,side:held.side,result:held.side,
+    quantityHundredths:held.quantity_hundredths,payoutMicros:String(payout),feeMicros:"0",occurredAtMs:exchange.now});
+  await custody.reconcile(await exchange.snapshot(),exchange.now);
+  await pool.query("UPDATE public.v13_production_account SET blocked_reason='production_order_fill_total_incomplete' WHERE id='strike-account'");
+  await pool.query("UPDATE private.kalshi_account_worker_lease SET state='released',arm_requested=false WHERE execution_account_id='strike-account'");
+  const session=createStrikeOwnerSession(pool,{});
+  const host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+  const before=await custody.ledger.readAccount();
+  try{
+    assert.equal((await recoverStartedStrikeSessions(pool)).resumed,1);
+    assert.equal(strikeEntriesBlocked("strike-account"),true);
+    assert.equal(session.isScheduled("22222222-2222-4222-8222-222222222222","strike-account"),false);
+    assert.equal((await runStrikeWorkerCycle(host)).reason,"STOP_COMPLETED");
+    const after=await custody.ledger.readAccount();
+    assert.equal(after.blocked_reason,null);assert.equal(after.cash_micros,before.cash_micros);
+    assert.equal(after.reserved_micros,"0");assert.equal(exchange.posts.length,1);
+    assert.equal(session.isScheduled(owner,"strike-account"),false);
+    assert.equal((await pool.query("SELECT arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0].arm_requested,false);
+  }finally{await session.quiesce?.();}
+});
+
+
+test("a newer STOP cannot reuse a previous request's successful reconciliation",async()=>{
+ await seed();const owner="11111111-1111-4111-8111-111111111111",session=createStrikeOwnerSession(pool,{});
+ const exchange=new FixtureExchange(fixture().costs.fees),host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+ const account={ownerId:owner,accountId:"strike-account",policyHash:scope.policyHash},custody=host.custody(account);
+ try{
+  await session.stop({userId:owner,accountId:account.accountId,action:"STOP"});
+  assert.equal(await host.recoverAccount!(account,custody),null);
+  await session.stop({userId:owner,accountId:account.accountId,action:"STOP"});
+  assert.equal(await host.completeStop!(account,custody),false);
+  assert.equal(await host.recoverAccount!(account,custody),null);
+  assert.equal(await host.completeStop!(account,custody),true);
+  assert.equal(exchange.posts.length,0);
+ }finally{await session.quiesce?.();}
+});
+
+test("generic STOP and DISARM cannot retire STRIKE's pending flat reconciliation",async()=>{
+ const {operateAccountWorker}=await import("../../strata/accountScopedExecution");
+ for(const action of ["STOP","DISARM"] as const){
+  await seed();const owner="11111111-1111-4111-8111-111111111111",session=createStrikeOwnerSession(pool,{});
+  try{
+   await session.stop({userId:owner,accountId:"strike-account",action:"STOP"});
+   const deps:Parameters<typeof operateAccountWorker>[0]={
+    commissioning:{listOwnedConnections:async()=>[],listCredentialRefs:async()=>[],readExecutionTarget:async()=>null,
+     readSnapshot:async()=>{throw Error("no credential reads");},openCredential:async()=>{throw Error("no credential reads");}},
+    activity:{readOwnedAccount:async()=>null},globalKill:async()=>false,now:()=>Date.now(),
+    leases:{query:pool.query.bind(pool),transaction:async fn=>{const c=await pool.connect();try{await c.query("BEGIN");const r=await fn(c);await c.query("COMMIT");return r;}catch(e){await c.query("ROLLBACK");throw e;}finally{c.release();}}},
+    safety:{listAccounts:async()=>[],markKilled:async()=>{throw Error("no KILL requested");}},
+   };
+   const stopped=await operateAccountWorker(deps,{authenticatedUserId:owner,holderId:"generic-control",action});
+   assert.equal(stopped.state,"owned");
+   assert.equal((await pool.query("SELECT arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0].arm_requested,false);
+   const exchange=new FixtureExchange(fixture().costs.fees),host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+   assert.equal((await runStrikeWorkerCycle(host)).reason,"STOP_COMPLETED");
+   assert.equal(exchange.posts.length,0);assert.equal(session.isScheduled(owner,"strike-account"),false);
+  }finally{await session.quiesce?.();}
+ }
+});
+test("restart completes a legacy released reconciliation observation without granting entry authority",async()=>{
+ await seed();const owner="11111111-1111-4111-8111-111111111111",session=createStrikeOwnerSession(pool,{});
+ const exchange=new FixtureExchange(fixture().costs.fees);
+ await pool.query("UPDATE private.kalshi_account_worker_lease SET state='released',arm_requested=false WHERE execution_account_id='strike-account'");
+ await persistStrikeLiveDecision({accountId:"strike-account",ownerId:owner,observedAtMs:exchange.now+1,stage:"OBSERVATION",outcome:"BLOCKED",reason:"ACCOUNT_RECONCILIATION_PENDING"},process.env);
+ const host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+ try{
+  assert.equal((await recoverStartedStrikeSessions(pool)).resumed,1);
+  assert.equal(strikeEntriesBlocked("strike-account"),true);
+  assert.equal((await runStrikeWorkerCycle(host)).reason,"STOP_COMPLETED");
+  assert.equal(exchange.posts.length,0);
+  assert.equal((await pool.query("SELECT arm_requested FROM private.kalshi_account_worker_lease WHERE execution_account_id='strike-account'")).rows[0].arm_requested,false);
+ }finally{await session.quiesce?.();}
+});
+test("running signed-history failures retry at bounded intervals and retain their exact diagnostic",async t=>{
+ await seed();const owner="11111111-1111-4111-8111-111111111111",exchange=new FixtureExchange(fixture().costs.fees);
+ const {StrikeHistoryReadError}=await import("./ownedExchange");
+ let reads=0;
+ t.mock.method(PostgresStrikeCustody.prototype,"captureEconomicEvidence",async()=>{reads++;throw new StrikeHistoryReadError("personal_exchange_history_unreconciled",
+  {version:1,stage:"settlement_both_sides_open",orderRows:4,fillRows:4,positionRows:1,settlementRows:1});});
+ const account={ownerId:owner,accountId:"strike-account",policyHash:scope.policyHash};
+ const host=createProductionStrikeHost({},async()=>({exchange,identity}),()=>exchange.now);
+ for(let n=0;n<5;n++){
+  const observation=await host.observe(account,exchange.now);
+  assert.equal(observation.ok,false);if(observation.ok)throw Error("unexpected execution authority");
+  assert.equal(observation.reason,"SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE");
+  assert.equal(observation.facts?.historyMappingStage,"settlement_both_sides_open");
+  assert.equal(reads,n+1);
+  for(let cycle=0;cycle<10;cycle++)await host.observe(account,exchange.now);
+  assert.equal(reads,n+1);
+  exchange.now+=Math.min(30_000,1000*2**(n+1));
+ }
+ assert.equal(exchange.posts.length,0);
 });

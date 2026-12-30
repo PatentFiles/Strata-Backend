@@ -6,12 +6,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { feeTermsDigest, fillCash } from "../../warren-value/v3/fees";
-import { admit, claimQuote, evaluate, type Snapshot } from "./engine";
-import { appendLifecycle, createLifecycle, replayLifecycle } from "./lifecycle";
+import { evaluate, type Snapshot } from "./engine";
+import { appendLifecycle, createLifecycle, replayLifecycle, clientOrderId, type OrderIntent } from "./lifecycle";
 import { classifyRead, intelligence } from "./market";
 import { adoptEnsemble } from "./models";
 import { closedLiveTrial, closedProductionBinding, closedRestartRecovery, fixedRiskContracts, productionDispatch, readinessReport, refuseStrikeSelection, sizingComparison } from "./production";
-import { digest, PARAMETER_HASH, STRIKE, verifyConfig } from "./spec";
+import { check, digest, PARAMETER_HASH, STRIKE, verifyConfig } from "./spec";
 
 const closeMs = Date.UTC(2026, 11, 19, 19, 30), openMs = closeMs - 900_000;
 const ticker = "KXBTC15M-26DEC191930-30", implementation = digest("fixture");
@@ -337,3 +337,105 @@ test("admit finishes a durable plan after a crash before claim", t => {
   assert.equal(closedLiveTrial({ ownerId: "owner", capitalMicros: "1000000" }).activated, false);
   assert.equal(adoptEnsemble({ A_SETTLEMENT: { markets: 12, brier: 0.2 } }).reason, "INSUFFICIENT_MARKETS");
 });
+
+import { growthBudget, payout } from "./economics";
+import { strikeObservationFacts } from "./strikeLiveDecision";
+
+test("V4.2 fraction is bounded and reward bands use net costs", () => {
+  assert.equal(growthBudget(100_000_000n, 700000n, 600000n), 12_500_000n);
+  assert.equal(growthBudget(100_000_000n, 600000n, 600000n), 0n);
+  assert.equal(growthBudget(100_000_000n, 1000000n, 1000000n), 0n);
+  assert.equal(payout(250000n,1n).payoutBand,"3+");
+  assert.equal(payout(250001n,1n).payoutBand,"2-3");
+  assert.equal(payout(400000n,1n).payoutBand,"1.5-2");
+  assert.equal(payout(400001n,1n).payoutBand,"BELOW_1.5");
+  const x=fixture();
+  x.risk.cash=x.risk.equity=x.risk.stakeLimit=x.risk.allocationRemaining="10000000";
+  const entry=run(x).decisionEconomics.entry!;
+  assert.ok(BigInt(entry.reserveMicros)<=BigInt(entry.riskBudgetMicros));
+  assert.ok(BigInt(entry.maximumLossMicros)<=BigInt(entry.reserveMicros));
+  assert.ok(BigInt(entry.allInEntryMicros)<=BigInt(entry.maximumLossMicros));
+  assert.ok(BigInt(entry.riskBudgetMicros)<=5_000_000n);
+  assert.equal(BigInt(entry.winProfitMicros)+BigInt(entry.allInEntryMicros),BigInt(entry.quantity)*1_000_000n);
+});
+
+test("a prior sale adds fresh exit fees and spread only on that side and market", () => {
+  const x = fixture(), first=run(x);
+  x.risk.previousSale={market:ticker,side:"YES",filledAtMs:x.risk.observedMs-5000};
+  const second=run(x);
+  assert.equal(second.intent?.side,"YES");
+  assert.ok(second.decisionEconomics.entry!.reentryHurdleMicros>0);
+  assert.ok(second.estimate.netEdgeMicros!<first.estimate.netEdgeMicros!);
+  x.risk.previousSale.side="NO";
+  assert.equal(run(x).estimate.netEdgeMicros,first.estimate.netEdgeMicros);
+  x.risk.previousSale.market="different";
+  assert.throws(()=>run(x),/sale_scope/);
+  x.risk.previousSale.market=ticker;
+  x.risk.previousSale.filledAtMs=x.risk.observedMs+1;
+  assert.throws(()=>run(x),/sale_scope/);
+});
+
+test("top-level sale comparison survives logging latency and STOP preserves protective threshold", () => {
+  const x=fixture(99900);
+  x.risk.held={...scope,strategyId:STRIKE.id,parameterHash:PARAMETER_HASH,market:ticker,side:"YES",centicontracts:125};
+  const d=run(x);
+  const facts=strikeObservationFacts({accountId:"a",ownerId:"o",stage:"OBSERVATION",
+    observedAtMs:x.risk.observedMs+1400,outcome:"QUALIFIED",reason:"EXIT",snapshot:x,evaluation:d});
+  assert.equal(facts.evaluationAtMs,x.risk.observedMs);
+  assert.equal(facts.exitNetSaleMicros,d.exit!.netSaleMicros);
+  assert.equal(facts.exitHoldFairMicros,d.exit!.holdMicros);
+  assert.equal(facts.exitEstimatedFeesMicros,d.exit!.exitFeesMicros);
+  assert.ok(BigInt(d.exit!.advantageMicros!)>BigInt(d.exit!.thresholdMicros));
+  assert.ok(BigInt(d.exit!.uncertaintyBufferMicros)>0n);
+  x.risk.stop=true;
+  assert.equal(run(x).exit!.uncertaintyBufferMicros,"0");
+  assert.equal(run(x).intent?.action,"SELL");
+});
+import { fresh } from "../../warren-value/v3/spec";
+// Re-evaluate from the exact, still-current evidence before a simulated claim.
+// A changed snapshot requires a new plan. This is NOT a venue order payload.
+export function claimQuote(x: Snapshot, implementationHash: string, intent: OrderIntent, atMs: number) {
+  const current = evaluate(x, implementationHash);
+  check(current.intent && digest(current.intent) === digest(intent) &&
+    fresh(intent.decisionAtMs, atMs, 0), "decision_changed");
+  const book = intelligence(x.market).book;
+  // Evaluation may use a book up to 1 s old. A claim still requires the book
+  // observed at the claim millisecond, matching the one-ms IOC custody rule.
+  check(book.observedAtMs === atMs, "refresh_book_before_claim");
+  const takeYes = (intent.action === "SELL") === (intent.side === "YES");
+  const ladder = takeYes ? book.yesBids : book.noBids;
+  const sweep = [];
+  let left = intent.centicontracts;
+  for (const l of ladder) {
+    sweep.push({ priceMicros: intent.action === "BUY" ? 1e6 - l.priceMicros : l.priceMicros,
+      centicontracts: l.quantityHundredths });
+    left -= l.quantityHundredths;
+    if (left <= 0) break;
+  }
+  check(left <= 0 && sweep.at(-1)?.priceMicros === intent.priceMicros, "depth_changed");
+  return { bookAtMs: book.observedAtMs, bestOppositeMicros: sweep[0]!.priceMicros, sweep };
+}
+
+/** Single research admission path. No claim can escape the caller's journal,
+ * and no response ever contains a signing handle or permission to transmit. */
+export function admit(dir: string, x: Snapshot, implementationHash: string,
+  worker: { holder: string; fence: number }, atMs: number) {
+  const decision = evaluate(x, implementationHash);
+  const { intent } = decision;
+  if (!intent) return { decision, claimed: false };
+  const quote = claimQuote(x, implementationHash, intent, atMs);
+  const client = clientOrderId(x.scope, intent);
+  const event = { holder: worker.holder, fence: worker.fence, atMs };
+  const prior = replayLifecycle(dir, x.scope);
+  if (prior.order?.clientOrderId === client && prior.order.claimedAtMs !== null) return { decision, claimed: false };
+  if (!prior.order) {
+    const plan = appendLifecycle(dir, x.scope, { ...event, type: "PLAN", id: `plan:${client}`, intent,
+      ...(intent.action === "BUY" ? { reserveMicros: decision.reserveMicros } : {}) });
+    if (plan.duplicate && replayLifecycle(dir, x.scope).order?.claimedAtMs !== null) return { decision, claimed: false };
+  } else if (prior.order.clientOrderId !== client || prior.phase !== "PREPARED") {
+    return { decision, claimed: false };
+  }
+  const result = appendLifecycle(dir, x.scope, { ...event, type: "CLAIM", id: `claim:${client}`,
+    clientOrderId: client, ...quote });
+  return { decision, claimed: result.claimed };
+}

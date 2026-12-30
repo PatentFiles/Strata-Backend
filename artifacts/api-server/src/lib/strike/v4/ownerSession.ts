@@ -6,6 +6,7 @@ import {approvedStrikeStakeMicros,stakeFloorReached} from "./stakeBudget";
 import { unresolvedEconomicExposureSQL } from "../../strata/economicExitDischargeScope";
 import { lockStopAccount, readStopExposure } from "../../strata/stopExposure";
 import { RELEASE_LEASE_SQL } from "../../strata/accountScopedExecution";
+import { STRIKE_FILL_HISTORY_HOLD } from "./fillHistoryRecovery";
 
 type Started = { ownerId: string; accountId: string; stoppingEntries: boolean };
 
@@ -36,6 +37,37 @@ async function selectedStrike(pool: Pool, owner: string, account: string) {
       ON s.execution_account_id=a.id AND s.owner_user_id=a.owner_user_id
     WHERE a.id=$1 AND a.owner_user_id=$2::uuid LIMIT 2`, [account, owner])).rows;
   return rows.length === 1 ? rows[0] : null;
+}
+
+/** STOP is durable until its final signed history read completes, including a
+ * flat account. An owned lease with arm_requested=false permits recovery only.
+ * The order wire still requires arm_requested=true for every new BUY. */
+async function retainStopReconciliation(pool: Pool, owner: string, account: string): Promise<boolean> {
+  const tx = await pool.connect();
+  try {
+    await tx.query("BEGIN");
+    await tx.query("SET LOCAL lock_timeout='750ms'");
+    await tx.query("SET LOCAL statement_timeout='5s'");
+    await lockStopAccount(tx, owner, account);
+    const row = (await tx.query(`SELECT w.state,w.account_kill,a.kill_switch
+      FROM private.kalshi_account_worker_lease w
+      JOIN public.v13_production_account a ON a.id=w.execution_account_id AND a.owner_user_id=w.owner_user_id
+      WHERE w.execution_account_id=$1 AND w.owner_user_id=$2::uuid FOR UPDATE OF w`,
+    [account, owner])).rows[0];
+    if (!row || row.account_kill !== false || row.kill_switch !== false ||
+        !["owned","released"].includes(row.state)) {
+      await tx.query("ROLLBACK");
+      return false;
+    }
+    await tx.query(`UPDATE private.kalshi_account_worker_lease SET state='owned',
+      arm_requested=false,released_at=NULL,heartbeat_at=clock_timestamp(),fencing_token=fencing_token+1
+      WHERE execution_account_id=$1 AND owner_user_id=$2::uuid`, [account, owner]);
+    await tx.query("COMMIT");
+    return true;
+  } catch (error) {
+    await tx.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally { tx.release(); }
 }
 
 async function loadWorker() {
@@ -78,6 +110,8 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
     },
     async start(input) {
       if (input.action !== "START") return { ok: false, reason: "bot_runtime_action_invalid", workerStarted: false };
+      if (started.get(key(input.userId, input.accountId))?.stoppingEntries)
+        return { ok: false, reason: "strike_stop_reconciliation_pending", workerStarted: false };
       const row = await selectedStrike(pool, input.userId, input.accountId);
       if (!row) return { ok: false, reason: "strike_account_scope_unverified", workerStarted: false };
       if (row.bot_id !== STRIKE_WARREN_BOT) return { ok: false, reason: "strike_selection_required", workerStarted: false };
@@ -120,17 +154,22 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
         if (selected.length !== 1 || selected[0].bot_id !== STRIKE_WARREN_BOT)
           return { workerStopped: true, managingExposure: false };
       }
-      // Same durable lease contract as C52/C53: a flat STOP releases the lease,
-      // exposure keeps the owned lease with entries blocked, and KILL kills it.
-      const lease = await disarmWorkerLease(pool, input.userId, input.accountId, input.action === "KILL" ? "KILL" : "STOP", new Date().toISOString());
+      // KILL remains a full halt. Ordinary STOP retains a recovery-only lease
+      // until a fresh signed reconciliation proves completion, even if flat.
+      const lease = input.action === "KILL"
+        ? await disarmWorkerLease(pool, input.userId, input.accountId, "KILL", new Date().toISOString())
+        : { entriesBlocked: await retainStopReconciliation(pool, input.userId, input.accountId),
+            managingExposure: true };
       if (!lease.entriesBlocked) return { workerStopped: false, managingExposure: false };
       if (input.action === "KILL" || !lease.managingExposure) {
         started.delete(key(input.userId, input.accountId));
       } else {
         // STOP blocks new entries. The cycle still manages an open position.
-        current ??= { ownerId: input.userId, accountId: input.accountId, stoppingEntries: true };
-        current.stoppingEntries = true;
-        started.set(key(input.userId, input.accountId), current);
+        // A new object fences an older completion callback from retiring this
+        // newer STOP request after its transaction releases the account lock.
+        started.set(key(input.userId, input.accountId), {
+          ownerId: input.userId, accountId: input.accountId, stoppingEntries: true,
+        });
         await ensureLoop(pool, env);
       }
       if (![...started.values()].length) await stopLoadedWorker();
@@ -139,7 +178,13 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
       return { workerStopped: true, managingExposure: started.has(key(input.userId, input.accountId)) };
     },
     async stopOwner(owner, action = "STOP") {
-      const accounts = [...started.values()].filter(row => row.ownerId === owner);
+      const durable=(await pool.query(`SELECT a.id FROM public.v13_production_account a
+        JOIN private.strata_owner_bot_selection s ON s.execution_account_id=a.id AND s.owner_user_id=a.owner_user_id
+        JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
+        WHERE a.owner_user_id=$1::uuid AND s.bot_id=$2 AND w.state='owned'`,[owner,STRIKE_WARREN_BOT])).rows;
+      const ids=new Set([...started.values()].filter(row=>row.ownerId===owner).map(row=>row.accountId));
+      for(const row of durable)ids.add(String(row.id));
+      const accounts=[...ids].map(accountId=>({accountId}));
       const results = await Promise.all(accounts.map(row => this.stop({ userId: owner, accountId: row.accountId, action })));
       return { workerStopped: results.every(row => row.workerStopped), managingExposure: results.some(row => row.managingExposure) };
     },
@@ -164,8 +209,19 @@ export async function recoverStartedStrikeSessions(pool: Pool, env: NodeJS.Proce
     FROM public.v13_production_account a
     JOIN private.strata_owner_bot_selection s ON s.execution_account_id=a.id AND s.owner_user_id=a.owner_user_id
     JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id AND w.owner_user_id=a.owner_user_id
-    WHERE s.bot_id=$1 AND w.state='owned' AND w.account_kill=false
-      AND (w.arm_requested=false OR a.execution_enabled=true) AND a.kill_switch=false`, [STRIKE_WARREN_BOT])).rows;
+    WHERE s.bot_id=$1 AND w.account_kill=false AND a.kill_switch=false
+      AND ((w.state='owned' AND (w.arm_requested=false OR a.execution_enabled=true))
+        OR (w.state='released' AND w.arm_requested=false AND (a.blocked_reason=$2 OR EXISTS (
+          -- A former generic STOP could release a flat lease before its signed
+          -- history check. Restore only an explicit retained recovery observation.
+          SELECT 1 FROM (
+            SELECT d.reason_code,d.observed_at FROM private.strata_live_decision_log_v1 d
+            WHERE d.execution_account_id=a.id AND d.owner_user_id=a.owner_user_id
+            ORDER BY d.observed_at DESC,d.id DESC LIMIT 1
+          ) last_decision WHERE last_decision.reason_code='account_reconciliation_pending'
+            AND last_decision.observed_at>coalesce(a.reconciled_at,'1970-01-01 UTC'::timestamptz)
+        ))))`,
+    [STRIKE_WARREN_BOT, STRIKE_FILL_HISTORY_HOLD])).rows;
   for (const row of rows) {
     started.set(key(String(row.owner_user_id), String(row.id)), {
       ownerId: String(row.owner_user_id), accountId: String(row.id), stoppingEntries: row.arm_requested !== true,
@@ -194,10 +250,13 @@ export async function finalizeStoppedStrikeSession(pool: Pool, owner: string, ac
       FROM private.kalshi_account_worker_lease w
       JOIN public.v13_production_account a ON a.id=w.execution_account_id AND a.owner_user_id=w.owner_user_id
       WHERE w.execution_account_id=$1 AND w.owner_user_id=$2::uuid FOR UPDATE OF w`, [account, owner])).rows[0];
-    if (row?.state === "owned" && row.arm_requested === false && row.account_kill === false &&
+    if (started.get(id) === current && ["owned", "released"].includes(row?.state) && row.arm_requested === false && row.account_kill === false &&
         row.kill_switch === false && row.blocked_reason === null && row.reserved_micros === "0" &&
         !(await readStopExposure(tx, account))) {
-      released = (await tx.query(RELEASE_LEASE_SQL, [account, owner, new Date().toISOString()])).rowCount === 1;
+      // Older releases could leave a fill-history hold after releasing STOP.
+      // Recovered legacy work retires without reacquiring entry authority.
+      released = row.state === "released" ||
+        (await tx.query(RELEASE_LEASE_SQL, [account, owner, new Date().toISOString()])).rowCount === 1;
     }
     await tx.query("COMMIT");
   } catch (error) {
@@ -246,5 +305,7 @@ export async function stopStrikeWhenStakeExhausted(pool: Pool,owner: string,acco
   // lease release and will retain exposure management if a race opens risk.
   scheduled.stoppingEntries=true;
   const stopped=await createStrikeOwnerSession(pool).stop({userId:owner,accountId:account,action:'STOP'});
-  return stopped.workerStopped===true&&stopped.managingExposure!==true;
+  // Entries are disarmed immediately; the recovery-only lease finishes the
+  // signed cash check before it releases and unlocks stake editing.
+  return stopped.workerStopped===true;
 }

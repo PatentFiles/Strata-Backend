@@ -8,6 +8,7 @@ import { readEconomicRuntimeEvidence } from "../../strata/economicExitRuntimeEvi
 import type { LifecycleScope, OrderIntent } from "./lifecycle";
 import { PARAMETER_HASH, STRIKE } from "./spec";
 import { productionRequest } from "./wire";
+import { reconcileStrikeAccount } from "./fillHistoryRecovery";
 
 /** Internal signed evidence carry. Every use rechecks the canonical receipts,
  * owner, account and original observation time under the account lock. */
@@ -114,7 +115,8 @@ export class PostgresStrikeCustody {
 
   async prepare(scope: LifecycleScope, intent: OrderIntent, fees: FeeEvidence, parentId: string | null, nowMs: number,
     economicEvidence?: StrikeEconomicEvidence, now: () => number = Date.now,
-    marketEvidence?: { snapshot: unknown; implementationHash: string }) {
+    marketEvidence?: { snapshot: unknown; implementationHash: string },
+    economics?: ReturnType<typeof import("./engine").evaluate>["decisionEconomics"]) {
     const request = productionRequest(scope, intent);
     return this.ledger.transaction(async (tx, account) => {
       if (account.kill_switch) throw new Error("strike_kill_switch");
@@ -124,6 +126,19 @@ export class PostgresStrikeCustody {
       const economicProof = await this.economicProof(tx, account, economicEvidence, null, now);
       await this.assertUnresolvedCovered(tx, account.id, null, economicProof);
       this.assertEconomicProofFresh(economicProof, now());
+      // Recheck exposure under the same account lock used for reservation.
+      // A flat market read may already be stale by the time PREPARE runs.
+      const position = await tx.query(
+        "SELECT id,market,side,quantity_hundredths FROM v13_production_position WHERE account_id=$1 AND quantity_hundredths>0 LIMIT 2 FOR UPDATE",
+        [account.id]);
+      if (intent.action === "BUY") {
+        requireProof(position.rows.length === 0, "strike_open_exposure");
+      } else {
+        const [held] = position.rows;
+        requireProof(position.rows.length === 1 && held.id === parentId && held.market === intent.market &&
+          held.side === intent.side && BigInt(held.quantity_hundredths) >= BigInt(intent.centicontracts),
+          "strike_exit_position_changed");
+      }
       const existing = await tx.query("SELECT id FROM v13_production_intent WHERE client_order_id=$1", [request.clientOrderId]);
       if (existing.rows.length) throw new Error("strike_duplicate_client_order");
       const reserve = intent.action === "BUY"
@@ -139,7 +154,18 @@ export class PostgresStrikeCustody {
       requireProof(/^v13p-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(request.clientOrderId), "strike_client_order_identity_invalid");
       const sourceId = intent.action === "BUY" ? id : null;
       const crossingKey = intent.action === "BUY" ? `${intent.market}:strike:${digest({ scope, intent }).slice(0, 24)}` : null;
+      // Persist the actual comparison atomically with the intent. A worker
+      // restart or a failed best-effort telemetry insert cannot erase it.
+      // The existing capability digest also covers these fields on dispatch.
+      if (economics) {
+        requireProof(economics.evaluatedAtMs === intent.decisionAtMs &&
+          (intent.action === "SELL" ? economics.exit?.reason === "EXIT" &&
+            economics.exit.priceMicros === intent.priceMicros :
+            economics.entry?.side === intent.side && economics.entry.quantity * 100 === intent.centicontracts &&
+            economics.entry.priceMicros === intent.priceMicros), "strike_economics_mismatch");
+      }
       const decision = {
+        ...(economics ? { economics } : {}),
         strategyId: STRIKE.id,
         version: STRIKE.version,
         parameterHash: PARAMETER_HASH,
@@ -329,8 +355,7 @@ export class PostgresStrikeCustody {
   }
 
   async reconcile(snapshot: Snapshot, nowMs: number) {
-    const account = await this.ledger.readAccount();
-    return this.ledger.reconcile(snapshot, account.revision, nowMs);
+    return reconcileStrikeAccount(this.ledger, snapshot, nowMs);
   }
 
   async intent(id: string) {

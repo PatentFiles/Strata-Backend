@@ -8,7 +8,7 @@ import { recordHash, validateStudy } from './validate.mjs';
 import { collectOutcomes } from './outcomes.mjs';
 
 // Every record in this file is synthetic. All GETs are stubbed.
-const url = 'https://external-api.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=settled&limit=';
+const url = 'https://external-api-read.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=settled&limit=';
 const start = 1_700_000_000_000;
 const identity = {
   strategyId: 'strike-quantitative-v4', version: '4.0.0',

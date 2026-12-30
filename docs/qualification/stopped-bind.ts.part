@@ -1,0 +1,29 @@
+
+// Disposable-only substitutions. Rebind the copied generator's file hashes
+// to the random synthetic historical commitment created in this database.
+// Keep the original SQL, terms, timing, operator and issuer checks unchanged.
+import {sign} from 'node:crypto';
+import {mkdirSync,statSync} from 'node:fs';
+import {join} from 'node:path';
+assert.ok(/^\/private\/tmp\/reconcile-synthetic\.[a-zA-Z0-9]{8}$/.test(unix));
+const rewrite=(path:string,find:string,put:string)=>{
+ const parts=readFileSync(path,'utf8').split(find);assert.equal(parts.length,2);
+ writeFileSync(path,parts.join(put));
+};
+const planFile='docs/qualification/stopped-signer-plan.mjs';
+const orig=h(readFileSync(planFile));
+rewrite(planFile,'ba264a5cfcca6e18347d033d851350c3f305eee2d9476486f5b9ffeb26a1e078',h(sql));
+rewrite('docs/qualification/stopped-prepare-operator.mjs',orig,h(readFileSync(planFile)));
+const op=await import('./stopped-operator.review.mjs');
+const makeDb=async()=>{
+ await c.query(`CREATE ROLE strata_renewal_delivery_v1 NOLOGIN; CREATE ROLE strata_api_login_20261125 LOGIN INHERIT;
+ GRANT strata_api_runtime TO strata_api_login_20261125;
+ GRANT USAGE ON SCHEMA private TO strata_api_runtime;`);
+ const oid=(await c.query("select oid from pg_roles where rolname='strata_api_login_20261125'")).rows[0].oid;
+ assert.ok(Number.isSafeInteger(oid));
+ for(const name of ['stopped-signer.review','stopped-prepare.review']){
+  const install=text(name);assert.equal(install.split('35527::oid').length,4);
+  await c.query(install.replaceAll('35527::oid',oid+'::oid'));
+ }
+};
+
