@@ -832,3 +832,29 @@ test("STRIKE wait counts and receipt links span pages, preserve raw alerts and r
  assert.ok(alerts.rows.every(r=>r.status==="ERROR"&&r.details.recordedOutcome==="ERROR"));
  assert.equal((await readLiveHistory({subject:B,role:"STANDARD"},query)).rows.length,0);
 });
+test("latest stopped live run pins its owner, ignores failed ARM and spans reporting resets",async()=>{
+ await pool.query(`CREATE TABLE private.strata_owner_arm_attempt(execution_account_id text,owner_user_id uuid,
+   control_epoch bigint,created_at timestamptz,state text);
+   CREATE TABLE private.kalshi_account_worker_lease(execution_account_id text,owner_user_id uuid,
+   arm_requested boolean,state text,released_at timestamptz);`);
+ const when=new Date(Date.now()-120000).toISOString();
+ await pool.query(`INSERT INTO private.strata_owner_arm_attempt VALUES
+   ('account-a',$1,1,$3::timestamptz-interval '2 hours','STARTED'),
+   ('account-a',$1,2,$3,'STARTED'),('account-a',$1,3,$3::timestamptz+interval '15 seconds','BLOCKED'),
+   ('account-b',$2,4,$3::timestamptz+interval '12 seconds','STARTED')`,[A,B,when]);
+ await pool.query(`INSERT INTO private.kalshi_account_worker_lease VALUES
+   ('account-a',$1,false,'owned',null),('account-b',$2,false,'released',clock_timestamp())`,[A,B]);
+ const run=()=>readHistorySessions(owner,{latestLive:"1"});
+ const live=(await run()).latestLive!;
+ assert.equal(live.accountId,"account-a");
+ assert.equal(live.from,when);
+ assert.equal(live.recovering,true);
+ assert.ok(Date.parse(live.to)>Date.parse(when));
+ assert.equal((await readHistorySessions(admin,{scope:"all",latestLive:"1"})).latestLive,null);
+ await assert.rejects(readHistorySessions(owner,{account:"account-b",latestLive:"1"}),LiveHistoryRequestError);
+ await pool.query("UPDATE private.kalshi_account_worker_lease SET state='released',released_at=clock_timestamp() WHERE execution_account_id='account-a'");
+ assert.equal((await run()).latestLive!.recovering,false);
+ await pool.query("UPDATE private.kalshi_account_worker_lease SET state='owned',arm_requested=true WHERE execution_account_id='account-a'");
+ assert.equal((await run()).latestLive,null);
+ await assert.rejects(readHistorySessions(owner,{latestLive:"other"}),LiveHistoryRequestError);
+});

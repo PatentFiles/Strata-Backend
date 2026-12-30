@@ -289,3 +289,60 @@ test("split settlement proof still rejects incomplete, conflicting or economic a
   assert.deepEqual(personalAccountSnapshot(identity,read,rs),failed,scenario);
  }
 });
+function residualFixture(side:"YES"|"NO", result:"yes"|"no"){
+ const yes=side==="YES";
+ const read=fixture();
+ read.orders=[]; read.fills=[];
+ const requests:Request[]=[];
+ // A two-contract round trip followed by a new eleven-contract entry.
+ for(const [i,action,count,limit,price,fee] of [
+  [1,"BUY",2,640000,640000,"0.032300"],[2,"SELL",2,690000,690000,"0.030000"],
+  [3,"BUY",11,630000,460000,"0.191300"],
+ ] as const){
+  const id="residual-"+i;
+  const buy=action==="BUY";
+  requests.push({market:request.market,timeInForce:"IOC",side,action,contracts:count,clientOrderId:id,reduceOnly:!buy,limitMicros:limit});
+  read.orders.push({order_id:id,client_order_id:id,ticker:request.market,status:"executed",
+    book_side:yes===buy?"bid":"ask",reduce_only:!buy,initial_count_fp:count+".00",fill_count_fp:count+".00",
+    yes_price_dollars:((yes?limit:1000000-limit)/1e6).toFixed(4)});
+  read.fills.push({order_id:id,trade_id:"f"+i,ticker:request.market,count_fp:count+".00",fee_cost:fee,
+    yes_price_dollars:((yes?price:1000000-price)/1e6).toFixed(4),
+    no_price_dollars:((yes?1000000-price:price)/1e6).toFixed(4),created_time:"2026-11-27T05:1"+i+":00Z"});
+ }
+ const wins=side.toLowerCase()===result;
+ update(read.settlements[0],{market_result:result,yes_count_fp:yes?"13.00":"2.00",no_count_fp:yes?"2.00":"13.00",
+  revenue:wins?1100:0,revenue_dollars:wins?"11.0000":"0.0000",fee_cost:"0.253600"});
+ return {read,requests};
+}
+test("gross settlement after sale and re-entry maps only the residual and never charges fees twice",()=>{
+ for(const side of ["YES","NO"] as const)for(const result of ["yes","no"] as const){
+  const {read,requests}=residualFixture(side,result);
+  const snapshot=personalAccountSnapshot(identity,read,requests);
+  assert.ok("identity" in snapshot);
+  assert.equal(snapshot.fills.length,3);
+  assert.equal(snapshot.settlements.length,1);
+  const [settlement]=snapshot.settlements;
+  assert.equal(settlement!.side,side);
+  assert.equal(settlement!.quantityHundredths,"1100");
+  assert.equal(settlement!.feeMicros,"0");
+  assert.equal(settlement!.payoutMicros,side.toLowerCase()===result?"11000000":"0");
+  assert.deepEqual(personalAccountSnapshot(identity,read,requests),snapshot);
+ }
+});
+test("a gross-count difference alone never proves a residual settlement",()=>{
+ for(const mutate of [
+  (r:OwnedKalshiRead)=>update(r.settlements[0],{yes_count_fp:"3.00",no_count_fp:"14.00"}),
+  (r:OwnedKalshiRead)=>update(r.settlements[0],{fee_cost:"0.253500"}),
+  (r:OwnedKalshiRead)=>update(r.settlements[0],{revenue:1100}),
+  (r:OwnedKalshiRead)=>update(r.settlements[0],{revenue_dollars:"11.0000"}),
+  (r:OwnedKalshiRead)=>update(r.positions[0],{position_fp:"-11.00"}),
+  (r:OwnedKalshiRead)=>update(r.orders[2],{status:"resting"}),
+  (r:OwnedKalshiRead)=>update(r.fills[1],{created_time:"2026-11-27T05:10:00Z"}),
+  (r:OwnedKalshiRead)=>{r.fills.pop();},
+  (r:OwnedKalshiRead)=>{r.settlements.push(r.settlements[0]);},
+ ]){
+  const {read,requests}=residualFixture("NO","yes");
+  mutate(read);
+  assert.deepEqual(personalAccountSnapshot(identity,read,requests),failed);
+ }
+});

@@ -31,8 +31,28 @@ async function selectedAccount(c:Tx,actor:Actor,scope:string,account:unknown){
  if(r.rows.length!==1){if(account)denied();return null;}
  return r.rows[0] as {id:string;owner_user_id:string};
 }
+// Resolve a fresh time range on demand. A testing-session reset, failed
+// preparation or service restart does not establish a live-run boundary.
+// Select only one authorized account. Keep the STOP recovery tail until the
+// cutoff, including decisions that arrive after the release transaction.
+async function latestLiveRange(c:Tx,account:{id:string;owner_user_id:string}){
+ const row=(await c.query(`SELECT date_trunc('milliseconds',arm.created_at)::text AS started_at,
+    date_trunc('milliseconds',statement_timestamp())::text AS cutoff,
+    (w.state='owned' AND w.released_at IS NULL) AS recovering
+   FROM private.strata_owner_arm_attempt arm
+   JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=arm.execution_account_id
+     AND w.owner_user_id=arm.owner_user_id
+   WHERE arm.execution_account_id=$1 AND arm.owner_user_id=$2::uuid
+     AND arm.state='STARTED' AND w.arm_requested=false
+     AND (w.state='owned' OR (w.state='released' AND w.released_at>=arm.created_at))
+     AND arm.created_at<=statement_timestamp()
+   ORDER BY arm.created_at DESC,arm.control_epoch DESC LIMIT 1`,[account.id,account.owner_user_id])).rows[0];
+ return row?{accountId:account.id,from:iso(row.started_at),to:iso(row.cutoff),recovering:row.recovering===true}:null;
+}
+
 export async function readHistorySessions(actor:Actor,raw:Record<string,unknown>,db:Pick<Pool,"connect">=pool){
- if(Object.keys(raw).some(k=>!["scope","account"].includes(k)))invalid();
+ if(Object.keys(raw).some(k=>!["scope","account","latestLive"].includes(k)))invalid();
+ if(raw.latestLive!==undefined&&raw.latestLive!=="1")invalid();
  const scope=raw.scope??"own";if(scope!=="own"&&scope!=="all")invalid();
  const c=await db.connect();let discard:Error|undefined;
  try{
@@ -43,9 +63,10 @@ export async function readHistorySessions(actor:Actor,raw:Record<string,unknown>
   const rows=account?(await c.query(`SELECT ${columns} FROM private.strata_history_session_v1
    WHERE execution_account_id=$1 ORDER BY started_at DESC,id LIMIT 1001`,[account.id])).rows:[];
   if(rows.length>1000)throw new Error("history_session_directory_capacity_exceeded");
+  const latestLive=raw.latestLive==="1"&&account?await latestLiveRange(c,account):null;
   await c.query("COMMIT");
   const sessions=rows.map(project);
-  return {version:"HISTORY_SESSIONS_V1" as const,scope,accountId:account?.id??null,
+  return {version:"HISTORY_SESSIONS_V1" as const,scope,accountId:account?.id??null,...(raw.latestLive==="1"?{latestLive}:{}),
    canReset:account?.owner_user_id===actor.subject,currentSessionId:sessions.find(s=>s.endedAt===null)?.id??null,sessions};
  }catch(e){try{await c.query("ROLLBACK");}catch{discard=Error("history_session_rollback_failed");}throw e;}
  finally{c.release(discard);}

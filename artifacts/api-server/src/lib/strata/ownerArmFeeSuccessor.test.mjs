@@ -49,6 +49,8 @@ async function isolated(){
   export const ownerArmProgress=async(f,stage)=>io.stages.push(stage);
   export const blockOwnerArm=async()=>{};
   export const beginPreparedStart=()=>{throw Error('unexpected_start')};
+  // Any STRIKE sizing request would be a forbidden START in this ARM-only test.
+  export const withStrikeStartAllocation=beginPreparedStart;
   export const finishPreparedStart=beginPreparedStart,readCurrentOwnerArm=beginPreparedStart;
  `;
  const result=await build({absWorkingDir:directory,bundle:true,write:false,platform:'node',format:'esm',

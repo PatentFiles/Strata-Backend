@@ -628,3 +628,70 @@ test("marginal loss sales require full stress before averaging, with normal prot
   m.book.noBids[0]!.quantityHundredths = 499;
   assert.equal(manage(m, x.costs, underwater).reason, "MONITOR");
 });
+test("pre-fixing entry must survive adverse movement across the short window even with a flat last tick",()=>{
+ for(const side of ["YES","NO"] as const){
+  const yes=side==="YES",direction=yes?1:-1;
+  const x=fixture(100000+direction*3);
+  const book=(x.market.frames[0]!.frame as {msg:Record<string,string[][]>}).msg;
+  book[yes?"yes_dollars_fp":"no_dollars_fp"]=[["0.5400","30"]];
+  book[yes?"no_dollars_fp":"yes_dollars_fp"]=[["0.4500","30"]];
+  assert.equal(run(x).intent?.side,side);
+  const ticks=x.market.settlement.ticks;
+  for(const t of ticks.slice(0,-STRIKE.shortVolSeconds))t.priceUsd=String(100000+direction*7);
+  const d=run(x),q=d.sides[yes?0:1]!;
+  assert.equal(q.lastTickPenaltyMicros,0);
+  assert.ok(q.topShortfallMicros!<0);
+  assert.ok(q.modeledWinProbability>0.67);
+  assert.ok(q.adversePenaltyMicros>0);
+  assert.equal(q.rejection,"ADVERSE_CONTINUATION");
+  assert.equal(d.intent,null);
+  assert.equal(d.reserveMicros,"0");
+  assert.equal(d.sides[yes?1:0]!.adversePenaltyMicros,0);
+  x.risk.previousSale={market:ticker,side,filledAtMs:x.risk.observedMs-15000};
+  assert.equal(run(x).intent,null);
+ }
+ const fixing=fixture(100000,30);
+ fixing.market.settlement.ticks.at(-1)!.priceUsd="100003";
+ fixing.market.settlement.window!.averageUsd="100000.10";
+ assert.equal(intelligence(fixing.market).continuationYesDelta,0);
+});
+test("confirmed allocation expands only at the qualifying price, with live stake, fees, cash and depth caps",()=>{
+ for(const [stake,expected] of [[10000000,18],[22500000,41],[45000000,82],[500000000,913]] as const){
+  const x=fixture();
+  const m={...intelligence(x.market),yesProbability:0.75,noProbability:0.25,uncertainty:0.08};
+  m.book.yesBids=[{priceMicros:490000,quantityHundredths:100000}];
+  m.book.noBids=[{priceMicros:500000,quantityHundredths:100000}];
+  x.risk.cash=x.risk.equity=String(stake+5000000);
+  x.risk.stakeLimit=x.risk.allocationRemaining=String(stake);
+  x.risk.exchangeRemaining=10000;
+  const select=()=>entries(m,x.costs,x.risk,capital(scope,x.risk,x.costs,m,x.risk.observedMs),"YES").best;
+  const baseline=select()!;
+  x.risk.sizing="SAVED_ALLOCATION";
+  const selected=select()!;
+  assert.equal(selected.sizing,"SAVED_ALLOCATION");
+  assert.equal(selected.priceMicros,baseline.priceMicros);
+  assert.equal(selected.kellyBudgetMicros,baseline.riskBudgetMicros);
+  assert.equal(selected.quantity,expected);
+  assert.ok(selected.quantity>baseline.quantity);
+  assert.ok(BigInt(selected.reserveMicros)<=BigInt(stake));
+  assert.ok(BigInt(selected.reserveMicros)+547400n>BigInt(stake));
+  assert.ok(BigInt(selected.maximumLossMicros)<BigInt(selected.reserveMicros));
+  x.risk.exchangeRemaining=2;
+  assert.equal(select()!.quantity,2);
+  x.risk.exchangeRemaining=10000;
+  m.book.noBids[0]!.quantityHundredths=300;
+  assert.equal(select()!.quantity,3);
+  m.book.noBids[0]!.quantityHundredths=100000;
+  x.risk.cash=x.risk.equity="8000000";
+  assert.ok(BigInt(select()!.reserveMicros)<=8000000n);
+  m.yesProbability=0.55;
+  assert.equal(select(),null);
+ }
+ const x=fixture();
+ x.risk.sizing="SAVED_ALLOCATION";
+ x.risk.stop=true;
+ assert.equal(run(x).intent,null);
+ x.risk.stop=false;
+ x.risk.kill=true;
+ assert.throws(()=>run(x),/risk_unverified/);
+});

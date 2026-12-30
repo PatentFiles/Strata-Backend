@@ -7,7 +7,7 @@ import { IMPLEMENTATION_SHA256 } from "../../warren-value/v3/implementation";
 export const STRIKE = Object.freeze({
   schema: "STRIKE_CONFIG_V4",
   id: "strike-quantitative-v4",
-  version: "4.5.0",
+  version: "4.6.0",
   mathSource: IMPLEMENTATION_SHA256,
   series: "KXBTC15M",
   roundingDigits: 2,
@@ -45,10 +45,13 @@ export const STRIKE = Object.freeze({
   // Winning probability is a research target, not an assured win frequency.
   // Stake remains a ceiling. No change to the owner's saved terms.
   sizingMode: "STAKE_CAPPED_FRACTIONAL_KELLY",
+  ownerSizing: "EXPLICIT_START_SAVED_ALLOCATION",
   kellyFractionPpm: 500_000,
   exitUncertaintyPpm: 250_000,
   earlyLossExitUncertaintyPpm: 1_000_000,
   entryStress: "POSITIVE_WITHOUT_LATEST_FAVORABLE_TICK",
+  continuationStress: "ADVERSE_SHORT_WINDOW_BEFORE_FIXING",
+  depthTieBreak: "LIMIT_WIN_THEN_LOWER_PRICE",
   expansionRequiresHaircutTarget: true,
   reentrySpreadGuard: true,
   targetWinProbabilityPpm: 670_000,

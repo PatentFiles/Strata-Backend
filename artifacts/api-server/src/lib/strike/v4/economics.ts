@@ -12,6 +12,8 @@ export type Risk = LifecycleScope & {
   exchangeRemaining: number; stop: boolean; kill: boolean; reconciled: boolean; unresolved: number;
   // Only a terminal, filled sale in this account and market qualifies.
   // Missing on older archived inputs. Never use an intent as a fill.
+  // Absent for older evidence and every START without express consent.
+  sizing?: "SAVED_ALLOCATION";
   previousSale?: { market: string; side: Side; filledAtMs: number } | null;
   held: null | (LifecycleScope & {
     strategyId: string; parameterHash: string; market: string; side: Side; centicontracts: number;
@@ -35,6 +37,7 @@ export function capital(scope: LifecycleScope, risk: Risk, costs: Costs, m: Inte
     risk.kill === false && typeof risk.stop === "boolean" && fresh(risk.observedMs, now, S.maxRiskAgeMs) &&
     int(risk.receivedMs, risk.observedMs, now) &&
     int(risk.exchangeRemaining, 0, 1_000_000), "risk_unverified");
+  check(risk.sizing===undefined || risk.sizing==="SAVED_ALLOCATION","risk_sizing");
   const h = risk.held;
   check(h === null || (h.strategyId === S.id && h.parameterHash === PARAMETER_HASH &&
     h.accountBinding === scope.accountBinding && h.policyHash === scope.policyHash && h.market === market &&
@@ -129,6 +132,9 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
   // at the actual limit even if that move disappears. An adverse move
   // never improves qualification, ranking, or sizing.
   const tickPenalty = BigInt(Math.ceil(Math.max(0, side === "YES" ? m.lastTickYesDelta : -m.lastTickYesDelta) * 1e6));
+  const adversePenalty = BigInt(Math.ceil(Math.max(0,
+    side === "YES" ? -m.continuationYesDelta : m.continuationYesDelta) * 1e6));
+  let continuationRejected = false;
   let tickRejected = false;
   let edgeQualified=false;
   let quantityAffordable=false;
@@ -155,6 +161,13 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
       tickRejected = true;
       return null;
     }
+    // Require positive marginal value at the actual limit after costs in
+    // BOTH scenarios. Do not double-count overlapping price moves or use
+    // the favorable direction to increase Kelly size or excuse a repeat.
+    if ((confidenceFair - adversePenalty - conditionalCost - extra) * ioc.fill / unit - ioc.risk <= 0n) {
+      continuationRejected = true;
+      return null;
+    }
     edgeQualified=true;
     const reservation = cashReservation(f, "IOC", px, 100);
     const reserve = BigInt(reservation.allInMicros);
@@ -165,7 +178,7 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     if (quantity * 100 <= prior || !quantity) return null;
     quantityAffordable=true;
     const levelDepth = depth;
-    function priceSize(quantity: number) {
+    function priceSize(quantity: number, allocated=false) {
       let remaining = quantity * 100;
       let gross = 0n, fee = 0n;
       for (const l of asks) {
@@ -191,7 +204,9 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
       const stressed = limitExpected < expected ? limitExpected : expected;
       return { ...sweep, limitLossMicros: String(limitCost), stressedNetMicros: Number(stressed),
         maximumLossMicros: String(BigInt(reservation.entryCashMicros) * n),
-        riskBudgetMicros: String(minMoney(funds.limit, budget)), repeat,
+        riskBudgetMicros: String(allocated ? funds.limit : minMoney(funds.limit, budget)), repeat,
+        sizing: allocated ? "SAVED_ALLOCATION" : "FRACTIONAL_KELLY",
+        kellyBudgetMicros: String(minMoney(funds.limit,budget)),
         reentryHurdleMicros: Number(extra), returnOnRiskPpm: Number(expected * unit / (gross + fee)),
         depthHundredths: levelDepth, side, quantity, priceMicros: px, reserveMicros: String(reserve * n),
         grossMicros: String(gross), feesMicros: String(fee), grossEdgeMicros: Number(fair - ceilDiv(gross, n)),
@@ -212,10 +227,14 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
       // returns nonnegative cash after fees on this grid. Still lock the
       // entire exit fee separately for custody, even on a partial fill.
       const loss = BigInt(reservation.entryCashMicros);
-      const count = Number(minMoney(budget / loss, funds.limit / reserve,
+      // Only the quantity can change. Keep the exact approved price and
+      // depth, the original Kelly qualification, and the haircut gate.
+      // Full allocation must still fund purchase, fees and exit reserves.
+      const allocated = risk.sizing === "SAVED_ALLOCATION";
+      const count = Number(minMoney((allocated ? funds.limit : budget) / loss, funds.limit / reserve,
         BigInt(Math.floor(levelDepth / 100)), BigInt(risk.exchangeRemaining), BigInt(S.maxContractsPerOrder)));
       if (count <= quantity) return base;
-      const larger = priceSize(count);
+      const larger = priceSize(count, allocated);
       if (!larger || larger.stressedNetMicros <= base.stressedNetMicros ||
           larger.expectedNetMicros <= base.expectedNetMicros ||
           BigInt(larger.winProfitMicros) <= BigInt(base.winProfitMicros)) return base;
@@ -224,8 +243,13 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
       return larger;
     } };
   });
+  // Prefer greater payout at the limit only for equal stressed net EV.
+  // A larger advertised payout cannot override a better risk-adjusted bid.
+  const limitWin = (q: number, loss: string) => q * 1_000_000 - Number(loss);
   const selected = levels.filter(x => x !== null).sort((a, b) =>
-    b.base.stressedNetMicros - a.base.stressedNetMicros || a.base.priceMicros - b.base.priceMicros)[0];
+    b.base.stressedNetMicros - a.base.stressedNetMicros ||
+    limitWin(b.base.quantity, b.base.maximumLossMicros) - limitWin(a.base.quantity, a.base.maximumLossMicros) ||
+    a.base.priceMicros - b.base.priceMicros)[0];
   const best = selected?.expand() ?? null;
   // Only adjust the sleep following a clean, flat check. At lower asks
   // retain the original probability OR economic gate before watching a
@@ -245,10 +269,11 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     rejection: best ? null : !targetMet ? "WIN_PROBABILITY_BELOW_TARGET" : !funds.limit ? "NO_STAKE_BUDGET" :
       !ioc.fill ? "NO_FILL_PROBABILITY" : asks.length===0 ? "NO_EXECUTABLE_DEPTH" :
       !edgeQualified && tickRejected ? "LATEST_TICK_DEPENDENT" :
+      !edgeQualified && continuationRejected ? "ADVERSE_CONTINUATION" :
       !edgeQualified && repeatRejected ? "REENTRY_COST" :
       !edgeQualified ? "NEGATIVE_FEE_ADJUSTED_EDGE" :
       !quantityAffordable ? "MINIMUM_WHOLE_CONTRACT_UNAFFORDABLE" : "AGGREGATE_DEPTH_OR_EDGE_FAILED",
-    lastTickPenaltyMicros: Number(tickPenalty), modeledWinProbability: winProbability,confidenceFairMicros:Number(confidenceFair),
+    adversePenaltyMicros: Number(adversePenalty), lastTickPenaltyMicros: Number(tickPenalty), modeledWinProbability: winProbability,confidenceFairMicros:Number(confidenceFair),
     passive: { priceMicros: bid, modeledUnitValueMicros: Number(passiveValue), eligible: false as const } };
 }
 
