@@ -26,7 +26,7 @@ export function strikeDecisionOutcome(reason: string, intent: boolean): StrikeMo
   if (intent || ["yes_ioc", "no_ioc", "yes_scale", "no_scale", "exit", "reconciled", "recovered", "settled"].includes(code)) {
     return "QUALIFIED";
   }
-  if (["market_unavailable", "invalid_evidence", "strike_fence_unavailable", "strike_cycle_failed",
+  if (["market_unavailable", "market_clock", "book_schema_invalid", "invalid_evidence", "strike_fence_unavailable", "strike_cycle_failed",
     "implementation_hash_unavailable", "owner_exchange_unavailable", "strike_live_disabled"].includes(code) ||
     code.startsWith("strike_")) {
     return "ERROR";

@@ -65,8 +65,12 @@ function levels(value: unknown) {
   const rows: [string, string][] = [];
   for (const item of value) {
     if (!Array.isArray(item) || item.length < 2) return null;
+    const price = String(item[0]);
     const quantity = Number(item[1]);
-    if (!Number.isFinite(quantity) || quantity <= 0) return null;
+    // Never round sub-centicontract dust up into visible or tradable depth.
+    if (!/^0\.\d{1,4}$/.test(price) || Number(price) <= 0 ||
+        !/^\d+(?:\.\d{1,2})?$/.test(String(item[1])) ||
+        !Number.isFinite(quantity) || quantity <= 0) return null;
     // The frozen book parser accepts at most 1,000,000 contracts per level.
     // Genuine Kalshi dust levels can exceed that. Cap size, keep the price.
     rows.push([String(item[0]), Math.min(quantity, 1_000_000).toFixed(2)]);
@@ -132,26 +136,18 @@ export function provisionalSettlementWindow(ticks: BrtiTick[], closeMs: number) 
   };
 }
 
-export function executableBookPrices(book: unknown): { yesAskMicros: number; noAskMicros: number } | null {
-  if (!book || typeof book !== "object") return null;
-  const fp = (book as { orderbook_fp?: { yes_dollars?: unknown; no_dollars?: unknown } }).orderbook_fp;
-  const best = (levels: unknown) => {
-    if (!Array.isArray(levels) || !levels.length) return null;
-    let price = -1;
-    for (const item of levels) {
-      if (!Array.isArray(item) || item.length < 1) continue;
-      const value = Number(item[0]);
-      if (Number.isFinite(value) && value > price) price = value;
-    }
-    return price > 0 && price < 1 ? price : null;
-  };
-  const yesBid = best(fp?.yes_dollars);
-  const noBid = best(fp?.no_dollars);
-  if (yesBid == null || noBid == null) return null;
-  return {
-    yesAskMicros: Math.round((1 - noBid) * 1_000_000),
-    noAskMicros: Math.round((1 - yesBid) * 1_000_000),
-  };
+/** Diagnostic only. A missing bid removes the opposite ask. Keep the
+ * surviving price for the audit but never build an incomplete trading frame. */
+export function executableBookPrices(book: unknown) {
+  const fp = (book as {orderbook_fp?:{yes_dollars?:unknown;no_dollars?:unknown}} | null)?.orderbook_fp;
+  const yes = levels(fp?.yes_dollars), no = levels(fp?.no_dollars);
+  if (!yes || !no) return null;
+  const ask = (rows: [string,string][]) => rows.length === 0 ? null :
+    1_000_000 - rows.reduce((best,[price]) => Math.max(best, Math.round(Number(price) * 1_000_000)), 0);
+  const yesAskMicros = ask(no), noAskMicros = ask(yes);
+  if (yesAskMicros !== null && noAskMicros !== null && yesAskMicros + noAskMicros <= 1_000_000) return null;
+  return {yesAskMicros, noAskMicros, missingAsk: !yes.length && !no.length ? "BOTH" :
+    !yes.length ? "NO" : !no.length ? "YES" : null};
 }
 
 export function recentBrtiGapsIncomplete(ticks: BrtiTick[]) {
@@ -242,18 +238,20 @@ async function getPublicJson(fetchImpl: typeof fetch, path: string) {
 
 export async function fetchPublicMarket(
   fetchImpl: typeof fetch = fetch,
-  options: { attempts?: number; retryDelayMs?: number; readJson?: StrikeMarketJsonReader } = {},
+  options: { attempts?: number; retryDelayMs?: number; readJson?: StrikeMarketJsonReader; clock?: () => number } = {},
 ) {
   const attempts = Math.max(1, options.attempts ?? 3);
   const retryDelayMs = Math.max(0, options.retryDelayMs ?? 150);
-  const started = Date.now();
+  const now = options.clock ?? Date.now;
+  const started = now();
+  let sawReadFailure = false;
   // An active owner uses one signed, quota-admitted transport. Idle diagnostics
   // retain the public reader. A failed signed read never falls back to unsigned.
   const getJson = options.readJson
     ? async(path:string)=>({response:{ok:true,status:200},json:await options.readJson!(path)})
     : (path:string)=>getPublicJson(fetchImpl,path);
   let stage: "MARKET" | "BOOK" = "MARKET";
-  let lastReason: "MARKET_UNAVAILABLE" | "BOOK_UNAVAILABLE" | "MARKET_CLOCK" = "MARKET_UNAVAILABLE";
+  let lastReason: "MARKET_UNAVAILABLE" | "BOOK_UNAVAILABLE" | "MARKET_CLOCK" | "MARKET_ROLLOVER_PENDING" = "MARKET_UNAVAILABLE";
   for (let attempt = 1; attempt <= attempts; attempt++) {
     publicMarketFetchDiagnostics.attempts++;
     try {
@@ -261,45 +259,70 @@ export async function fetchPublicMarket(
       const marketRead = await getJson("/markets?series_ticker=KXBTC15M&status=open&limit=5");
       publicMarketFetchDiagnostics.lastMarketHttpStatus = marketRead.response.status;
       if (!marketRead.response.ok) {
+        sawReadFailure = true;
         lastReason = "MARKET_UNAVAILABLE";
         publicMarketFetchDiagnostics.lastError = `MARKET_HTTP_${marketRead.response.status}`;
         if (!retryableHttp(marketRead.response.status) || attempt === attempts) break;
       } else {
         const body = marketRead.json as { markets?: Array<Record<string, unknown>> };
-        const row = (body.markets ?? []).find(item => typeof item.ticker === "string" && TICKER.test(item.ticker)
-          && (item.status === "active" || item.status === "open"));
-        if (!row || typeof row.ticker !== "string") {
-          lastReason = "MARKET_UNAVAILABLE";
+        if (!Array.isArray(body?.markets)) throw Error("market_list_invalid");
+        const observed = now();
+        // Listings may overlap at the boundary. Select a unique, currently
+        // tradable interval and never request the previous contract's book.
+        const rows = body.markets.filter(item => typeof item?.ticker === "string" &&
+          TICKER.test(item.ticker) && (item.status === "active" || item.status === "open"));
+        const windows = rows.map(row => ({row, openMs: Date.parse(String(row.open_time ?? "")),
+          closeMs: Date.parse(String(row.close_time ?? ""))}));
+        const current = windows.filter(w => w.openMs <= observed && observed < w.closeMs);
+        if (windows.some(w => !Number.isFinite(w.openMs) || w.openMs % STRIKE.durationMs !== 0 ||
+            w.closeMs !== w.openMs + STRIKE.durationMs) || current.length > 1) {
+          publicMarketFetchDiagnostics.lastError = "MARKET_CLOCK";
+          publicMarketFetchDiagnostics.lastDurationMs = now() - started;
+          publicMarketFetchDiagnostics.failures++;
+          return { ok: false as const, reason: "MARKET_CLOCK" };
+        }
+        const selected = current[0];
+        if (!selected) {
+          // Only a valid empty page or exactly adjacent listings can indicate
+          // a normal rollover. Preserve outages, malformed pages and 429s.
+          const boundary = observed - observed % STRIKE.durationMs;
+          const adjacent = windows.length === body.markets.length &&
+            windows.every(w => w.closeMs === boundary || w.openMs === boundary + STRIKE.durationMs);
+          lastReason = !sawReadFailure && adjacent && observed - boundary < STRIKE.minRemainingMs
+            ? "MARKET_ROLLOVER_PENDING" : "MARKET_UNAVAILABLE";
           publicMarketFetchDiagnostics.lastError = "MARKET_ROW_MISSING";
         } else {
-          const openMs = Date.parse(String(row.open_time ?? ""));
-          const closeMs = Date.parse(String(row.close_time ?? ""));
+          const {row, openMs, closeMs} = selected;
+          const ticker = String(row.ticker);
           const targetUsd = String(row.floor_strike ?? "");
-          if (!Number.isFinite(openMs) || !Number.isFinite(closeMs)) {
-            publicMarketFetchDiagnostics.lastError = "MARKET_CLOCK";
-            publicMarketFetchDiagnostics.lastDurationMs = Date.now() - started;
-            publicMarketFetchDiagnostics.failures++;
-            return { ok: false as const, reason: "MARKET_CLOCK" };
-          }
           stage = "BOOK";
-          const bookRead = await getJson(`/markets/${encodeURIComponent(row.ticker)}/orderbook`);
+          const bookRead = await getJson(`/markets/${encodeURIComponent(ticker)}/orderbook`);
           publicMarketFetchDiagnostics.lastBookHttpStatus = bookRead.response.status;
+          const bookReceivedMs = now();
           if (!bookRead.response.ok) {
+            sawReadFailure = true;
             lastReason = "BOOK_UNAVAILABLE";
             publicMarketFetchDiagnostics.lastError = `BOOK_HTTP_${bookRead.response.status}`;
             if (!retryableHttp(bookRead.response.status) || attempt === attempts) break;
+          } else if (bookReceivedMs < observed || bookReceivedMs >= closeMs) {
+            // The request crossed close. Discard both responses and start
+            // again with a fresh listing within the original attempt budget.
+            lastReason = !sawReadFailure && bookReceivedMs >= closeMs &&
+              bookReceivedMs - closeMs < STRIKE.minRemainingMs ? "MARKET_ROLLOVER_PENDING" : "MARKET_CLOCK";
+            publicMarketFetchDiagnostics.lastError = lastReason;
           } else {
             publicMarketFetchDiagnostics.lastError = null;
-            publicMarketFetchDiagnostics.lastDurationMs = Date.now() - started;
+            publicMarketFetchDiagnostics.lastDurationMs = now() - started;
             publicMarketFetchDiagnostics.successes++;
             return {
-              ok: true as const, ticker: row.ticker, openMs, closeMs, targetUsd,
-              book: bookRead.json, bookReceivedMs: Date.now(),
+              ok: true as const, ticker, openMs, closeMs, targetUsd,
+              book: bookRead.json, bookReceivedMs,
             };
           }
         }
       }
     } catch (error) {
+      sawReadFailure = true;
       lastReason = stage === "BOOK" ? "BOOK_UNAVAILABLE" : "MARKET_UNAVAILABLE";
       const cooldown = error instanceof Error && error.message === "public_market_read_cooldown";
       if (error instanceof StrikeMarketReadError) {
@@ -313,10 +336,15 @@ export async function fetchPublicMarket(
       }
       if (cooldown) break;
     }
-    if (attempt < attempts && retryDelayMs > 0) await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+    if (attempt < attempts && retryDelayMs > 0) {
+      // Space the final rollover lookup into the next publication second.
+      const wait = lastReason === "MARKET_ROLLOVER_PENDING" && attempt === 2
+        ? Math.max(retryDelayMs, Math.min(1_000, 1_010 - now() % STRIKE.durationMs)) : retryDelayMs;
+      await new Promise(resolve => setTimeout(resolve, wait));
+    }
   }
-  publicMarketFetchDiagnostics.lastDurationMs = Date.now() - started;
-  publicMarketFetchDiagnostics.failures++;
+  publicMarketFetchDiagnostics.lastDurationMs = now() - started;
+  if (lastReason !== "MARKET_ROLLOVER_PENDING") publicMarketFetchDiagnostics.failures++;
   // A timeout, reconnect or temporary exchange error abstains this cycle.
   // The continuous worker stays up and evaluates the next observation.
   return { ok: false as const, reason: lastReason };

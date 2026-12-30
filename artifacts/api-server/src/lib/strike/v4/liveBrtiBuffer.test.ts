@@ -3,7 +3,7 @@ import test from "node:test";
 import { acceptWorkerBrti, buildMarketInput, provisionalSettlementWindow } from "./marketFeed";
 import { intelligence } from "./market";
 import {
-  ingestStrikeLiveBrti, pollStrikeLiveBrti, resetStrikeLiveBrtiBuffer, setStrikeLiveBrtiReader,
+  noteStrikeMarketContext, ingestStrikeLiveBrti, pollStrikeLiveBrti, resetStrikeLiveBrtiBuffer, setStrikeLiveBrtiReader,
   startStrikeLiveBrtiSampler, stopStrikeLiveBrtiSampler, strikeBrtiBufferQuality, strikeBrtiDiagnostics,
   strikeLiveBrtiTicks, strikeMarketDataState, strikeObservationFactsFromBuffer, REQUIRED_BRTI_SAMPLES,
 } from "./liveBrtiBuffer";
@@ -164,4 +164,12 @@ test("Coinbase is never accepted as BRTI", () => {
     priceUsd: 45000, sourceAtMs: now - 20, receivedAtMs: now - 10, tradingAuthority: false, credentialsStored: false,
   }, now);
   assert.equal(refused.ok, false);
+});
+test("failed listing never inherits the previous ticker from shared diagnostics", () => {
+  noteStrikeMarketContext({market:ticker});
+  try {
+    const facts = strikeObservationFactsFromBuffer({nowMs:closeMs+645,market:null,
+      refusalStage:"MARKET",refusalReason:"MARKET_ROLLOVER_PENDING"});
+    assert.equal(facts.marketTicker,null);
+  } finally { noteStrikeMarketContext({market:null}); }
 });

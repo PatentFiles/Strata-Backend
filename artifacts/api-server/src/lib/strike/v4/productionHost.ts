@@ -49,6 +49,8 @@ function refusal(reason: string, market: {
     refusalStage: stage,
     refusalReason: reason,
   });
+  if (reason === "BOOK_LIQUIDITY_UNAVAILABLE" && quotes?.missingAsk)
+    Object.assign(facts, { missingAsk: quotes.missingAsk });
   noteStrikeMarketContext({
     market: facts.marketTicker, rejection: reason, evaluating: false, workerCycleAtMs: nowMs,
   });
@@ -169,7 +171,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
         return { ok: false, reason: "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE", market: held?.market ?? null,
           facts: { ...facts, refusalStage: "ACCOUNT_HISTORY", refusalReason: code, nextRetryAtMs: nextAtMs } };
       }
-      const market = await fetchPublicMarket(globalThis.fetch,{readJson:bound.readJson});
+      const market = await fetchPublicMarket(globalThis.fetch,{readJson:bound.readJson,clock});
       const observedAt = clock();
       if (held && (!market.ok || market.ticker !== held.market)) {
         return {

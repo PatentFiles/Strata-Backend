@@ -253,7 +253,9 @@ export function strikeObservationFactsFromBuffer(input: {
   const target = input.targetUsd != null && input.targetUsd !== "" ? Number(input.targetUsd) : null;
   const btc = last && !quality.stale ? Number(last.priceUsd) : last ? Number(last.priceUsd) : null;
   return {
-    marketTicker: input.market ?? currentMarket,
+    // Explicitly unknown after a failed lookup. Do not borrow a ticker
+    // from a previous observation or another owner.
+    marketTicker: input.market ?? null,
     btcPrice: Number.isFinite(btc) ? btc : null,
     btcPriceStale: quality.stale,
     target: Number.isFinite(target) ? target : null,
