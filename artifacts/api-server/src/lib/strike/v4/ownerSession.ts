@@ -6,11 +6,12 @@ import {approvedStrikeStakeMicros,stakeFloorReached} from "./stakeBudget";
 import { unresolvedEconomicExposureSQL } from "../../strata/economicExitDischargeScope";
 import { lockStopAccount, readStopExposure } from "../../strata/stopExposure";
 import { RELEASE_LEASE_SQL } from "../../strata/accountScopedExecution";
-import { ownerArmFence, type OwnerArmFence } from "../../strata/ownerArmContext";
+import { strikeStartAllocation, type StartAllocation } from "./startAllocation";
+import { ownerArmFence } from "../../strata/ownerArmContext";
 import { STRIKE_FILL_HISTORY_HOLD } from "./fillHistoryRecovery";
 
 type Started = { ownerId: string; accountId: string; stoppingEntries: boolean;
-  strikeAllocation?: OwnerArmFence["strikeAllocation"] };
+  strikeAllocation?: StartAllocation };
 
 const started = new Map<string, Started>();
 let loop: Promise<void> | null = null;
@@ -114,8 +115,8 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
       if (input.action !== "START") return { ok: false, reason: "bot_runtime_action_invalid", workerStarted: false };
       if (started.get(key(input.userId, input.accountId))?.stoppingEntries)
         return { ok: false, reason: "strike_stop_reconciliation_pending", workerStarted: false };
-      const fence=ownerArmFence(), optIn=fence?.strikeAllocation;
-      if(optIn&&(fence.phase!=="STARTING"||fence.ownerId!==input.userId||
+      const fence=ownerArmFence(), optIn=strikeStartAllocation();
+      if(optIn&&(!fence||fence.phase!=="STARTING"||fence.ownerId!==input.userId||
           fence.accountId!==input.accountId||started.has(key(input.userId,input.accountId))))
         return {ok:false,reason:"strike_allocation_changed",workerStarted:false};
       const row = await selectedStrike(pool, input.userId, input.accountId);

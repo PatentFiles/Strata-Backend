@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {pool} from '@workspace/db';
 import type {UserScopePort} from '../../routes/userExecutionRouter';
 import {deployedGitSha} from './deployedGitSha';
+import {withStrikeStartAllocation} from '../strike/v4/startAllocation';
 import {withOwnerArmFence,type OwnerArmFence} from './ownerArmContext';
 import {withStrikeArmMarketReads} from '../strike/v4/armMarketReads';
 import {type ArmDatabase,armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,readOwnerArmOutcome,
@@ -243,14 +244,15 @@ export async function startPreparedOwner(owner:string,body:unknown,port:UserScop
   let fence:OwnerArmFence|undefined;
   try {
     fence=await beginPreparedStart(owner,String(body.requestId),deployedGitSha(),db);
-    const activeFence=allocation?{...fence,strikeAllocation:allocation}:fence;
+    const activeFence=fence;
     return await withOwnerArmFence(activeFence,async()=>{
       // Reconcile immediately before START rather than making stale cash a
       // disabled browser button. START itself still runs signed full history,
       // risk, current market, release and atomic worker-lease checks.
       const cash=await port.reconcileCash(owner,{confirmation:'RECORD_OWNED_SUBACCOUNT_CASH'});
       requireArm(cash.ok,cash.reason);
-      const result=await port.control(owner,'START');
+      const run=()=>port.control(owner,'START');
+      const result=allocation?await withStrikeStartAllocation(allocation,run):await run();
       requireArm(result.ok,result.reason??'owner_start_not_confirmed');
       await finishPreparedStart(activeFence,db);
       return {...result,version:'OWNER_START_V1' as const,requestId:activeFence.requestId};

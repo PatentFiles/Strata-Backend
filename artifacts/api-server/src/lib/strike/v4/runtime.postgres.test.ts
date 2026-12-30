@@ -14,6 +14,7 @@ import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgre
 import { applyAckAbsentRecovery, previewAckAbsentRecovery } from "./historicalRecovery";
 import { digest, PARAMETER_HASH } from "./spec";
 import { runStrikeWorkerCycle, startStrikeWorker, stopStrikeWorker, type StrikeWorkerHost } from "./worker";
+import { withStrikeStartAllocation } from "./startAllocation";
 import { withOwnerArmFence } from "../../strata/ownerArmContext";
 import { parseStrikeStartAllocation } from "../../strata/ownerArmPreparation";
 import { strikeScheduledAccounts,createStrikeOwnerSession,stopStrikeWhenStakeExhausted,finalizeStoppedStrikeSession,recoverStartedStrikeSessions,strikeEntriesBlocked } from "./ownerSession";
@@ -2226,16 +2227,19 @@ test("saved allocation requires a matching one-use START and never persists on a
  const fence={ownerId:userId,accountId,epoch:"1",phase:"STARTING" as const,requestId:randomUUID(),sha:"d".repeat(40),
    strikeAllocation:optIn};
  const start=()=>session.start({userId,accountId,action:"START"});
+ const attempt=({strikeAllocation,...active}:Omit<typeof fence,"phase">&{phase:"PREPARING"|"STARTING"})=>
+   withOwnerArmFence(active,()=>withStrikeStartAllocation(strikeAllocation,start));
  const scheduled=()=>strikeScheduledAccounts().find(t=>t.accountId===accountId);
  try{
+  assert.equal((await withStrikeStartAllocation(optIn,start)).ok,false);
   for(const changed of [{...fence,ownerId:randomUUID()},{...fence,accountId:"other"},{...fence,phase:"PREPARING" as const},
     {...fence,strikeAllocation:{...optIn,ceilingCents:726}},{...fence,strikeAllocation:{...optIn,policyHash:digest("other")}}]){
-    assert.equal((await withOwnerArmFence(changed,start)).ok,false);
+    assert.equal((await attempt(changed)).ok,false);
     assert.equal(scheduled(),undefined);
   }
-  assert.equal((await withOwnerArmFence(fence,start)).ok,true);
+  assert.equal((await attempt(fence)).ok,true);
   assert.deepEqual(scheduled()?.strikeAllocation,optIn);
-  assert.equal((await withOwnerArmFence(fence,start)).ok,false);
+  assert.equal((await attempt(fence)).ok,false);
   await session.quiesce?.();
   await recoverStartedStrikeSessions(pool);
   assert.equal(scheduled()?.strikeAllocation,undefined);

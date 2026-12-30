@@ -1,4 +1,4 @@
-import {ownerArmFence} from './ownerArmContext';
+import {strikeStartAllocation} from '../strike/v4/startAllocation';
 import type {PersonalSessionControl} from './personalExecutionSupervisor';
 import {ownedRuntimeBot,CHAMPION_RUNTIME_BOT,STRIKE_RUNTIME_BOT,WARREN_RUNTIME_BOT,V5_DATA_RUNTIME_BOT,type RuntimeBotId,type RuntimeScopeDb} from './ownedRuntimeScope';
 type Start=Parameters<PersonalSessionControl['start']>[0];
@@ -26,7 +26,7 @@ export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessio
    try{
     const bot=await ownedRuntimeBot(db,input.userId,input.accountId);
     if(bot===WARREN_RUNTIME_BOT)return refused('warren_strike_upgrade_required');
-    if(ownerArmFence()?.strikeAllocation&&bot!==STRIKE_RUNTIME_BOT)return refused('strike_selection_required');
+    if(strikeStartAllocation()&&bot!==STRIKE_RUNTIME_BOT)return refused('strike_selection_required');
     const chosen=select(bot);
     if(!chosen)return refused('strike_engine_unavailable');
     if(pin.cancelled)return refused('bot_runtime_start_cancelled');
