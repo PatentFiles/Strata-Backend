@@ -1,0 +1,165 @@
+
+await choose(2000);await makeDb();
+await c.query('UPDATE public.v13_production_account SET cash_micros=12000000 WHERE id=$1',[account]);
+const restricted=await client('strata_api_login_20261125');
+const snapshot=async()=> (await c.query(`SELECT
+ (select to_jsonb(a)-array['revision','owner_control_epoch','execution_enabled','kill_switch'] from public.v13_production_account a where id=$1) stable,
+ (select to_jsonb(a) from public.v13_production_account a where id='untouched') unrelated,
+ (select jsonb_agg(to_jsonb(w)) from private.kalshi_account_worker_lease w) leases,
+ (select jsonb_agg(to_jsonb(s)) from public.strata_configured_stake s) stakes,
+ (select jsonb_agg(to_jsonb(r)) from private.strata_class_review_v2 r) approvals,
+ (select jsonb_agg(to_jsonb(t)) from public.v13_live_money_policy t) policies,
+ (select jsonb_agg(to_jsonb(d)) from private.strata_direct_rounding_authority d) decisions`,[account])).rows[0];
+const baseline=await snapshot();
+const original=(await c.query('SELECT revision,owner_control_epoch FROM public.v13_production_account WHERE id=$1',[account])).rows[0];
+const journal=join(unix,'journal');
+const change=async()=>{
+ const key=generateKeyPairSync('ed25519'),buf=key.publicKey.export({type:'spki',format:'der'});
+ const deployment=uuid(),revision=h('fixture-release').slice(0,40),source=h('issuer');
+ const args={revision,source,old,previous,expired,next:uuid(),until,account,issuerRevision:revision,backendRevision:revision,
+  deployment,backendDeployment:deployment,issuerDeployment:uuid(),issuerSource:source,spki:buf.toString('hex'),publicDigest:h(buf)};
+ await restricted.query("select set_config('application_name',$1,false)",['strata-api:'+deployment]);
+ await restricted.query('insert into private.stopped_signer_boot_v1(deployment,revision,spki) values($1,$2,$3)',[deployment,revision,args.spki]);
+ const {enrollment}=await import('./stopped-terminal.review.mjs');
+ const info={revision,sourceSha256:source};
+ await assert.rejects(enrollment(race,{...args,publicDigest:h('other')},info));
+ await assert.rejects(enrollment(race,{...args,backendDeployment:uuid()},info));
+ await assert.rejects(enrollment(race,{...args,issuerRevision:'0'.repeat(40)},info));
+ const pins=await enrollment(race,args,info);
+ assert.equal(pins.old,old);assert.equal(pins.previous,previous);assert.equal(pins.expired,expired);
+ assert.equal(pins.spki,args.spki);assert.notEqual(pins.next,old);
+ return {args:pins,key};
+};
+const {args,key}=await change();
+let tests=0;
+const passed=(s:string)=>{tests++;console.log('PASS '+s)};
+const row=await op.preview(c,args);
+assert.equal(row.stakeCents,'2000');assert.equal(row.stakeRevision,'2');
+passed('sealed 2000-cent preview on synthetic stopped account with lower cash');
+await assert.rejects(op.preview(c,{...args,issuerSource:h('other')}));
+await assert.rejects(op.preview(c,{...args,publicDigest:h('other')}));
+await assert.rejects(op.preview(restricted,args));passed('wrong build, boot and login refused');
+const decision='RENEW STOPPED '+row.plan;
+await assert.rejects(op.once(c,race,journal,args,row,''),/specific_confirmation_required/);
+await assert.rejects(op.once(c,race,journal,args,row,'RENEW STOPPED '+h('other')),/specific_confirmation_required/);
+await assert.rejects(op.once(c,c,journal,args,row,decision),/independent_reader_required/);
+await assert.rejects(op.once(c,race,journal,args,{...row,epoch:'999'},decision),/preview_changed/);
+await assert.rejects(op.once(c,race,journal,{...args,extra:'ignored'},row,decision),/unexpected_fields/);
+await assert.rejects(op.once(c,race,journal,{...args,issuerDeployment:uuid()},row,decision),/preview_changed/);
+const bad=join(unix,'bad');mkdirSync(bad,{mode:0o755});
+const {chmodSync}=await import('node:fs');chmodSync(bad,0o755);
+await assert.rejects(op.once(c,race,bad,args,row,decision),/journal_unavailable/);
+passed('private journal required, foreign issuer and unexpected input refused');
+assert.equal((await c.query('select count(*)::int n from private.stopped_prepare_v1')).rows[0].n,0);
+passed('no blanket approval, stale epoch, other plan or shared connection');
+const resultFor=async (mode:string,args:any,key:any,row:any)=>{
+ const {deployment}=args;const demo='RENEW STOPPED '+row.plan;
+ const waiter=async(name:string)=>new Promise<void>((res,rej)=>{
+  const f=(n:any)=>{if(n.channel===name){clearTimeout(timer);restricted.off('notification',f);res()}};
+  const timer=setTimeout(()=>{restricted.off('notification',f);rej(Error('fixture_notification_timeout'))},5500);
+  restricted.on('notification',f);
+ });
+ const receive=async()=>{
+  await waiter('strata_stopped_prepare_v1');
+  const waiting=mode==='prepLost'?null:waiter('strata_stopped_signer_v1');
+  const r=await restricted.query('INSERT INTO private.stopped_prepare_ready_v1(deployment,plan,scope) SELECT deployment,plan,scope FROM private.stopped_prepare_v1 WHERE deployment=$1',[deployment]);assert.equal(r.rowCount,1);
+  if(!waiting)return;
+  await waiting;
+  const {rows}=await restricted.query('SELECT nonce,plan,revision,scope,deployment,created_ms::text as born, floor(extract(epoch from clock_timestamp())*1000)::text as seen FROM private.stopped_signer_request_v1 WHERE deployment=$1',[deployment]);
+  assert.equal(rows.length,1);
+  const q=rows[0],history=h('synthetic-only-history'),snap=h('synthetic-only-snapshot');
+  assert.equal(q.plan,row.plan);assert.equal(q.scope,row.scope);assert.equal(q.deployment,deployment);
+  const signed=sign(null,Buffer.from(JSON.stringify(['STRATA_OWNER_FLAT_V1',q.nonce,q.plan,q.revision,q.deployment,q.scope,q.seen,history,snap])),key.privateKey);
+  if(mode==='signature')signed[0]^=1;
+  await restricted.query('INSERT INTO private.stopped_signer_observation_v1(nonce,observed_ms,history,snapshot,signature) VALUES($1,$2,$3,$4,$5)',[q.nonce,q.seen,history,snap,signed.toString('hex')]);
+ };
+ let submitted=0;
+ const writer=new Proxy(c,{get:(t,k)=>k==='query'?async (...v:any[])=>{
+  const final=v[0].includes('INSERT INTO private.stopped_signer_claim_v1');
+  if(final){submitted++;
+    const f=join(journal,row.plan+'.claim');
+    assert.equal(statSync(f).mode&0o777,0o600);assert.ok(JSON.parse(readFileSync(f,'utf8')).inspect.includes('CONFIRMED_STOPPED'));
+    if(mode==='expired')await new Promise(r=>setTimeout(r,5010));
+  }
+  const x=await t.query(...v);
+  if((mode==='prepLost'&&v[0].includes('INSERT INTO private.stopped_prepare_v1'))||
+    (mode==='issueLost'&&v[0].includes('INSERT INTO private.stopped_signer_request_v1')))throw Error('early_reply_lost');
+  if(final&&mode==='delay')await new Promise(r=>setTimeout(r,5010));
+  if(final&&mode==='lost')throw Error('simulated_ack_lost');
+  return x;
+ }:typeof t[k]==='function'?t[k].bind(t):t[k]});
+ const start=performance.now();
+ const [s,r]=await Promise.allSettled([receive(),op.once(writer,race,journal,args,row,demo)]);
+ if(r.status==='rejected'&&!['signature','expired','lost','delay','prepLost','issueLost'].includes(mode))throw r.reason;
+ if(s.status==='rejected')throw s.reason;
+ const total=Math.round(performance.now()-start);
+ if(mode==='prepLost'||mode==='issueLost'){
+   if(r.status!=='rejected')throw Error('early loss hidden');
+   assert.equal(r.reason.message,'early_reply_lost');assert.equal(submitted,0);
+   const stored=JSON.parse(readFileSync(join(journal,row.plan+'.decision'),'utf8'));
+   await assert.rejects(op.inspect(c,journal,stored.p),/independent_reader_required/);
+   const after=await client('postgres');
+   try{
+    await after.query('SET default_transaction_read_only=on');
+    const x=await op.inspect(after,journal,stored.p);
+    assert.equal(x.status,mode==='prepLost'?'PREPARATION_UNCONFIRMED':'OBSERVATION_RECORDED_UNVERIFIED');
+    if(mode==='prepLost')assert.equal(x.phase,'READY');
+    assert.equal(x.execution,'NONE');assert.equal(x.ownerApprovalIssued,false);assert.equal(x.ordersSubmitted,false);
+    assert.equal((await after.query('SELECT count(*)::int n FROM private.stopped_prepare_v1')).rows[0].n,1);
+    assert.equal((await after.query('SELECT count(*)::int n FROM private.stopped_signer_request_v1')).rows[0].n,mode==='prepLost'?0:1);
+   }finally{await after.end()}
+   passed('early lost reply uses only independent read-only inspection and stops');
+   return;
+ }
+ if(mode==='signature'){
+   if(r.status!=='rejected')throw Error('signature accepted');assert.match(r.reason.message,/stopped_signer_operation_refused/);
+   assert.equal(submitted,0);passed('bad signature never claimed');return;
+ }
+ if(mode==='expired'){
+   if(r.status!=='rejected')throw Error('expiry accepted');assert.match(r.reason.message,/signed_receipt_unavailable|stopped_signer_receipt_expired/);
+   await c.query('ROLLBACK');assert.equal(submitted,1);passed('stalled transport failed at five-second database clock');return;
+ }
+ if(mode==='lost'||mode==='delay'){
+   if(r.status!=='rejected')throw Error('ack failure hidden');assert.match(r.reason.message,mode==='lost'?/simulated_ack_lost/:/late_reply_inspect_only/);
+   const stored=JSON.parse(readFileSync(join(journal,row.plan+'.decision'),'utf8'));
+   await assert.rejects(op.inspect(c,journal,stored.p),/independent_reader_required/);
+   const after=await client('postgres');
+   try{
+    const x=await op.inspect(after,journal,stored.p);
+    assert.equal(x.status,'CONFIRMED_STOPPED');assert.equal(x.execution,'NONE');assert.equal(x.ownerApprovalIssued,false);assert.equal(x.ordersSubmitted,false);
+   }finally{await after.end()}
+   passed('lost or delayed reply requires different backend for inspection only');
+ }else{
+   if(r.status!=='fulfilled')throw r.reason;
+   assert.equal(r.value.result.status,'CONFIRMED_STOPPED');assert.equal(r.value.result.execution,'NONE');
+   console.log('timed phase ms '+Math.round(r.value.elapsed));
+   passed('independent readback CONFIRMED_STOPPED');
+ }
+ assert.equal(submitted,1);console.log('total through first result ms '+total);
+ await assert.rejects(op.once(c,race,journal,args,row,demo));passed('same plan cannot run twice');
+};
+await restricted.query('LISTEN strata_stopped_prepare_v1; LISTEN strata_stopped_signer_v1');
+const mode=process.argv[2];
+assert.ok(['ok','lost','negative','late','delay','prepLost','issueLost'].includes(mode));
+if(['negative','late','prepLost','issueLost'].includes(mode)){
+ await resultFor(mode==='negative'?'signature':mode==='late'?'expired':mode,args,key,row);
+ assert.equal((await c.query('SELECT count(*)::int AS n FROM private.stopped_signer_claim_v1')).rows[0].n,0);
+ assert.equal((await c.query('SELECT count(*)::int AS n FROM private.strata_direct_review_custody_v1 WHERE revoked_at IS NULL AND id=$1',[old])).rows[0].n,1);
+ passed('no claim or renewal after negative cases');
+}else{
+ await resultFor(mode,args,key,row);
+ const z=(await race.query(`SELECT a.revision,a.owner_control_epoch,NOT a.execution_enabled AND a.kill_switch AS stopped,
+ (SELECT count(*)::int FROM private.stopped_signer_claim_v1) AS claims,
+ (SELECT count(*)::int FROM private.stopped_signer_consumed_v1) AS consumed,
+ (SELECT count(*)::int FROM private.strata_direct_review_custody_v1 o
+ JOIN private.strata_direct_review_custody_v1 n ON o.revoked_at=n.configured_at
+ WHERE o.id=$2 AND n.id=$3 AND n.revoked_at IS NULL) AS linked
+ FROM public.v13_production_account a WHERE id=$1`,[account,old,args.next])).rows[0];
+ assert.deepEqual([+z.revision,+z.owner_control_epoch,z.stopped,z.claims,z.consumed,z.linked],[+original.revision+1,+original.owner_control_epoch+1,true,1,1,1]);
+ passed('one claim, one consumption, stopped, predecessor linked');
+}
+assert.deepEqual(await snapshot(),baseline);
+passed('policy, cash, approvals, stake, leases, unrelated account preserved');
+console.log(JSON.stringify({mode,tests,orders:0,production:false}));
+await Promise.all([restricted.end(),race.end(),c.end(),root.end()]);
+
