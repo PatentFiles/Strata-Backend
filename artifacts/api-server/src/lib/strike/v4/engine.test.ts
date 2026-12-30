@@ -628,3 +628,30 @@ test("marginal loss sales require full stress before averaging, with normal prot
   m.book.noBids[0]!.quantityHundredths = 499;
   assert.equal(manage(m, x.costs, underwater).reason, "MONITOR");
 });
+test("pre-fixing entry must survive adverse movement across the short window even with a flat last tick",()=>{
+ for(const side of ["YES","NO"] as const){
+  const yes=side==="YES",direction=yes?1:-1;
+  const x=fixture(100000+direction*3);
+  const book=(x.market.frames[0]!.frame as {msg:Record<string,string[][]>}).msg;
+  book[yes?"yes_dollars_fp":"no_dollars_fp"]=[["0.5400","30"]];
+  book[yes?"no_dollars_fp":"yes_dollars_fp"]=[["0.4500","30"]];
+  assert.equal(run(x).intent?.side,side);
+  const ticks=x.market.settlement.ticks;
+  for(const t of ticks.slice(0,-STRIKE.shortVolSeconds))t.priceUsd=String(100000+direction*7);
+  const d=run(x),q=d.sides[yes?0:1]!;
+  assert.equal(q.lastTickPenaltyMicros,0);
+  assert.ok(q.topShortfallMicros!<0);
+  assert.ok(q.modeledWinProbability>0.67);
+  assert.ok(q.adversePenaltyMicros>0);
+  assert.equal(q.rejection,"ADVERSE_CONTINUATION");
+  assert.equal(d.intent,null);
+  assert.equal(d.reserveMicros,"0");
+  assert.equal(d.sides[yes?1:0]!.adversePenaltyMicros,0);
+  x.risk.previousSale={market:ticker,side,filledAtMs:x.risk.observedMs-15000};
+  assert.equal(run(x).intent,null);
+ }
+ const fixing=fixture(100000,30);
+ fixing.market.settlement.ticks.at(-1)!.priceUsd="100003";
+ fixing.market.settlement.window!.averageUsd="100000.10";
+ assert.equal(intelligence(fixing.market).continuationYesDelta,0);
+});

@@ -304,11 +304,18 @@ export function personalAccountSnapshot(
       if (!id) return refused('settlement_ticker_missing');
       if (!Number.isSafeInteger(occurredAtMs)) return refused('settlement_time_invalid');
       if (yes > 0n && no > 0n) {
-        // Gross venue counts can include opposite-side equivalents of closes.
-        // Do not turn those into a settlement credit. Only the fully proved
-        // same-side round trip can be a zero-cash informational row.
-        if (closedSettlementNoOp(record,id,occurredAtMs,yes,no,[...orders.values()],fills,read)) continue;
-        return refused('settlement_both_sides_open');
+        // A reduce-only sale contributes to the opposite gross count.
+        // Issue at most one settlement for the remaining owned inventory.
+        const proven = grossSettlement(record,id,occurredAtMs,yes,no,[...orders.values()],fills,read);
+        if (!proven) return refused('settlement_both_sides_open');
+        if (proven.quantity > 0n) {
+          settlements.push({
+            id: id + ":" + text(record.settled_time), market: id, side: proven.side,
+            result: result === "yes" ? "YES" : "NO", quantityHundredths: String(proven.quantity),
+            payoutMicros: proven.payout, feeMicros: "0", occurredAtMs,
+          });
+        }
+        continue;
       }
       const side = yes > 0n ? "YES" : "NO";
       const payout = payoutMicros(record);
@@ -694,17 +701,16 @@ function fillOccurredAtMs(record: Record<string, unknown>): number {
     ? milliseconds : NaN;
 }
 
-/** Narrow compatibility proof. This removes no financial obligation:
- * no position, no outstanding order, zero payout, and exact linked own
- * fills on balanced buy/reduce-only sell legs, with exact venue fees.
- * All mapped orders and fills still reach the ledger's cash and position checks.
+/** Validate both gross counts against every terminal order and exact fill.
+ * A flat round trip is informational. A remaining position still needs a
+ * real settlement, including a loss with zero revenue. The ledger separately
+ * verifies ownership, cash, basis, event identity and reservation release.
  */
-function closedSettlementNoOp(
+function grossSettlement(
  row:Record<string,unknown>, market:string, settledAt:number, yes:bigint, no:bigint,
  orders:Snapshot["orders"], fills:Snapshot["fills"], read:OwnedKalshiRead,
-):boolean{
- if(yes!==no||yes<=0n||payoutMicros(row)!=="0"||settledAt>read.observedAtMs)return false;
- if(Object.hasOwn(row,"revenue_dollars")&&dollarMicros(row.revenue_dollars)!==0)return false;
+):false|{side:"YES"|"NO";quantity:bigint;payout:string}{
+ if(yes<=0n||no<=0n||!Number.isSafeInteger(read.observedAtMs)||settledAt>read.observedAtMs)return false;
  if(read.settlements.filter(r=>text(recordOf(r).ticker)===market).length!==1)return false;
  if(read.positions.some(r=>{const p=recordOf(r);return text(p.ticker)===market&&
    countHundredths(text(p.position_fp)??text(p.position))!==0n;}))return false;
@@ -720,8 +726,15 @@ function closedSettlementNoOp(
  // order's fill total, then replay inventory; an aggregate venue count alone
  // cannot prove either the cash movement or a closed position.
  if(!buy.length||!sell.length||linked.length!==buy.length+sell.length)return false;
- if(buy.reduce((n,o)=>n+BigInt(o.filledHundredths),0n)!==yes||
-    sell.reduce((n,o)=>n+BigInt(o.filledHundredths),0n)!==no)return false;
+ // Buying YES and reducing NO both contribute to gross YES. Require
+ // signed quantities on BOTH legs, even when their difference matches.
+ const gross={YES:0n,NO:0n};
+ for(const o of linked){
+  const side=o.request.side;
+  const leg=o.request.action==="BUY"?side:side==="YES"?"NO":"YES";
+  gross[leg]+=BigInt(o.filledHundredths);
+ }
+ if(gross.YES!==yes||gross.NO!==no)return false;
  const byOrder=new Map(linked.map(o=>[o.orderId,o]));
  const filledByOrder=new Map<string,bigint>();
  const marketFills=fills.filter(f=>f.market===market);
@@ -741,13 +754,20 @@ function closedSettlementNoOp(
  for(const f of [...marketFills].sort((a,b)=>a.occurredAtMs-b.occurredAtMs||
    (a.action===b.action?0:a.action==="SELL"?-1:1))){
   inventory[f.side]+=(f.action==="BUY"?1n:-1n)*BigInt(f.quantityHundredths);
-  if(inventory[f.side]<0n)return false;
+  // Reject naked sales and simultaneous opposite-side inventory.
+  if(inventory[f.side]<0n||(inventory.YES>0n&&inventory.NO>0n))return false;
  }
- // A later opposite-side round trip is valid only when EACH side closes.
- // Never net a naked YES sale against a NO purchase (or vice versa).
- if(inventory.YES!==0n||inventory.NO!==0n)return false;
  const ofRecord=feeMicros(row.fee_cost);
- return ofRecord!==null&&BigInt(ofRecord)===fees;
+ if(ofRecord===null||BigInt(ofRecord)!==fees)return false;
+ const side=yes>no?"YES":"NO";
+ const quantity=yes>no?yes-no:no-yes;
+ if(inventory[side]!==quantity||inventory[side==="YES"?"NO":"YES"]!==0n)return false;
+ const expected=text(row.market_result)===side.toLowerCase()?quantity*10_000n:0n;
+ const payout=payoutMicros(row);
+ if(payout!==String(expected))return false;
+ if(Object.hasOwn(row,"revenue")&&(!Number.isSafeInteger(row.revenue)||BigInt(row.revenue as number)*10000n!==expected))return false;
+ if(Object.hasOwn(row,"revenue_dollars")&&dollarMicros(row.revenue_dollars)!==Number(expected))return false;
+ return {side,quantity,payout};
 }
 
 function payoutMicros(record: Record<string, unknown>): string | null {

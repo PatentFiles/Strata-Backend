@@ -129,6 +129,9 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
   // at the actual limit even if that move disappears. An adverse move
   // never improves qualification, ranking, or sizing.
   const tickPenalty = BigInt(Math.ceil(Math.max(0, side === "YES" ? m.lastTickYesDelta : -m.lastTickYesDelta) * 1e6));
+  const adversePenalty = BigInt(Math.ceil(Math.max(0,
+    side === "YES" ? -m.continuationYesDelta : m.continuationYesDelta) * 1e6));
+  let continuationRejected = false;
   let tickRejected = false;
   let edgeQualified=false;
   let quantityAffordable=false;
@@ -153,6 +156,13 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     }
     if ((confidenceFair - tickPenalty - conditionalCost - extra) * ioc.fill / unit - ioc.risk <= 0n) {
       tickRejected = true;
+      return null;
+    }
+    // Require positive marginal value at the actual limit after costs in
+    // BOTH scenarios. Do not double-count overlapping price moves or use
+    // the favorable direction to increase Kelly size or excuse a repeat.
+    if ((confidenceFair - adversePenalty - conditionalCost - extra) * ioc.fill / unit - ioc.risk <= 0n) {
+      continuationRejected = true;
       return null;
     }
     edgeQualified=true;
@@ -224,8 +234,13 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
       return larger;
     } };
   });
+  // Prefer greater payout at the limit only for equal stressed net EV.
+  // A larger advertised payout cannot override a better risk-adjusted bid.
+  const limitWin = (q: number, loss: string) => q * 1_000_000 - Number(loss);
   const selected = levels.filter(x => x !== null).sort((a, b) =>
-    b.base.stressedNetMicros - a.base.stressedNetMicros || a.base.priceMicros - b.base.priceMicros)[0];
+    b.base.stressedNetMicros - a.base.stressedNetMicros ||
+    limitWin(b.base.quantity, b.base.maximumLossMicros) - limitWin(a.base.quantity, a.base.maximumLossMicros) ||
+    a.base.priceMicros - b.base.priceMicros)[0];
   const best = selected?.expand() ?? null;
   // Only adjust the sleep following a clean, flat check. At lower asks
   // retain the original probability OR economic gate before watching a
@@ -245,10 +260,11 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     rejection: best ? null : !targetMet ? "WIN_PROBABILITY_BELOW_TARGET" : !funds.limit ? "NO_STAKE_BUDGET" :
       !ioc.fill ? "NO_FILL_PROBABILITY" : asks.length===0 ? "NO_EXECUTABLE_DEPTH" :
       !edgeQualified && tickRejected ? "LATEST_TICK_DEPENDENT" :
+      !edgeQualified && continuationRejected ? "ADVERSE_CONTINUATION" :
       !edgeQualified && repeatRejected ? "REENTRY_COST" :
       !edgeQualified ? "NEGATIVE_FEE_ADJUSTED_EDGE" :
       !quantityAffordable ? "MINIMUM_WHOLE_CONTRACT_UNAFFORDABLE" : "AGGREGATE_DEPTH_OR_EDGE_FAILED",
-    lastTickPenaltyMicros: Number(tickPenalty), modeledWinProbability: winProbability,confidenceFairMicros:Number(confidenceFair),
+    adversePenaltyMicros: Number(adversePenalty), lastTickPenaltyMicros: Number(tickPenalty), modeledWinProbability: winProbability,confidenceFairMicros:Number(confidenceFair),
     passive: { priceMicros: bid, modeledUnitValueMicros: Number(passiveValue), eligible: false as const } };
 }
 

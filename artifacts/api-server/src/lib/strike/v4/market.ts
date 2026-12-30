@@ -94,6 +94,13 @@ export function intelligence(input: MarketInput) {
   const priorSpotYes = baseline.observedSamples === 0
     ? normalCdf((distance - changes.at(-1)! * scale) / std) : yesProbability;
   const lastTickYesDelta = yesProbability - priorSpotYes;
+  // Separate stress, not a forecast. If the net change over the existing
+  // short volatility window repeats once, how far could fair value fall?
+  // Never add trend to the nominal model, extrapolate fixed samples or use
+  // a partial window as if it were a complete one.
+  const adverseScenario = baseline.observedSamples === 0 && changes.length === S.shortVolSeconds
+    ? normalCdf((distance + (spot - prices[0]!) * scale) / std) : yesProbability;
+  const continuationYesDelta = adverseScenario - yesProbability;
   const shift = Math.abs(basis ?? 0) * scale + halfCent;
   const stress = Math.max(1 + S.volatilityStressPpm / 1e6, ratio);
   let uncertainty = 0;
@@ -111,7 +118,7 @@ export function intelligence(input: MarketInput) {
     requiredRemainingAverageUsd: baseline.requiredRemainingAverageUsd - halfCent / scale,
     sigma: baseline.sigmaUsdPerSqrtSecond, std, shortSigma, regime, momentum, acceleration,
     meanReversionGap, threeMinuteMoveUsd: spot - Number(ticks.at(-180)?.priceUsd ?? ticks[0]!.priceUsd), basis, normalizedDistance, yesProbability, noProbability: 1 - yesProbability,
-    lastTickYesDelta, uncertainty, calibrated: false as const,
+    lastTickYesDelta, continuationYesDelta, uncertainty, calibrated: false as const,
   };
 }
 export type Intelligence = ReturnType<typeof intelligence>;
