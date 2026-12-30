@@ -7,7 +7,7 @@ import {memberReadCost} from "../../strata/kalshiMemberReadBudget";
 import {createStrikeMarketJsonReader,StrikeMarketReadError} from "./authenticatedMarketRead";
 import {currentStrikeMarketReader,withStrikeMarketReader} from "./marketReadContext";
 import {withStrikeArmMarketReads} from "./armMarketReads";
-import {fetchPublicMarket,bookFrame,bookReadinessReason} from "./marketFeed";
+import {fetchPublicMarket,bookFrame,bookReadinessReason,executableBookPrices} from "./marketFeed";
 
 const keys=generateKeyPairSync("rsa",{modulusLength:2048});
 const credentials={keyId:"fixture-key",privateKey:keys.privateKey.export({type:"pkcs8",format:"pem"}).toString()};
@@ -77,7 +77,7 @@ test("invalid response and pre-aborted calls fail closed without leaking provide
 
 test("market listing/book reads stay signed and preserve book failures as book failures",async()=>{
  let publicCalls=0,reads=0;
- const result=await fetchPublicMarket(async()=>{publicCalls++;throw Error("no public fallback");},{attempts:3,retryDelayMs:0,
+ const result=await fetchPublicMarket(async()=>{publicCalls++;throw Error("no public fallback");},{attempts:3,retryDelayMs:0,clock:()=>Date.parse("2026-12-28T19:50:00Z"),
   readJson:async(path)=>{
    reads++;
    if(path===marketPath)return {markets:[{ticker:"KXBTC15M-26DEC281500-00",status:"active",open_time:"2026-12-28T19:45:00Z",close_time:"2026-12-28T20:00:00Z",floor_strike:48491.07}]};
@@ -127,4 +127,60 @@ test("empty exchange sides are diagnosed as unavailable liquidity without invent
  assert.equal(bookFrame(ticker,{orderbook_fp:{yes_dollars:[],no_dollars:[["0.01","10"]]}},1000,1),null);
  assert.equal(bookReadinessReason({orderbook_fp:{yes_dollars:"invalid",no_dollars:[]}}),"BOOK_SCHEMA_INVALID");
  assert.equal(bookReadinessReason({orderbook_fp:{yes_dollars:[["0.59","10"]],no_dollars:[["0.40","10"]]}}),null);
+});
+const boundary = Date.parse("2026-12-30T03:45:00Z");
+const listing = (ticker:string, start:number) => ({ticker, status:"active", floor_strike:48000,
+  open_time:new Date(start).toISOString(),close_time:new Date(start+900_000).toISOString()});
+const prior = listing("KXBTC15M-26DEC292245-45",boundary-900_000);
+const next = listing("KXBTC15M-26DEC292300-00",boundary);
+test("matching active interval wins regardless of listing order and a crossed book read is discarded",async()=>{
+  for (const crossing of [true,false]) {
+    let time=boundary+(crossing?-50:645);
+    const paths:string[]=[];
+    const got=await fetchPublicMarket(undefined,{clock:()=>time,retryDelayMs:0,readJson:async path=>{
+      paths.push(path);
+      if(path===marketPath)return {markets:[prior,next]};
+      time=boundary+700;
+      return {forTicker:path};
+    }});
+    assert.equal(got.ok,true);
+    if(!got.ok)throw Error("market expected");
+    assert.equal(got.ticker,next.ticker);
+    assert.deepEqual(got.book,{forTicker:"/markets/"+next.ticker+"/orderbook"});
+    assert.equal(paths.length,crossing?4:2);
+  }
+});
+test("only a clean rollover gap may wait and genuine failures remain visible",async()=>{
+  const read=(markets:unknown,offset=645)=>fetchPublicMarket(undefined,{attempts:1,clock:()=>boundary+offset,
+    readJson:async()=>({markets})});
+  for(const list of [[],[prior]])assert.deepEqual(await read(list),{ok:false,reason:"MARKET_ROLLOVER_PENDING"});
+  for(const result of [await read([],5000),await read(null),await read([{}])])
+    assert.deepEqual(result,{ok:false,reason:"MARKET_UNAVAILABLE"});
+  assert.deepEqual(await read([next,next]),{ok:false,reason:"MARKET_CLOCK"});
+  let i=0;
+  const outage=await fetchPublicMarket(undefined,{clock:()=>boundary+645,retryDelayMs:0,readJson:async()=>{
+    if(!i++)throw new Error("timeout");
+    return {markets:[]};
+  }});
+  assert.deepEqual(outage,{ok:false,reason:"MARKET_UNAVAILABLE"});
+  let reads=0;
+  const recovered=await fetchPublicMarket(undefined,{clock:()=>boundary+645,retryDelayMs:0,
+    readJson:async path=>path===marketPath?{markets:++reads<3?[]:[next]}:{orderbook_fp:{}}});
+  assert.equal(recovered.ok,true);
+  assert.equal(reads,3);
+});
+test("partial depth diagnoses the missing ask without fabricating an executable frame",()=>{
+  const quote=[["0.9050","1.00"],["0.91","2"]];
+  for (const [yes,no,side,up,down] of [
+    [[],quote,"NO",90000,null],[quote,[],"YES",null,90000],[[],[],"BOTH",null,null],
+  ] as const) {
+    const book={orderbook_fp:{yes_dollars:yes,no_dollars:no}};
+    assert.deepEqual(executableBookPrices(book),{missingAsk:side,yesAskMicros:up,noAskMicros:down});
+    assert.equal(bookFrame(next.ticker,book,boundary,1),null);
+  }
+  for(const row of [["0.5","0.009"],["invalid","10"],["0.0","1"]]) {
+    const bad={orderbook_fp:{yes_dollars:[row],no_dollars:[]}};
+    assert.equal(bookReadinessReason(bad),"BOOK_SCHEMA_INVALID");
+    assert.equal(executableBookPrices(bad),null);
+  }
 });

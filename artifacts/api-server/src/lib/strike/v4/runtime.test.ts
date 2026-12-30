@@ -304,7 +304,7 @@ test("worker BRTI ingestion preserves milliseconds and rejects Coinbase, duplica
       return new Response(JSON.stringify({ orderbook_fp: { yes_dollars: [["0.40", "2"]], no_dollars: [["0.55", "3"]] } }), { status: 200 });
     }
     return new Response(JSON.stringify({ markets: [{ ticker, status: "active", open_time: new Date(openMs).toISOString(), close_time: new Date(closeMs).toISOString(), floor_strike: "45023.61" }] }), { status: 200 });
-  }, { attempts: 3, retryDelayMs: 0 });
+  }, { attempts: 3, retryDelayMs: 0, clock: () => openMs + 10_000 });
   assert.equal(recovered.ok, true);
 });
 
