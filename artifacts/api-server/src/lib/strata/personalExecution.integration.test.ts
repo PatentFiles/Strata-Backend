@@ -13,7 +13,7 @@ import { sealedFinancialProtectiveExitOrder } from "./ownedProtectiveFinancialIn
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import test, { after } from "node:test";
-import { pool } from "@workspace/db";
+import { pool, type PoolClient } from "@workspace/db";
 import { V13_CHAMPION_PARAMETER_HASH, V13_CHAMPION_PARAMETER_SET, V13_ENTRY_POLICY_VERSION } from "@workspace/v13-strategy";
 import { planV13IocEntry } from "../v13ExecutionPlanner";
 import { computeV13LiveMoneyPolicyHash, type V13ApprovedLiveMoneyPolicy } from "../v13LiveMoneyRisk";
@@ -2073,6 +2073,35 @@ import {createGuardedDurableFeeFetch} from './guardedDurableFeeWire';
 import {verifyDurableFeeStage} from './durableFeeConsumers';
 import {verifyDurableOwnerFee,DURABLE_FEE_LOCK_SQL} from './durableOwnerFeePolicy';
 import {HISTORICAL_FEE_VERSION,HISTORICAL_SOURCE_KIND,HISTORICAL_BASELINE_ID,HISTORICAL_BASELINE_SHA256} from './historicalOwnerFeeBaseline';
+// Manual contenders use client.query, so a lock timeout does not evict them
+// like a rejected pool.query does. Never return their session settings to
+// the shared pool used by the later STOP interleavings.
+async function withLockContender(probe: (client: PoolClient) => Promise<void>) {
+ const client = await pool.connect();
+ try {
+  await client.query("SET lock_timeout='200ms'");
+  await probe(client);
+ } finally {
+  client.release(true);
+ }
+}
+
+test('the deliberate lock timeout cannot reach the next pool borrower', async () => {
+ let contender: PoolClient | undefined;
+ await withLockContender(async client => {
+  contender = client;
+  assert.equal((await client.query('SHOW lock_timeout')).rows[0].lock_timeout, '200ms');
+ });
+ const next = await pool.connect();
+ try {
+  assert.ok(next !== contender, 'contender connection must have been discarded');
+  const {rows} = await next.query("SELECT setting = reset_val AS restored FROM pg_settings WHERE name='lock_timeout'");
+  assert.equal(rows[0].restored, true);
+ } finally {
+  next.release();
+ }
+});
+
 test('current Kalshi lifecycle without legacy expiration reaches durable FINAL; revocation, rollback and dispatch retain fences',async()=>{
  const posts:string[]=[],s=await tradingSession(500,posts),modelId='77777777-7777-4777-8777-777777777777',sha='a'.repeat(40),ticker='KXBTC15M-TEST-000';
  const sourceUrl='strata-durable-owner-fee://'+modelId;
@@ -2133,9 +2162,9 @@ test('current Kalshi lifecycle without legacy expiration reaches durable FINAL; 
  assert.equal(blocked.ok,false);if(!blocked.ok)assert.equal(blocked.reason,'durable_fee_database_or_market_unavailable');assert.equal(reads,before);assert.ok(elapsed>=150);assert.ok(elapsed<2000);
  const borrowed=await verifyDurableFeeStage(USER,ACCOUNT,sourceUrl,'ENTRY',ticker,undefined,tx);assert.equal(borrowed.ok,true,JSON.stringify(borrowed));
  const heldAt=await readHeldProtectiveMarketFee({ownerId:USER,accountId:ACCOUNT,sourceUrl,market:ticker,policyVersion:HISTORICAL_FEE_VERSION,formulaVersion:approved.feeFormulaVersion!,digest:HISTORICAL_BASELINE_SHA256},{},tx);assert.ok(heldAt>0);
- const contender=await pool.connect();try{await contender.query("SET lock_timeout='200ms'");
+ await withLockContender(async contender=>{
  await assert.rejects(contender.query('UPDATE private.strata_durable_owner_fee_state SET entry_revoked=true WHERE model_id=$1',[modelId]),(e:any)=>e.code==='55P03');
- }finally{contender.release();}
+ });
  console.info('DURABLE_FINAL_SELF_LOCK',JSON.stringify({poolStageOk:blocked.ok,borrowedStageOk:borrowed.ok,waitMs:elapsed,providerReadsBeforeLock:before,providerReadsAfterBorrow:reads,orders:posts.length}));
  });assert.equal(posts.length,0);
  await assert.rejects(s.executor.ledger.transaction(async(tx)=>{
@@ -2217,9 +2246,9 @@ for(const scenario of ['success','provider_failure','cancel','post_sign_expiry',
  assert.equal(blocked.ok,false);if(!blocked.ok)assert.equal(blocked.reason,'durable_fee_database_or_market_unavailable');assert.equal(reads,before);assert.ok(elapsed>=150);assert.ok(elapsed<2000);
  const borrowed=await verifyDurableFeeStage(USER,ACCOUNT,sourceUrl,'ENTRY',ticker,undefined,tx);assert.equal(borrowed.ok,true,JSON.stringify(borrowed));
  const heldAt=await readHeldProtectiveMarketFee({ownerId:USER,accountId:ACCOUNT,sourceUrl,market:ticker,policyVersion:HISTORICAL_FEE_VERSION,formulaVersion:approved.feeFormulaVersion!,digest:HISTORICAL_BASELINE_SHA256},{},tx);assert.ok(heldAt>0);
- const contender=await pool.connect();try{await contender.query("SET lock_timeout='200ms'");
+ await withLockContender(async contender=>{
  await assert.rejects(contender.query('UPDATE private.strata_durable_owner_fee_state SET entry_revoked=true WHERE model_id=$1',[modelId]),(e:any)=>e.code==='55P03');
- }finally{contender.release();}
+ });
  console.info('DURABLE_FINAL_SELF_LOCK',JSON.stringify({poolStageOk:blocked.ok,borrowedStageOk:borrowed.ok,waitMs:elapsed,providerReadsBeforeLock:before,providerReadsAfterBorrow:reads,orders:posts.length}));
  });assert.equal(posts.length,0);
  await assert.rejects(s.executor.ledger.transaction(async(tx)=>{
@@ -2293,7 +2322,7 @@ test('batched owned gate rechecks master and policy and retains separate policy 
   await assert.rejects(s.executor.gate(tx,a),/production_policy_missing/);
   await pool.query("UPDATE v13_live_money_policy SET state='APPROVED' WHERE id=$1",[a.policy_id]);
   await s.executor.gate(tx,a);await s.executor.ledger.policy(tx,a);
-  const c=await pool.connect();try{await c.query("SET lock_timeout='200ms'");
+  await withLockContender(async c=>{
    const pid=(await c.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
    const blocked=c.query("UPDATE v13_live_money_policy SET state='REVOKED' WHERE id=$1",[a.policy_id]).then(()=>null,(e:any)=>e);
    let observed=false;for(let n=0;n<30;n++){
@@ -2301,7 +2330,7 @@ test('batched owned gate rechecks master and policy and retains separate policy 
     if(activity?.wait_event_type==='Lock'){observed=true;break;}await new Promise(r=>setTimeout(r,2));
    }
    assert.equal(observed,true,'separate policy FOR SHARE must block contender');assert.equal((await blocked)?.code,'55P03');
-  }finally{c.release();}
+  });
  });assert.equal(posts.length,0);
 });
 test('batched owned gate refuses zero duplicate null and foreign authority in order',async()=>{
