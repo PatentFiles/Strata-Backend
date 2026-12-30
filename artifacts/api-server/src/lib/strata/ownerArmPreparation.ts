@@ -225,13 +225,25 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
   }
 }
 
+// Only the explicit prepared START accepts this confirmation. The client
+// echoes an existing approved ceiling, never a requested policy amendment.
+export function parseStrikeStartAllocation(value:unknown){
+ if(!isRecord(value)||Object.keys(value).sort().join(',')!=='ceilingCents,confirmation,policyHash'||
+   value.confirmation!=='USE_SAVED_STRIKE_ALLOCATION_V1'||typeof value.policyHash!=='string'||
+   !HASH.test(value.policyHash)||!Number.isSafeInteger(value.ceilingCents)||Number(value.ceilingCents)<1)return null;
+ return Object.freeze({policyHash:value.policyHash,ceilingCents:Number(value.ceilingCents)});
+}
+
 export async function startPreparedOwner(owner:string,body:unknown,port:UserScopePort,db:ArmDatabase=pool) {
-  if(!UUID.test(owner)||!isRecord(body)||Object.keys(body).sort().join(',')!=='confirmation,requestId'||
+  const extra=isRecord(body)&&Object.hasOwn(body,'strikeAllocation');
+  const allocation=extra?parseStrikeStartAllocation(body.strikeAllocation):null;
+  if(!UUID.test(owner)||!isRecord(body)||(extra&&!allocation)||
+    Object.keys(body).sort().join(',')!==(extra?'confirmation,requestId,strikeAllocation':'confirmation,requestId')||
     body.confirmation!==OWNER_START_CONFIRM||!UUID.test(String(body.requestId)))return armNo('owner_start_explicit_prepared_consent_required');
   let fence:OwnerArmFence|undefined;
   try {
     fence=await beginPreparedStart(owner,String(body.requestId),deployedGitSha(),db);
-    const activeFence=fence;
+    const activeFence=allocation?{...fence,strikeAllocation:allocation}:fence;
     return await withOwnerArmFence(activeFence,async()=>{
       // Reconcile immediately before START rather than making stale cash a
       // disabled browser button. START itself still runs signed full history,

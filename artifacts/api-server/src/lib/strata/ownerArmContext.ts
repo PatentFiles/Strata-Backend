@@ -12,6 +12,8 @@ export type OwnerArmFence = Readonly<{
   epoch: string;
   sha: string;
   phase: 'PREPARING' | 'STARTING';
+  // A one-run opt-in. Neither an ARM receipt nor a restored worker grants it.
+  strikeAllocation?: Readonly<{policyHash:string; ceilingCents:number}>;
 }>;
 export type ArmQuery = {
   query(sql: string, values?: unknown[]): Promise<{rows: Record<string, unknown>[]}>;

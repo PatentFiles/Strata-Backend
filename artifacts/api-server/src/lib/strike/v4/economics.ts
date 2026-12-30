@@ -12,6 +12,8 @@ export type Risk = LifecycleScope & {
   exchangeRemaining: number; stop: boolean; kill: boolean; reconciled: boolean; unresolved: number;
   // Only a terminal, filled sale in this account and market qualifies.
   // Missing on older archived inputs. Never use an intent as a fill.
+  // Absent for older evidence and every START without express consent.
+  sizing?: "SAVED_ALLOCATION";
   previousSale?: { market: string; side: Side; filledAtMs: number } | null;
   held: null | (LifecycleScope & {
     strategyId: string; parameterHash: string; market: string; side: Side; centicontracts: number;
@@ -35,6 +37,7 @@ export function capital(scope: LifecycleScope, risk: Risk, costs: Costs, m: Inte
     risk.kill === false && typeof risk.stop === "boolean" && fresh(risk.observedMs, now, S.maxRiskAgeMs) &&
     int(risk.receivedMs, risk.observedMs, now) &&
     int(risk.exchangeRemaining, 0, 1_000_000), "risk_unverified");
+  check(risk.sizing===undefined || risk.sizing==="SAVED_ALLOCATION","risk_sizing");
   const h = risk.held;
   check(h === null || (h.strategyId === S.id && h.parameterHash === PARAMETER_HASH &&
     h.accountBinding === scope.accountBinding && h.policyHash === scope.policyHash && h.market === market &&
@@ -175,7 +178,7 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     if (quantity * 100 <= prior || !quantity) return null;
     quantityAffordable=true;
     const levelDepth = depth;
-    function priceSize(quantity: number) {
+    function priceSize(quantity: number, allocated=false) {
       let remaining = quantity * 100;
       let gross = 0n, fee = 0n;
       for (const l of asks) {
@@ -201,7 +204,9 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
       const stressed = limitExpected < expected ? limitExpected : expected;
       return { ...sweep, limitLossMicros: String(limitCost), stressedNetMicros: Number(stressed),
         maximumLossMicros: String(BigInt(reservation.entryCashMicros) * n),
-        riskBudgetMicros: String(minMoney(funds.limit, budget)), repeat,
+        riskBudgetMicros: String(allocated ? funds.limit : minMoney(funds.limit, budget)), repeat,
+        sizing: allocated ? "SAVED_ALLOCATION" : "FRACTIONAL_KELLY",
+        kellyBudgetMicros: String(minMoney(funds.limit,budget)),
         reentryHurdleMicros: Number(extra), returnOnRiskPpm: Number(expected * unit / (gross + fee)),
         depthHundredths: levelDepth, side, quantity, priceMicros: px, reserveMicros: String(reserve * n),
         grossMicros: String(gross), feesMicros: String(fee), grossEdgeMicros: Number(fair - ceilDiv(gross, n)),
@@ -222,10 +227,14 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
       // returns nonnegative cash after fees on this grid. Still lock the
       // entire exit fee separately for custody, even on a partial fill.
       const loss = BigInt(reservation.entryCashMicros);
-      const count = Number(minMoney(budget / loss, funds.limit / reserve,
+      // Only the quantity can change. Keep the exact approved price and
+      // depth, the original Kelly qualification, and the haircut gate.
+      // Full allocation must still fund purchase, fees and exit reserves.
+      const allocated = risk.sizing === "SAVED_ALLOCATION";
+      const count = Number(minMoney((allocated ? funds.limit : budget) / loss, funds.limit / reserve,
         BigInt(Math.floor(levelDepth / 100)), BigInt(risk.exchangeRemaining), BigInt(S.maxContractsPerOrder)));
       if (count <= quantity) return base;
-      const larger = priceSize(count);
+      const larger = priceSize(count, allocated);
       if (!larger || larger.stressedNetMicros <= base.stressedNetMicros ||
           larger.expectedNetMicros <= base.expectedNetMicros ||
           BigInt(larger.winProfitMicros) <= BigInt(base.winProfitMicros)) return base;

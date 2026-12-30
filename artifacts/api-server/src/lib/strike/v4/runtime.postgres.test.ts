@@ -14,7 +14,9 @@ import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgre
 import { applyAckAbsentRecovery, previewAckAbsentRecovery } from "./historicalRecovery";
 import { digest, PARAMETER_HASH } from "./spec";
 import { runStrikeWorkerCycle, startStrikeWorker, stopStrikeWorker, type StrikeWorkerHost } from "./worker";
-import { createStrikeOwnerSession,stopStrikeWhenStakeExhausted,finalizeStoppedStrikeSession,recoverStartedStrikeSessions,strikeEntriesBlocked } from "./ownerSession";
+import { withOwnerArmFence } from "../../strata/ownerArmContext";
+import { parseStrikeStartAllocation } from "../../strata/ownerArmPreparation";
+import { strikeScheduledAccounts,createStrikeOwnerSession,stopStrikeWhenStakeExhausted,finalizeStoppedStrikeSession,recoverStartedStrikeSessions,strikeEntriesBlocked } from "./ownerSession";
 import { settledTradingBalanceJoinSql, settledTradingBalanceProjection } from "../../strata/settledTradingBalance";
 import { createProductionStrikeHost } from "./productionHost";
 import { ingestStrikeLiveBrti, resetStrikeLiveBrtiBuffer } from "./liveBrtiBuffer";
@@ -2208,4 +2210,35 @@ test("signed gross settlement after a round trip releases only residual custody 
   const events=await pool.query("SELECT pnl_micros FROM v13_production_event WHERE account_id='strike-account' AND pnl_micros=$1",[String(-BigInt(basis))]);
   assert.equal(events.rowCount,1);
  }
+});
+test("saved allocation requires a matching one-use START and never persists on a restored lease",async()=>{
+ await seed(725);
+ await seedOwnerLease(false);
+ const session=createStrikeOwnerSession(pool);
+ const userId="11111111-1111-4111-8111-111111111111",accountId="strike-account";
+ const confirmation="USE_SAVED_STRIKE_ALLOCATION_V1",policyHash=scope.policyHash;
+ const chosen={confirmation,policyHash,ceilingCents:725};
+ for(const bad of [null,{},false,{...chosen,ceilingCents:0},{...chosen,ceilingCents:72.5},
+   {...chosen,ceilingCents:"725"},{...chosen,confirmed:true},{...chosen,confirmation:"use"},{...chosen,policyHash:"a"}]){
+  assert.equal(parseStrikeStartAllocation(bad),null);
+ }
+ const optIn=parseStrikeStartAllocation(chosen)!;
+ const fence={ownerId:userId,accountId,epoch:"1",phase:"STARTING" as const,requestId:randomUUID(),sha:"d".repeat(40),
+   strikeAllocation:optIn};
+ const start=()=>session.start({userId,accountId,action:"START"});
+ const scheduled=()=>strikeScheduledAccounts().find(t=>t.accountId===accountId);
+ try{
+  for(const changed of [{...fence,ownerId:randomUUID()},{...fence,accountId:"other"},{...fence,phase:"PREPARING" as const},
+    {...fence,strikeAllocation:{...optIn,ceilingCents:726}},{...fence,strikeAllocation:{...optIn,policyHash:digest("other")}}]){
+    assert.equal((await withOwnerArmFence(changed,start)).ok,false);
+    assert.equal(scheduled(),undefined);
+  }
+  assert.equal((await withOwnerArmFence(fence,start)).ok,true);
+  assert.deepEqual(scheduled()?.strikeAllocation,optIn);
+  assert.equal((await withOwnerArmFence(fence,start)).ok,false);
+  await session.quiesce?.();
+  await recoverStartedStrikeSessions(pool);
+  assert.equal(scheduled()?.strikeAllocation,undefined);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_intent")).rows[0].n,0);
+ }finally{await session.quiesce?.();}
 });

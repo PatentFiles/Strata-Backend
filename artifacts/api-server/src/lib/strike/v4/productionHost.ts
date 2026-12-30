@@ -221,6 +221,11 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       const available = cash > reserved ? cash - reserved : 0n;
       const stakeMicros = BigInt(approvedStrikeStakeMicros(accountRow.max_entry_stake_cents,accountRow.max_entry_all_in_cents));
       const allocation = available < stakeMicros ? available : stakeMicros;
+      // Allocation is already applied in the approved policy. A client value
+      // can confirm that ceiling but can never increase it or apply it twice.
+      const optIn=!held&&!session?.stoppingEntries?session?.strikeAllocation:undefined;
+      if(optIn&&(optIn.policyHash!==accountRow.policy_hash||BigInt(optIn.ceilingCents)*10000n!==stakeMicros))
+        return {ok:false,reason:"STRIKE_ALLOCATION_CHANGED",market:market.ticker};
       const scope = { accountBinding: digest({ accountId: account.accountId, ownerId: account.ownerId }), policyHash: String(accountRow.policy_hash) };
       const fees = feeEvidence({
         market: market.ticker, accountBinding: scope.accountBinding, scheduleDigest: String(accountRow.fee_artifact_digest),
@@ -233,6 +238,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
         risk: {
           ...scope, observedMs: observedAt, receivedMs: observedAt, cash: String(cash), equity: String(cash), reserved: String(reserved),
           previousSale: held ? null : accountRow.last_sale ?? null,
+          ...(optIn?{sizing:"SAVED_ALLOCATION" as const}:{}),
           stakeLimit: String(stakeMicros), allocationRemaining: String(allocation), marketRisk: "0", correlatedRisk: "0",
           // Exchange transport validates the actual venue order limits. Here we bound
           // the local strategy by owner-approved cash and a finite contract cap,

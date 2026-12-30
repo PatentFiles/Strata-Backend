@@ -45,6 +45,7 @@ export const STRIKE = Object.freeze({
   // Winning probability is a research target, not an assured win frequency.
   // Stake remains a ceiling. No change to the owner's saved terms.
   sizingMode: "STAKE_CAPPED_FRACTIONAL_KELLY",
+  ownerSizing: "EXPLICIT_START_SAVED_ALLOCATION",
   kellyFractionPpm: 500_000,
   exitUncertaintyPpm: 250_000,
   earlyLossExitUncertaintyPpm: 1_000_000,
