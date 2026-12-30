@@ -63,12 +63,19 @@ test('held startup admission and immutable bundle checks',async t=>{
    STRATA_DIRECT_OWNER_PUBLISHABLE_KEY:'fixture-only',SCENARIO:scenario,
    STRATA_OFFLINE_ORDERS_DISABLED:'true',LIVE_EXECUTION_ENABLED:'false',
    V13_PRODUCTION_EXECUTION_ENABLED:'false',FORWARD_TEST_PRODUCTION_WORKER_ENABLED:'false',...options};
-  const r=spawnSync(process.execPath,[launcher,mode],{cwd:d,env,encoding:'utf8',timeout:5000});
+  const args=mode==='image-boundary'?[join(dir,'direct-owner-private.cjs'),'--service-preflight']:[launcher,mode];
+  const r=spawnSync(process.execPath,args,{cwd:d,env,encoding:'utf8',timeout:5000});
   assert.ifError(r.error);assert.equal(r.signal,null);
   assert.doesNotMatch(r.stderr+r.stdout,/UNEXPECTED_|direct_review_listening|fixture-only/);
   return {exit:r.status,out:r.stdout,err:r.stderr};
  }
  install();
+ for(const [key,value] of [['STRATA_REVIEW_IMAGE_ONLY_SHA',metadata.revision],['STRATA_REVIEW_IMAGE_UNTIL','invalid']]){
+  await t.test('raw owner binary refuses '+key,()=>{
+   const r=run('ready','image-boundary',{[key]:value});
+   assert.equal(r.exit,1);assert.match(r.err,/direct_review_startup_refused/);assert.equal(r.out,'');
+  });
+ }
  await t.test('scope unavailable blocks held pre-deploy, including with healthy infrastructure',()=>{
   const x=run('expired');
   assert.match(x.out,/"ownerReviewReady":false/);assert.match(x.out,/direct_review_scope_unavailable/);

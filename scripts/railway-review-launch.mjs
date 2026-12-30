@@ -52,6 +52,7 @@ export function verifyHeldModule(owner,held,bytes){
 }
 export async function runReview(mode,env=process.env){
  assert.ok(mode==='check'||mode==='serve');
+ assert.ok(env.STRATA_REVIEW_IMAGE_ONLY_SHA===undefined&&env.STRATA_REVIEW_IMAGE_UNTIL===undefined,'evidence_mode_cannot_serve');
  const stem=mode==='serve'?'direct-owner-private':'direct-review',target=mode==='serve'?'private-owner':'preflight-only';
  const file=resolve(root,'artifacts/api-server/dist',stem+'.cjs');
  const manifest=JSON.parse(readFileSync(resolve(root,'artifacts/api-server/dist',stem+'-manifest.json'),'utf8'));

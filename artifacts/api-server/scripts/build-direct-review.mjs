@@ -17,7 +17,7 @@ const paths = [...heldInputs,heldRoot+"heldCashQueue.review.sql",heldRoot+"heldS
   "artifacts/api-server/src/direct-review/flexOwnerConnection.ts",
   "artifacts/api-server/src/direct-review/market-reader/pg17RoleIsolation.ts",
   "artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts","artifacts/api-server/src/lib/strata/supabaseAuth.ts",
-  "artifacts/api-server/scripts/build-direct-review.mjs","scripts/build-metadata.mjs","scripts/railway-review-launch.mjs",
+  "artifacts/api-server/scripts/build-direct-review.mjs","scripts/build-metadata.mjs","scripts/railway-review-launch.mjs","scripts/railway-review-image.mjs",
   "artifacts/api-server/package.json","pnpm-lock.yaml","docs/qualification/direct-rounding-custody.sql",
   "docs/qualification/direct-review-controlled-run.sql","docs/qualification/champion-v2-install.sql",
   "docs/qualification/champion-v2-successor.sql",
@@ -41,6 +41,22 @@ await writeFile(result.outputFiles[0].path,result.outputFiles[0].contents);
 // A separate, listener-free entry for a commissioned private host. Nothing in
 // this build provisions an operator, opens a socket or starts a trading worker.
 if(privateBuild){
+  // Read-only image identity and restricted catalog verification only. No
+  // normal mode launches this artifact or accepts its output as admission.
+  const probe=await build({absWorkingDir:root,entryPoints:["artifacts/api-server/src/direct-review/imageEvidence.ts"],
+    bundle:true,platform:"node",format:"cjs",target:"node22",write:false,metafile:true,external:["pg-native"],
+    define:{__STRATA_BUILD__:JSON.stringify(metadata)},outfile:resolve(root,"artifacts/api-server/dist/direct-image.cjs")});
+  const reviewed=new Set(["config","stagedService","preflight","pricePreflight","heldGatePreflight","imageEvidence"]
+     .map(file=>"artifacts/api-server/src/direct-review/"+file+".ts").concat([
+       "artifacts/api-server/src/lib/buildProvenance.ts","artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts"]));
+  const seen=Object.keys(probe.metafile.inputs).filter(p=>!p.includes("node_modules/")&&p!=="<define:__STRATA_BUILD__>");
+  if(seen.length!==reviewed.size||seen.some(p=>!reviewed.has(p))||probe.outputFiles.length!==1)
+    throw Error("unexpected_image_probe_dependency");
+  const image=probe.outputFiles[0];
+  await writeFile(image.path,image.contents);
+  await writeFile(resolve(root,"artifacts/api-server/dist/direct-image-manifest.json"),JSON.stringify({
+    version:"STRATA_IMAGE_EVIDENCE_V1",target:"catalog-only",build:metadata,
+    bundleSha256:createHash("sha256").update(image.contents).digest("hex")})+"\n");
   const held=await build({absWorkingDir:root,entryPoints:[heldRoot+"heldPrivateApp.ts"],
     bundle:true,platform:"node",format:"cjs",target:"node22",metafile:true,write:false,
     define:{__STRATA_BUILD__:JSON.stringify(metadata),__STRATA_PRIVATE_OWNER_BUILD__:"true"},

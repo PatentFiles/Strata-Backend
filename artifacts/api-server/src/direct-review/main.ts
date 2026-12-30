@@ -12,6 +12,8 @@ import {preflight,reviewApp} from "./service";
 declare const __STRATA_PRIVATE_OWNER_BUILD__:boolean;
 
 async function main() {
+  if(process.env.STRATA_REVIEW_IMAGE_ONLY_SHA!==undefined||
+      process.env.STRATA_REVIEW_IMAGE_UNTIL!==undefined)throw Error("evidence_mode_cannot_serve");
   const [mode,...extra]=process.argv.slice(2);
   if (extra.length) throw Error();
   const config=configuration(process.env,BUILD_PROVENANCE,mode);
