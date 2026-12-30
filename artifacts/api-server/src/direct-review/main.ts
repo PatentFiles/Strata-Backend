@@ -1,6 +1,6 @@
 import {startPortalIssuer} from './portalIssuer';
 import {planFlexOwnerConnection,readFlexOwnerConnection} from './flexOwnerConnection';
-import {serviceReadiness,mountPrivateReadiness} from './readiness';
+import {serviceReadiness,mountPrivateReadiness,waitingForCustody,awaitOwnerScope} from './readiness';
 import {Pool} from "pg";
 import {once} from "node:events";
 import {BUILD_PROVENANCE} from "../lib/buildProvenance";
@@ -28,7 +28,7 @@ async function main() {
   let serving=false;
   try {
     const managed=mode==='--service-preflight'||mode==='--serve-managed';
-    const check=managed?await serviceReadiness(db,config.scope):await preflight(db,config.scope);
+    let check=managed?await serviceReadiness(db,config.scope):await preflight(db,config.scope);
     console.info(JSON.stringify(managed?{...check,reviewRecorded:false,executionAuthority:"NONE"}:{ok:check.ok,reason:check.reason,reviewRecorded:false,executionAuthority:"NONE"}));
     if (!check.ok) { process.exitCode=1; return; }
     if(flexConnection){
@@ -45,9 +45,29 @@ async function main() {
     const publishable=process.env.STRATA_DIRECT_OWNER_PUBLISHABLE_KEY;
     if(!publishable)throw Error("owner_client_configuration_required");
     const held=process.env.STRATA_DIRECT_HELD_CASH_SHA!==undefined;
-    if(held&&(!managed||!privateBuild||!check.ok||!("ownerReviewReady" in check)||check.ownerReviewReady!==true||
+    if(held&&(!managed||!privateBuild||!check.ok||!("ownerReviewReady" in check)||
       process.env.STRATA_DIRECT_HELD_CASH_ENABLED!=="true"||process.env.STRATA_DIRECT_HELD_CASH_SHA!==b.issuerRevision))
       throw Error("private_held_service_not_ready");
+    if(held && 'ownerReviewReady' in check && check.ownerReviewReady!==true){
+      if(!waitingForCustody(check))throw Error('private_held_service_not_ready');
+      const stopping=new AbortController();
+      const stop=()=>stopping.abort();
+      process.once('SIGTERM',stop);
+      process.once('SIGINT',stop);
+      try{
+        check=await awaitOwnerScope(db,config.scope,config.port,check,stopping.signal);
+        if(stopping.signal.aborted)return;
+      }catch(error){
+        if(stopping.signal.aborted)return;
+        throw error;
+      }finally{
+        process.off('SIGTERM',stop);
+        process.off('SIGINT',stop);
+      }
+    }
+    // Never construct the writer or portal without verified current scope.
+    if(held&&(!check.ok||!('ownerReviewReady' in check)||check.ownerReviewReady!==true))
+      throw Error('private_held_service_not_ready');
     // The launcher's separate manifest check covers this fixed sibling artifact.
     // The one-shot and ordinary owner service never load the stake writer.
     const app:ReturnType<typeof reviewApp>=held?
