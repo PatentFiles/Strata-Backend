@@ -338,7 +338,7 @@ test("admit finishes a durable plan after a crash before claim", t => {
   assert.equal(adoptEnsemble({ A_SETTLEMENT: { markets: 12, brier: 0.2 } }).reason, "INSUFFICIENT_MARKETS");
 });
 
-import { capital, entries, growthBudget, payout } from "./economics";
+import { capital, entries, growthBudget, manage, payout } from "./economics";
 import { strikeObservationFacts } from "./strikeLiveDecision";
 
 test("V4.2 fraction is bounded and reward bands use net costs", () => {
@@ -557,4 +557,74 @@ test("lower asks can request fresh data only when one gate passes and the other 
     lower.risk.stop = true;
     assert.equal(run(lower).nearEdge, false);
   }
+});
+test("a one-tick move cannot create the entire net edge on either side", () => {
+  for (const side of ["YES", "NO"] as const) {
+    const yes = side === "YES";
+    const x = fixture(100000);
+    const ticks = x.market.settlement.ticks;
+    ticks.at(-1)!.priceUsd = yes ? "100002" : "99998";
+    const book = (x.market.frames[0]!.frame as { msg: Record<string, string[][]> }).msg;
+    book[yes ? "yes_dollars_fp" : "no_dollars_fp"] = [["0.5400", "30"]];
+    book[yes ? "no_dollars_fp" : "yes_dollars_fp"] = [["0.4500", "30"]];
+    const d = run(x);
+    const quote = d.sides[yes ? 0 : 1]!;
+    assert.ok(quote.modeledWinProbability > 0.67);
+    assert.ok(quote.topShortfallMicros! < 0);
+    assert.equal(quote.rejection, "LATEST_TICK_DEPENDENT");
+    const facts = strikeObservationFacts({accountId:"a", ownerId:"o", stage:"OBSERVATION",
+      observedAtMs:x.risk.observedMs, outcome:"PASS", reason:d.observation.reason, snapshot:x, evaluation:d});
+    assert.equal(facts[yes ? "yesLastTickPenaltyMicros" : "noLastTickPenaltyMicros"], quote.lastTickPenaltyMicros);
+    assert.equal(facts.exitEarlyLossGuard, null);
+    assert.ok(quote.lastTickPenaltyMicros > 0);
+    assert.equal(d.sides[yes ? 1 : 0]!.lastTickPenaltyMicros, 0);
+    assert.equal(d.intent, null);
+    assert.equal(d.nearEdge, false);
+    assert.equal(d.reserveMicros, "0");
+    ticks.at(-2)!.priceUsd = ticks.at(-1)!.priceUsd;
+    assert.equal(run(x).intent?.side, side);
+  }
+  const fixing = fixture(100000, 35);
+  fixing.market.settlement.window!.averageUsd = "100000.04"; // 24 flat samples and one +$1 sample.
+  fixing.market.settlement.ticks.at(-1)!.priceUsd = "100001";
+  assert.equal(intelligence(fixing.market).lastTickYesDelta, 0);
+});
+
+test("uncertainty below the probability target prevents additional size, preserving the base order", () => {
+  const x = fixture();
+  x.risk.cash = x.risk.equity = "59850000";
+  const m = { ...intelligence(x.market), yesProbability: 0.6837, noProbability: 0.3163, uncertainty: 0.0913 };
+  m.book.noBids = [{ priceMicros: 400000, quantityHundredths: 10000 }];
+  const entry = entries(m, x.costs, x.risk, capital(scope, x.risk, x.costs, m, x.risk.observedMs), "YES");
+  assert.ok(entry.confidenceFairMicros < STRIKE.targetWinProbabilityPpm);
+  assert.equal(entry.best?.quantity, 4);
+  assert.ok(BigInt(entry.best!.reserveMicros) <= BigInt(entry.best!.riskBudgetMicros));
+});
+
+test("marginal loss sales require full stress before averaging, with normal protective paths intact", () => {
+  const x = fixture();
+  const position = { ...scope, strategyId: STRIKE.id, parameterHash: PARAMETER_HASH,
+    market: ticker, side: "NO" as const, centicontracts: 500 };
+  const m = { ...intelligence(x.market), yesProbability: 0.49750773229737033,
+    noProbability: 1 - 0.49750773229737033, uncertainty: 0.050640655375545865 };
+  m.book.noBids = [{ priceMicros: 550000, quantityHundredths: 500 }];
+  const underwater = { ...position, basisMicros: "3084000" };
+  const held = manage(m, x.costs, underwater);
+  const old = manage(m, x.costs, position);
+  assert.equal(old.reason, "EXIT");
+  assert.equal(held.reason, "HOLD");
+  assert.equal(held.earlyLossGuard, true);
+  assert.equal(held.priceMicros, null);
+  assert.equal(held.advantageMicros, old.advantageMicros);
+  assert.equal(held.advantageMicros, "115506");
+  assert.equal(held.thresholdMicros, "252885");
+  assert.equal(manage(m, x.costs, underwater, true).reason, "EXIT");
+  assert.equal(manage({ ...m, remainingMs: 60000 }, x.costs, underwater).reason, "EXIT");
+  assert.equal(manage({ ...m, remainingMs: 5000 }, x.costs, underwater).reason, "MONITOR");
+  assert.equal(manage(m, x.costs, { ...position, basisMicros: "2500000" }).reason, "EXIT");
+  assert.throws(() => manage(m, x.costs, { ...position, basisMicros: "-1" }), /microdollars/);
+  m.book.noBids[0]!.priceMicros = 600000;
+  assert.equal(manage(m, x.costs, underwater).reason, "EXIT");
+  m.book.noBids[0]!.quantityHundredths = 499;
+  assert.equal(manage(m, x.costs, underwater).reason, "MONITOR");
 });

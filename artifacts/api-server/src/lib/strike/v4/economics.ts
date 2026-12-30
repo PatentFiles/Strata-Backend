@@ -15,6 +15,8 @@ export type Risk = LifecycleScope & {
   previousSale?: { market: string; side: Side; filledAtMs: number } | null;
   held: null | (LifecycleScope & {
     strategyId: string; parameterHash: string; market: string; side: Side; centicontracts: number;
+    // Fee-inclusive remaining position basis, amortized after partial fills.
+    basisMicros?: string;
   });
 };
 type Friction = {
@@ -123,6 +125,11 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
   // Use conditional dollars here so the band has the same scale as an ask.
   let topShortfallMicros: number | null = null;
   let repeatRejected=false;
+  // A favorable last tick may be transient. Require positive marginal EV
+  // at the actual limit even if that move disappears. An adverse move
+  // never improves qualification, ranking, or sizing.
+  const tickPenalty = BigInt(Math.ceil(Math.max(0, side === "YES" ? m.lastTickYesDelta : -m.lastTickYesDelta) * 1e6));
+  let tickRejected = false;
   let edgeQualified=false;
   let quantityAffordable=false;
   const levels = asks.map(({ priceMicros: px, quantityHundredths: q }) => {
@@ -142,6 +149,10 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     }
     if (marginal < BigInt(S.minEdgeMicros)) {
       if (extra && marginal + extra * ioc.fill / unit >= BigInt(S.minEdgeMicros)) repeatRejected=true;
+      return null;
+    }
+    if ((confidenceFair - tickPenalty - conditionalCost - extra) * ioc.fill / unit - ioc.risk <= 0n) {
+      tickRejected = true;
       return null;
     }
     edgeQualified=true;
@@ -193,6 +204,9 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     const base = priceSize(quantity);
     if (!base) return null;
     return { base, expand() {
+      // No incremental size if the original uncertainty haircut already
+      // puts this side below its probability target.
+      if (S.expansionRequiresHaircutTarget && confidenceFair < BigInt(S.targetWinProbabilityPpm)) return base;
       if (f.precision !== "DIRECT_0_0001" || reservation.settlementCashMicros !== "0") return base;
       // A fragmented BUY at the limit bounds the possible loss. Any SELL
       // returns nonnegative cash after fees on this grid. Still lock the
@@ -230,10 +244,11 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
   return { side, levelsEvaluated: levels.length, best, topShortfallMicros, nearEdge,
     rejection: best ? null : !targetMet ? "WIN_PROBABILITY_BELOW_TARGET" : !funds.limit ? "NO_STAKE_BUDGET" :
       !ioc.fill ? "NO_FILL_PROBABILITY" : asks.length===0 ? "NO_EXECUTABLE_DEPTH" :
+      !edgeQualified && tickRejected ? "LATEST_TICK_DEPENDENT" :
       !edgeQualified && repeatRejected ? "REENTRY_COST" :
       !edgeQualified ? "NEGATIVE_FEE_ADJUSTED_EDGE" :
       !quantityAffordable ? "MINIMUM_WHOLE_CONTRACT_UNAFFORDABLE" : "AGGREGATE_DEPTH_OR_EDGE_FAILED",
-    modeledWinProbability: winProbability,confidenceFairMicros:Number(confidenceFair),
+    lastTickPenaltyMicros: Number(tickPenalty), modeledWinProbability: winProbability,confidenceFairMicros:Number(confidenceFair),
     passive: { priceMicros: bid, modeledUnitValueMicros: Number(passiveValue), eligible: false as const } };
 }
 
@@ -259,14 +274,20 @@ export function manage(m: Intelligence, costs: Costs, h: NonNullable<Risk["held"
   // BTC reversal alone is not an exit. Do not hold solely to avoid a fee.
   const advantage = (net - holdFair) * ioc.fill / unit - ceilDiv(ioc.risk * size, 100n);
   const unavailable = left > 0 || m.remainingMs <= S.minRemainingMs || !ioc.fill;
-  // Use the same fraction of the model stress band as entry. A protective
-  // STOP must retain its original threshold. Insufficient depth never counts
-  // as proceeds for the entire holding.
+  // A marginal model disagreement can crystallize a loss during a brief
+  // reversal. Before averaging starts, require the sale to beat the
+  // optimistic hold case too. Keep the original STOP, final minute and
+  // profitable exit paths. Never treat a partial ladder as a full sale.
+  const basis = h.basisMicros === undefined ? null : dollars(h.basisMicros);
+  const earlyLoss = !stopping && !unavailable && m.remainingMs > S.windowMs &&
+    basis !== null && cash <= basis;
+  const stressPpm = earlyLoss ? S.earlyLossExitUncertaintyPpm : S.exitUncertaintyPpm;
   const buffer = ceilDiv(BigInt(S.exitBufferMicros) * size, 100n);
-  const stress = stopping ? 0n : ceilDiv((holdUpper - holdFair) * BigInt(S.exitUncertaintyPpm) * ioc.fill, unit * unit);
+  const stress = stopping ? 0n : ceilDiv((holdUpper - holdFair) * BigInt(stressPpm) * ioc.fill, unit * unit);
   const threshold = buffer + stress;
   const exit = !unavailable && advantage > threshold;
   return { reason: unavailable ? "MONITOR" : exit ? "EXIT" : "HOLD", priceMicros: exit ? priceMicros : null,
+    positionBasisMicros: h.basisMicros ?? null, earlyLossGuard: earlyLoss,
     advantageMicros: unavailable ? null : String(advantage), thresholdMicros: String(threshold),
     uncertaintyBufferMicros: String(stress), remainingDepthShortfallHundredths: left,
     netSaleMicros: left ? null : String(net), exitFeesMicros: left ? null : String(fees),
