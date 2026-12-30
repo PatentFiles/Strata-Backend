@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {pool} from '@workspace/db';
+import {commitCommissioningCashEvidence} from './ownerCommissioningCashTransition';
+import type {MatchingCommissioningEvidence} from './ownerSignedExchangeReleaseProof';
 import {inspectOwnerSignedExchangeReleaseProof,OWNER_SIGNED_PROOF_ACCOUNT_SQL} from './ownerSignedExchangeReleaseProof';
 
 test('owner signed diagnostic uses concurrent committed row revisions without locks or authority writes',async()=>{
@@ -176,5 +178,36 @@ test('restricted Champion cash reader verifies 111 events and 13 receipts withou
  }finally{
   if(role===undefined)delete process.env.STRATA_EXECUTION_RUNTIME_ROLE;else process.env.STRATA_EXECUTION_RUNTIME_ROLE=role;
   try{await c.query('ROLLBACK');}finally{await c.end();}
+ }
+});
+
+test('ARM preserves only the fixed Champion archive refusal and rolls back without exposing details',async()=>{
+ const owner='11111111-1111-4111-8111-111111111111',at=1800000000000;
+ const feeds={ok:true as const,observedAtMs:at,cashMicros:'25000000',historicalCoverageComplete:true,
+  orders:[],fills:[],positions:[],settlements:[]};
+ const evidence:MatchingCommissioningEvidence={account:{id:'cash-fixture',owner_id:owner},feeds,
+  snapshot:{...feeds,identity:{subaccount:1,exchangeIndex:2,keyFingerprint:'b'.repeat(64)},historyFromMs:0,
+   complete:true,authenticated:true,cashExact:true,unexplainedCashActivity:false},
+  initialFundingCandidate:false,historyDigest:digest([])};
+ for(const [reason,expected] of [
+  ['champion_archived_loss_unverified','champion_archived_loss_unverified'],
+  ['champion_archived_loss_unverified: private fixture','commissioning_cash_reconciliation_refused'],
+ ] as const){
+  const calls:string[]=[];
+  const db={connect:async()=>({
+   async query(sql:string){
+    const verb=sql.split(' ')[0]!;
+    calls.push(verb);
+    if(verb!=='BEGIN'&&verb!=='ROLLBACK')throw Error(reason);
+    return {rows:[]};
+   },
+   release(){calls.push('release');},
+  })} as unknown as typeof pool;
+  const result=await commitCommissioningCashEvidence(owner,evidence,null,db,()=>at);
+  assert.equal(result.ok,false);
+  assert.equal(result.reason,expected);
+  assert.equal(result.recordPersisted,false);
+  assert.equal(result.transferAttempted,false);
+  assert.deepEqual(calls,['BEGIN','SELECT','ROLLBACK','release']);
  }
 });

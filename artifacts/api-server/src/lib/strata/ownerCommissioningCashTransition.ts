@@ -24,6 +24,7 @@ const recordUnknown=()=>({ok:false as const,reason:"commissioning_cash_commit_un
 function ensure(ok:unknown,reason:string):asserts ok{if(!ok)throw Error(reason);}
 // Only explicit, account-independent refusal codes may cross the owner API.
 const CASH_REFUSALS=new Set([
+ "champion_archived_loss_unverified",
  "commissioning_cash_account_not_stopped","commissioning_cash_event_history_mismatch","commissioning_cash_evidence_expired",
  "commissioning_cash_history_changed","commissioning_cash_mismatch","commissioning_cash_owner_scope_changed",
  "commissioning_cash_persistence_refused","commissioning_cash_post_state_changed","commissioning_cash_scope_changed",
