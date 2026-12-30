@@ -31,6 +31,20 @@ async function main() {
     const check=managed?await serviceReadiness(db,config.scope):await preflight(db,config.scope);
     console.info(JSON.stringify(managed?{...check,reviewRecorded:false,executionAuthority:"NONE"}:{ok:check.ok,reason:check.reason,reviewRecorded:false,executionAuthority:"NONE"}));
     if (!check.ok) { process.exitCode=1; return; }
+    if(mode==="--service-preflight"&&process.env.STRATA_DIRECT_HELD_CASH_SHA!==undefined){
+      // Healthy infrastructure alone cannot admit a held editor deployment.
+      // Read only. Never load a writer, start a listener or rebind custody here.
+      if(flexConnection||!("ownerReviewReady" in check)||check.ownerReviewReady!==true||
+          !("ownerReviewReason" in check)||check.ownerReviewReason!=="issuer_preflight_only"||
+          process.env.STRATA_DIRECT_HELD_CASH_ENABLED!=="true"||
+          process.env.STRATA_DIRECT_HELD_CASH_SHA!==b.issuerRevision||
+          process.env.STRATA_DIRECT_OWNER_REVIEW_ENABLED!=="true"||
+          !process.env.STRATA_DIRECT_OWNER_PUBLISHABLE_KEY){
+        console.error("private_held_preflight_refused");
+        process.exitCode=1;
+      }
+      return;
+    }
     if(flexConnection){
       const dedicated=new Pool(flexConnection.poolConfig);
       dedicated.on("error",()=>console.error("flex_owner_readiness_connection_closed"));
