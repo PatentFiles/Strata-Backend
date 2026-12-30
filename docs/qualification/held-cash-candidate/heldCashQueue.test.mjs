@@ -35,7 +35,7 @@ const sources={
  'buildProvenance.ts':'export const BUILD_PROVENANCE='+JSON.stringify(build),
  'ownerArmContext.ts':'export const ownerArmFence=()=>null',
  'accountProductionSession.ts':'export const lockOwnedAccountPolicy=async()=>({policyHash:"b".repeat(64)})',
- 'retainedZeroFillOrderEvidence.ts':'export const accountingSettlements=(h,s)=>h.prior?[...s.settlements,h.prior]:s.settlements',
+ 'retainedZeroFillOrderEvidence.ts':'export const ZERO_FILL_ARCHIVE_KIND="TERMINAL_ZERO_FILL_ARCHIVE_V1",ZERO_FILL_EXIT_ARCHIVE_KIND="TERMINAL_ZERO_FILL_EXIT_ARCHIVE_V1";export const accountingSettlements=(h,s)=>h.prior?[...s.settlements,h.prior]:s.settlements',
  'neverPostedReleaseHistory.ts':'export const readNeverPostedReleaseHistory=async tx=>({historyDigest:tx.history,prior:tx.prior})',
  'ownerSignedExchangeReleaseProof.ts':'export const OWNER_SIGNED_PROOF_ACCOUNT_SQL="proof";export const prepareStoppedSignerProof=(id,db,expected)=>async(uid,client,captureMaintenanceFlat,captureCommissioningEvidence)=>client.inspect(uid,{captureMaintenanceFlat,captureCommissioningEvidence})',
  'ledger.ts':`export class ProductionLedger{
@@ -47,7 +47,7 @@ const sources={
 };
 const hooks=registerHooks({
  resolve(name,context,next){
-  if(context.parentURL?.endsWith('/heldCashQueueReader.ts')&&name.startsWith('.'))return next(name+'.ts',context);
+  if((context.parentURL?.endsWith('/heldCashQueueReader.ts')||context.parentURL?.endsWith('/championArchivedLoss.ts'))&&name.startsWith('.'))return next(name+'.ts',context);
   return next(name,context);
  },
  load(url,context,next){

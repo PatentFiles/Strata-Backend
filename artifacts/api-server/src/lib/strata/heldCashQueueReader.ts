@@ -1,3 +1,4 @@
+import {verifyChampionCashEvents} from './championArchivedLoss';
 // Account-only collector on an existing authenticated signer connection.
 // Empty NOTIFY signals are hints. Only a committed scoped request can trigger a read.
 import type {Pool,PoolClient} from '@workspace/db';
@@ -156,19 +157,27 @@ async function observe(db:Pool,p:Enrollment,q:Request,live:()=>void,step:Step){
    // Accounting-only archival evidence never enters the signed snapshot.
    step('accounting');
    const settlements=accountingSettlements(h,s);
-   const events=[...s.fills.map(v=>['fill:'+v.id,digest(v)]),...settlements.map(v=>['settlement:'+v.id,digest(v)])];
-   const stored=await tx.query(`SELECT event_id,kind,digest,payload,cash_delta_micros,pnl_micros FROM public.v13_production_event
-    WHERE account_id=$1 ORDER BY event_id LIMIT 3001 FOR SHARE`,[p.account]);
-   const actual=new Map(stored.rows.map(r=>[r.event_id,r]));
-   check(stored.rows.length<3001&&actual.size===stored.rows.length&&actual.size===events.length&&
-    new Set(events.map(v=>v[0])).size===actual.size&&events.every(([id,d])=>{
-     const row=actual.get(id);return !!row&&row.digest===d&&digest(row.payload)===d;
-    }));
    if(settlements!==s.settlements){
     // Preserve the exact additional accounting-only loss check from
     // commitCommissioningCashEvidence. Never retag it as a current settlement.
-    const prior=actual.get('settlement:'+settlements[settlements.length-1]!.id);
-    check(!!prior&&prior.kind==='SETTLEMENT'&&String(prior.cash_delta_micros)==='0'&&String(prior.pnl_micros)==='-1432200');
+    const loss=settlements[settlements.length-1]!;
+    const prior=(await tx.query(`SELECT kind,digest,payload,cash_delta_micros,pnl_micros FROM public.v13_production_event
+     WHERE account_id=$1 AND event_id=$2 AND kind='SETTLEMENT' FOR SHARE`,[p.account,'settlement:'+loss.id])).rows;
+    check(prior.length===1&&prior[0].digest===digest(loss)&&digest(prior[0].payload)===digest(loss));
+    check(prior[0].kind==='SETTLEMENT'&&String(prior[0].cash_delta_micros)==='0'&&String(prior[0].pnl_micros)==='-1432200');
+   }
+   const refs=h.retainedZeroFillOrders;
+   if(process.env.STRATA_EXECUTION_RUNTIME_ROLE==='CHAMPION'&&refs&&refs.length>=2){
+    await verifyChampionCashEvents(tx,p.owner,p.account,refs,s,settlements,e.feeds.historicalCoverageComplete===true,now);
+   }else{
+    const events=[...s.fills.map(v=>['fill:'+v.id,digest(v)]),...settlements.map(v=>['settlement:'+v.id,digest(v)])];
+    const stored=await tx.query(`SELECT event_id,kind,digest,payload,cash_delta_micros,pnl_micros FROM public.v13_production_event
+     WHERE account_id=$1 ORDER BY event_id LIMIT 3001 FOR SHARE`,[p.account]);
+    const actual=new Map(stored.rows.map(r=>[r.event_id,r]));
+    check(stored.rows.length<3001&&actual.size===stored.rows.length&&actual.size===events.length&&
+     new Set(events.map(v=>v[0])).size===actual.size&&events.every(([id,d])=>{
+      const row=actual.get(id);return !!row&&row.digest===d&&digest(row.payload)===d;
+     }));
    }
    await ledger.assertConservation(tx,account);
    await ledger.finalAccountProof(tx,account,s,now(),Boolean(h.economicDischarges?.length));

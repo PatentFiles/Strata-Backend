@@ -5,7 +5,7 @@ import {createStoppedCashBracketAdapter,readStoppedCashDatabaseLeg} from './stop
 const owner='11111111-1111-4111-8111-111111111111',at=1_786_000_000_000;
 const fp='b'.repeat(64),material={keyId:'fixture',privateKey:'never-export-this'};
 const bal='/trade-api/v2/portfolio/balance';
-test('real bracket parser rebinds verified owner for opening, history and closing GETs',async()=>{
+test('each of two full scans and three scoped balances rebinds the verified owner',async()=>{
  const calls:string[]=[];let balances=0;
  const adapter=createStoppedCashBracketAdapter({now:()=>at,get:async(c,path,query,fetcher,host,bound,signal)=>{
   assert.equal(c,material);assert.equal(fetcher,undefined);assert.equal(host,undefined);assert.equal(bound,owner);
@@ -17,8 +17,16 @@ test('real bracket parser rebinds verified owner for opening, history and closin
  }});
  const mapped=await adapter(owner,material,at,[],fp);
  assert.ok(mapped&&mapped.cashMicros==='25000000'&&mapped.authenticated===true&&mapped.complete===true);
- assert.equal(balances,2);
- assert.equal(calls.length,8);assert.equal(calls[0],bal);assert.equal(calls.at(-1),bal);
+ assert.equal(balances,3);
+ assert.equal(calls.length,15);
+ const paths=(suffixes:string[])=>suffixes.map(k=>'/trade-api/v2/'+k).sort();
+ for(const start of [0,7]){
+  assert.equal(calls[start],bal);
+  assert.deepEqual(calls.slice(start+1,start+3).sort(),paths(['portfolio/fills','historical/fills']));
+  assert.deepEqual(calls.slice(start+3,start+7).sort(),
+   paths(['portfolio/orders','historical/orders','portfolio/positions','portfolio/settlements']));
+ }
+ assert.equal(calls[14],bal);
 });
 test('database leg uses REPEATABLE READ READ ONLY and releases safely on errors',async()=>{
  const calls:string[]=[];let failed=0;

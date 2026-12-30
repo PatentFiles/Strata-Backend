@@ -1,3 +1,4 @@
+import {verifyChampionCashEvents} from './championArchivedLoss';
 import {commissioningCashProofRefusal} from './ownerCommissioningCashFailure';
 import {accountingSettlements} from './retainedZeroFillOrderEvidence';
 import {orderedOwnerReads} from './economicRecoveryReadBatch';
@@ -23,6 +24,7 @@ const recordUnknown=()=>({ok:false as const,reason:"commissioning_cash_commit_un
 function ensure(ok:unknown,reason:string):asserts ok{if(!ok)throw Error(reason);}
 // Only explicit, account-independent refusal codes may cross the owner API.
 const CASH_REFUSALS=new Set([
+ "champion_archived_loss_unverified",
  "commissioning_cash_account_not_stopped","commissioning_cash_event_history_mismatch","commissioning_cash_evidence_expired",
  "commissioning_cash_history_changed","commissioning_cash_mismatch","commissioning_cash_owner_scope_changed",
  "commissioning_cash_persistence_refused","commissioning_cash_post_state_changed","commissioning_cash_scope_changed",
@@ -140,8 +142,14 @@ export async function commitCommissioningCashEvidence(owner:string,evidence:Matc
    ensure(prior.rows.length===1&&prior.rows[0].digest===digest(loss)&&digest(prior.rows[0].payload)===digest(loss)&&String(prior.rows[0].cash_delta_micros)==="0"&&String(prior.rows[0].pnl_micros)==="-1432200","commissioning_cash_event_history_mismatch");
   }
   const eventIds=[...snapshot.fills.map(f=>"fill:"+f.id),...settlements.map(s=>"settlement:"+s.id)].sort();
-  const recordedEvents=(await tx.query("SELECT event_id FROM public.v13_production_event WHERE account_id=$1 ORDER BY event_id FOR SHARE",[id])).rows.map(r=>String(r.event_id)).sort();
-  ensure(digest(eventIds)===digest(recordedEvents),"commissioning_cash_event_history_mismatch");
+  const refs=history.retainedZeroFillOrders;
+  if(process.env.STRATA_EXECUTION_RUNTIME_ROLE==='CHAMPION'&&refs&&refs.length>=2){
+   ensure(!evidence.initialFundingCandidate,"commissioning_cash_event_history_mismatch");
+   await verifyChampionCashEvents(tx,owner,id,refs,snapshot,settlements,evidence.feeds.historicalCoverageComplete===true,check);
+  }else{
+   const recordedEvents=(await tx.query("SELECT event_id FROM public.v13_production_event WHERE account_id=$1 ORDER BY event_id FOR SHARE",[id])).rows.map(r=>String(r.event_id)).sort();
+   ensure(digest(eventIds)===digest(recordedEvents),"commissioning_cash_event_history_mismatch");
+  }
   const ledger=new ProductionLedger(db,id);
   await ledger.assertConservation(tx,a);
   if(evidence.initialFundingCandidate){

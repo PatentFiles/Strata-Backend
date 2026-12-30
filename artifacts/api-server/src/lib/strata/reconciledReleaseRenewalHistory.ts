@@ -1,3 +1,4 @@
+import {readChampionLossPairs,championAccountingLosses} from './championArchivedLoss';
 import {accountingSettlements} from './retainedZeroFillOrderEvidence';
 import {currentExpectedHistoryRequests} from './retainedZeroFillOrderEvidence';
 import {orderedOwnerReads,readEconomicHistoryBatch} from './economicRecoveryReadBatch';
@@ -106,11 +107,14 @@ export async function readReconciledReleaseRenewalHistory(db:Query,account:strin
  requireProof(positions.every(p=>p.account_id===account&&String(p.quantity_hundredths)==='0'&&String(p.basis_micros)==='0'&&signed(p.realized_pnl_micros)&&
   history.rows.some(i=>i.id===p.id&&i.kind==='ENTRY'&&i.market===p.market&&i.side===p.side)),fail);
  requireProof(posted.filter(i=>i.kind==='ENTRY').every(i=>positions.some(p=>p.id===i.id)),fail);
- return {...history,events,positions,markers,receipts,accountingOnlyExitClients,reconciliationDigest:digest({history:history.historyDigest,events,positions,markers,receipts,accountingOnlyExitClients})};
+ const pairs=await readChampionLossPairs(db,owner,account,history.retainedZeroFillOrders,events);
+ const evidence=pairs.length?{championLossPairs:pairs}:{};
+ return {...history,events,positions,markers,receipts,accountingOnlyExitClients,...evidence,
+  reconciliationDigest:digest({history:history.historyDigest,events,positions,markers,receipts,accountingOnlyExitClients,...evidence})};
 }
 export type ReconciledReleaseHistory=Awaited<ReturnType<typeof readReconciledReleaseRenewalHistory>>;
 /** Exact two-way correspondence, not merely exchange flatness or a balance
- * match. Every stored financial event must appear in the fresh signed history. */
+ * match. Missing zero-payout events require separate verified archive evidence. */
 export function verifyReconciledReleaseRenewalSnapshot(history:ReconciledReleaseHistory,snapshot:Snapshot){
  assertNoEconomicExitContradiction(history.economicDischarges??[],snapshot);
  const excluded=new Set(history.neverPosted.map(x=>x.clientOrderId));
@@ -119,6 +123,9 @@ export function verifyReconciledReleaseRenewalSnapshot(history:ReconciledRelease
  const clients=new Set(snapshot.orders.map(o=>o.request.clientOrderId));
  requireProof(clients.size===snapshot.orders.length&&new Set(snapshot.orders.map(o=>o.orderId)).size===snapshot.orders.length&&
   currentExpected.every(r=>clients.has(r.clientOrderId)),fail);
+ const accounted=championAccountingLosses(accountingSettlements(history,snapshot),snapshot,history.championLossPairs);
+ const markerSettlements=history.championLossPairs?.length&&process.env.STRATA_EXECUTION_RUNTIME_ROLE==='CHAMPION'
+  ?accounted:snapshot.settlements;
  // Bind each reservation baseline to signed inventory at its actual capture time.
  // Equal provider timestamps are ambiguous; never invent ordering against a position read.
  for(const marker of history.markers.filter(m=>m.state==='RECONCILED')){
@@ -126,7 +133,7 @@ export function verifyReconciledReleaseRenewalSnapshot(history:ReconciledRelease
   requireProof(exit,fail);const at=Number(marker.position_observed_at_ms),initial=signedFp(marker.initial_position_fp);
   requireProof(Number.isSafeInteger(at)&&at>=0&&at<=snapshot.observedAtMs&&initial!==null,fail);
   const related=snapshot.fills.filter(f=>history.rows.some(i=>(i.id===exit.parent_id||i.parent_id===exit.parent_id)&&i.client_order_id===f.clientOrderId));
-  const settlements=snapshot.settlements.filter(x=>x.market===exit.market&&x.side===exit.side);
+  const settlements=markerSettlements.filter(x=>x.market===exit.market&&x.side===exit.side);
   requireProof(related.every(f=>f.occurredAtMs!==at)&&settlements.every(x=>x.occurredAtMs!==at)&&
    snapshot.fills.filter(f=>f.clientOrderId===exit.client_order_id).every(f=>f.occurredAtMs>at),fail);
   let qty=0n;for(const f of related.filter(f=>f.occurredAtMs<at)){requireProof(unsigned(f.quantityHundredths),fail);qty+=(f.action==='BUY'?1n:-1n)*BigInt(f.quantityHundredths);}
@@ -152,7 +159,7 @@ export function verifyReconciledReleaseRenewalSnapshot(history:ReconciledRelease
   filled.set(id,(filled.get(id)??0n)+qty);
  }
  const settled=new Set<string>();
- for(const s of accountingSettlements(history,snapshot)){
+ for(const s of accounted){
   const parents=history.rows.filter(i=>i.kind==='ENTRY'&&i.state==='TERMINAL'&&i.market===s.market&&i.side===s.side&&(remaining.get(String(i.id))??0n)>0n);
   requireProof(parents.length===1&&unsigned(s.quantityHundredths)&&unsigned(s.payoutMicros)&&unsigned(s.feeMicros)&&
    ['YES','NO'].includes(s.side)&&['YES','NO'].includes(s.result)&&s.feeMicros==='0'&&
