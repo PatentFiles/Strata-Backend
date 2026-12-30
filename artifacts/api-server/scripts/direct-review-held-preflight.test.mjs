@@ -2,6 +2,8 @@
 // The launcher, main, config and serviceReadiness are real. The DB, role check and
 // immutable owner result are synthetic. No real credentials, live grant or listener.
 import test from 'node:test';
+import {createServer} from 'node:net';
+import {once} from 'node:events';
 import assert from 'node:assert/strict';
 import {randomUUID,createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
@@ -28,6 +30,12 @@ const deps={
 async function binary(privateOwner){
  const result=await build({entryPoints:[join(base,'main.ts')],platform:'node',format:'cjs',target:'node22',
   bundle:true,write:false,external:['./direct-held-private.cjs'],
+  // Stop this fixture only after the real loopback self-check has completed.
+  banner:{js:`if(process.env.SCENARIO==='standby'){
+    const original=console.info;
+    console.info=(line)=>{original(line);if(JSON.parse(line).event==='direct_review_standby')
+      setImmediate(()=>process.emit('SIGTERM'));};
+  }`},
   define:{__STRATA_BUILD__:JSON.stringify(metadata),__STRATA_PRIVATE_OWNER_BUILD__:String(privateOwner)},
   plugins:[{name:'synthetic-boundary',setup(b){
     b.onResolve({filter:/.*/},a=>Object.hasOwn(deps,a.path)?{path:a.path,namespace:'fixture'}:undefined);
@@ -77,6 +85,27 @@ test('held startup admission and immutable bundle checks',async t=>{
  await t.test('independent managed serve refuses at second check before loading writer',()=>{
   const x=run('expired','serve');assert.equal(x.exit,1);assert.match(x.out,/"ownerReviewReady":false/);
  });
+ const standby={STRATA_DIRECT_PRIVATE_STANDBY_ENABLED:'true'};
+ await t.test('explicit standby preflight can only admit the private health host',()=>{
+  const x=run('expired','check',standby);
+  assert.equal(x.exit,0);assert.match(x.out,/direct_review_standby_preflight/);
+  assert.match(x.out,/"ownerReviewReady":false/);assert.match(x.out,/"heldEditorReady":false/);
+  assert.match(x.out,/"portalReady":false/);assert.match(x.out,/"executionAuthority":"NONE"/);
+  assert.doesNotMatch(x.out,/privateHealthVerified/);
+  for(const scenario of ['mixed','roles'])assert.equal(run(scenario,'check',standby).exit,1);
+  assert.equal(run('expired','check',{...standby,STRATA_DIRECT_OWNER_PUBLISHABLE_KEY:''}).exit,1);
+  assert.equal(run('expired','check',{STRATA_DIRECT_PRIVATE_STANDBY_ENABLED:'1'}).exit,1);
+  const ready=run('ready','check',standby);
+  assert.equal(ready.exit,0);assert.doesNotMatch(ready.out,/direct_review_standby_preflight/);
+ });
+ await t.test('managed standby verifies private HTTP and stops without loading the writer or portal',async()=>{
+  const probe=createServer().listen(0,'127.0.0.1');await once(probe,'listening');
+  const port=probe.address().port;await new Promise(resolve=>probe.close(resolve));
+  const x=run('standby','serve',{...standby,STRATA_C52_OWNER_PORTAL_ENABLED:'true',PORT:String(port)});
+  assert.equal(x.exit,0);assert.match(x.out,/"privateHealthVerified":true/);
+  assert.match(x.out,/"ownerReviewReady":false/);assert.match(x.out,/"heldEditorReady":false/);
+  assert.match(x.out,/"portalReady":false/);assert.match(x.out,/"tradingAuthorized":false/);
+ });
  await t.test('valid held check is read-only and cannot listen',()=>{
   const x=run('ready');assert.equal(x.exit,0);assert.match(x.out,/"ownerReviewReady":true/);
   assert.match(x.out,/"executionAuthority":"NONE"/);
@@ -110,4 +139,3 @@ test('held startup admission and immutable bundle checks',async t=>{
   });
  }
 });
-

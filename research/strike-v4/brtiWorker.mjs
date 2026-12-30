@@ -12,7 +12,7 @@ let brtiPollFailures = 0;
 let brtiDuplicatesSkipped = 0;
 
 function publish() {
-  parentPort?.postMessage({ brtiCycles, brtiPollFailures, brtiDuplicatesSkipped });
+  parentPort?.postMessage({ brtiCycles, brtiPollFailures, brtiDuplicatesSkipped, sourceAtMs: previous?.sourceAtMs ?? null });
 }
 
 async function pollBrti() {

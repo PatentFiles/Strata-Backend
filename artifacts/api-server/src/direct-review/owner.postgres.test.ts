@@ -1,4 +1,4 @@
-import {serviceReadiness,mountPrivateReadiness} from './readiness';
+import {serviceReadiness,mountPrivateReadiness,standbyApp,waitingForCustody,awaitOwnerScope} from './readiness';
 import test from "node:test";
 import assert from "node:assert/strict";
 import {once} from "node:events";
@@ -36,6 +36,27 @@ test("commissioned owner's AAL2 decision through the restricted worker read",asy
     const status=await serviceReadiness(service,unknown);
     assert.equal(status.ok,true);assert.equal(status.ownerReviewReady,false);assert.equal(status.tradingAuthorized,false);
     assert.equal((await preflight(service,unknown)).ok,false);
+    assert.ok(waitingForCustody(status));
+    assert.equal(waitingForCustody(await serviceReadiness(runtime,scope)),false);
+    assert.equal(waitingForCustody(await serviceReadiness(service,scope)),false);
+    const standby=standbyApp(service,unknown).listen(0,'127.0.0.1');
+    await once(standby,'listening');
+    try{
+      const base='http://127.0.0.1:'+(standby.address() as AddressInfo).port;
+      const response=await fetch(base+'/healthz');
+      const health=await response.json() as Record<string,unknown>;
+      assert.equal(response.status,200);
+      assert.equal(health.standby,true);
+      for(const key of ['ownerReviewReady','heldEditorReady','portalReady','reviewRecorded','tradingAuthorized'])
+        assert.equal(health[key],false);
+      assert.equal((await fetch(base+'/healthz',{headers:{forwarded:'for=127.0.0.1'}})).status,403);
+      for(const route of ['confirm','preview','revoke','held-stake/confirm','policy/confirm'])
+        assert.equal((await fetch(base+'/rounding/direct/owner/'+route,{method:'POST'})).status,404);
+    }finally{standby.close();await once(standby,'close');}
+    const controller=new AbortController();
+    const wait=awaitOwnerScope(service,unknown,0,status,controller.signal);
+    const cancel=setTimeout(()=>controller.abort(),500);
+    try{await assert.rejects(wait,{name:'AbortError'});}finally{clearTimeout(cancel);}
     const drift={...scope,binding:{...scope.binding,issuerRevision:'e'.repeat(40)}};
     assert.equal((await serviceReadiness(service,drift)).ownerReviewReady,false);
     assert.equal((await preflight(service,drift)).ok,false);assert.deepEqual(await counts(),before);
