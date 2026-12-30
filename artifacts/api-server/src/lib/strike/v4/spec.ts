@@ -7,7 +7,7 @@ import { IMPLEMENTATION_SHA256 } from "../../warren-value/v3/implementation";
 export const STRIKE = Object.freeze({
   schema: "STRIKE_CONFIG_V4",
   id: "strike-quantitative-v4",
-  version: "4.3.0",
+  version: "4.4.0",
   mathSource: IMPLEMENTATION_SHA256,
   series: "KXBTC15M",
   roundingDigits: 2,
@@ -28,13 +28,20 @@ export const STRIKE = Object.freeze({
   minEdgeMicros: 10_000,
   // Timing only. No carried probability, quote or order on the next cycle.
   nearEdgeBandMicros: 10_000,
+  // Only shorten an idle interval. These are not prices or probabilities
+  // at which the execution engine is permitted to place an order.
+  payoutWatchAskMicros: 800_000,
+  payoutWatchEdgeGapMicros: 20_000,
+  payoutWatchProbabilityGapPpm: 20_000,
   nearEdgeWaitMs: 250,
   nearEdgeCooldownMs: 10_000,
   limitRanking: "FULL_SIZE_AT_LIMIT",
   exitBufferMicros: 5_000,
   uncertaintyFloorPpm: 30_000,
   volatilityStressPpm: 250_000,
-  // V4.2 caps fee-inclusive exposure at the smaller of the stake and risk budget.
+  // Keep full round-trip custody inside the current fee-inclusive stake.
+  // Use the loss budget for the maximum at-risk debit at the selected limit.
+  sizeAtSelectedLimit: "DIRECT_WORST_PURCHASE_LOSS",
   // Winning probability is a research target, not an assured win frequency.
   // Stake remains a ceiling. No change to the owner's saved terms.
   sizingMode: "STAKE_CAPPED_FRACTIONAL_KELLY",

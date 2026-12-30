@@ -503,6 +503,11 @@ async function runStrikeMemoryCycle(input: {
 test("only one clean near miss shortens the normal wait, with a rate floor and cooldown", () => {
   const near = { ordersSubmitted: 0, accounts: 1, reason: "NO_NET_EDGE_OR_SIZE", nearEdge: true as const };
   assert.equal(strikeNextWait(1000, 0, 950, null, near), 250);
+  const probability = { ...near, reason: "WIN_PROBABILITY_BELOW_TARGET" };
+  assert.equal(strikeNextWait(1000, 0, 950, null, probability), 250);
+  assert.equal(strikeNextWait(1000, 0, 950, null, { ...probability, nearEdge: undefined }), 1000);
+  assert.equal(strikeNextWait(1000, 1000, 1950, 950, probability), 1000);
+  assert.equal(strikeNextWait(1000, 0, 950, null, { ...probability, ordersSubmitted: 1 }), 1000);
   assert.equal(strikeNextWait(1000, 0, 110, null, near), 890);
   assert.equal(strikeNextWait(1000, 9950, 10949, 950, near), 1000);
   assert.equal(strikeNextWait(1000, 9950, 10950, 950, near), 250);

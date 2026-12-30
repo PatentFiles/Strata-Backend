@@ -85,7 +85,8 @@ export function evaluate(x: Snapshot, implementationHash: string) {
     entry: buy, exit, previousSaleAtMs: risk.previousSale?.filledAtMs ?? null,
   };
   return { executionAuthority: S.executionAuthority, decisionDigest, intent, observation, estimate, exit, decisionEconomics,
-    nearEdge: reason === "NO_NET_EDGE_OR_SIZE" && (yes.nearEdge || no.nearEdge) &&
+    nearEdge: (reason === "NO_NET_EDGE_OR_SIZE" || reason === "WIN_PROBABILITY_BELOW_TARGET") &&
+      (yes.nearEdge || no.nearEdge) &&
       m.remainingMs > S.minRemainingMs + S.maxBookAgeMs,
     sides: [yes, no], reserveMicros: buy?.reserveMicros ?? "0",
     diagnostics: { ...diagnostics, candidates: candidates(m) }, profitabilityEstablished: false };

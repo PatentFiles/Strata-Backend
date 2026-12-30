@@ -147,7 +147,7 @@ async function seedOwnerLease(armed = true) {
 }
 
 let sourceSchemaReady=false;
-async function seed() {
+async function seed(stakeCents = 2000) {
   await pool.query("CREATE SCHEMA IF NOT EXISTS private");
   if(!sourceSchemaReady){
     const migration=readFileSync(resolve(process.cwd(),"../../supabase/migrations/20261228203000_strike_live_entry_source.sql"),"utf8");
@@ -164,8 +164,8 @@ async function seed() {
     max_quote_age_ms,max_fee_evidence_age_ms,fee_policy_version,fee_source_url,fee_formula_version,created_by,approved_by,approved_at,policy_hash)
     VALUES('strike-policy',1,'APPROVED','V1.3','v13-champion-2-c52-confirm53','314e7b49f5cd9782175dbb88fb7a05bbf80bb4c5e1458d0d48a15348b35f6161',
     'test-review',$1,'simulated-owner',now(),
-    10000,500,550,1,1000,2000,15000,15000,'test-fees','https://invalid.test/fees','test-v1','fixture','fixture',now(),$2)`,
-  ["a".repeat(64), scope.policyHash]);
+    10000,$3,$4,1,1000,2000,15000,15000,'test-fees','https://invalid.test/fees','test-v1','fixture','fixture',now(),$2)`,
+  ["a".repeat(64), scope.policyHash, stakeCents, stakeCents + 50]);
   await pool.query(`INSERT INTO v13_production_account(id,policy_id,subaccount,exchange_index,key_fingerprint,
     commissioning_digest,minimum_exit_micros,fee_artifact_digest,cash_precision_verified,commissioned,
     kill_switch,execution_enabled,cash_micros,initial_cash_micros)
@@ -611,7 +611,7 @@ test("running STRIKE worker persists PASS and BLOCKED history even with zero ord
   const rows = (await pool.query(`SELECT outcome, reason_code, strategy_version, facts->>'botId' AS bot_id, facts->>'previousBuffer' AS previous_buffer
     FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
   assert.ok(rows.length >= 5);
-  assert.ok(rows.every(row => row.strategy_version === "4.3.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
+  assert.ok(rows.every(row => row.strategy_version === "4.4.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
   assert.ok(rows.some(row => row.reason_code !== "no_intent"));
   assert.ok(rows.some(row => row.reason_code === "brti_unavailable" && row.outcome === "BLOCKED"));
   assert.ok(rows.some(row => row.reason_code === "book_unavailable"));
@@ -2061,4 +2061,60 @@ test("a one-sided book cannot strand an acknowledged order or authorize another 
   assert.ok(history.some(r => r.reason_code === "recovered" && r.facts.exchangeLookupResult === "ORDER_FOUND"));
   assert.ok(history.some(r => r.reason_code === "book_liquidity_unavailable" &&
     r.facts.positionOpenAtCheck === true && r.facts.heldSide === "YES" && Number(r.facts.heldHundredths) > 0));
+});
+test("locked STRIKE policy caps the entire reservation, even with additional allowance", async () => {
+  // Default seed matches the $20 snapshot. For the same 10 at 61c,
+  // total custody is $6.574 including worst-case entry and exit fees.
+  const x = fixture(), d = evaluate(x, implementation);
+  assert.equal(d.reserveMicros, "6574000");
+  for (const cents of [500, 657, 658, 4500]) {
+    await seed(cents);
+    const custody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+    const prepare = () => custody.prepare(scope, d.intent!, x.costs.fees, null, x.risk.observedMs);
+    if (cents < 658) {
+      await assert.rejects(prepare, /strike_entry_reserve_exceeds_stake/);
+      assert.equal((await custody.ledger.readAccount()).reserved_micros, "0");
+      assert.equal((await pool.query("SELECT count(*)::int n FROM v13_production_intent")).rows[0].n, 0);
+    } else {
+      await assert.rejects(() => custody.prepare({ ...scope, policyHash: digest("older") },
+        d.intent!, x.costs.fees, null, x.risk.observedMs), /strike_entry_policy_changed/);
+      assert.equal((await prepare()).reservedMicros, d.reserveMicros);
+    }
+  }
+});
+test("a revoked entry policy between reservation and submit cannot send or strand cash", async t => {
+  await seed();
+  const x = fixture(), exchange = new FixtureExchange(x.costs.fees);
+  const custody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  const mark = custody.markDispatched.bind(custody);
+  t.mock.method(custody, "markDispatched", async (id: string, now: number) => {
+    const result = await mark(id, now);
+    await pool.query("UPDATE public.v13_live_money_policy SET state='DRAFT' WHERE id='strike-policy'");
+    return result;
+  });
+  const result = await runStrikePostgresCycle({ snapshot: x, implementationHash: implementation, custody, exchange,
+    identity, fees: x.costs.fees, nowMs: exchange.now, now: () => exchange.now });
+  assert.equal(result.reason, "strike_entry_policy_changed");
+  assert.equal(result.ordersSubmitted, 0);
+  assert.equal(exchange.posts.length, 0);
+  const account = await custody.ledger.readAccount();
+  assert.equal(account.cash_micros, "100000000");
+  assert.equal(account.reserved_micros, "0");
+});
+
+test("a larger qualifying size retains its full exit reserve through native reconciliation", async () => {
+  await seed();
+  const x = fixture(), exchange = new FixtureExchange(x.costs.fees);
+  x.risk.equity = "13300000";
+  const custody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+  const d = evaluate(x, implementation), entry = d.decisionEconomics.entry!;
+  assert.equal(entry.quantity, 10);
+  assert.ok(BigInt(entry.maximumLossMicros) <= BigInt(entry.riskBudgetMicros));
+  assert.ok(BigInt(entry.riskBudgetMicros) < BigInt(entry.reserveMicros));
+  assert.ok(BigInt(entry.reserveMicros) <= BigInt(x.risk.stakeLimit));
+  const result = await runStrikePostgresCycle({ snapshot: x, implementationHash: implementation, custody, exchange,
+    identity, fees: x.costs.fees, nowMs: exchange.now, now: () => exchange.now });
+  assert.equal(result.reconciled, true);
+  assert.equal(exchange.posts.length, 1);
+  assert.equal((await custody.ledger.readAccount()).reserved_micros, "274000");
 });

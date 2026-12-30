@@ -48,7 +48,12 @@ class QuoteStudyTest(unittest.TestCase):
             db.execute("insert into candles values(?,?,?)", (t, end, candle(end, ".10", ".11")))
             if index == 0:
                 db.execute("insert into candles values(?,?,?)", (t, end+60, candle(end+60, ".95", ".96")))
+            bid = ".20" if index == 0 else ".1999"
+            db.execute("insert into candles values(?,?,?)", (t, start+300, candle(start+300, bid, ".21")))
         report = analyze(db)
+        lower = report["quotes"]["train-5min-through80"]
+        self.assertEqual((lower["n"], lower["winPct"]), (1, 0))
+        self.assertEqual(lower["costCents"], cost(800000)/10000)
         self.assertEqual(report["counts"]["label"], 1)
         rows = report["quotes"]["train-10min-85to95"]
         self.assertEqual((rows["n"], rows["winPct"]), (2, 50))

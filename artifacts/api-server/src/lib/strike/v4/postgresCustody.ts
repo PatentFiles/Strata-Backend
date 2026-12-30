@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from "@workspace/db";
 import { type FeeEvidence } from "../../warren-value/v3/fees";
 import { cashReservation } from "./cashReservation";
+import { approvedStrikeStakeMicros } from "./stakeBudget";
 import { ProductionLedger, type Account } from "../../v13-production/ledger";
 import { canonical, digest, money, requireProof, type Exchange, type Identity, type Request, type Snapshot } from "../../v13-production/types";
 import { economicExitFinalityEnabled, readEconomicExitDischarges, unresolvedEconomicExposureSQL } from "../../strata/economicExitDischargeScope";
@@ -23,6 +24,17 @@ export class PostgresStrikeCustody {
   fence = 0;
   constructor(readonly pool: Pool, readonly accountId: string, readonly policyHash: string) {
     this.ledger = new ProductionLedger(pool, accountId);
+  }
+
+  // The account row is locked by the enclosing ledger transaction. Lock its
+  // current policy through reservation and again through the final wire check.
+  // A larger fee allowance cannot turn the saved stake into a gross-only limit.
+  private async assertEntryStake(tx: PoolClient, account: Account, hash: string, reserve: bigint) {
+    const policy = (await tx.query(`SELECT policy_hash, max_entry_stake_cents, max_entry_all_in_cents
+      FROM v13_live_money_policy WHERE id=$1 AND state='APPROVED' FOR SHARE`, [account.policy_id])).rows[0];
+    requireProof(policy && policy.policy_hash === hash && hash === this.policyHash, "strike_entry_policy_changed");
+    const ceiling = BigInt(approvedStrikeStakeMicros(policy.max_entry_stake_cents, policy.max_entry_all_in_cents));
+    requireProof(reserve > 0n && reserve <= ceiling, "strike_entry_reserve_exceeds_stake");
   }
 
   async claimFence(holder: string) {
@@ -148,6 +160,16 @@ export class PostgresStrikeCustody {
       if (intent.action === "BUY" && BigInt(account.cash_micros) - BigInt(account.reserved_micros) < reserve) {
         throw new Error("strike_insufficient_cash");
       }
+      if (intent.action === "BUY") {
+        await this.assertEntryStake(tx, account, scope.policyHash, reserve);
+        if (economics) {
+          const entry = economics.entry;
+          const loss = reserve - exitFee;
+          requireProof(entry && entry.reserveMicros === String(reserve) &&
+            entry.maximumLossMicros === String(loss) && loss <= money(entry.riskBudgetMicros),
+            "strike_entry_loss_budget_mismatch");
+        }
+      }
       // Keep the existing deterministic wire identity and bind the new local ID
       // to it, as required by the production proven-not-posted history contract.
       const id = request.clientOrderId.slice("v13p-".length);
@@ -260,6 +282,12 @@ export class PostgresStrikeCustody {
             if (account.kill_switch) throw new Error("strike_kill_switch");
             if (!account.execution_enabled && row.request.action === "BUY") throw new Error("strike_stop");
             if (account.blocked_reason) throw new Error("strike_account_blocked");
+            if (row.request.action === "BUY") {
+              await this.assertEntryStake(tx, account, row.policy_hash, money(row.reserved_micros));
+              requireProof(money(account.reserved_micros) >= money(row.reserved_micros) &&
+                row.decision.economics?.entry?.reserveMicros === String(row.reserved_micros),
+                "strike_entry_reservation_changed");
+            }
             // Match STOP's account-then-lease lock order at the final send boundary.
             const lease = (await tx.query(`SELECT state, arm_requested, account_kill
               FROM private.kalshi_account_worker_lease

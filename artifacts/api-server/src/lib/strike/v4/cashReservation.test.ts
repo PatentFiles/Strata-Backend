@@ -20,7 +20,10 @@ test('every centicent exit price and worst centicontract fragmentation fit the f
  for(const precision of ['DIRECT_0_0001','NON_DIRECT_0_01'] as const){
   const f={...fees,precision},reserve=BigInt(cashReservation(f,'IOC',770000,600).exitCashMicros);
   for(let px=100;px<1000000;px+=100){
-   const fragmented=600n*BigInt(fillCash(f,'IOC','SELL',px,1).netFeeMicros);
+   const sale=fillCash(f,'IOC','SELL',px,1);
+   // Even the smallest possible sale cannot increase the purchase loss.
+   assert.ok(BigInt(sale.cashMicros)>=0n);
+   const fragmented=600n*BigInt(sale.netFeeMicros);
    assert.ok(fragmented<=reserve,precision+' '+px);
   }
  }
