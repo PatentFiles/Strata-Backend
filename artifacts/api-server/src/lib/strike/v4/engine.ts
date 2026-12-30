@@ -38,7 +38,7 @@ export function evaluate(x: Snapshot, implementationHash: string) {
   // Fixed stake: no second BUY while a position is held. The remaining
   // cash budget is never allowed to expand account/market exposure.
   const candidate = risk.held ? null : [yes.best, no.best].filter(c => c !== null)
-    .sort((a, b) => b.expectedNetMicros - a.expectedNetMicros)[0] ?? null;
+    .sort((a, b) => b.stressedNetMicros - a.stressedNetMicros)[0] ?? null;
   const reason = risk.held ? exit!.reason : risk.stop ? "STOP" :
     m.remainingMs <= S.minRemainingMs ? "CLOSE_GUARD" : !funds.limit ? "NO_BUDGET" :
     candidate ? `${candidate.side}_IOC` :
@@ -85,6 +85,8 @@ export function evaluate(x: Snapshot, implementationHash: string) {
     entry: buy, exit, previousSaleAtMs: risk.previousSale?.filledAtMs ?? null,
   };
   return { executionAuthority: S.executionAuthority, decisionDigest, intent, observation, estimate, exit, decisionEconomics,
+    nearEdge: reason === "NO_NET_EDGE_OR_SIZE" && (yes.nearEdge || no.nearEdge) &&
+      m.remainingMs > S.minRemainingMs + S.maxBookAgeMs,
     sides: [yes, no], reserveMicros: buy?.reserveMicros ?? "0",
     diagnostics: { ...diagnostics, candidates: candidates(m) }, profitabilityEstablished: false };
 }

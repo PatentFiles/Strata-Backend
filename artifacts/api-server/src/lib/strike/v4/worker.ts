@@ -138,10 +138,11 @@ async function record(account: StrikeWorkerAccount, input: {
 /** One continuous cycle: recover, ingest, evaluate, reserve, dispatch, reconcile or settle.
  * Missing BRTI or books abstain. The same client order id is never resubmitted. */
 export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.ProcessEnv = process.env): Promise<{
-  reason: string; ordersSubmitted: number; accounts: number;
+  reason: string; ordersSubmitted: number; accounts: number; nearEdge?: true;
 }> {
   if (!strikeExecutionAuthorized(env)) return { reason: "STRIKE_LIVE_DISABLED", ordersSubmitted: 0, accounts: 0 };
   const accounts = await host.accounts();
+  let nearEdge = false;
   let ordersSubmitted = 0;
   let reason = accounts.length ? "NO_ACTION" : "NO_SELECTED_ACCOUNT";
   for (const account of accounts) {
@@ -309,6 +310,7 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
         nowMs: host.now(), reason, snapshot: prepared.snapshot, evaluation: decision,
         market: decision.estimate.market, phase: "EVALUATING", evaluated: true, env,
       });
+      nearEdge = accounts.length === 1 && decision.nearEdge;
       continue;
     }
     if (prepared.stop && decision.intent.action === "BUY") {
@@ -367,7 +369,20 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     }
   }
   if (state) state = { ...state, cycles: state.cycles + 1, lastReason: reason };
-  return { reason, ordersSubmitted, accounts: accounts.length };
+  return { reason, ordersSubmitted, accounts: accounts.length, ...(nearEdge ? { nearEdge: true as const } : {}) };
+}
+
+/** Shorten one idle wait only. No queued orders or cached decisions.
+ * The next iteration rediscovers authorized accounts and does all recovery,
+ * book, BRTI, fee, risk and custody checks through the normal path. */
+export function strikeNextWait(interval: number, started: number, finished: number, lastFast: number | null,
+  cycle: Awaited<ReturnType<typeof runStrikeWorkerCycle>>) {
+  if (interval !== 1_000 || cycle.accounts !== 1 || cycle.ordersSubmitted !== 0 ||
+    cycle.reason !== "NO_NET_EDGE_OR_SIZE" || !cycle.nearEdge ||
+    !Number.isFinite(started) || !Number.isFinite(finished) || finished < started ||
+    (lastFast !== null && finished - lastFast < STRIKE.nearEdgeCooldownMs)) return interval;
+  // Preserve a one-second floor between cycle starts even on a fast host.
+  return Math.max(STRIKE.nearEdgeWaitMs, interval - (finished - started));
 }
 
 export async function runStrikeWorkerLoop(host: StrikeWorkerHost, options: {
@@ -377,9 +392,15 @@ export async function runStrikeWorkerLoop(host: StrikeWorkerHost, options: {
   const intervalMs = options.intervalMs ?? 1_000;
   const maxCycles = options.maxCycles ?? Number.POSITIVE_INFINITY;
   let cycles = 0;
+  let lastFast: number | null = null;
   while (state?.running && cycles < maxCycles && strikeExecutionAuthorized(env)) {
+    let waitMs = intervalMs;
     try {
-      await runStrikeWorkerCycle(host, env);
+      const started = performance.now();
+      const cycle = await runStrikeWorkerCycle(host, env);
+      const finished = performance.now();
+      waitMs = strikeNextWait(intervalMs, started, finished, lastFast, cycle);
+      if (waitMs < intervalMs) lastFast = finished;
     } catch (error) {
       // Retain a non-sensitive database category before collapsing the display
       // reason. Never log SQL, parameters, credentials, response bodies or stacks.
@@ -399,7 +420,7 @@ export async function runStrikeWorkerLoop(host: StrikeWorkerHost, options: {
       }
     }
     cycles++;
-    if (cycles < maxCycles && state?.running) await new Promise(resolve => setTimeout(resolve, intervalMs));
+    if (cycles < maxCycles && state?.running) await new Promise(resolve => setTimeout(resolve, waitMs));
   }
   return { cycles, ordersSubmitted: 0 as const };
 }

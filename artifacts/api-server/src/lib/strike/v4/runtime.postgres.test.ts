@@ -590,8 +590,18 @@ test("running STRIKE worker persists PASS and BLOCKED history even with zero ord
   }));
   assert.equal(pass.ordersSubmitted, 0);
   assert.notEqual(pass.reason, "NO_INTENT");
+  const missed = await runStrikeWorkerCycle(hostFor(async () => {
+    const x = fixture();
+    const book = (x.market.frames[0]!.frame as { msg: Record<string, string[][]> }).msg;
+    book.no_dollars_fp = [["0.0300", "5"]];
+    return { ok: true, snapshot: x, implementationHash: implementation, fees: x.costs.fees, exchange, identity, marketFinal: false };
+  }));
+  assert.equal(missed.nearEdge, true);
+  assert.equal(missed.ordersSubmitted, 0);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' AND facts->>'nearEdgeRecheckEligible'='true' AND (facts->>'yesTopShortfallMicros')::int BETWEEN 1 AND 10000")).rows[0].n, 1);
   const missing = await runStrikeWorkerCycle(hostFor(async () => ({ ok: false, reason: "BRTI_UNAVAILABLE", market: ticker })));
   assert.equal(missing.reason, "BRTI_UNAVAILABLE");
+  assert.equal(missing.nearEdge, undefined);
   const books = await runStrikeWorkerCycle(hostFor(async () => ({ ok: false, reason: "BOOK_UNAVAILABLE", market: ticker })));
   assert.equal(books.reason, "BOOK_UNAVAILABLE");
   const fees = await runStrikeWorkerCycle(hostFor(async () => ({ ok: false, reason: "FEE_EVIDENCE_UNAVAILABLE", market: ticker })));
@@ -601,7 +611,7 @@ test("running STRIKE worker persists PASS and BLOCKED history even with zero ord
   const rows = (await pool.query(`SELECT outcome, reason_code, strategy_version, facts->>'botId' AS bot_id, facts->>'previousBuffer' AS previous_buffer
     FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
   assert.ok(rows.length >= 5);
-  assert.ok(rows.every(row => row.strategy_version === "4.2.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
+  assert.ok(rows.every(row => row.strategy_version === "4.3.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
   assert.ok(rows.some(row => row.reason_code !== "no_intent"));
   assert.ok(rows.some(row => row.reason_code === "brti_unavailable" && row.outcome === "BLOCKED"));
   assert.ok(rows.some(row => row.reason_code === "book_unavailable"));
