@@ -37,7 +37,16 @@ try {
   const { evaluate } = require(join(core, 'engine.cjs'));
   const implementationHash = digest(inputs.map(f => [f.replace('/v4_0/', '/v4/'), sha(readFileSync(join(api, f), 'utf8').replaceAll('\r\n', '\n'))]));
   const identity = { strategyId: STRIKE.id, version: STRIKE.version, parameterHash: PARAMETER_HASH, implementationHash };
-  if (command === 'identity') {
+  if (command === 'active-identity') {
+    bundle([activeDir + '/spec.ts', activeDir + '/implementationIdentity.ts']);
+    const active = join(out, relative('src', activeDir));
+    const spec = require(join(active, 'spec.cjs'));
+    const versioned = require(join(active, 'implementationIdentity.cjs'));
+    const liveHash = versioned.strikeImplementationHash();
+    if (!liveHash) throw new Error('Missing STRIKE implementation inputs');
+    emit({ strategyId: spec.STRIKE.id, version: spec.STRIKE.version,
+      parameterHash: spec.PARAMETER_HASH, implementationHash: liveHash });
+  } else if (command === 'identity') {
     emit({ ...identity, inputs, executionAuthority: STRIKE.executionAuthority });
   } else if (command === 'test') {
     bundle([`${activeDir}/engine.test.ts`, `${activeDir}/lifecycle.test.ts`, `${activeDir}/runtime.test.ts`, `${activeDir}/authenticatedMarketRead.test.ts`, `${activeDir}/strikeLiveDecision.test.ts`, `${activeDir}/liveBrtiBuffer.test.ts`, 'src/routes/strikeV4.test.ts'], ['express', 'pg', 'pg-native']);

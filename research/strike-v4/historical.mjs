@@ -1,4 +1,4 @@
-const BASE = 'https://external-api.kalshi.com/trade-api/v2';
+const BASE = 'https://external-api-read.kalshi.com/trade-api/v2';
 
 async function read(url) {
   const response = await fetch(url, { method: 'GET', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(12_000) });
@@ -9,8 +9,25 @@ async function read(url) {
 /** Public historical availability only. Never invent books, fills or BRTI. */
 export async function survey(ticker) {
   const cutoff = await read(`${BASE}/historical/cutoff`);
-  const market = ticker ? await read(`${BASE}/markets/${encodeURIComponent(ticker)}`).catch(() => null) : null;
-  const candles = ticker ? await read(`${BASE}/series/KXBTC15M/markets/${encodeURIComponent(ticker)}/candlesticks?period_interval=1&start_ts=${Math.floor(Date.now() / 1000) - 900}&end_ts=${Math.floor(Date.now() / 1000)}`).catch(() => null) : null;
+  if (ticker && !/^KXBTC15M-[A-Z0-9-]+$/.test(ticker)) throw new Error('invalid_ticker');
+  let market = null, candles = null;
+  if (ticker) {
+    let archived = false;
+    try { market = await read(BASE + '/markets/' + ticker); }
+    catch (e) {
+      if (e.message !== 'http_404') throw e;
+      market = await read(BASE + '/historical/markets/' + ticker);
+      archived = true;
+    }
+    const m = market.market;
+    const start = Date.parse(m.open_time) / 1000, end = Date.parse(m.close_time) / 1000;
+    if (m.ticker !== ticker || !Number.isInteger(start) || end - start !== 900)
+      throw new Error('invalid_market');
+    const path = archived ? '/historical' : '/series/KXBTC15M';
+    candles = await read(BASE + path + '/markets/' + ticker +
+      '/candlesticks?period_interval=1&start_ts=' + start + '&end_ts=' + end);
+    if (candles.ticker !== ticker || !Array.isArray(candles.candlesticks)) throw new Error('invalid_candles');
+  }
   return {
     cutoff,
     market: market?.market ? { ticker: market.market.ticker, status: market.market.status, result: market.market.result ?? null } : null,
