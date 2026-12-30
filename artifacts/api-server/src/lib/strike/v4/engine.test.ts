@@ -338,7 +338,7 @@ test("admit finishes a durable plan after a crash before claim", t => {
   assert.equal(adoptEnsemble({ A_SETTLEMENT: { markets: 12, brier: 0.2 } }).reason, "INSUFFICIENT_MARKETS");
 });
 
-import { growthBudget, payout } from "./economics";
+import { capital, entries, growthBudget, payout } from "./economics";
 import { strikeObservationFacts } from "./strikeLiveDecision";
 
 test("V4.2 fraction is bounded and reward bands use net costs", () => {
@@ -483,4 +483,78 @@ test("depth ranking protects against a disappearing cheap level and permits just
   assert.ok(entry.stressedNetMicros < entry.expectedNetMicros);
   assert.ok(entry.stressedNetMicros >= entry.quantity * STRIKE.minEdgeMicros);
   assert.ok(BigInt(entry.reserveMicros) <= BigInt(entry.riskBudgetMicros));
+});
+test("loss sizing preserves the selected ask and reserves both fees under each saved stake", () => {
+  for (const side of ["YES", "NO"] as const) {
+    const x = fixture();
+    const book = (x.market.frames[0]!.frame as { msg: Record<string, string[][]> }).msg;
+    book[side === "YES" ? "yes_dollars_fp" : "no_dollars_fp"] = [["0.5800", "100"]];
+    const asks = side === "YES" ? "no_dollars_fp" : "yes_dollars_fp";
+    book[asks] = [["0.4100", "100"]];
+    x.risk.cash = x.risk.equity = "60890900";
+    x.risk.previousSale = { market: ticker, side, filledAtMs: x.risk.observedMs - 5000 };
+    const select = () => {
+      const prob = 0.7336735298375075;
+      const m = { ...intelligence(x.market), uncertainty: 0.09865657703941012,
+        yesProbability: side === "YES" ? prob : 1 - prob, noProbability: side === "NO" ? prob : 1 - prob };
+      return entries(m, x.costs, x.risk, capital(scope, x.risk, x.costs, m, x.risk.observedMs), side).best;
+    };
+    for (const [stake, q] of [[500000, 0], [5000000, 7], [5736599, 8], [5736600, 9],
+        [20000000, 9], [45000000, 9], [60000000, 9]] as const) {
+      x.risk.stakeLimit = x.risk.allocationRemaining = String(stake);
+      const e = select();
+      assert.equal(e?.quantity ?? 0, q);
+      if (!e) continue;
+      assert.equal(e.priceMicros, 590000);
+      assert.equal(e.reentryHurdleMicros, 31600);
+      assert.ok(BigInt(e.maximumLossMicros) <= BigInt(e.riskBudgetMicros));
+      assert.equal(BigInt(e.reserveMicros), 637400n * BigInt(q));
+      assert.ok(BigInt(e.reserveMicros) <= BigInt(stake));
+      if (q === 9) {
+        assert.equal(e.riskBudgetMicros, "5622384");
+        assert.equal(e.maximumLossMicros, "5490000");
+        assert.equal(e.reserveMicros, "5736600");
+        assert.ok(BigInt(e.reserveMicros) > BigInt(e.riskBudgetMicros));
+      }
+    }
+    x.risk.exchangeRemaining = 8;
+    assert.equal(select()?.quantity, 8);
+    x.risk.exchangeRemaining = 100;
+    x.risk.allocationRemaining = "5736599";
+    assert.equal(select()?.quantity, 8);
+    x.risk.allocationRemaining = x.risk.stakeLimit;
+    book[asks] = [["0.4100", "8.99"], ["0.0100", "100"]];
+    assert.equal(select()?.quantity, 8);
+  }
+});
+
+test("lower asks can request fresh data only when one gate passes and the other is close", () => {
+  for (const yes of [true, false]) {
+    function quote(distance: number, ask: number) {
+      const x = fixture(Number((100000 + (yes ? distance : -distance)).toFixed(2)));
+      const book = (x.market.frames[0]!.frame as { msg: Record<string, string[][]> }).msg;
+      book[yes ? "yes_dollars_fp" : "no_dollars_fp"] = [["0.4900", "30"]];
+      book[yes ? "no_dollars_fp" : "yes_dollars_fp"] = [[(1 - ask).toFixed(4), "30"]];
+      return x;
+    }
+    const x = quote(1.47, 0.55);
+    const d = run(x);
+    assert.equal(d.observation.reason, "WIN_PROBABILITY_BELOW_TARGET");
+    assert.equal(d.nearEdge, true);
+    assert.equal(d.intent, null);
+    assert.equal(d.reserveMicros, "0");
+    assert.equal(run(quote(1.2, 0.55)).nearEdge, false);
+    assert.equal(run(quote(1.47, 0.65)).nearEdge, false);
+    assert.equal(run(quote(1.7, 0.55)).intent?.side, yes ? "YES" : "NO");
+    const lower = quote(3.5, 0.80);
+    const watch = run(lower);
+    const gap = watch.sides[yes ? 0 : 1]!.topShortfallMicros!;
+    assert.ok(gap > 10000 && gap <= 20000, String(gap));
+    assert.equal(watch.intent, null);
+    assert.equal(watch.nearEdge, true);
+    assert.equal(run(quote(3.5, 0.8001)).nearEdge, false);
+    assert.equal(run(quote(3.3, 0.80)).nearEdge, false);
+    lower.risk.stop = true;
+    assert.equal(run(lower).nearEdge, false);
+  }
 });

@@ -58,7 +58,7 @@ export function capital(scope: LifecycleScope, risk: Risk, costs: Costs, m: Inte
 
 /** Binary payout Kelly in integer micros. With all-in cost c, optimal
  * fraction of cash risked is (p-c)/(1-c). Size against the worst allowed
- * limit, with fee and stress costs, then reserve the full custody debit.
+ * limit, including fees and stress. Fund the full custody debit separately.
  * Fractional Kelly is a risk ceiling, not a calibration or profit claim. */
 export function growthBudget(cash: bigint, fair: bigint, cost: bigint) {
   if (cash <= 0n || cost <= 0n || cost >= unit || fair <= cost || fair > unit) return 0n;
@@ -153,46 +153,80 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     // Do not pay a higher limit for an amount already available more cheaply.
     if (quantity * 100 <= prior || !quantity) return null;
     quantityAffordable=true;
-    let remaining = quantity * 100;
-    let gross = 0n, fee = 0n;
-    for (const l of asks) {
-      const take = Math.min(remaining, l.quantityHundredths);
-      const fill = fillCash(f, "IOC", "BUY", l.priceMicros, take);
-      gross += BigInt(fill.grossMicros);
-      fee += BigInt(fill.netFeeMicros);
-      remaining -= take;
-      if (!remaining) break;
+    const levelDepth = depth;
+    function priceSize(quantity: number) {
+      let remaining = quantity * 100;
+      let gross = 0n, fee = 0n;
+      for (const l of asks) {
+        const take = Math.min(remaining, l.quantityHundredths);
+        const fill = fillCash(f, "IOC", "BUY", l.priceMicros, take);
+        gross += BigInt(fill.grossMicros);
+        fee += BigInt(fill.netFeeMicros);
+        remaining -= take;
+        if (!remaining) break;
+      }
+      const n = BigInt(quantity);
+      const conditional = (confidenceFair - ioc.cost - extra) * n - gross - fee;
+      const expected = conditional * ioc.fill / unit - ioc.risk * n;
+      if (expected < BigInt(S.minEdgeMicros) * n) return null;
+      // Stress a full fill at the limit separately from the observed-depth
+      // sweep. Quotes never acquire receipt or realized P&L status.
+      const limitCost = BigInt(fillCash(f, "IOC", "BUY", px, 100).cashMicros) * n;
+      const sweep = payout(gross + fee, n);
+      // An IOC may fill entirely at its limit after cheaper depth vanishes.
+      // Rank by that outcome under the same fees, haircut and friction. Keep
+      // sweep EV and the fragmented custody ceiling as separate evidence.
+      const limitExpected = ((confidenceFair - ioc.cost - extra) * n - limitCost) * ioc.fill / unit - ioc.risk * n;
+      const stressed = limitExpected < expected ? limitExpected : expected;
+      return { ...sweep, limitLossMicros: String(limitCost), stressedNetMicros: Number(stressed),
+        maximumLossMicros: String(BigInt(reservation.entryCashMicros) * n),
+        riskBudgetMicros: String(minMoney(funds.limit, budget)), repeat,
+        reentryHurdleMicros: Number(extra), returnOnRiskPpm: Number(expected * unit / (gross + fee)),
+        depthHundredths: levelDepth, side, quantity, priceMicros: px, reserveMicros: String(reserve * n),
+        grossMicros: String(gross), feesMicros: String(fee), grossEdgeMicros: Number(fair - ceilDiv(gross, n)),
+        feeMicros: Number(ceilDiv(fee, n)), sweepCostMicros: String(gross - BigInt(asks[0]!.priceMicros) * n),
+        netEdgeMicros: Number(expected / n), expectedNetMicros: Number(expected) };
     }
-    const n = BigInt(quantity);
-    const conditional = (confidenceFair - ioc.cost - extra) * n - gross - fee;
-    const expected = conditional * ioc.fill / unit - ioc.risk * n;
-    if (expected < BigInt(S.minEdgeMicros) * n) return null;
-    // Stress a full fill at the limit separately from the observed-depth
-    // sweep. Quotes never acquire receipt or realized P&L status.
-    const limitCost = BigInt(fillCash(f, "IOC", "BUY", px, 100).cashMicros) * n;
-    const sweep = payout(gross + fee, n);
-    // An IOC may fill entirely at its limit after cheaper depth vanishes.
-    // Rank by that outcome under the same fees, haircut and friction. Keep
-    // sweep EV and the fragmented custody ceiling as separate evidence.
-    const limitExpected = ((confidenceFair - ioc.cost - extra) * n - limitCost) * ioc.fill / unit - ioc.risk * n;
-    const stressed = limitExpected < expected ? limitExpected : expected;
-    return { ...sweep, limitLossMicros: String(limitCost), stressedNetMicros: Number(stressed),
-      maximumLossMicros: String(BigInt(reservation.entryCashMicros) * n),
-      riskBudgetMicros: String(minMoney(funds.limit, budget)), repeat,
-      reentryHurdleMicros: Number(extra), returnOnRiskPpm: Number(expected * unit / (gross + fee)),
-      depthHundredths: depth, side, quantity, priceMicros: px, reserveMicros: String(reserve * n),
-      grossMicros: String(gross), feesMicros: String(fee), grossEdgeMicros: Number(fair - ceilDiv(gross, n)),
-      feeMicros: Number(ceilDiv(fee, n)), sweepCostMicros: String(gross - BigInt(asks[0]!.priceMicros) * n),
-      netEdgeMicros: Number(expected / n), expectedNetMicros: Number(expected) };
+    // Rank exactly the quantities that passed the original round-trip
+    // budget screen. An extra contract cannot rescue a pass, cross to a
+    // worse ask, or change the winning side. Freeze cumulative depth here.
+    const base = priceSize(quantity);
+    if (!base) return null;
+    return { base, expand() {
+      if (f.precision !== "DIRECT_0_0001" || reservation.settlementCashMicros !== "0") return base;
+      // A fragmented BUY at the limit bounds the possible loss. Any SELL
+      // returns nonnegative cash after fees on this grid. Still lock the
+      // entire exit fee separately for custody, even on a partial fill.
+      const loss = BigInt(reservation.entryCashMicros);
+      const count = Number(minMoney(budget / loss, funds.limit / reserve,
+        BigInt(Math.floor(levelDepth / 100)), BigInt(risk.exchangeRemaining), BigInt(S.maxContractsPerOrder)));
+      if (count <= quantity) return base;
+      const larger = priceSize(count);
+      if (!larger || larger.stressedNetMicros <= base.stressedNetMicros ||
+          larger.expectedNetMicros <= base.expectedNetMicros ||
+          BigInt(larger.winProfitMicros) <= BigInt(base.winProfitMicros)) return base;
+      check(BigInt(larger.maximumLossMicros) <= BigInt(larger.riskBudgetMicros) &&
+        BigInt(larger.reserveMicros) <= funds.limit, "size_exceeds_budget");
+      return larger;
+    } };
   });
-  const best = levels.filter(x => x !== null).sort((a, b) =>
-    b.stressedNetMicros - a.stressedNetMicros || a.priceMicros - b.priceMicros)[0] ?? null;
-  // This hint changes only the sleep after a clean single-account pass.
-  // No re-entry, fractional-only top, or failed affordability gets a hint.
-  const nearEdge = !best && !edgeQualified && targetMet && !risk.held && !risk.stop && !risk.previousSale &&
-    topShortfallMicros !== null && topShortfallMicros > 0 && topShortfallMicros <= S.nearEdgeBandMicros &&
-    risk.exchangeRemaining > 0 && asks[0]!.quantityHundredths >= 100 &&
-    funds.limit >= BigInt(cashReservation(f, "IOC", asks[0]!.priceMicros, 100).allInMicros);
+  const selected = levels.filter(x => x !== null).sort((a, b) =>
+    b.base.stressedNetMicros - a.base.stressedNetMicros || a.base.priceMicros - b.base.priceMicros)[0];
+  const best = selected?.expand() ?? null;
+  // Only adjust the sleep following a clean, flat check. At lower asks
+  // retain the original probability OR economic gate before watching a
+  // narrow miss on the other gate. Never carry a quote into the next cycle.
+  const top = asks[0]!;
+  const lowerPrice = top.priceMicros <= S.payoutWatchAskMicros;
+  const gap = lowerPrice ? S.payoutWatchEdgeGapMicros : S.nearEdgeBandMicros;
+  const priceMiss = targetMet && !edgeQualified && topShortfallMicros !== null &&
+    topShortfallMicros > 0 && topShortfallMicros <= gap;
+  const probabilityMiss = lowerPrice && !targetMet && edgeQualified &&
+    winProbability * 1_000_000 >= S.targetWinProbabilityPpm - S.payoutWatchProbabilityGapPpm &&
+    topShortfallMicros !== null && topShortfallMicros <= 0;
+  const nearEdge = !best && (priceMiss || probabilityMiss) && !risk.held && !risk.stop && !risk.previousSale &&
+    risk.exchangeRemaining > 0 && top.quantityHundredths >= 100 &&
+    funds.limit >= BigInt(cashReservation(f, "IOC", top.priceMicros, 100).allInMicros);
   return { side, levelsEvaluated: levels.length, best, topShortfallMicros, nearEdge,
     rejection: best ? null : !targetMet ? "WIN_PROBABILITY_BELOW_TARGET" : !funds.limit ? "NO_STAKE_BUDGET" :
       !ioc.fill ? "NO_FILL_PROBABILITY" : asks.length===0 ? "NO_EXECUTABLE_DEPTH" :

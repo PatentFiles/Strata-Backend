@@ -404,7 +404,8 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
 export function strikeNextWait(interval: number, started: number, finished: number, lastFast: number | null,
   cycle: Awaited<ReturnType<typeof runStrikeWorkerCycle>>) {
   if (interval !== 1_000 || cycle.accounts !== 1 || cycle.ordersSubmitted !== 0 ||
-    cycle.reason !== "NO_NET_EDGE_OR_SIZE" || !cycle.nearEdge ||
+    (cycle.reason !== "NO_NET_EDGE_OR_SIZE" && cycle.reason !== "WIN_PROBABILITY_BELOW_TARGET") ||
+    !cycle.nearEdge ||
     !Number.isFinite(started) || !Number.isFinite(finished) || finished < started ||
     (lastFast !== null && finished - lastFast < STRIKE.nearEdgeCooldownMs)) return interval;
   // Preserve a one-second floor between cycle starts even on a fast host.

@@ -123,6 +123,9 @@ def analyze(db, context=None):
             row = opened // 86400, yes == outcome, cost(ask), move
             key = f"{partition(opened)}-{sec//60}min"
             samples[key + "-all"].append(row)
+            # Price-only screen. Do not convert quoted size to assumed fills.
+            if ask <= 800000:
+                samples[key + "-through80"].append(row)
             if 850000 <= ask < 950000:
                 samples[key + "-85to95"].append(row)
             if 670000 <= ask < 950000:
