@@ -119,6 +119,9 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
   // sunk. Use current spread and sale fees, never the previous realized loss.
   const repeat = S.reentrySpreadGuard && risk.previousSale?.side === side;
   const sellNow = repeat ? BigInt(fillCash(f, "IOC", "SELL", bid, 100).cashMicros) - ioc.cost : 0n;
+  // Keep the signed distance to the gate even when no order qualifies.
+  // Use conditional dollars here so the band has the same scale as an ask.
+  let topShortfallMicros: number | null = null;
   let repeatRejected=false;
   let edgeQualified=false;
   let quantityAffordable=false;
@@ -133,6 +136,10 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     // marginal net value of the actual executable price and fill assumptions.
     const extra = repeat && BigInt(px) > sellNow ? BigInt(px) - sellNow : 0n;
     const marginal = (confidenceFair - conditionalCost - extra) * ioc.fill / unit - ioc.risk;
+    if (prior === 0) {
+      const required = ceilDiv((BigInt(S.minEdgeMicros) + ioc.risk) * unit, ioc.fill);
+      topShortfallMicros = Number(required + conditionalCost + extra - confidenceFair);
+    }
     if (marginal < BigInt(S.minEdgeMicros)) {
       if (extra && marginal + extra * ioc.fill / unit >= BigInt(S.minEdgeMicros)) repeatRejected=true;
       return null;
@@ -164,7 +171,12 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     // sweep. Quotes never acquire receipt or realized P&L status.
     const limitCost = BigInt(fillCash(f, "IOC", "BUY", px, 100).cashMicros) * n;
     const sweep = payout(gross + fee, n);
-    return { ...sweep, limitLossMicros: String(limitCost),
+    // An IOC may fill entirely at its limit after cheaper depth vanishes.
+    // Rank by that outcome under the same fees, haircut and friction. Keep
+    // sweep EV and the fragmented custody ceiling as separate evidence.
+    const limitExpected = ((confidenceFair - ioc.cost - extra) * n - limitCost) * ioc.fill / unit - ioc.risk * n;
+    const stressed = limitExpected < expected ? limitExpected : expected;
+    return { ...sweep, limitLossMicros: String(limitCost), stressedNetMicros: Number(stressed),
       maximumLossMicros: String(BigInt(reservation.entryCashMicros) * n),
       riskBudgetMicros: String(minMoney(funds.limit, budget)), repeat,
       reentryHurdleMicros: Number(extra), returnOnRiskPpm: Number(expected * unit / (gross + fee)),
@@ -173,8 +185,15 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
       feeMicros: Number(ceilDiv(fee, n)), sweepCostMicros: String(gross - BigInt(asks[0]!.priceMicros) * n),
       netEdgeMicros: Number(expected / n), expectedNetMicros: Number(expected) };
   });
-  const best = levels.filter(x => x !== null).sort((a, b) => b.expectedNetMicros - a.expectedNetMicros)[0] ?? null;
-  return { side, levelsEvaluated: levels.length, best,
+  const best = levels.filter(x => x !== null).sort((a, b) =>
+    b.stressedNetMicros - a.stressedNetMicros || a.priceMicros - b.priceMicros)[0] ?? null;
+  // This hint changes only the sleep after a clean single-account pass.
+  // No re-entry, fractional-only top, or failed affordability gets a hint.
+  const nearEdge = !best && !edgeQualified && targetMet && !risk.held && !risk.stop && !risk.previousSale &&
+    topShortfallMicros !== null && topShortfallMicros > 0 && topShortfallMicros <= S.nearEdgeBandMicros &&
+    risk.exchangeRemaining > 0 && asks[0]!.quantityHundredths >= 100 &&
+    funds.limit >= BigInt(cashReservation(f, "IOC", asks[0]!.priceMicros, 100).allInMicros);
+  return { side, levelsEvaluated: levels.length, best, topShortfallMicros, nearEdge,
     rejection: best ? null : !targetMet ? "WIN_PROBABILITY_BELOW_TARGET" : !funds.limit ? "NO_STAKE_BUDGET" :
       !ioc.fill ? "NO_FILL_PROBABILITY" : asks.length===0 ? "NO_EXECUTABLE_DEPTH" :
       !edgeQualified && repeatRejected ? "REENTRY_COST" :

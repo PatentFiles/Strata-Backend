@@ -7,7 +7,7 @@ import { IMPLEMENTATION_SHA256 } from "../../warren-value/v3/implementation";
 export const STRIKE = Object.freeze({
   schema: "STRIKE_CONFIG_V4",
   id: "strike-quantitative-v4",
-  version: "4.2.0",
+  version: "4.3.0",
   mathSource: IMPLEMENTATION_SHA256,
   series: "KXBTC15M",
   roundingDigits: 2,
@@ -26,6 +26,11 @@ export const STRIKE = Object.freeze({
   maxRiskAgeMs: 1_000,
   cooldownMs: 5_000,
   minEdgeMicros: 10_000,
+  // Timing only. No carried probability, quote or order on the next cycle.
+  nearEdgeBandMicros: 10_000,
+  nearEdgeWaitMs: 250,
+  nearEdgeCooldownMs: 10_000,
+  limitRanking: "FULL_SIZE_AT_LIMIT",
   exitBufferMicros: 5_000,
   uncertaintyFloorPpm: 30_000,
   volatilityStressPpm: 250_000,

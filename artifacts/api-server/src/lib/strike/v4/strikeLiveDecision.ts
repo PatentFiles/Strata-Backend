@@ -28,7 +28,8 @@ export type StrikeDecisionEvaluation = {
   exit?: Economics["exit"];
   decisionEconomics?: Economics;
   reserveMicros?: string;
-  sides?: Array<{rejection?: string | null; modeledWinProbability?: number; confidenceFairMicros?: number}>;
+  nearEdge?: boolean;
+  sides?: Array<{topShortfallMicros?: number | null; rejection?: string | null; modeledWinProbability?: number; confidenceFairMicros?: number}>;
   intent: { side: "YES" | "NO"; action: "BUY" | "SELL"; centicontracts: number; priceMicros: number } | null;
   observation: { reason: string; action: string; ticker: string; pYes: number };
   estimate: {
@@ -191,6 +192,10 @@ export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<s
     exitUncertaintyBufferMicros: economics?.exit?.uncertaintyBufferMicros ?? null,
     entryRiskBudgetMicros: entry?.riskBudgetMicros ?? null,
     entryAllInMicros: entry?.allInEntryMicros ?? null,
+    entryStressedNetMicros: entry?.stressedNetMicros ?? null,
+    nearEdgeRecheckEligible: evaluation?.nearEdge ?? null,
+    yesTopShortfallMicros: evaluation?.sides?.[0]?.topShortfallMicros ?? null,
+    noTopShortfallMicros: evaluation?.sides?.[1]?.topShortfallMicros ?? null,
     entryLimitCostMicros: entry?.limitLossMicros ?? null,
     entryMaximumLossMicros: entry?.maximumLossMicros ?? null,
     entryProfitIfWinMicros: entry?.winProfitMicros ?? null,

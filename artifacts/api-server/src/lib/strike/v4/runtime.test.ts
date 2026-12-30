@@ -16,7 +16,7 @@ import { acceptWorkerBrti, appendBrtiTick, bookFrame, fetchPublicMarket, settlem
 import { digest, PARAMETER_HASH } from "./spec";
 import { beginPublicMetadataRead } from "../../strata/publicMetadataReadRateLimit";
 import { createEntryMetadataSnapshot } from "../../strata/entryMetadataSnapshot";
-import { startStrikeRuntimeIfAuthorized, startStrikeWorker, stopStrikeWorker } from "./worker";
+import { startStrikeRuntimeIfAuthorized, startStrikeWorker, stopStrikeWorker, strikeNextWait } from "./worker";
 import { ingestStrikeLiveBrti, resetStrikeLiveBrtiBuffer } from "./liveBrtiBuffer";
 
 const closeMs = Date.UTC(2026, 11, 19, 19, 30), openMs = closeMs - 900_000;
@@ -500,3 +500,16 @@ async function runStrikeMemoryCycle(input: {
     ordersSubmitted: 1,
   };
 }
+test("only one clean near miss shortens the normal wait, with a rate floor and cooldown", () => {
+  const near = { ordersSubmitted: 0, accounts: 1, reason: "NO_NET_EDGE_OR_SIZE", nearEdge: true as const };
+  assert.equal(strikeNextWait(1000, 0, 950, null, near), 250);
+  assert.equal(strikeNextWait(1000, 0, 110, null, near), 890);
+  assert.equal(strikeNextWait(1000, 9950, 10949, 950, near), 1000);
+  assert.equal(strikeNextWait(1000, 9950, 10950, 950, near), 250);
+  assert.equal(strikeNextWait(2000, 0, 950, null, near), 2000);
+  assert.equal(strikeNextWait(1000, 960, 950, null, near), 1000);
+  for (const refusal of [{ reason: "MARKET_UNAVAILABLE" }, { reason: "STOP" }, { accounts: 2 },
+    { ordersSubmitted: 1 }, { nearEdge: undefined }]) {
+    assert.equal(strikeNextWait(1000, 0, 950, null, { ...near, ...refusal }), 1000);
+  }
+});

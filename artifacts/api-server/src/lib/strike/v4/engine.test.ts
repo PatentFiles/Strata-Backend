@@ -439,3 +439,48 @@ export function admit(dir: string, x: Snapshot, implementationHash: string,
     clientOrderId: client, ...quote });
   return { decision, claimed: result.claimed };
 }
+test("a close miss can request a fresh look but cannot create or carry an order", () => {
+  for (const yes of [true, false]) {
+    const x = fixture(yes ? 100100 : 99900);
+    const book = (x.market.frames[0]!.frame as { msg: Record<string, string[][]> }).msg;
+    const asks = yes ? "no_dollars_fp" : "yes_dollars_fp";
+    book[asks] = [["0.0300", "5"]];
+    const d = run(x);
+    assert.equal(d.intent, null);
+    assert.equal(d.reserveMicros, "0");
+    assert.equal(d.nearEdge, true);
+    const miss = d.sides[yes ? 0 : 1]!.topShortfallMicros!;
+    assert.ok(miss > 0 && miss <= STRIKE.nearEdgeBandMicros);
+    book[asks] = [["0.0100", "5"]];
+    assert.equal(run(x).nearEdge, false);
+    book[asks] = [["0.0300", "0.5"]];
+    assert.equal(run(x).nearEdge, false);
+    book[asks] = [["0.0300", "5"]];
+    assert.equal(run({ ...x, risk: { ...x.risk, stop: true } }).nearEdge, false);
+    assert.equal(run({ ...x, risk: { ...x.risk, stakeLimit: "1" } }).nearEdge, false);
+    assert.equal(run({ ...x, risk: { ...x.risk, exchangeRemaining: 0 } }).nearEdge, false);
+    book[asks] = [["0.0400", "5"]];
+    const next = run(x);
+    assert.equal(next.nearEdge, false);
+    assert.equal(next.intent?.side, yes ? "YES" : "NO");
+    assert.equal(next.intent?.priceMicros, 960000);
+    assert.notEqual(next.decisionDigest, d.decisionDigest);
+    x.market.settlement.nowMs += 4000;
+    assert.throws(() => run(x));
+  }
+});
+
+test("depth ranking protects against a disappearing cheap level and permits justified sweeps", () => {
+  const x = fixture();
+  const book = (x.market.frames[0]!.frame as { msg: Record<string, string[][]> }).msg;
+  book.no_dollars_fp = [["0.4000", "10"], ["0.1000", "1"]];
+  const d = run(x);
+  assert.equal(d.intent?.priceMicros, 600000);
+  assert.equal(d.intent?.centicontracts, 1000);
+  const deeper = run(fixture());
+  const entry = deeper.decisionEconomics.entry!;
+  assert.equal(deeper.intent?.priceMicros, 610000);
+  assert.ok(entry.stressedNetMicros < entry.expectedNetMicros);
+  assert.ok(entry.stressedNetMicros >= entry.quantity * STRIKE.minEdgeMicros);
+  assert.ok(BigInt(entry.reserveMicros) <= BigInt(entry.riskBudgetMicros));
+});
