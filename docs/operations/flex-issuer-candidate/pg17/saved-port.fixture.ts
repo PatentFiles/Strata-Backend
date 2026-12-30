@@ -155,7 +155,7 @@ async function main(){
  // Separate fresh cluster. This is a negative test using the real V2 policy
  // and HOLD guards with a synthetic durable standing predecessor. No owner
  // permission, signed decision or live account is inserted.
- if(process.argv[3]==='held'||process.argv[3]==='preview'||['binding','binding-positive'].includes(process.argv[3]!)){
+ if(['held','preview','binding','binding-positive','cash-preview','cash-binding'].includes(process.argv[3]!)){
    const pdf=readFileSync('attached_assets/0_kalshi-fee-schedule_1790474920034.pdf');
    const durable=await import('../../../../artifacts/api-server/src/lib/strata/historicalOwnerFeeBaseline');
    const {createHash}=await import('node:crypto');
@@ -163,7 +163,7 @@ async function main(){
    const model='92222222-2222-4222-8222-222222222222';
    // An isolated input projection. No live approval, signing operation or
    // runtime authority. Only the original V2 retention format is modeled.
-   const bindFixture=['binding','binding-positive'].includes(process.argv[3]!), projection=process.argv[3]==='preview'||bindFixture;
+   const bindFixture=['binding','binding-positive','cash-binding'].includes(process.argv[3]!), projection=process.argv[3]!=='held';
    const originSha='d'.repeat(40),oldSlot='a0000000-0000-4000-8000-000000000001';
    const diagnostic={deploymentId:'a0000000-0000-4000-8000-000000000002',diagnosticSha:'2'.repeat(40),
      observedAtMs:Date.parse('2026-11-30T00:00:00Z'),keyMetadataDigest:'1'.repeat(64),balanceResponseDigest:'2'.repeat(64),
@@ -234,7 +234,7 @@ async function main(){
    process.env.STRATA_DURABLE_HISTORICAL_BASELINE_ENABLED='true';
    delete process.env.STRATA_OWNER_SAVED_TERMS_SHA;
    if(projection){
-    const {previewHeldTerms}=await import('../../../../artifacts/api-server/src/direct-review/heldStakePreview');
+    const {previewHeldTerms,previewHeldWalletStake,recheckHeldFixture}=await import('../../../../artifacts/api-server/src/direct-review/heldStakePreview');
     const revStart=ddl.indexOf('CREATE TABLE private.strata_class_revocation_v2 (');
     const revEnd=ddl.indexOf('GRANT SELECT(id,email_confirmed_at,banned_until)',revStart);
     assert(revStart>0&&revEnd>revStart);
@@ -290,7 +290,13 @@ async function main(){
     const prior=await snapshot();
     const access=createStrataAccess({verifyToken:token=>verifySupabaseAccessToken(token,
       {supabaseUrl:origin,keys:async()=>keys.publicKey}),roleOf:async()=>null});
-    const inspect=async(body:any=input,change?:(row:any)=>void,pins=trust,subject=owner,realPin=false,cut=false)=>{
+    const wallet=(amount:any)=>({
+      configuredStakeCents:amount.stakeCents,revision:amount.expectedRevision,
+      policyConfirmation:'I_APPROVE_MY_OWN_STAKE_RISK_POLICY_REVISION',
+      presetSelection:{presetId:amount.presetId,presetRevision:amount.presetRevision,capitalBudgetCents:amount.capitalBudgetCents},
+    });
+    const inspect=async(body:any=input,change?:(row:any)=>void,pins=trust,subject=owner,realPin=false,cut=false,
+      original?:Awaited<ReturnType<typeof previewHeldTerms>>)=>{
       const token=await new SignJWT({role:'authenticated',aal:'aal2',session_id:session}).setProtectedHeader({alg:'ES256'})
        .setSubject(subject).setIssuer(origin+'/auth/v1').setAudience('authenticated').setExpirationTime(expires).sign(keys.privateKey);
       const req={header:()=> 'Bearer '+token,socket:{destroyed:false},aborted:false};
@@ -299,14 +305,23 @@ async function main(){
       let error:unknown;
       let read:Promise<void>|undefined;
       await access.requireUser(req as any,res as any,()=>{read=(async()=>{
-       await setup.query('BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY');
+       // The recheck uses the locked-stage isolation contract. The preview
+       // stays read-only, and this synthetic replay always rolls back.
+       await setup.query(original?'BEGIN ISOLATION LEVEL READ COMMITTED':
+         'BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY');
        try{
-        result=await previewHeldTerms({query:async(sql,args)=>{
+        const snapshotPort:Parameters<typeof previewHeldTerms>[0]={query:async(sql,args)=>{
          const r=await setup.query(sql,args);
          if(change&&r.rows[0])change(r.rows[0]);
          if(cut)res.emit('close');
          return r;
-        }},pins,res.locals.strata.subject,body,realPin?undefined:diagnostic);
+        }};
+        result=original
+          ?(await recheckHeldFixture(snapshotPort,pins,res.locals.strata.subject,body,diagnostic,original)).preview
+          :body?.walletBody!==undefined||body?.presetId!==undefined
+          ?await previewHeldWalletStake(snapshotPort,pins,res.locals.strata.subject,input.accountId,
+            body.walletBody??wallet(body),realPin?undefined:diagnostic)
+          :await previewHeldTerms(snapshotPort,pins,res.locals.strata.subject,body,realPin?undefined:diagnostic);
        }catch(e){error=e;}finally{await setup.query('ROLLBACK');}
       })();});
       await read;res.emit('close');
@@ -349,6 +364,63 @@ async function main(){
      await assert.rejects(()=>inspect(...args),/held_terms_unverified|owner_arm_current_session_required/);pass(name);
     };
     for(const cents of [0,499,1500,4501,2503.1])await blocked('amount_'+String(cents),{...input,stakeCents:cents});
+    // Isolate this batch from the original negatives. Each cluster uses one
+    // genuine five-second synthetic observation, including both API requests.
+    if(process.argv[3]==='cash-preview'){
+     // A separate explicit all-in review selects one fee-inclusive budget. The
+     // fixture has $50 of signed cash and the original fixed $15/$45 policy.
+     const adjustable=(cents:number)=>({...input,stakeCents:cents,capitalBudgetCents:cents,
+       presetId:'strata-cash-all-in-allocation-100pct-v1',presetRevision:1});
+     for(const cents of [500,1500,2001,2503,4500,4501,5000]){
+       const next=await inspect(adjustable(cents));
+       const t=next.proposed;
+       assert.equal(next.contract,'PREVIEW_ONLY_HELD_CHAMPION_CASH_V4');
+       assert.notEqual(next.required,first.required);
+       assert.deepEqual([t.stakeCents,t.capitalCents,t.allInCents,t.maxDailyLossCents,t.maxTotalLossCents],
+         [cents,cents,cents,cents,cents]);
+       assert.deepEqual([t.stakeRevision,t.policyVersion,t.hold,t.scoutMicros,t.confirmMicros,t.brtiMs,t.quoteMs,t.feeMs],
+         [2,3,'HOLD_TO_SETTLEMENT_V1',520000,530000,3000,first.proposed.quoteMs,first.proposed.feeMs]);
+       assert.deepEqual([next.ownerDecisionRequired,next.decisionRecorded,next.policyChanged,next.executionAuthority,
+         next.releaseAuthorized,next.tradingAuthorized],[true,false,false,false,false,false]);
+       pass('all_in_held_terms_'+cents);
+     }
+     const selected=adjustable(2503);
+     const wire=wallet(selected);
+     await blocked('wallet_never_selects_account',{walletBody:{...wire,accountId:input.accountId}});
+     await blocked('wallet_never_selects_owner',{walletBody:{...wire,ownerId:owner}});
+     await blocked('wallet_wrong_confirmation',{walletBody:{...wire,policyConfirmation:'APPROVE_CHAMPION_CEILING_V2_WITH_HOLD'}});
+     await blocked('wallet_no_server_limits_override',{walletBody:{...wire,presetSelection:{...wire.presetSelection,maxEntryAllInCents:9999}}});
+     await blocked('wallet_no_unversioned_selection',{walletBody:{...wire,revision:null}});
+     await blocked('wallet_requires_selection',{walletBody:{...wire,presetSelection:null}});
+     for(const cents of [499,2503.1,5001,2500001])await blocked('all_in_amount_'+cents,adjustable(cents));
+     await blocked('all_in_short_one_micro',selected,r=>r.cash='25029999');
+     await blocked('all_in_wrong_budget',{...selected,capitalBudgetCents:4500});
+     await blocked('all_in_wrong_preset',{...selected,presetId:'strata-cash-all-in-allocation-99pct-v1'});
+     await blocked('all_in_wrong_preset_revision',{...selected,presetRevision:2});
+     await blocked('all_in_missing_budget',{...input,presetId:selected.presetId,presetRevision:1});
+     await blocked('all_in_stale_revision',{...selected,expectedRevision:2});
+     await blocked('all_in_stale_cash',selected,r=>r.reconciled_at=new Date(r.observed.getTime()-5000));
+     await blocked('all_in_wrong_owner',selected,undefined,trust,other);
+     await blocked('all_in_expired_session',selected,undefined,trust,owner,false,true);
+     // Hold the nonce, timestamps, session, account and numerical limits constant.
+     // A different contract must still invalidate the original challenge.
+     const priorBody={...input,stakeCents:4500}, nextBody=adjustable(4500);
+     const oldTerms=await inspect(priorBody), newTerms=await inspect(nextBody);
+     const replay=(body:unknown,original:typeof first)=>inspect(body,undefined,trust,owner,false,false,original);
+     assert.equal((await replay(priorBody,oldTerms)).previewDigest,oldTerms.previewDigest);
+     assert.equal((await replay(nextBody,newTerms)).previewDigest,newTerms.previewDigest);
+     await assert.rejects(()=>replay(nextBody,oldTerms),/held_terms_unverified/);
+     await assert.rejects(()=>replay(priorBody,newTerms),/held_terms_unverified/);
+     await assert.rejects(()=>replay(selected,newTerms),/held_terms_unverified/);
+     pass('all_in_challenge_binds_version_and_cents');
+     assert.equal(await snapshot(),prior);pass('all_in_preview_does_not_modify_evidence_or_controls');
+     const max=await inspect(adjustable(2_500_000),r=>r.cash='25000000000');
+     assert.equal(max.proposed.capitalCents,2_500_000);pass('existing_upper_bound_funded');
+     await blocked('above_upper_even_if_funded',adjustable(2_500_001),r=>r.cash='25000010000');
+     console.log(JSON.stringify({cases,passed:cases.length,pg:(await setup.query('SHOW server_version')).rows[0].server_version,
+       previewOnly:true,executionAuthority:false,orders:0,decisionsIssued:0}));
+     return;
+    }
     await blocked('revision_drift',{...input,expectedRevision:2});
     await blocked('other_owner',input,undefined,trust,other);
     await blocked('historical_decision_not_authority',{...input,confirmation:receipt.confirmation,decision});
