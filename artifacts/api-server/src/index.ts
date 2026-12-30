@@ -13,6 +13,7 @@ import { REVIEWED_RELEASE } from "./lib/strata/reviewedRelease";
 import { isV13DevelopmentStaged } from "./lib/v13DevelopmentStaging";
 import { startKalshiBrtiShadowFeed } from "./lib/kalshiBrtiShadowStream";
 import { recoverStartedStrikeSessions } from "./lib/strike/v4/ownerSession";
+import { startStrikeStartupRecovery } from "./lib/strike/v4/startupRecovery";
 import { recoverV5DataOnlySessions } from "./lib/strike/v5/dataOnlyOwnerSession";
 import { startStrikeLiveBrtiSampler } from "./lib/strike/v4/liveBrtiBuffer";
 import { startStrikeReadOnlyProbe } from "./lib/strike/v4/strikeReadOnlyProbe";
@@ -52,6 +53,7 @@ if (Number.isNaN(port) || port <= 0) {
 }
 
 let heldReader:Promise<{close:()=>Promise<void>}|null>|undefined;
+let strikeStartupRecovery: ReturnType<typeof startStrikeStartupRecovery> | undefined;
 const app=routeListener(application,pool,process.env);
 const server=app.listen(port, "0.0.0.0", (err) => {
   if (err) {
@@ -78,11 +80,15 @@ const server=app.listen(port, "0.0.0.0", (err) => {
     // Collect genuine BRTI independently of owner START, books, history and orders.
     startStrikeLiveBrtiSampler();
     startStrikeReadOnlyProbe();
-    // Resume only accounts whose durable lease still records an owner START.
-    // Stopped accounts stay stopped. Production live execution remains gated.
-    void recoverStartedStrikeSessions(pool).catch((error: unknown) => {
-      logger.error({ errorType: error instanceof Error ? error.name : "UnknownError" },
-        "STRIKE owner-session recovery failed; stopped accounts stay stopped");
+    // Re-read durable START/unfinished STOP authority after transient pool
+    // failures. A deployment-time connection rejection must not strand recovery.
+    strikeStartupRecovery = startStrikeStartupRecovery({
+      recover: () => recoverStartedStrikeSessions(pool),
+      report: event => {
+        if (event.state === "failed") logger.error(event, "STRIKE startup recovery failed");
+        else if (event.state === "retrying") logger.warn(event, "STRIKE startup recovery retry scheduled");
+        else logger.info(event, "STRIKE startup recovery complete");
+      },
     });
     void recoverV5DataOnlySessions(pool).catch((error: unknown) => {
       logger.error({ errorType: error instanceof Error ? error.name : "UnknownError" },
@@ -170,7 +176,10 @@ const server=app.listen(port, "0.0.0.0", (err) => {
 
 const shutdown=createRuntimeShutdown({
  closeHttp:()=>new Promise<void>((resolve,reject)=>{server.close(error=>error?reject(error):resolve());server.closeIdleConnections();}),
- quiesce:()=>personalTradingSession.quiesce?.()??Promise.resolve({stopped:false,managingExposure:false}),
+ quiesce:()=>{
+  const drain=()=>personalTradingSession.quiesce?.()??Promise.resolve({stopped:false,managingExposure:false});
+  return strikeStartupRecovery?strikeStartupRecovery.stop().then(drain):drain();
+ },
  flush:()=>flushLiveDecisionAnalytics(5000),
  closePool:async()=>{try{await (await heldReader)?.close();}finally{await telemetryCaptureHeartbeat.stop();await pool.end();}},
  report:reason=>logger.info({reason},'Backend process drain'),exit:code=>process.exit(code),
