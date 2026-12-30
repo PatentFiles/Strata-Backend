@@ -8,7 +8,9 @@ import { evaluate, type Snapshot } from "./engine";
 import { MemoryStrikeCustody } from "./memoryCustody";
 import { matchDispatchHistory, proposeFromHistory } from "./dispatchHistory";
 import { classifyCustodyObligation, classifyDispatchedIntent, proposeTerminalCorrection, recoveryBackoffMs } from "./recovery";
-import { runStrikeMemoryCycle } from "./runtime";
+import type { StrikeCycleResult } from "./runtime";
+import type { Snapshot as StrikeSnapshot } from "./engine";
+import { strikeIsolatedExecution } from "./activation";
 import { selectStrikeStrategy, STRIKE_SELECT_CONFIRM } from "./selection";
 import { acceptWorkerBrti, appendBrtiTick, bookFrame, fetchPublicMarket, settlementWindowComplete } from "./marketFeed";
 import { digest, PARAMETER_HASH } from "./spec";
@@ -434,3 +436,67 @@ test("idle diagnostic probe uses a bounded cadence, fresh data and no orders", a
     resetStrikeLiveBrtiBuffer();
   }
 });
+
+test("live platform flags alone cannot activate in-memory custody", async()=>{
+  const x=fixture(), exchange=new FixtureExchange(x.costs.fees);
+  const result = await runStrikeMemoryCycle({
+    snapshot:x, implementationHash:implementation, custody:new MemoryStrikeCustody(1_000_000_000n),
+    exchange, identity, holder:"worker", fence:1, fees:x.costs.fees,
+    env:{ NODE_ENV:"production", STRATA_STRIKE_V4_LIVE_ENABLED:"true" }
+  });
+  assert.equal(exchange.posts.length,0);
+  assert.equal(result.authorized,false);
+  assert.equal(result.ordersSubmitted,0);
+});
+function refused(reason: string): StrikeCycleResult {
+  return { authorized: false, evaluated: false, reserved: false, dispatched: false, submitted: false,
+    reconciled: false, intentId: null, reason, ordersSubmitted: 0 };
+}
+
+/** One authorized cycle: evaluate, reserve, claim, dispatch before submit,
+ * recover acknowledgment from the snapshot, and reconcile. Disabled production
+ * returns before any financial write. */
+async function runStrikeMemoryCycle(input: {
+  snapshot: StrikeSnapshot;
+  implementationHash: string;
+  custody: MemoryStrikeCustody;
+  exchange: Exchange;
+  identity: Identity;
+  holder: string;
+  fence: number;
+  fees: StrikeSnapshot["costs"]["fees"];
+  parentId?: string | null;
+  env?: NodeJS.ProcessEnv;
+}): Promise<StrikeCycleResult> {
+  // This test harness must be unreachable with production authorization.
+  if (process.env.NODE_ENV === "production" || !strikeIsolatedExecution(input.env ?? process.env))
+    return refused("STRIKE_LIVE_DISABLED");
+  input.custody.assertFence(input.holder, input.fence);
+  const decision = evaluate(input.snapshot, input.implementationHash);
+  if (!decision.intent) return { ...refused(decision.observation.reason), authorized: true, evaluated: true };
+  const prepared = input.custody.prepare(input.snapshot.scope, decision.intent, input.fees, input.parentId ?? input.custody.openPosition()?.id ?? null, input.holder, input.fence);
+  const claimed = input.custody.claimDispatch(prepared.id, input.holder, input.fence);
+  if (!claimed) return { authorized: true, evaluated: true, reserved: true, dispatched: false, submitted: false, reconciled: false, intentId: prepared.id, reason: "CLAIM_ALREADY_USED", ordersSubmitted: 0 };
+  let orderId: string | undefined;
+  try {
+    const ack = await input.exchange.submit(prepared.request, async () => {
+      input.custody.assertFence(input.holder, input.fence);
+    });
+    orderId = ack.orderId;
+    if (orderId) input.custody.recordAck(prepared.id, orderId);
+  } catch {
+    input.custody.markUnknown(prepared.id);
+  }
+  const accountSnap = await input.exchange.snapshot(input.identity, 0);
+  // Missing acknowledgment is recovered only from exchange history. The same
+  // client order id is never submitted again.
+  const seen = accountSnap.orders.find(order => order.request.clientOrderId === prepared.request.clientOrderId);
+  if (!seen && !orderId) input.custody.markUnknown(prepared.id);
+  if (seen) input.custody.applySnapshot(accountSnap);
+  return {
+    authorized: true, evaluated: true, reserved: true, dispatched: true, submitted: true,
+    reconciled: Boolean(seen), intentId: prepared.id,
+    reason: seen ? "RECONCILED" : "ACK_UNKNOWN",
+    ordersSubmitted: 1,
+  };
+}

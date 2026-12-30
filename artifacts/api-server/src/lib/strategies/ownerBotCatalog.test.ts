@@ -17,7 +17,7 @@ const db=(rows:Record<string,unknown>[])=>( {query:async(sql:string,args?:unknow
 test('V4.1 keeps the existing saved Warren identity while versioning execution independently',()=>{
  assert.equal(STRIKE_WARREN_BOT_HASH,FROZEN_V40_HASH);
  assert.equal(STRIKE_WARREN_BOT_HASH,'052de6269548d1cd4f041da469ca3c74f76997dcbeef22456018eb7222f0443e');
- assert.equal(ACTIVE_V41.version,'4.1.1');
+ assert.equal(ACTIVE_V41.version,'4.2.0');
  assert.notEqual(ACTIVE_V41_HASH,STRIKE_WARREN_BOT_HASH);
 });
 test('owner ARM read-only review projects only exact unchanged-policy SHA renewal',async()=>{

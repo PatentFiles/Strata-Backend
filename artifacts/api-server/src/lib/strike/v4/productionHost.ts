@@ -191,9 +191,16 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       });
       if (!built.ok) return refusal(built.reason, market, observedAt, "SNAPSHOT");
       const accountRow = (await pool.query(`SELECT a.cash_micros::text, a.reserved_micros::text, a.execution_enabled, a.kill_switch,
-          a.fee_artifact_digest, p.max_entry_stake_cents, p.max_entry_all_in_cents, p.policy_hash
+          a.fee_artifact_digest, p.max_entry_stake_cents, p.max_entry_all_in_cents, p.policy_hash,
+          (SELECT jsonb_build_object('market', i.market, 'side', i.side,
+                    'filledAtMs', floor(extract(epoch FROM e.occurred_at)*1000)::bigint)
+            FROM v13_production_intent i JOIN v13_production_event e
+              ON e.account_id=i.account_id AND e.intent_id=i.id AND e.kind='FILL'
+            WHERE i.account_id=a.id AND i.market=$3 AND i.kind='EXIT' AND i.terminal
+              AND i.filled_hundredths>0 AND i.decision->>'strategyId'=$4
+            ORDER BY e.occurred_at DESC, e.event_id DESC LIMIT 1) AS last_sale
         FROM v13_production_account a JOIN v13_live_money_policy p ON p.id=a.policy_id
-        WHERE a.id=$1 AND a.owner_user_id=$2::uuid`, [account.accountId, account.ownerId])).rows[0];
+        WHERE a.id=$1 AND a.owner_user_id=$2::uuid`, [account.accountId, account.ownerId, market.ticker, STRIKE.id])).rows[0];
       if (!accountRow || !/^[a-f0-9]{64}$/.test(String(accountRow.fee_artifact_digest))) {
         return refusal("FEE_EVIDENCE_UNAVAILABLE", market, observedAt, "FEES");
       }
@@ -213,6 +220,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
         costs: { receivedMs: observedAt, fees, friction: { YES: friction, NO: friction }, feeClass: "quadratic", multiplier: 1, override: false },
         risk: {
           ...scope, observedMs: observedAt, receivedMs: observedAt, cash: String(cash), equity: String(cash), reserved: String(reserved),
+          previousSale: held ? null : accountRow.last_sale ?? null,
           stakeLimit: String(stakeMicros), allocationRemaining: String(allocation), marketRisk: "0", correlatedRisk: "0",
           // Exchange transport validates the actual venue order limits. Here we bound
           // the local strategy by owner-approved cash and a finite contract cap,

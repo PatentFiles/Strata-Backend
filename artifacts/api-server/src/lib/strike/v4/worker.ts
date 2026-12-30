@@ -4,6 +4,7 @@ import { strikeExecutionAuthorized, strikeOwnerAllowed } from "./activation";
 import { evaluate, type Snapshot } from "./engine";
 import { PostgresStrikeCustody, type StrikeEconomicEvidence } from "./postgresCustody";
 import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgresRuntime";
+import { intelligence } from "./market";
 import { strikeRiskClockRefusalFacts } from "./riskClock";
 import {stakeFloorReached} from "./stakeBudget";
 import {
@@ -110,7 +111,8 @@ async function record(account: StrikeWorkerAccount, input: {
     key: account.ownerId + ":" + account.accountId, nowMs: input.nowMs,
     reason: input.reason, phase: input.phase, market: input.market ?? null,
     coalesce: !input.evaluated && (!input.stage || input.stage === "OBSERVATION") &&
-      ["ACCOUNT_RECONCILIATION_PENDING", "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE"].includes(input.reason),
+      ["ACCOUNT_RECONCILIATION_PENDING", "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE",
+        "ACCOUNT_HOLD", "HISTORY_INCOMPLETE", "RECONCILIATION_PENDING"].includes(input.reason),
     facts: input.facts,
   });
   try { if (recoveryRecord.persist) await persistStrikeLiveDecision({
@@ -235,38 +237,26 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     // evidence timestamp, so the existing age checks still see real latency.
     // The same coherent snapshot is also used by the dispatch reevaluation.
     prepared.snapshot.market.settlement.nowMs = host.now();
-    const evaluationSnapshot = structuredClone(prepared.snapshot);
     if (open) {
-      // Frozen STRIKE capital() refuses unresolved risk. Read-only valuation uses
-      // the same engine with execution held closed, then the worker blocks dispatch.
-      evaluationSnapshot.risk.unresolved = 0;
-      evaluationSnapshot.risk.reconciled = true;
-    }
-    let decision;
-    try {
-      decision = evaluate(evaluationSnapshot, observation.implementationHash);
-      const { noteStrikeMarketContext } = await import("./liveBrtiBuffer");
-      noteStrikeMarketContext({
-        market: decision.estimate.market, evaluating: true, rejection: decision.intent ? null : decision.observation.reason,
-        quantitativeSuccessAtMs: host.now(), probability: true, workerCycleAtMs: host.now(),
-      });
-    } catch (error) {
-      reason = error instanceof Error && error.message.startsWith("strike_") ? error.message.slice(7).toUpperCase() : "INVALID_EVIDENCE";
-      await record(account, {
-        nowMs: host.now(), reason, snapshot: prepared.snapshot, market: prepared.snapshot.market.settlement.market,
-        phase: "ERROR", evaluated: false, env,
-        facts: reason === "RISK_UNVERIFIED" ? strikeRiskClockRefusalFacts(evaluationSnapshot) : undefined,
-      });
-      continue;
-    }
-    if (open) {
+      // Reconcile before attempting any new evaluation. Quote expiry may
+      // invalidate the forecast but must not postpone signed order recovery.
+      const currentMarket = prepared.snapshot.market.settlement.market;
+      const valuation: Record<string, number | string> = {};
+      try {
+        const m = intelligence(prepared.snapshot.market);
+        Object.assign(valuation, {
+          yesProbability:m.yesProbability, noProbability:m.noProbability, modelUncertainty:m.uncertainty,
+          executableYesPriceMicros:m.yesAskMicros, executableNoPriceMicros:m.noAskMicros,
+          evaluationAtMs:prepared.snapshot.market.settlement.nowMs,
+        });
+      } catch { valuation.marketDataState = "UNAVAILABLE_DURING_RECOVERY"; }
       const recovered = await recoverStrikePostgresDispatch({
         custody, exchange: observation.exchange, identity: observation.identity, nowMs: host.now(), now: () => host.now(), env,
-        currentMarket: decision.estimate.market,
+        currentMarket: currentMarket,
       });
       reason = recovered.reason;
       const recoveryFacts = {
-        currentEvaluatedMarket: decision.estimate.market,
+        currentEvaluatedMarket: currentMarket,
         recoveryMarket: recovered.recoveryMarket,
         recoveryIntentId: recovered.intentId,
         originalClientOrderId: recovered.clientOrderId,
@@ -283,16 +273,34 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
         submittedOrdersAreRecovery: false,
       };
       await record(account, {
-        nowMs: host.now(), reason: decision.observation.reason, snapshot: prepared.snapshot, evaluation: decision,
-        market: decision.estimate.market, phase: "EVALUATING", evaluated: true, env, facts: recoveryFacts,
+        nowMs: host.now(), reason: "RECONCILIATION_PENDING", snapshot: prepared.snapshot,
+        market: currentMarket, phase: "RECOVERING", evaluated: false, env, facts: { ...recoveryFacts, ...valuation },
       });
       if (!recovered.lookupSkipped) {
         await record(account, {
-          nowMs: host.now(), reason, market: decision.estimate.market, snapshot: prepared.snapshot, evaluation: decision,
+          nowMs: host.now(), reason, market: currentMarket, snapshot: prepared.snapshot,
           stage: "DISPATCH", intentId: recovered.intentId, phase: "RECOVERING", evaluated: true, env,
           fillStatus: recovered.reconciled ? "RECONCILED" : "UNKNOWN", facts: recoveryFacts,
         });
       }
+      continue;
+    }
+    const evaluationSnapshot = structuredClone(prepared.snapshot);
+    let decision;
+    try {
+      decision = evaluate(evaluationSnapshot, observation.implementationHash);
+      const { noteStrikeMarketContext } = await import("./liveBrtiBuffer");
+      noteStrikeMarketContext({
+        market: decision.estimate.market, evaluating: true, rejection: decision.intent ? null : decision.observation.reason,
+        quantitativeSuccessAtMs: host.now(), probability: true, workerCycleAtMs: host.now(),
+      });
+    } catch (error) {
+      reason = error instanceof Error && error.message.startsWith("strike_") ? error.message.slice(7).toUpperCase() : "INVALID_EVIDENCE";
+      await record(account, {
+        nowMs: host.now(), reason, snapshot: prepared.snapshot, market: prepared.snapshot.market.settlement.market,
+        phase: "ERROR", evaluated: false, env,
+        facts: reason === "RISK_UNVERIFIED" ? strikeRiskClockRefusalFacts(evaluationSnapshot) : undefined,
+      });
       continue;
     }
     if (!decision.intent) {

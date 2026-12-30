@@ -6,7 +6,6 @@ import { Worker } from 'node:worker_threads';
 import { assertRecorderIsolation, captureOnce, health } from './recorder.mjs';
 import { syncEvidence } from './evidence.mjs';
 import { publicQualification, qualify, writeQualification } from './qualification.mjs';
-import { loadDecisionCore } from './decisionCore.mjs';
 import { recoverSettlements } from './settlementRecovery.mjs';
 import { existsSync, writeFileSync } from 'node:fs';
 
@@ -24,10 +23,6 @@ let brtiDuplicatesSkipped = 0;
 let cachedQualification = null;
 let cachedQualificationMs = 0;
 const startedAt = Date.now();
-try { loadDecisionCore(); } catch (error) {
-  lastError = error instanceof Error ? error.message : 'core_unavailable';
-}
-
 function authorized(req) {
   const expected = process.env.STRIKE_QUALIFICATION_TOKEN ?? '';
   const header = req.headers.authorization ?? '';

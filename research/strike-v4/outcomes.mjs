@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-const endpoint = 'https://external-api.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=settled&limit=';
+const endpoint = 'https://external-api-read.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=settled&limit=';
 const byteLimit = 2 * 1024 * 1024;
 
 export const isTicker = value => typeof value === 'string' && /^KXBTC15M-[A-Z0-9-]{1,90}$/.test(value);
