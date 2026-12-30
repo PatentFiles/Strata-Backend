@@ -140,7 +140,8 @@
     "test:warren-protective-read-boundary": "node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenProtectiveReadBoundary.test.ts",
     "test:warren-experiments": "node scripts/run-warren-experiments.mjs",
     "test:warren-experiments-postgres": "node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenExperimentSelection.postgres.test.ts && node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenExperimentSource.postgres.test.ts && node scripts/run-v13-disposable-postgres.mjs src/lib/strata/warrenPerformance.postgres.test.ts",
-    "warren:evaluate-calibration": "esbuild scripts/warren-evaluate-calibration.ts --bundle --platform=node --format=cjs --outfile=dist/warren-evaluate-calibration.cjs && node dist/warren-evaluate-calibration.cjs"
+    "warren:evaluate-calibration": "esbuild scripts/warren-evaluate-calibration.ts --bundle --platform=node --format=cjs --outfile=dist/warren-evaluate-calibration.cjs && node dist/warren-evaluate-calibration.cjs",
+    "test:strike-recovery-unit": "node scripts/run-strike-recovery-unit.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1179.0",

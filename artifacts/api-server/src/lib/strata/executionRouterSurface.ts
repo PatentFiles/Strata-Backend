@@ -18,6 +18,8 @@ export function executionRouterSurface(deps:{db:Pick<Pool,'query'>;requireOwner:
   // Reporting is read-only and reads the common authoritative journal. This
   // exposes new profile attribution without replacing the old worker process.
   if(req.method==='GET'&&(path==='/api/strata/live-history'||path.startsWith('/api/strata/live-history/')))return next();
+  // Reporting reset writes metadata only; it must not route to a trading engine.
+  if(req.method==='POST'&&path==='/api/strata/live-history/sessions')return next();
   // STRIKE research reads are independent of the saved Warren or C52 bot.
   // Serve them in the Router process so a Warren-selected owner is not sent to
   // the independently versioned Warren runtime, which does not host this route.
