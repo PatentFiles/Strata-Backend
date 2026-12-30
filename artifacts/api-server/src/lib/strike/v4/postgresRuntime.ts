@@ -1,5 +1,6 @@
 import type { FeeEvidence } from "../../warren-value/v3/fees";
 import { canonical, requireProof, type Exchange, type Identity } from "../../v13-production/types";
+import { STRIKE } from "./spec";
 import { strikeExecutionAuthorized } from "./activation";
 import { evaluate, type Snapshot as StrikeSnapshot } from "./engine";
 import { PostgresStrikeCustody, type StrikeEconomicEvidence } from "./postgresCustody";
@@ -52,7 +53,20 @@ export async function runStrikePostgresCycle(input: {
       // Only evaluation time advances. The original book, BRTI, fee, risk and
       // assumption observation timestamps retain their true ages.
       current.market.settlement.nowMs = now();
-      const checked = evaluate(current, input.implementationHash);
+      let checked: ReturnType<typeof evaluate>;
+      try {
+        checked = evaluate(current, input.implementationHash);
+      } catch (error) {
+        // The original decision accepted this exact reconstructed book.
+        // Classify only a proven clock expiry in the pre-send callback.
+        // Never restamp the quote, widen the deadline, or resend this ID.
+        const book = decision.observation.sources.find(s => s.kind === "BOOK");
+        if (error instanceof Error && error.message === "strike_book_invalid" && book &&
+            current.market.settlement.nowMs - Math.min(book.observedMs, book.receivedMs) > STRIKE.maxBookAgeMs) {
+          throw new Error("BOOK_EXPIRED_BEFORE_SEND");
+        }
+        throw error;
+      }
       requireProof(checked.intent && canonical(economicOrder(checked.intent)) === canonical(economicOrder(pinned)),
         "strike_final_order_changed_or_expired");
     },

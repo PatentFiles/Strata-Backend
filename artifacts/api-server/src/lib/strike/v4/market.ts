@@ -89,6 +89,11 @@ export function intelligence(input: MarketInput) {
   const normalizedDistance = distance / std;
   const yesProbability = normalCdf(normalizedDistance);
   const scale = baseline.remainingSamples / 60;
+  // Local sensitivity at the same time and volatility. Undo only the
+  // latest spot move before averaging starts. Never overwrite a fixing.
+  const priorSpotYes = baseline.observedSamples === 0
+    ? normalCdf((distance - changes.at(-1)! * scale) / std) : yesProbability;
+  const lastTickYesDelta = yesProbability - priorSpotYes;
   const shift = Math.abs(basis ?? 0) * scale + halfCent;
   const stress = Math.max(1 + S.volatilityStressPpm / 1e6, ratio);
   let uncertainty = 0;
@@ -106,7 +111,7 @@ export function intelligence(input: MarketInput) {
     requiredRemainingAverageUsd: baseline.requiredRemainingAverageUsd - halfCent / scale,
     sigma: baseline.sigmaUsdPerSqrtSecond, std, shortSigma, regime, momentum, acceleration,
     meanReversionGap, threeMinuteMoveUsd: spot - Number(ticks.at(-180)?.priceUsd ?? ticks[0]!.priceUsd), basis, normalizedDistance, yesProbability, noProbability: 1 - yesProbability,
-    uncertainty, calibrated: false as const,
+    lastTickYesDelta, uncertainty, calibrated: false as const,
   };
 }
 export type Intelligence = ReturnType<typeof intelligence>;
