@@ -273,6 +273,7 @@ test('private transaction controls use one connection, verify before COMMIT and 
     if(sql.includes('pg_try_advisory_lock_shared')){calls.push('pin');return {rows:[{acquired:fault!=='withdrawal'}]}}
     if(sql.includes('pg_advisory_unlock_shared')){calls.push('unlock');return {rows:[{released:fault!=='unlockFailure'}]}}
     calls.push(sql.split(' ')[0]);
+    if(sql.startsWith('SET '))assert.equal(sql,"SET LOCAL lock_timeout='1500ms'; SET LOCAL statement_timeout='4s'");
     if(sql.startsWith('SELECT session_user')){
      assert.deepEqual(args,['off']);
      return {rows:[{valid:fault!=='role'}]};
@@ -302,7 +303,7 @@ test('private transaction controls use one connection, verify before COMMIT and 
   });
   if(fault==='none'||fault==='unlockFailure'){
    assert.equal(await attempt(),'checked');assert.equal(checks,2);
-   assert.deepEqual(calls,['pin','BEGIN','SET','SET','SELECT','record','SELECT','COMMIT','unlock']);
+   assert.deepEqual(calls,['pin','BEGIN','SET','SELECT','record','SELECT','COMMIT','unlock']);
   }else if(fault==='withdrawal'){
    await assert.rejects(attempt(),/held_stake_refused/);
    assert.deepEqual(calls,['pin']);
@@ -320,10 +321,16 @@ test('private transaction controls use one connection, verify before COMMIT and 
  db.close();
 });
 test('private preview never writes and cannot commit a partial decision',async()=>{
- const {db,read,session}=setup();const calls=[];
+ const {db,read,session}=setup();const calls=[],modes=[];
  const c={query:async(sql,args)=>{
    if(sql.includes('pg_try_advisory_lock_shared'))return {rows:[{acquired:true}]};
-   calls.push(sql.split(' ')[0]);if(sql.startsWith('SELECT session_user')){assert.deepEqual(args,[calls.length===4?'on':'off']);return {rows:[{valid:true}]}}
+   calls.push(sql.split(' ')[0]);
+   if(sql.startsWith('BEGIN ')){
+    assert.match(sql,/^BEGIN ISOLATION LEVEL SERIALIZABLE READ (ONLY|WRITE)$/);
+    modes.push(sql.endsWith('READ ONLY')?'on':'off');
+   }
+   if(sql.startsWith('SET '))assert.equal(sql,"SET LOCAL lock_timeout='1500ms'; SET LOCAL statement_timeout='4s'");
+   if(sql.startsWith('SELECT session_user')){assert.deepEqual(args,[modes.at(-1)]);return {rows:[{valid:true}]}}
    return {command:sql};
  },release:()=>{}};
  const gate={preflight:async()=>true,inspect:async(client,s,lock)=>{assert.equal(lock,false);return read()}};
@@ -331,6 +338,8 @@ test('private preview never writes and cannot commit a partial decision',async()
  assert.equal((await port.snapshot(session)).stake.amount,1500);
  assert.equal(calls.at(-1),'ROLLBACK');
  await assert.rejects(port.serializable(session,async()=>({ok:true})),/held_stake_refused/);
+ assert.deepEqual(modes,['on','off']);
+ assert.equal(calls.filter(x=>x==='SET').length,2);
  assert.equal(calls.filter(x=>x==='ROLLBACK').length,2);assert.equal(calls.includes('COMMIT'),false);db.close();
 });
 

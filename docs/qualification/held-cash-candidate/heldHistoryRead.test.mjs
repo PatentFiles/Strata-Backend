@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 const api=new URL('../../../artifacts/api-server/',import.meta.url);
 const {build}=createRequire(new URL('package.json',api))('esbuild');
 const directory=fileURLToPath(new URL('src/lib/strata/',api));
-const real=new Set(['ownerSignedExchangeReleaseProof','personalExchangeRead','kalshiMemberReadBudget',
+const real=new Set(['ownerSignedExchangeReleaseProof','ownerArmContext','personalExchangeRead','kalshiMemberReadBudget',
  'boundedHistoryReadLane','personalHistoryMappingDiagnostic','personalMarketAdapter','ownedCashPrecision',
  'ownerApiFeePolicyMigration','neverPostedReleaseHistory','heldIntentSnapshot','retainedZeroFillOrderEvidence',
  'types','requestQuantity']);
