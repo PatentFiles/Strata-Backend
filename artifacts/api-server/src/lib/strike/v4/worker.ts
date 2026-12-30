@@ -82,6 +82,7 @@ async function prepareSnapshot(custody: PostgresStrikeCustody, snapshot: Snapsho
   next.risk.held = held ? {
     ...next.scope, strategyId: STRIKE.id, parameterHash: PARAMETER_HASH, market: held.market,
     side: held.side, centicontracts: Number(held.quantity_hundredths),
+    ...(held.basis_micros != null ? { basisMicros: held.basis_micros } : {}),
   } : null;
   next.risk.marketRisk = held ? next.risk.marketRisk === "0" ? "1000000" : next.risk.marketRisk : "0";
   return { snapshot: next, parentId: held?.id ?? null, kill: next.risk.kill, stop: next.risk.stop };
@@ -102,7 +103,8 @@ async function record(account: StrikeWorkerAccount, input: {
   const outcome = strikeDecisionOutcome(input.reason, Boolean(input.evaluation?.intent) && input.stage !== "DISPATCH");
   const qualified = Boolean(input.evaluation?.intent) || ["RECONCILED", "RECOVERED", "SETTLED", "ACK_UNKNOWN"].includes(input.reason);
   const recoveryDispatch = input.stage === "DISPATCH" && input.phase === "RECOVERING";
-  const recordedOutcome = input.reason === "RECONCILIATION_PENDING" ? "PASS" : recoveryDispatch
+  const recordedOutcome = input.stage === "DISPATCH" && input.reason === "BOOK_EXPIRED_BEFORE_SEND"
+    ? "BLOCKED" : input.reason === "RECONCILIATION_PENDING" ? "PASS" : recoveryDispatch
     ? (["RECOVERED", "RECONCILED"].includes(input.reason) ? "QUALIFIED" : "ERROR")
     : input.stage === "DISPATCH" ? (input.reason === "ACK_UNKNOWN" ? "ERROR" : "QUALIFIED")
     : qualified && input.evaluated ? "QUALIFIED" : outcome;
@@ -354,6 +356,9 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     });
     ordersSubmitted += result.ordersSubmitted;
     reason = result.reason;
+    const expiredUnsent = reason === "BOOK_EXPIRED_BEFORE_SEND" && !result.submitted &&
+      !result.reserved && !result.dispatched && result.ordersSubmitted === 0;
+    if (expiredUnsent && accounts.length === 1) nearEdge = true;
     let orderId: string | null = null;
     let fillStatus = result.reconciled ? "RECONCILED" : result.submitted ? "SUBMITTED" : "NOT_SUBMITTED";
     if (result.intentId) {
@@ -375,8 +380,9 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
     });
     await record(account, {
       nowMs: host.now(), reason, snapshot: prepared.snapshot, evaluation: decision, market: decision.estimate.market,
-      stage: "DISPATCH", phase: result.reconciled ? "EVALUATING" : "RECOVERING", evaluated: true, env, intentId: result.intentId, orderId, fillStatus,
-      facts: result.reconciliationReason ? { refusalStage: "POST_SUBMIT_RECONCILIATION", refusalReason: result.reconciliationReason } : undefined,
+      stage: "DISPATCH", phase: result.reconciled || expiredUnsent ? "EVALUATING" : "RECOVERING", evaluated: true, env, intentId: result.intentId, orderId, fillStatus,
+      facts: expiredUnsent ? { refusalStage: "PRE_SUBMIT", refusalReason: reason } :
+        result.reconciliationReason ? { refusalStage: "POST_SUBMIT_RECONCILIATION", refusalReason: result.reconciliationReason } : undefined,
     });
     } catch (error) {
       // Isolate failures to this account; another owner must still be served.
@@ -404,7 +410,8 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
 export function strikeNextWait(interval: number, started: number, finished: number, lastFast: number | null,
   cycle: Awaited<ReturnType<typeof runStrikeWorkerCycle>>) {
   if (interval !== 1_000 || cycle.accounts !== 1 || cycle.ordersSubmitted !== 0 ||
-    (cycle.reason !== "NO_NET_EDGE_OR_SIZE" && cycle.reason !== "WIN_PROBABILITY_BELOW_TARGET") ||
+    (cycle.reason !== "NO_NET_EDGE_OR_SIZE" && cycle.reason !== "WIN_PROBABILITY_BELOW_TARGET" &&
+      cycle.reason !== "BOOK_EXPIRED_BEFORE_SEND") ||
     !cycle.nearEdge ||
     !Number.isFinite(started) || !Number.isFinite(finished) || finished < started ||
     (lastFast !== null && finished - lastFast < STRIKE.nearEdgeCooldownMs)) return interval;

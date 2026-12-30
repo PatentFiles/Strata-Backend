@@ -69,9 +69,9 @@ export class PostgresStrikeCustody {
   }
 
   async held() {
-    const row = (await this.pool.query(`SELECT id, market, side, quantity_hundredths::text AS quantity_hundredths
+    const row = (await this.pool.query(`SELECT id, market, side, quantity_hundredths::text AS quantity_hundredths, basis_micros::text AS basis_micros
       FROM v13_production_position WHERE account_id=$1 AND quantity_hundredths>0 ORDER BY market LIMIT 1`, [this.accountId])).rows[0];
-    return row as { id: string; market: string; side: "YES" | "NO"; quantity_hundredths: string } | undefined;
+    return row as { id: string; market: string; side: "YES" | "NO"; quantity_hundredths: string; basis_micros: string } | undefined;
   }
 
   private assertEconomicProofFresh(proof: EconomicProof, nowMs: number) {
@@ -141,12 +141,19 @@ export class PostgresStrikeCustody {
       // Recheck exposure under the same account lock used for reservation.
       // A flat market read may already be stale by the time PREPARE runs.
       const position = await tx.query(
-        "SELECT id,market,side,quantity_hundredths FROM v13_production_position WHERE account_id=$1 AND quantity_hundredths>0 LIMIT 2 FOR UPDATE",
+        "SELECT id,market,side,quantity_hundredths,basis_micros FROM v13_production_position WHERE account_id=$1 AND quantity_hundredths>0 LIMIT 2 FOR UPDATE",
         [account.id]);
       if (intent.action === "BUY") {
         requireProof(position.rows.length === 0, "strike_open_exposure");
       } else {
         const [held] = position.rows;
+        const basis = economics?.exit?.positionBasisMicros;
+        if (basis != null) {
+          // A partial fill between observation and reservation changes
+          // both the quantity and the basis used for the sale decision.
+          requireProof(held && String(held.basis_micros) === basis &&
+            BigInt(held.quantity_hundredths) === BigInt(intent.centicontracts), "strike_exit_position_changed");
+        }
         requireProof(position.rows.length === 1 && held.id === parentId && held.market === intent.market &&
           held.side === intent.side && BigInt(held.quantity_hundredths) >= BigInt(intent.centicontracts),
           "strike_exit_position_changed");

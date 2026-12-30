@@ -611,7 +611,7 @@ test("running STRIKE worker persists PASS and BLOCKED history even with zero ord
   const rows = (await pool.query(`SELECT outcome, reason_code, strategy_version, facts->>'botId' AS bot_id, facts->>'previousBuffer' AS previous_buffer
     FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
   assert.ok(rows.length >= 5);
-  assert.ok(rows.every(row => row.strategy_version === "4.4.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
+  assert.ok(rows.every(row => row.strategy_version === "4.5.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
   assert.ok(rows.some(row => row.reason_code !== "no_intent"));
   assert.ok(rows.some(row => row.reason_code === "brti_unavailable" && row.outcome === "BLOCKED"));
   assert.ok(rows.some(row => row.reason_code === "book_unavailable"));
@@ -1444,6 +1444,25 @@ test("STRIKE honors canonical economic discharge only with current signed eviden
     assert.deepEqual(await x.economic!.historical(),before);
   });
 
+  await t.test("book expiry at the wire releases the unsent reservation before a fresh read", async t => {
+    const x = await productionClockFixture(t, { eligible: true, discharged: true });
+    const before = await x.custody.ledger.readAccount();
+    const submit = x.exchange.submit.bind(x.exchange);
+    t.mock.method(x.exchange, "submit", async (request: Request, finalCheck: () => Promise<void>) => {
+      x.setClock(x.host.now() + 1_001);
+      return submit(request, finalCheck);
+    });
+    const result = await runStrikeWorkerCycle(x.host);
+    assert.equal(result.reason, "BOOK_EXPIRED_BEFORE_SEND");
+    assert.equal(result.nearEdge, true);
+    assert.equal(result.ordersSubmitted, 0);
+    assert.equal(x.exchange.posts.length, 0);
+    const after = await x.custody.ledger.readAccount();
+    assert.equal(after.cash_micros, before.cash_micros);
+    assert.equal(after.reserved_micros, before.reserved_micros);
+    assert.equal(await x.custody.held(), undefined);
+  });
+
   await t.test("an expired final signed proof releases only an authentic unsent ENTRY and survives restart",async t=>{
     const x=await productionClockFixture(t,{eligible:true,discharged:true});
     const before=await x.economic!.historical(),beforeAccount=await x.custody.ledger.readAccount();
@@ -1581,9 +1600,22 @@ test("STRIKE native round trip pays full exit fees without a false hold, includi
   await custody.markDispatched(entry.id,clock);await venue.submit(entry.request,async()=>{});
   await custody.reconcile(await venue.snapshot(),clock);
   assert.equal((await custody.ledger.readAccount()).blocked_reason,null);
+  const fullBasis = BigInt((await custody.held())!.basis_micros);
+  assert.ok(fullBasis > 6n * 770000n);
   for(let i=0;i<pieces.length;i++){
+   const observed = (await custody.held())!;
+   assert.equal(BigInt(observed.basis_micros), i === 0 ? fullBasis : fullBasis / 2n);
    venue.now=clock+i+1;
    const exitIntent={...intent,action:"SELL" as const,priceMicros:740000,centicontracts:pieces[i]!,decisionAtMs:venue.now};
+   if (pieces.length === 1) {
+    const heldSnapshot = fixture();
+    heldSnapshot.risk.held = { ...scope, strategyId: "strike-quantitative-v4", parameterHash: PARAMETER_HASH,
+      market: ticker, side: "NO", centicontracts: 600, basisMicros: String(fullBasis + 1n) };
+    const stale = evaluate(heldSnapshot, implementation);
+    assert.equal(stale.intent?.action, "SELL");
+    await assert.rejects(custody.prepare(scope, stale.intent!, fees, entry.id, venue.now, undefined,
+      () => venue.now, undefined, stale.decisionEconomics), /strike_exit_position_changed/);
+   }
    const exit=await custody.prepare(scope,exitIntent,fees,entry.id,venue.now);
    await custody.markDispatched(exit.id,venue.now);await venue.submit(exit.request,async()=>{});
    await custody.reconcile(await venue.snapshot(),venue.now);

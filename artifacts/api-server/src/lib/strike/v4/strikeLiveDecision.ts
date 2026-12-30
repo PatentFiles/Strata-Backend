@@ -29,7 +29,7 @@ export type StrikeDecisionEvaluation = {
   decisionEconomics?: Economics;
   reserveMicros?: string;
   nearEdge?: boolean;
-  sides?: Array<{topShortfallMicros?: number | null; rejection?: string | null; modeledWinProbability?: number; confidenceFairMicros?: number}>;
+  sides?: Array<{lastTickPenaltyMicros?: number; topShortfallMicros?: number | null; rejection?: string | null; modeledWinProbability?: number; confidenceFairMicros?: number}>;
   intent: { side: "YES" | "NO"; action: "BUY" | "SELL"; centicontracts: number; priceMicros: number } | null;
   observation: { reason: string; action: string; ticker: string; pYes: number };
   estimate: {
@@ -189,6 +189,9 @@ export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<s
     decisionRecordedAtMs: input.observedAtMs,
     exitAdvantageMicros: economics?.exit?.advantageMicros ?? null,
     exitThresholdMicros: economics?.exit?.thresholdMicros ?? null,
+    exitEarlyLossGuard: economics?.exit?.earlyLossGuard ?? null,
+    yesLastTickPenaltyMicros: numberOrNull(evaluation?.sides?.[0]?.lastTickPenaltyMicros),
+    noLastTickPenaltyMicros: numberOrNull(evaluation?.sides?.[1]?.lastTickPenaltyMicros),
     exitUncertaintyBufferMicros: economics?.exit?.uncertaintyBufferMicros ?? null,
     entryRiskBudgetMicros: entry?.riskBudgetMicros ?? null,
     entryAllInMicros: entry?.allInEntryMicros ?? null,
