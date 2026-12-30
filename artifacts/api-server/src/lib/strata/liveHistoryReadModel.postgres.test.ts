@@ -797,3 +797,38 @@ test("session resets are owner-only, administrators can read, and runtime RLS do
  }finally{await c.query("ROLLBACK");c.release();}
  assert.equal((await pool.query("SELECT has_table_privilege('anon','private.strata_history_session_v1','SELECT') a,has_table_privilege('authenticated','private.strata_history_session_v1','SELECT') b,has_table_privilege('service_role','private.strata_history_session_v1','SELECT') c")).rows.every(r=>!r.a&&!r.b&&!r.c),true);
 });
+test("STRIKE wait counts and receipt links span pages, preserve raw alerts and reject cross-account matches",async()=>{
+ const market="KXBTC15M-26DEC300215-15", strategyId="strike-quantitative-v4";
+ const insert=async(reasonCode:string,orderId?:string,intentId?:string)=>{
+  const row=normalizeLiveDecision({...base,market,reasonCode,signal:"PASS",direction:orderId?"DOWN":"NONE",
+   outcome:orderId?"ERROR":"BLOCKED",stage:orderId?"DISPATCH":"OBSERVATION"})!;
+  row.strategy_version="4.3.0";
+  row.strategy_parameter_hash=STRIKE_PARAMETER_HASH;
+  row.facts={strategyId,orderId:orderId??null,intentId:intentId??null};
+  assert.equal(await writeLiveDecisionBatch(pool,[row]),1);
+ };
+ for(const code of ["stop","stop_completed","settlement_pending","book_liquidity_unavailable","market_rollover_pending","account_hold"])
+   await insert(code);
+ for (const id of ["same","other","pending","bad"]) {
+   const pending=id==="pending";
+   await pool.query(`INSERT INTO public.v13_production_intent
+    (id,account_id,market,side,kind,state,terminal,created_at,filled_hundredths,client_order_id,dispatch_at,exchange_order_id,decision,request)
+    VALUES($1,$2,$3,'NO','ENTRY',$4,$5,$6,0,$7,$6,$8,$9,$10)`,
+    ["receipt-"+id,id==="other"?"account-b":"account-a",market,pending?"UNKNOWN":"TERMINAL",!pending,
+     new Date(now-3000),"client-"+id,"order-"+id,{strategyId,version:"4.3.0"},{limitMicros:500000}]);
+   await insert("ack_unknown",id==="bad"?"mismatch":"order-"+id,"receipt-"+id);
+ }
+ const query={market,recordType:"LIVE_DECISION" as const};
+ const page=await readLiveHistory(owner,{...query,limit:"1"});
+ const summary=page.summary as Record<string,number>;
+ assert.equal(summary.errors,4);
+ assert.equal(summary.verifiedReceipts,1);
+ assert.equal(summary.blockedRecords,6);
+ assert.equal(summary.quoteWaits,2);
+ assert.equal(summary.settlementWaits,1);
+ assert.equal(summary.stopEvents,2);
+ const alerts=await readLiveHistory(owner,{...query,status:"ERROR"});
+ assert.equal(alerts.rows.filter(r=>r.details.strikeActivity==="VERIFIED_RECEIPT").length,1);
+ assert.ok(alerts.rows.every(r=>r.status==="ERROR"&&r.details.recordedOutcome==="ERROR"));
+ assert.equal((await readLiveHistory({subject:B,role:"STANDARD"},query)).rows.length,0);
+});

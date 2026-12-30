@@ -236,6 +236,15 @@ async function getPublicJson(fetchImpl: typeof fetch, path: string) {
   return { response, json };
 }
 
+// Use the existing final attempt after the publication second, even if
+// the previous response was a transient listing failure. Never relabel
+// an outage as a normal rollover or retry a quota/authorization refusal.
+export function listingRetryDelay(nowMs: number, delay: number, finalRetry: boolean, listing: boolean) {
+  const phase = nowMs % STRIKE.durationMs;
+  if (!listing || !finalRetry || delay <= 0 || phase >= 1_010) return delay;
+  return Math.max(delay, 1_010 - phase);
+}
+
 export async function fetchPublicMarket(
   fetchImpl: typeof fetch = fetch,
   options: { attempts?: number; retryDelayMs?: number; readJson?: StrikeMarketJsonReader; clock?: () => number } = {},
@@ -337,9 +346,8 @@ export async function fetchPublicMarket(
       if (cooldown) break;
     }
     if (attempt < attempts && retryDelayMs > 0) {
-      // Space the final rollover lookup into the next publication second.
-      const wait = lastReason === "MARKET_ROLLOVER_PENDING" && attempt === 2
-        ? Math.max(retryDelayMs, Math.min(1_000, 1_010 - now() % STRIKE.durationMs)) : retryDelayMs;
+      const wait = listingRetryDelay(now(), retryDelayMs, attempt === attempts - 1,
+        stage === "MARKET" || lastReason === "MARKET_ROLLOVER_PENDING");
       await new Promise(resolve => setTimeout(resolve, wait));
     }
   }

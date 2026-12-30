@@ -1030,6 +1030,7 @@ async function productionClockFixture(t: TestContext, options: ProductionClockOp
   }
   let publicReads = 0;
   let publicMarketOpen = true;
+  let oneSided = false;
   t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const requested = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     assert.equal(init?.method, "GET", "the production observation host must use public GETs only");
@@ -1046,7 +1047,7 @@ async function productionClockFixture(t: TestContext, options: ProductionClockOp
     if (requested === root + "/markets/" + ticker + "/orderbook") {
       return new Response(JSON.stringify({ orderbook_fp: {
         yes_dollars: [[options.eligible ? (options.discharged ? "0.1900" : "0.5900") : "0.4900", "20.00"]],
-        no_dollars: [[options.eligible ? (options.discharged ? "0.8000" : "0.4000") : "0.4900", "20.00"]],
+        no_dollars: oneSided ? [] : [[options.eligible ? (options.discharged ? "0.8000" : "0.4000") : "0.4900", "20.00"]],
       } }), { status: 200 });
     }
     throw new Error("unexpected public URL in isolated production-host test: " + requested);
@@ -1108,6 +1109,7 @@ async function productionClockFixture(t: TestContext, options: ProductionClockOp
     now: () => wall,
     observe: async (owner, startedAt) => {
       const observation = await production.observe(owner, startedAt);
+      if (!observation.ok && oneSided) return observation;
       assert.equal(observation.ok, true);
       if (observation.ok && observation.marketFinal) return observation;
       if (!observation.ok || !observation.snapshot) throw new Error("production fixture observation unavailable");
@@ -1135,6 +1137,7 @@ async function productionClockFixture(t: TestContext, options: ProductionClockOp
   [account.accountId])).rows;
   return { host, custody, exchange, captures, history, financial, sourceMs, economic, account,
     publicReads: () => publicReads, setClock: (at: number) => { wall=at;exchange.now=at; },
+    removeOffer: () => { oneSided=true; },
     closePublicMarket: () => { publicMarketOpen=false; } };
 }
 
@@ -1988,4 +1991,74 @@ test("running signed-history failures retry at bounded intervals and retain thei
   exchange.now+=Math.min(30_000,1000*2**(n+1));
  }
  assert.equal(exchange.posts.length,0);
+});
+test("a venue receipt ahead of signed order history stays pending with the original reservation", async t => {
+  for (const fault of ["absent", "conflict"] as const) await t.test(fault, async t => {
+    await seed();
+    const x = fixture(), exchange = new FixtureExchange(x.costs.fees);
+    const custody = new PostgresStrikeCustody(pool, "strike-account", scope.policyHash);
+    const read = exchange.snapshot.bind(exchange);
+    const before = await read();
+    let calls = 0;
+    t.mock.method(exchange, "snapshot", async () => {
+      if (++calls > 2) return read();
+      if (fault === "absent") return before;
+      const clash = await read();
+      clash.orders[0]!.orderId = randomUUID();
+      return clash;
+    });
+    const result = await runStrikePostgresCycle({ snapshot: x, implementationHash: implementation, custody,
+      exchange, identity, fees: x.costs.fees, nowMs: exchange.now, now: () => exchange.now });
+    assert.equal(result.reason, "RECONCILIATION_PENDING");
+    assert.equal(result.reconciliationReason, fault === "absent" ?
+      "acknowledged_order_not_in_history" : "strike_receipt_order_mismatch");
+    assert.equal(result.reconciled, false);
+    assert.equal(calls, 1);
+    assert.equal(exchange.posts.length, 1);
+    const open = await custody.unresolved();
+    assert.equal(open?.exchange_order_id, exchange.orders[0]!.orderId);
+    assert.ok(BigInt((await custody.ledger.readAccount()).reserved_micros) > 0n);
+    assert.equal(await custody.held(), undefined);
+    const retry = await recoverStrikePostgresDispatch({ custody, exchange, identity, nowMs: exchange.now+1,
+      now: () => exchange.now+1, marketFinalized: false });
+    assert.equal(retry.reconciled, false);
+    assert.equal(retry.lookupResult, fault === "absent" ? "RECEIPT_AWAITING_HISTORY" : "RECEIPT_MISMATCH");
+    assert.equal(retry.reason, fault === "absent" ? "RECONCILIATION_PENDING" : "RECONCILIATION_REQUIRED");
+    assert.ok(await custody.unresolved());
+    assert.ok(BigInt((await custody.ledger.readAccount()).reserved_micros)>0n);
+    exchange.now = Math.max(exchange.now+2, retry.nextRetryAtMs ?? 0);
+    const recovery = await recoverStrikePostgresDispatch({ custody, exchange, identity, nowMs: exchange.now,
+      now: () => exchange.now, marketFinalized: false });
+    assert.equal(recovery.reason, "RECOVERED");
+    assert.equal(exchange.posts.length, 1);
+    assert.ok(await custody.held());
+    assert.equal(await custody.unresolved(), undefined);
+  });
+});
+test("a one-sided book cannot strand an acknowledged order or authorize another POST", async t => {
+  const x = await productionClockFixture(t, {eligible: true});
+  const read = x.exchange.snapshot.bind(x.exchange);
+  let delayed = true;
+  t.mock.method(x.exchange, "snapshot", async () => {
+    if (x.exchange.posts.length && delayed) {
+      delayed = false;
+      throw Error("temporary_history_timeout");
+    }
+    return read();
+  });
+  assert.equal((await runStrikeWorkerCycle(x.host)).reason, "RECONCILIATION_PENDING");
+  assert.ok(await x.custody.unresolved());
+  x.removeOffer();
+  const recovered = await runStrikeWorkerCycle(x.host);
+  assert.equal(recovered.reason, "RECOVERED");
+  assert.equal(recovered.ordersSubmitted, 0);
+  assert.equal(await x.custody.unresolved(), undefined);
+  assert.ok(await x.custody.held());
+  const waiting = await runStrikeWorkerCycle(x.host);
+  assert.equal(waiting.reason, "BOOK_LIQUIDITY_UNAVAILABLE");
+  assert.equal(x.exchange.posts.length, 1);
+  const history = await x.history();
+  assert.ok(history.some(r => r.reason_code === "recovered" && r.facts.exchangeLookupResult === "ORDER_FOUND"));
+  assert.ok(history.some(r => r.reason_code === "book_liquidity_unavailable" &&
+    r.facts.positionOpenAtCheck === true && r.facts.heldSide === "YES" && Number(r.facts.heldHundredths) > 0));
 });

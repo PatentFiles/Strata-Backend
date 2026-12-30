@@ -80,6 +80,27 @@ export function parseLiveHistoryQuery(raw:Record<string,unknown>,actor:Actor,now
 // independent-observation journal. Historical source facts are projected
 // only from an actual retained intent, never from the paper evaluations table.
 // Realized event amounts are counted ONCE, separately from closed-trade totals.
+// Evaluate only the specific STRIKE rows. A terminal order on the same
+// account, market and two identifiers is required before resolving a past
+// receipt alert. The outcome recorded at the time remains in the audit log.
+export const strikeActivitySql = `CASE
+ WHEN d.outcome='ERROR' AND d.stage='DISPATCH' AND d.reason_code='ack_unknown'
+ THEN CASE WHEN d.facts->>'strategyId'='strike-quantitative-v4' AND EXISTS (
+   SELECT 1 FROM public.v13_production_intent receipt
+   WHERE receipt.id=d.facts->>'intentId' AND receipt.account_id=d.execution_account_id
+    AND receipt.exchange_order_id=NULLIF(d.facts->>'orderId','') AND receipt.market=d.market_ticker
+    AND receipt.decision->>'strategyId'='strike-quantitative-v4'
+    AND receipt.decision->>'version'=d.strategy_version AND receipt.dispatch_at<=d.observed_at
+    AND receipt.terminal AND receipt.state='TERMINAL'
+ ) THEN 'VERIFIED_RECEIPT' END
+ WHEN d.outcome='BLOCKED' AND d.stage='OBSERVATION' AND d.signal='PASS' AND d.direction='NONE'
+  AND d.reason_code IN ('book_liquidity_unavailable','market_rollover_pending','stop','stop_completed','settlement_pending')
+ THEN CASE WHEN d.facts->>'strategyId'='strike-quantitative-v4' AND d.facts->>'orderId' IS NULL
+   THEN CASE WHEN d.reason_code IN ('stop','stop_completed') THEN 'STOP'
+             WHEN d.reason_code='settlement_pending' THEN 'SETTLEMENT'
+             ELSE 'QUOTE_WAIT' END END
+ END`;
+
 function historySql(intentIdsOnly=false){return `
 WITH accounts AS MATERIALIZED (
  SELECT a.id,p.display_name AS display_name,a.owner_user_id
@@ -379,18 +400,18 @@ WITH accounts AS MATERIALIZED (
  -- Keep the summary and sort independent of wide JSON payloads. Hydrate
  -- observations only after the account, filters and stable cursor have won.
  SELECT row_id,observed_at,status,reason_code,record_type,submitted_orders,fill_count,net_pnl,fees,
-   NULL::text AS decision_stage,NULL::uuid AS decision_key,direction,market,strategy_version,reason_detail
+   NULL::text AS decision_stage,NULL::uuid AS decision_key,direction,market,strategy_version,reason_detail,NULL::text AS strike_activity
  FROM ledger_rows
  UNION ALL
  SELECT 'decision:'||d.id::text,d.observed_at,${recordedDecisionOutcomeSql('d')},d.reason_code,'LIVE_DECISION',0,0::bigint,NULL::numeric,NULL::numeric,
-   d.stage,d.id,d.direction,d.market_ticker,d.strategy_version,d.reason_detail
+   d.stage,d.id,d.direction,d.market_ticker,d.strategy_version,d.reason_detail,${strikeActivitySql}
  FROM private.strata_live_decision_log_v1 d JOIN accounts a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id
  WHERE d.observed_at BETWEEN $4::timestamptz AND $5::timestamptz AND ($17::timestamptz IS NULL OR d.observed_at<$17::timestamptz)
  ${intentIdsOnly?"AND false":""}
 ), filtered AS NOT MATERIALIZED (
  -- Let PostgreSQL push page limits and narrow aggregate projections through
  -- the UNION. Spooling the entire cohort for every refresh spills to disk.
- SELECT row_id,observed_at,status,reason_code,record_type,submitted_orders,fill_count,net_pnl,fees,decision_stage,decision_key,strategy_version
+ SELECT row_id,observed_at,status,reason_code,record_type,submitted_orders,fill_count,net_pnl,fees,decision_stage,decision_key,strategy_version,strike_activity
  FROM candidates
  WHERE ($15::text IS NULL OR record_type=$15)
  AND ($6::text IS NULL OR status=$6) AND ($7::text IS NULL OR direction=$7)
@@ -403,6 +424,10 @@ WITH accounts AS MATERIALIZED (
  SELECT record_type,status,decision_stage,reason_code,count(*) AS n,
   sum(submitted_orders) AS submitted_orders,sum(fill_count) AS fill_count,
   sum(net_pnl) AS net_pnl,sum(fees) AS fees,
+  count(*) FILTER(WHERE strike_activity='QUOTE_WAIT') AS quote_waits,
+  count(*) FILTER(WHERE strike_activity='SETTLEMENT') AS settlement_waits,
+  count(*) FILTER(WHERE strike_activity='STOP') AS stop_events,
+  count(*) FILTER(WHERE strike_activity='VERIFIED_RECEIPT') AS verified_receipts,
   count(*) FILTER(WHERE record_type='LEDGER_INTENT' AND fill_count>0 AND fees IS NULL) AS missing_fees
  FROM filtered
  -- Keep post-refusal book samples in the audit page and exports. They
@@ -451,7 +476,8 @@ WITH accounts AS MATERIALIZED (
    jsonb_build_object('decisionId',d.id,'stage',d.stage,'directSourceId',d.direct_source_id,
     'releaseSha',d.release_commit_sha,'policyHash',d.policy_hash,'policyRevision',d.policy_revision,
     'configuredStakeCents',d.configured_stake_cents,'allocationPreset',d.allocation_preset,
-    'strategyParameterHash',d.strategy_parameter_hash,'facts',d.facts,'recordedAt',d.recorded_at,'recordedOutcome',d.outcome)
+    'strategyParameterHash',d.strategy_parameter_hash,'facts',d.facts,'recordedAt',d.recorded_at,'recordedOutcome',d.outcome,
+    'strikeActivity',${strikeActivitySql})
  FROM page_keys k JOIN private.strata_live_decision_log_v1 d ON d.id=k.decision_key
  JOIN accounts a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id
 ), reasons AS (
@@ -464,6 +490,8 @@ SELECT
   'passes',coalesce(sum(n) FILTER(WHERE record_type='LIVE_DECISION' AND status='PASS'),0),
   'blockedRecords',coalesce(sum(n) FILTER(WHERE status='BLOCKED'),0),
   'errors',coalesce(sum(n) FILTER(WHERE status='ERROR'),0),
+  'quoteWaits',coalesce(sum(quote_waits),0),'settlementWaits',coalesce(sum(settlement_waits),0),
+  'stopEvents',coalesce(sum(stop_events),0),'verifiedReceipts',coalesce(sum(verified_receipts),0),
   'submittedOrders',coalesce(sum(submitted_orders),0),'fills',coalesce(sum(fill_count),0),
   'wins',coalesce(sum(n) FILTER(WHERE status IN ('SETTLED_WIN','CLOSED_WIN')),0),
   'losses',coalesce(sum(n) FILTER(WHERE status IN ('SETTLED_LOSS','CLOSED_LOSS')),0),
