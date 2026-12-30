@@ -23,7 +23,10 @@ type Outcome = StrikeMonitorOutcome;
 type Stage = "OBSERVATION" | "ENTRY_GATE" | "PREPARE" | "DISPATCH";
 type Fact = number | string | boolean | null;
 
+type Economics = ReturnType<typeof import("./engine").evaluate>["decisionEconomics"];
 export type StrikeDecisionEvaluation = {
+  exit?: Economics["exit"];
+  decisionEconomics?: Economics;
   reserveMicros?: string;
   sides?: Array<{rejection?: string | null; modeledWinProbability?: number; confidenceFairMicros?: number}>;
   intent: { side: "YES" | "NO"; action: "BUY" | "SELL"; centicontracts: number; priceMicros: number } | null;
@@ -165,6 +168,11 @@ function reportedStakeCents(snapshot: Snapshot | null | undefined): number | nul
 export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<string, Fact> {
   const snapshot = input.snapshot ?? null;
   const evaluation = input.evaluation ?? null;
+  const economics = evaluation?.decisionEconomics;
+  // evaluate() exposes exit at top level. Retain the legacy diagnostics
+  // shape for older callers. Never derive a historical sale estimate from fills.
+  const exit = evaluation?.exit ?? evaluation?.diagnostics?.exit;
+  const entry = economics?.entry;
   const tick = snapshot?.market.settlement.ticks.at(-1);
   const btc = tick ? Number(tick.priceUsd) : null;
   const target = snapshot ? Number(snapshot.market.settlement.targetUsd) : null;
@@ -176,7 +184,22 @@ export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<s
     botParameterHash: PARAMETER_HASH,
     strategyId: STRIKE.id,
     strategyVersion: STRIKE.version,
-    evaluationAtMs: input.observedAtMs,
+    evaluationAtMs: economics?.evaluatedAtMs ?? snapshot?.market.settlement.nowMs ?? input.observedAtMs,
+    decisionRecordedAtMs: input.observedAtMs,
+    exitAdvantageMicros: economics?.exit?.advantageMicros ?? null,
+    exitThresholdMicros: economics?.exit?.thresholdMicros ?? null,
+    exitUncertaintyBufferMicros: economics?.exit?.uncertaintyBufferMicros ?? null,
+    entryRiskBudgetMicros: entry?.riskBudgetMicros ?? null,
+    entryAllInMicros: entry?.allInEntryMicros ?? null,
+    entryLimitCostMicros: entry?.limitLossMicros ?? null,
+    entryMaximumLossMicros: entry?.maximumLossMicros ?? null,
+    entryProfitIfWinMicros: entry?.winProfitMicros ?? null,
+    entryBreakEvenPpm: entry?.breakEvenPpm ?? null,
+    entryRewardRiskPpm: entry?.rewardRiskPpm ?? null,
+    entryReturnOnRiskPpm: entry?.returnOnRiskPpm ?? null,
+    entryDepthHundredths: entry?.depthHundredths ?? null,
+    entryReentryHurdleMicros: entry?.reentryHurdleMicros ?? null,
+    previousSaleAtMs: economics?.previousSaleAtMs ?? null,
     btcPrice: Number.isFinite(btc) ? btc : null,
     target: Number.isFinite(target) ? target : null,
     distance: Number.isFinite(distance) ? distance : null,
@@ -188,11 +211,11 @@ export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<s
     modelUncertainty: numberOrNull(evaluation?.estimate.uncertainty),
     // Keep the economic comparison that actually triggered a sale. These are
     // model estimates, not realized profit or a calibrated confidence interval.
-    exitNetSaleMicros: evaluation?.diagnostics?.exit?.netSaleMicros ?? null,
-    exitHoldFairMicros: evaluation?.diagnostics?.exit?.holdMicros ?? null,
-    exitHoldLowMicros: evaluation?.diagnostics?.exit?.holdLowMicros ?? null,
-    exitHoldHighMicros: evaluation?.diagnostics?.exit?.holdHighMicros ?? null,
-    exitEstimatedFeesMicros: evaluation?.diagnostics?.exit?.exitFeesMicros ?? null,
+    exitNetSaleMicros: exit?.netSaleMicros ?? null,
+    exitHoldFairMicros: exit?.holdMicros ?? null,
+    exitHoldLowMicros: exit?.holdLowMicros ?? null,
+    exitHoldHighMicros: exit?.holdHighMicros ?? null,
+    exitEstimatedFeesMicros: exit?.exitFeesMicros ?? null,
     executableYesPriceMicros: numberOrNull(evaluation?.estimate.yesAskMicros),
     executableNoPriceMicros: numberOrNull(evaluation?.estimate.noAskMicros),
     availableLiquidityHundredths: liquidity(input),
