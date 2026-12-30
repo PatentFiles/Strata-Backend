@@ -1023,6 +1023,7 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
   };
   const session1 = "00000000-0000-4000-8000-000000000003",
     session2 = "00000000-0000-4000-8000-000000000004";
+  let comparisons = 0;
   // One sign-in has one expiry across preview and confirmation, including a second boundary.
   const expires = Math.floor(Date.now() / 1000) + 600;
   const run = async (who: string, path: string, body?: unknown, sid = session1, aal = "aal2", exp = expires) => {
@@ -1035,6 +1036,20 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
       .sign(pair.privateKey);
     const router = championDirectionRouter({
       db: dbFor(who),
+      compareCommitted: async ({ input }) => {
+        comparisons++;
+        // This hook cannot run on a failed readback or while the row is uncommitted.
+        assert.equal(receipts.length, comparisons);
+        if (comparisons === 1) throw Error("sensitive diagnostic must not be exposed");
+        return {
+          commitment: "0".repeat(64),
+          reason: "direction_terms_match_review_only",
+          executionAuthority: "NONE",
+          tradingAuthorized: false,
+          releaseAuthorized: false,
+          reviewRecorded: false,
+        };
+      },
       scheduled: () => false,
       signedFlat: async (owner) => {
         signedReads++;
@@ -1177,6 +1192,9 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
     assert.equal(saved.body.directionRevision, 1);
     assert.equal(saved.body.executionEnabled, false);
     assert.equal(saved.body.liveReady, false);
+    assert.equal(comparisons, 1);
+    assert.equal(saved.body.directionComparison, "UNAVAILABLE");
+    assert.doesNotMatch(JSON.stringify(saved.body), /sensitive diagnostic|sessionDigest|observedAt/);
     assert.equal((await confirm()).status, 409);
     await assert.rejects(
       () => assertChampionDirectionDormant(dbFor(first), first, "test-account-" + first),
@@ -1208,6 +1226,9 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
     assert.match(String(restored.body.directionReviewCommitment), /^[a-f0-9]{64}$/);
     assert.notEqual(restored.body.directionReviewCommitment, saved.body.directionReviewCommitment);
     assert.equal(restored.body.directionRevision, 2);
+    assert.equal(comparisons, 2);
+    assert.equal(restored.body.directionComparison, "UNAVAILABLE");
+    assert.equal(restored.body.liveReady, false);
     assert.equal(restored.body.stakeCents, 2000);
     assert.equal(restored.body.stakeRevision, 6);
     assert.equal(restored.body.executionEnabled, false);

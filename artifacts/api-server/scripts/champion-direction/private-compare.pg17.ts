@@ -65,7 +65,7 @@ import {
   sha256,
   policyDigest,
 } from "../../src/lib/strata/directRoundingReviewEvidence";
-import { inspectPrivateDirection } from "../../src/direct-review/inspectPrivateDirection";
+import { inspectCommittedDirection, inspectPrivateDirection } from "../../src/direct-review/inspectPrivateDirection";
 import pg from "pg";
 import { readFileSync } from "node:fs";
 async function main() {
@@ -304,6 +304,8 @@ async function main() {
   const session1 = "00000000-0000-4000-8000-000000000003",
     session2 = "00000000-0000-4000-8000-000000000004";
   const expiration = Math.floor(Date.now() / 1000) + 600;
+  const captured: Parameters<typeof inspectCommittedDirection>[2][] = [];
+  let postCommitCalls = 0;
   const run = async (
     who: string,
     path: string,
@@ -324,6 +326,13 @@ async function main() {
       .sign(pair.privateKey);
     const router = championDirectionRouter({
       db: dbFor(),
+      compareCommitted: async (bound, signal) => {
+        postCommitCalls++;
+        // The issuer must be able to read the committed row on another session.
+        assert.ok(Object.isFrozen(bound) && Object.isFrozen(bound.input) && Object.isFrozen(bound.input.request));
+        captured.push(bound);
+        return runPrivate({ bound, signal });
+      },
       scheduled: () => false,
       signedFlat: async (owner) => {
         signedReads++;
@@ -413,75 +422,6 @@ async function main() {
     "DROP TRIGGER corrupt_choice ON private.strata_champion_direction_choice; DROP FUNCTION corrupt_choice_fixture()",
   );
   console.log("PASS altered evidence rolled back without consuming choice");
-  const pairResults = await Promise.all([
-    run(first, "/confirm", t),
-    run(first, "/confirm", t),
-  ]);
-  assert.deepEqual(pairResults.map((r) => r.status).sort(), [200, 409]);
-  // Independently reload the committed non-authorizing inputs through an
-  // owner-scoped, read-only connection. This is not a real private deployment.
-  const status = pairResults.find((x) => x.status === 200)!.body;
-  assert.equal(status.executionEnabled, false);
-  assert.equal(status.liveReady, false);
-  const reload = async () => {
-    const r = await runtime.connect();
-    try {
-      await r.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      await r.query("select set_config('strata.direction_owner',$1,true)", [
-        first,
-      ]);
-      const got = await r.query(
-        `
-        SELECT c.direction_revision, c.review_id,c.evidence_digest,c.execution_authority,c.mode,
-          s.revision,s.configured_stake_cents,a.key_fingerprint,a.owner_control_epoch::text epoch,
-          a.policy_id, m.policy_hash, live.decision, r.scoped_review#>>'{preview,terms,selectedOn}' AS release,
-          r.scoped_review#>>'{preview,terms,selectionRevision}' AS selected, a.id,a.owner_user_id
-        FROM public.v13_production_account a JOIN private.strata_champion_direction_choice c
-          ON c.execution_account_id=a.id AND c.owner_user_id=a.owner_user_id
-        JOIN private.strata_champion_direction_review r USING(review_id)
-        JOIN public.strata_configured_stake s ON s.execution_account_id=a.id
-        JOIN public.v13_live_money_policy m ON m.id=a.policy_id AND m.state='APPROVED'
-        JOIN private.strata_current_class_v2 live ON live.policy_id=m.id
-        WHERE a.owner_user_id=$1::uuid AND a.id=$2
-        ORDER BY c.direction_revision DESC LIMIT 1`,
-        [first, account],
-      );
-      assert.equal(got.rows.length, 1);
-      const z = got.rows[0];
-      assert.equal(z.execution_authority, false);
-      await r.query("COMMIT");
-      return {
-        kind: "STOPPED_CHAMPION_DIRECTION_INPUT_V1",
-        owner: z.owner_user_id,
-        account: z.id,
-        release: z.release,
-        epoch: z.epoch,
-        credential: z.key_fingerprint,
-        selectionRevision: Number(z.selected),
-        policyId: z.policy_id,
-        predecessor: z.policy_hash,
-        classDecision: z.decision,
-        stakeRevision: z.revision,
-        allInCents: z.configured_stake_cents,
-        mode: "CHAMPION_" + z.mode + "_OWNER_V1",
-        directionRevision: z.direction_revision,
-        reviewId: z.review_id,
-        confirmation: z.evidence_digest,
-        executionAuthority: "NONE",
-      };
-    } finally {
-      r.release(true);
-    }
-  };
-  const initialInput = await reload();
-  const input = {
-    request: initialInput,
-    commitment: status.directionReviewCommitment,
-  };
-  assert.equal(initialInput.mode, REVERSED);
-  assert.equal(initialInput.allInCents, stake);
-  assert.equal(digest(input.request), input.commitment);
-  const now = Date.now();
   // The following two roles exist only in the empty socket-only synthetic cluster.
   const v1File = readFileSync(
     "docs/qualification/direct-rounding-custody.sql",
@@ -633,7 +573,10 @@ async function main() {
     });
     let result: any;
     await access.requireUser(req as never, response as never, () => {
-      result = inspectPrivateDirection(
+      result = override.bound
+        ? inspectCommittedDirection(svc, override.scope ?? scope, override.bound,
+            override.signal ?? new AbortController().signal)
+        : inspectPrivateDirection(
         svc,
         override.scope ?? scope,
         override.input ?? input,
@@ -646,6 +589,107 @@ async function main() {
       response.emit("close");
     }
   };
+  assert.equal(postCommitCalls, 0, "no comparison on rollback, stale revision or active run");
+  const pairResults = await Promise.all([
+    run(first, "/confirm", t),
+    run(first, "/confirm", t),
+  ]);
+  assert.deepEqual(pairResults.map((r) => r.status).sort(), [200, 409]);
+  // Independently reload the committed non-authorizing inputs through an
+  // owner-scoped, read-only connection. This is not a real private deployment.
+  const status = pairResults.find((x) => x.status === 200)!.body;
+  assert.equal(status.executionEnabled, false);
+  assert.equal(postCommitCalls, 1);
+  assert.equal(status.directionComparison, "MATCHED_REVIEW_ONLY");
+  for (const key of ["input","owner","confirmation","decisionDigest","sessionDigest","observedAt","request","reviewExpires"])
+    assert.equal(Object.hasOwn(status,key), false);
+  assert.equal(status.liveReady, false);
+  const reload = async () => {
+    const r = await runtime.connect();
+    try {
+      await r.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      await r.query("select set_config('strata.direction_owner',$1,true)", [
+        first,
+      ]);
+      const got = await r.query(
+        `
+        SELECT c.direction_revision, c.review_id,c.evidence_digest,c.execution_authority,c.mode,
+          s.revision,s.configured_stake_cents,a.key_fingerprint,a.owner_control_epoch::text epoch,
+          a.policy_id, m.policy_hash, live.decision, r.scoped_review#>>'{preview,terms,selectedOn}' AS release,
+          r.scoped_review#>>'{preview,terms,selectionRevision}' AS selected, a.id,a.owner_user_id
+        FROM public.v13_production_account a JOIN private.strata_champion_direction_choice c
+          ON c.execution_account_id=a.id AND c.owner_user_id=a.owner_user_id
+        JOIN private.strata_champion_direction_review r USING(review_id)
+        JOIN public.strata_configured_stake s ON s.execution_account_id=a.id
+        JOIN public.v13_live_money_policy m ON m.id=a.policy_id AND m.state='APPROVED'
+        JOIN private.strata_current_class_v2 live ON live.policy_id=m.id
+        WHERE a.owner_user_id=$1::uuid AND a.id=$2
+        ORDER BY c.direction_revision DESC LIMIT 1`,
+        [first, account],
+      );
+      assert.equal(got.rows.length, 1);
+      const z = got.rows[0];
+      assert.equal(z.execution_authority, false);
+      await r.query("COMMIT");
+      return {
+        kind: "STOPPED_CHAMPION_DIRECTION_INPUT_V1",
+        owner: z.owner_user_id,
+        account: z.id,
+        release: z.release,
+        epoch: z.epoch,
+        credential: z.key_fingerprint,
+        selectionRevision: Number(z.selected),
+        policyId: z.policy_id,
+        predecessor: z.policy_hash,
+        classDecision: z.decision,
+        stakeRevision: z.revision,
+        allInCents: z.configured_stake_cents,
+        mode: "CHAMPION_" + z.mode + "_OWNER_V1",
+        directionRevision: z.direction_revision,
+        reviewId: z.review_id,
+        confirmation: z.evidence_digest,
+        executionAuthority: "NONE",
+      };
+    } finally {
+      r.release(true);
+    }
+  };
+  const initialInput = await reload();
+  const input = {
+    request: initialInput,
+    commitment: status.directionReviewCommitment,
+  };
+  assert.equal(initialInput.mode, REVERSED);
+  assert.equal(initialInput.allInCents, stake);
+  assert.equal(digest(input.request), input.commitment);
+  const now = Date.now();
+  assert.deepEqual(captured[0]!.input, input);
+  const bound = captured[0]!;
+  const aborted = new AbortController();
+  aborted.abort();
+  // Even a matching pair of locally recomputed digests cannot replace
+  // the timestamp committed in the database.
+  const shifted = bound.observedAt - 1;
+  const forged = { ...initialInput, confirmation: digest([
+    "STOPPED_DIRECTION_CONFIRMATION_V2", bound.decisionDigest, bound.sessionDigest,
+    bound.sessionExpires, shifted, bound.reviewedAt, bound.reviewExpires, initialInput.reviewId,
+  ]) };
+  for (const override of [
+    { owner: second }, { session: session2 }, { aal: "aal1" }, { signal: aborted.signal },
+    { bound: { ...bound, sessionDigest: "0".repeat(64) } },
+    { bound: { ...bound, sessionExpires: bound.sessionExpires + 1 } },
+    { bound: { ...bound, observedAt: shifted } },
+    { bound: { ...bound, reviewedAt: bound.reviewedAt - 1, reviewExpires: bound.reviewExpires - 1 } },
+    { bound: { ...bound, decisionDigest: "0".repeat(64) } },
+    { bound: { ...bound, observedAt: shifted, input: { request: forged, commitment: digest(forged) } } },
+    { bound: { ...bound, observedAt: now - 5000 } },
+    { bound: { ...bound, observedAt: now + 60_000 } },
+    { bound: { ...bound, reviewedAt: now - 60_000, reviewExpires: now } },
+    { bound: { ...bound, reviewExpires: bound.reviewExpires + 1 } },
+    { bound: { ...bound, input: { ...input, commitment: "0".repeat(64) } } },
+    { bound: { ...bound, input: { ...input, request: { ...initialInput, allInCents: stake + 1 } } } },
+  ]) await assert.rejects(runPrivate({ bound, ...override }));
+  console.log("PASS one post-commit handoff, 16 session, expiry, scope and receipt refusals");
   const result = await runPrivate();
   assert.deepEqual(result, {
     reason: "direction_terms_match_review_only",
@@ -828,6 +872,12 @@ async function main() {
     reviewId: r2.reviewId,
     acknowledged: true,
   });
+  assert.equal(postCommitCalls, 2);
+  assert.equal(switched.directionComparison, "MATCHED_REVIEW_ONLY");
+  assert.equal(switched.liveReady, false);
+  assert.equal(captured[1]!.input.commitment, switched.directionReviewCommitment);
+  await assert.rejects(runPrivate({ bound }));
+  console.log("PASS switched back at same stake, previous private input refused");
   const original = await reload();
   await assert.rejects(runPrivate());
   assert.deepEqual(

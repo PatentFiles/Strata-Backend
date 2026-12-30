@@ -12,6 +12,21 @@ import {
 const deny = "direction_confirmation_not_bound";
 const hex = (v: unknown) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
 
+// Bind the private comparison to the original clocks through evidence_digest.
+// No tokens or provider bodies are stored. Ordinary V1 receipts stay intact.
+export function directionEvidenceV2(locked: OwnerSnapshot, review: DirectionReview, inner: string) {
+  return digest([
+    "STOPPED_DIRECTION_CONFIRMATION_V2",
+    inner,
+    locked.sessionHash,
+    locked.sessionExpires,
+    locked.signedFlatAt,
+    review.reviewedAt,
+    review.expiresAt,
+    review.binding,
+  ]);
+}
+
 /**
  * Internal only. The authenticated API calls this under the account lock and
  * its existing AAL2 RLS context, before committing a stopped direction choice.
@@ -24,6 +39,7 @@ export async function readConfirmedDirectionInput(
   review: DirectionReview,
   proof: Readonly<{ historyDigest: string; snapshotDigest: string }>,
   now: number,
+  version: 1 | 2 = 1,
 ) {
   const s = locked,
     mode = review.preview.terms.next;
@@ -41,7 +57,8 @@ export async function readConfirmedDirectionInput(
     { next: mode, acknowledged: true, binding: review.binding },
     now,
   );
-  const receipt = digest({ decision, history: proof.historyDigest, snapshot: proof.snapshotDigest });
+  const inner = digest({ decision, history: proof.historyDigest, snapshot: proof.snapshotDigest });
+  const receipt = version === 2 ? directionEvidenceV2(locked, review, inner) : inner;
   const row = await tx.query(
     `
     SELECT c.review_id,c.evidence_digest,c.direction_revision,c.mode,r.scoped_review,
