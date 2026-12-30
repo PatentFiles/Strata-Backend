@@ -184,3 +184,12 @@ test("partial depth diagnoses the missing ask without fabricating an executable 
     assert.equal(executableBookPrices(bad),null);
   }
 });
+test("only the last listing retry is spaced across publication and never shortens backoff", async () => {
+  const { listingRetryDelay } = await import("./marketFeed");
+  assert.equal(listingRetryDelay(boundary + 420, 150, true, true), 590);
+  assert.equal(listingRetryDelay(boundary + 420, 150, false, true), 150);
+  assert.equal(listingRetryDelay(boundary + 100, 150, true, false), 150);
+  assert.equal(listingRetryDelay(boundary + 2100, 150, true, true), 150);
+  assert.equal(listingRetryDelay(boundary + 400, 1200, true, true), 1200);
+  assert.equal(listingRetryDelay(boundary + 200, 0, true, true), 0);
+});

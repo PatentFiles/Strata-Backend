@@ -65,6 +65,12 @@ export async function runStrikePostgresCycle(input: {
   // inconsistent first GET cannot erase that fact or authorize another POST.
   // Keep the original intent/reservation and let signed recovery retry the read.
   try {
+    // A validated POST receipt can precede publication in personal orders
+    // and fills. Give that read a short head start without repeating the POST
+    // or increasing the number of signed requests. Unknown sends read now.
+    if (dispatched.orderId) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
     const exchangeSnap = await input.exchange.snapshot(input.identity, 0);
     requireProof(exchangeSnap.complete && exchangeSnap.authenticated &&
       exchangeSnap.identity.subaccount === input.identity.subaccount &&
@@ -72,8 +78,20 @@ export async function runStrikePostgresCycle(input: {
       exchangeSnap.identity.keyFingerprint === input.identity.keyFingerprint,
       "strike_post_submit_history_unverified");
     const seen = exchangeSnap.orders.find(order => order.request.clientOrderId === prepared.request.clientOrderId);
-    if (!seen) await input.custody.markUnknown(prepared.id);
-    else await input.custody.reconcile(exchangeSnap, now());
+    if (!seen) {
+      await input.custody.markUnknown(prepared.id);
+      // UNKNOWN custody keeps the reservation locked. A real venue ID
+      // acknowledges receipt only. It is not evidence of a fill or cancellation.
+      if (dispatched.orderId) return {
+        authorized: true, evaluated: true, reserved: true, dispatched: true, submitted: true,
+        reconciled: false, intentId: prepared.id, reason: "RECONCILIATION_PENDING",
+        reconciliationReason: "acknowledged_order_not_in_history", ordersSubmitted: 1,
+      };
+    } else {
+      requireProof(!dispatched.orderId || seen.orderId === dispatched.orderId,
+        "strike_receipt_order_mismatch");
+      await input.custody.reconcile(exchangeSnap, now());
+    }
     return {
       authorized: true, evaluated: true, reserved: true, dispatched: true, submitted: true,
       reconciled: Boolean(seen), intentId: prepared.id,
@@ -194,8 +212,10 @@ export async function recoverStrikePostgresDispatch(input: {
   const seen = exchangeSnap.orders.find(order => order.request.clientOrderId === open.client_order_id);
   const held = await input.custody.held();
   const account = await input.custody.ledger.readAccount();
-  const marketFinalized = input.marketFinalized ?? (open.market ? await publicMarketFinalized(open.market) : null);
   if (!seen) {
+    // A matching signed order needs no public settlement lookup. A public
+    // timeout must never slow down booking a fill that is already visible.
+    const marketFinalized = input.marketFinalized ?? (open.market ? await publicMarketFinalized(open.market) : null);
     await input.custody.markUnknown(open.id);
     const classified = classifyDispatchedIntent({
       id: open.id, clientOrderId: open.client_order_id, state: open.state === "DISPATCHED" ? "DISPATCHED" : "UNKNOWN",
@@ -207,11 +227,13 @@ export async function recoverStrikePostgresDispatch(input: {
       currentMarket: input.currentMarket ?? null, heldMarket: held?.market ?? null, exchangeOrderPresent: false,
       marketFinalized: marketFinalized === true, positionFlat: !held, reservedMicros: String(account.reserved_micros),
     });
-    const reason = classified.proposedTerminal && String(account.reserved_micros) === "0" && String(open.reserved_micros ?? "0") === "0"
-      ? "ACK_ABSENT_AFTER_FINAL_SETTLEMENT" : "ACK_UNKNOWN";
+    const reason = open.exchange_order_id
+      ? (marketFinalized === true ? "RECONCILIATION_REQUIRED" : "RECONCILIATION_PENDING")
+      : classified.proposedTerminal && String(account.reserved_micros) === "0" && String(open.reserved_micros ?? "0") === "0"
+        ? "ACK_ABSENT_AFTER_FINAL_SETTLEMENT" : "ACK_UNKNOWN";
     const progress = await saveRecoveryProgress(input.custody.pool, input.custody.accountId, nextRecoveryProgress(previous, {
       intentId: open.id, clientOrderId: open.client_order_id, nowMs: input.nowMs, result: reason,
-      lookupResult: "AUTHORITATIVE_ABSENCE", classification,
+      lookupResult: open.exchange_order_id ? "RECEIPT_AWAITING_HISTORY" : "AUTHORITATIVE_ABSENCE", classification,
     }));
     return recoveryResult({
       authorized: true, evaluated: false, reserved: true, dispatched: true, submitted: false, reconciled: false,
@@ -224,11 +246,14 @@ export async function recoverStrikePostgresDispatch(input: {
   }
   if (!open.request || seen.request.clientOrderId !== open.client_order_id) throw new Error("strike_recovery_identity_mismatch");
   try {
+    requireProof(!open.exchange_order_id || seen.orderId === open.exchange_order_id,
+      "strike_receipt_order_mismatch");
     await input.custody.reconcile(exchangeSnap, now());
   } catch {
     const progress = await saveRecoveryProgress(input.custody.pool, input.custody.accountId, nextRecoveryProgress(previous, {
       intentId: open.id, clientOrderId: open.client_order_id, nowMs: input.nowMs, result: "RECONCILIATION_REQUIRED",
-      lookupResult: "ORDER_FOUND", classification: open.kind === "ENTRY" ? "CURRENT_UNRESOLVED_ENTRY" : "CURRENT_UNRESOLVED_EXIT",
+      lookupResult: open.exchange_order_id && seen.orderId !== open.exchange_order_id ? "RECEIPT_MISMATCH" : "ORDER_FOUND",
+      classification: open.kind === "ENTRY" ? "CURRENT_UNRESOLVED_ENTRY" : "CURRENT_UNRESOLVED_EXIT",
     }));
     return recoveryResult({
       authorized: true, evaluated: false, reserved: true, dispatched: true, submitted: false, reconciled: false,

@@ -2,7 +2,7 @@ import {createHash} from "node:crypto";
 import {attributeHistoryPage} from './historyBotAttribution';
 import {resolveHistorySession} from './historySessions';
 import {pool,type Pool} from "@workspace/db";
-import {parseLiveHistoryQuery,LiveHistoryRequestError,projectHistoryIntentBatchSql,recordedDecisionOutcomeSql} from "./liveHistoryReadModel";
+import {parseLiveHistoryQuery,LiveHistoryRequestError,projectHistoryIntentBatchSql,recordedDecisionOutcomeSql,strikeActivitySql} from "./liveHistoryReadModel";
 
 type Actor={subject:string;role:string|null};
 type Phase="decisions"|"intents";
@@ -36,7 +36,7 @@ const DECISIONS=`SELECT 'decision:'||d.id::text AS row_id,d.observed_at::text AS
  jsonb_build_object('decisionId',d.id,'stage',d.stage,'directSourceId',d.direct_source_id,
  'releaseSha',d.release_commit_sha,'policyHash',d.policy_hash,'policyRevision',d.policy_revision,
  'configuredStakeCents',d.configured_stake_cents,'allocationPreset',d.allocation_preset,
- 'strategyParameterHash',d.strategy_parameter_hash,'facts',d.facts,'recordedAt',d.recorded_at,'recordedOutcome',d.outcome) AS details
+ 'strategyParameterHash',d.strategy_parameter_hash,'facts',d.facts,'recordedAt',d.recorded_at,'recordedOutcome',d.outcome,'strikeActivity',${strikeActivitySql}) AS details
  FROM private.strata_live_decision_log_v1 d
  JOIN public.v13_production_account a ON a.id=d.execution_account_id AND a.owner_user_id=d.owner_user_id
  LEFT JOIN public.profiles p ON p.id=a.owner_user_id

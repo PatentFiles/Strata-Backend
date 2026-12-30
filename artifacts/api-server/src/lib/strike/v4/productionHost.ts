@@ -70,6 +70,7 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
       .then(exchange => exchange ? { exchange, identity: exchange.identity, readJson: exchange.readMarketJson } : null);
   return {
     now: () => clock(),
+    recoverySource: boundExchange,
     async accounts() {
       const scheduled = strikeScheduledAccounts();
       const activeKeys=new Set(scheduled.map(s=>s.ownerId+":"+s.accountId));
@@ -191,7 +192,16 @@ export function createProductionStrikeHost(_env: NodeJS.ProcessEnv = process.env
         ticker: market.ticker, openMs: market.openMs, closeMs: market.closeMs, targetUsd: market.targetUsd,
         nowMs: observedAt, ticks, book: market.book, bookReceivedMs: market.bookReceivedMs, seq: ++sequence,
       });
-      if (!built.ok) return refusal(built.reason, market, observedAt, "SNAPSHOT");
+      if (!built.ok) {
+        const missing = refusal(built.reason, market, observedAt, "SNAPSHOT");
+        // An absent offer suspends execution. The existing holding is still
+        // real, even when the pricing engine cannot build a two-sided frame.
+        if (held && held.market === market.ticker && built.reason === "BOOK_LIQUIDITY_UNAVAILABLE") {
+          missing.facts = { ...missing.facts, heldSide: held.side,
+            heldHundredths: held.quantity_hundredths, positionOpenAtCheck: true };
+        }
+        return missing;
+      }
       const accountRow = (await pool.query(`SELECT a.cash_micros::text, a.reserved_micros::text, a.execution_enabled, a.kill_switch,
           a.fee_artifact_digest, p.max_entry_stake_cents, p.max_entry_all_in_cents, p.policy_hash,
           (SELECT jsonb_build_object('market', i.market, 'side', i.side,

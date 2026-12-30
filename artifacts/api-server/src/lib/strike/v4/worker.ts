@@ -27,6 +27,9 @@ export type StrikeWorkerObservation =
 
 export type StrikeWorkerHost = {
   now(): number;
+  // Only used when market evidence is unavailable and a dispatched order
+  // already exists. No quote or strategy may be evaluated through this hook.
+  recoverySource?(account: StrikeWorkerAccount): Promise<{ exchange: Exchange; identity: Identity } | null>;
   accounts(): Promise<StrikeWorkerAccount[]>;
   custody(account: StrikeWorkerAccount): PostgresStrikeCustody;
   recoverAccount?(account: StrikeWorkerAccount, custody: PostgresStrikeCustody): Promise<{
@@ -135,6 +138,46 @@ async function record(account: StrikeWorkerAccount, input: {
   }
 }
 
+async function recordRecovery(account: StrikeWorkerAccount, custody: PostgresStrikeCustody,
+  host: StrikeWorkerHost, observation: {exchange: Exchange; identity: Identity}, env: NodeJS.ProcessEnv,
+  open: NonNullable<Awaited<ReturnType<PostgresStrikeCustody["unresolved"]>>>,
+  currentMarket: string | null, snapshot: Snapshot | null, valuation: Record<string, number | string>) {
+  const recovered = await recoverStrikePostgresDispatch({
+    custody, exchange: observation.exchange, identity: observation.identity, nowMs: host.now(), now: () => host.now(), env,
+    currentMarket: currentMarket,
+  });
+  const reason = recovered.reason;
+  const recoveryFacts = {
+    currentEvaluatedMarket: currentMarket,
+    recoveryMarket: recovered.recoveryMarket,
+    recoveryIntentId: recovered.intentId,
+    originalClientOrderId: recovered.clientOrderId,
+    originalIntentCreatedAtMs: recovered.createdAtMs,
+    originalStrategyId: open.decision?.strategyId ?? "legacy-unresolved-intent",
+    recoveryStatus: recovered.reason,
+    recoveryClassification: recovered.classification,
+    lastExchangeLookupAtMs: recovered.lastLookupAtMs,
+    exchangeLookupResult: recovered.lookupResult,
+    reservationAmountMicros: recovered.reservedMicros,
+    recoveryAttemptCount: recovered.attempts,
+    nextRetryAtMs: recovered.nextRetryAtMs,
+    executionRestriction: recovered.reason,
+    submittedOrdersAreRecovery: false,
+  };
+  await record(account, {
+    nowMs: host.now(), reason: "RECONCILIATION_PENDING", snapshot,
+    market: currentMarket ?? recovered.recoveryMarket, phase: "RECOVERING", evaluated: false, env, facts: { ...recoveryFacts, ...valuation },
+  });
+  if (!recovered.lookupSkipped) {
+    await record(account, {
+      nowMs: host.now(), reason, market: currentMarket ?? recovered.recoveryMarket, snapshot,
+      stage: "DISPATCH", intentId: recovered.intentId, phase: "RECOVERING", evaluated: true, env,
+      fillStatus: recovered.reconciled ? "RECONCILED" : "UNKNOWN", facts: recoveryFacts,
+    });
+  }
+  return reason;
+}
+
 /** One continuous cycle: recover, ingest, evaluate, reserve, dispatch, reconcile or settle.
  * Missing BRTI or books abstain. The same client order id is never resubmitted. */
 export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.ProcessEnv = process.env): Promise<{
@@ -190,6 +233,20 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
         nowMs: host.now(), reason, market: observation.market, facts: observation.facts,
         phase: reason === "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE" ? "RECOVERING" : "AWAITING_MARKET_DATA", evaluated: false, env,
       });
+      // A missing quote cannot authorize a new entry or exit. It must not
+      // strand a submitted order either. Preserve the refusal above and use
+      // the same account fence, attempt budget and signed lookups as usual.
+      if (host.recoverySource && ["BOOK_LIQUIDITY_UNAVAILABLE", "BOOK_UNAVAILABLE",
+        "MARKET_UNAVAILABLE", "MARKET_ROLLOVER_PENDING", "BRTI_STALE", "BRTI_UNAVAILABLE",
+        "WARMING_UP", "HISTORY_INCOMPLETE"].includes(reason)) {
+        const pending = await custody.unresolved();
+        if (pending && (pending.state === "DISPATCHED" || pending.state === "UNKNOWN") &&
+          !(await custody.ledger.readAccount()).kill_switch) {
+          const source = await host.recoverySource(account);
+          if (source) reason = await recordRecovery(account, custody, host, source, env, pending,
+            observation.market, null, { marketDataState: "UNAVAILABLE_DURING_RECOVERY", refusalReason: observation.reason });
+        }
+      }
       continue;
     }
     if (observation.marketFinal) {
@@ -251,39 +308,8 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
           evaluationAtMs:prepared.snapshot.market.settlement.nowMs,
         });
       } catch { valuation.marketDataState = "UNAVAILABLE_DURING_RECOVERY"; }
-      const recovered = await recoverStrikePostgresDispatch({
-        custody, exchange: observation.exchange, identity: observation.identity, nowMs: host.now(), now: () => host.now(), env,
-        currentMarket: currentMarket,
-      });
-      reason = recovered.reason;
-      const recoveryFacts = {
-        currentEvaluatedMarket: currentMarket,
-        recoveryMarket: recovered.recoveryMarket,
-        recoveryIntentId: recovered.intentId,
-        originalClientOrderId: recovered.clientOrderId,
-        originalIntentCreatedAtMs: recovered.createdAtMs,
-        originalStrategyId: open.decision?.strategyId ?? "legacy-unresolved-intent",
-        recoveryStatus: recovered.reason,
-        recoveryClassification: recovered.classification,
-        lastExchangeLookupAtMs: recovered.lastLookupAtMs,
-        exchangeLookupResult: recovered.lookupResult,
-        reservationAmountMicros: recovered.reservedMicros,
-        recoveryAttemptCount: recovered.attempts,
-        nextRetryAtMs: recovered.nextRetryAtMs,
-        executionRestriction: recovered.reason,
-        submittedOrdersAreRecovery: false,
-      };
-      await record(account, {
-        nowMs: host.now(), reason: "RECONCILIATION_PENDING", snapshot: prepared.snapshot,
-        market: currentMarket, phase: "RECOVERING", evaluated: false, env, facts: { ...recoveryFacts, ...valuation },
-      });
-      if (!recovered.lookupSkipped) {
-        await record(account, {
-          nowMs: host.now(), reason, market: currentMarket, snapshot: prepared.snapshot,
-          stage: "DISPATCH", intentId: recovered.intentId, phase: "RECOVERING", evaluated: true, env,
-          fillStatus: recovered.reconciled ? "RECONCILED" : "UNKNOWN", facts: recoveryFacts,
-        });
-      }
+      reason = await recordRecovery(account, custody, host, observation, env, open, currentMarket,
+        prepared.snapshot, valuation);
       continue;
     }
     const evaluationSnapshot = structuredClone(prepared.snapshot);
