@@ -96,3 +96,32 @@ export function championAccountingLosses(base:Settlement[],snapshot:Snapshot,pai
  }
  return additional.length?[...base,...additional]:base;
 }
+
+/** Only inside the caller's existing held transaction. A complete current
+ * history and immutable events must agree in BOTH directions. Never put
+ * archival rows into the exchange snapshot or the signed cash receipt. */
+export async function verifyChampionCashEvents(
+ db:RuntimeScopeDb,owner:string,account:string,refs:RetainedZeroFillOrder[],
+ snapshot:Snapshot,base:Settlement[],covered:boolean,checkTime:()=>number
+){
+ checkTime();
+ requireProof(process.env.STRATA_EXECUTION_RUNTIME_ROLE==='CHAMPION'&&covered===true&&refs.length>=2&&
+  snapshot.complete===true&&snapshot.authenticated===true&&snapshot.cashExact===true&&
+  snapshot.unexplainedCashActivity===false&&snapshot.positions.length===0&&snapshot.orders.every(o=>o.terminal===true),fail);
+ const {rows}=await db.query(`SELECT event_id,account_id,intent_id,kind,digest,payload,cash_delta_micros,pnl_micros,occurred_at
+  FROM public.v13_production_event WHERE account_id=$1 ORDER BY event_id LIMIT 3001 FOR SHARE`,[account]);
+ checkTime();
+ const actual=new Map(rows.map(r=>[r.event_id,r]));
+ requireProof(rows.length<=3000&&actual.size===rows.length&&rows.every(r=>r.account_id===account),fail);
+ const pairs=await readChampionLossPairs(db,owner,account,refs,rows);
+ checkTime();
+ const settlements=championAccountingLosses(base,snapshot,pairs);
+ const expected=[...snapshot.fills.map(v=>({key:'fill:'+v.id,kind:'FILL',value:v})),
+  ...settlements.map(v=>({key:'settlement:'+v.id,kind:'SETTLEMENT',value:v}))];
+ requireProof(expected.length===rows.length&&new Set(expected.map(x=>x.key)).size===rows.length,fail);
+ for(const {key,kind,value} of expected){
+  const row=actual.get(key);
+  requireProof(row&&row.kind===kind&&row.digest===digest(value)&&row.digest===digest(row.payload),fail);
+ }
+ checkTime();
+}

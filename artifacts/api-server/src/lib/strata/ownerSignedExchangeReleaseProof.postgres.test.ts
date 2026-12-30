@@ -82,3 +82,99 @@ test('owner signed diagnostic uses concurrent committed row revisions without lo
  await q("UPDATE private.kalshi_account_worker_lease SET state='owned'");const before=reads;assert.equal((await run()).ok,false);assert.equal(reads,before,'unsafe killed worker never loads exchange');
  }finally{reader.release();writer.release();await pool.end();}
 });
+
+import pg from 'pg';
+import {digest,type Snapshot,type Fill,type Settlement} from '../v13-production/types';
+import {reconciliationObservation} from '../v13-production/reconciliationObservation';
+import {readRetainedZeroFillOrders} from './retainedZeroFillOrderEvidence';
+import {verifyChampionCashEvents} from './championArchivedLoss';
+
+// Disposable server only. Keep fixture objects, synthetic data and role inside
+// one transaction. No production schema changes or exchange connections.
+test('restricted Champion cash reader verifies 111 events and 13 receipts without mutating signed evidence',async t=>{
+ const url=process.env.V13_DISPOSABLE_DATABASE_URL;
+ assert.ok(url&&url===process.env.DATABASE_URL&&/^postgresql:\/\/v13_test@127\.0\.0\.1:\d+\/v13_disposable_\d+$/.test(url));
+ const c=new pg.Client({connectionString:url});
+ await c.connect();
+ const role=process.env.STRATA_EXECUTION_RUNTIME_ROLE;
+ try{
+  await c.query(`BEGIN;
+   CREATE ROLE proof_cash_reader NOLOGIN NOSUPERUSER NOBYPASSRLS;
+   CREATE SCHEMA proof_cash;
+   SET LOCAL search_path=proof_cash,pg_catalog;
+   CREATE TABLE v13_production_account(id text PRIMARY KEY,owner_user_id uuid);
+   CREATE TABLE strata_owner_bot_selection(execution_account_id text,owner_user_id uuid,bot_id text);
+   CREATE TABLE v13_production_intent(id text,account_id text,kind text,market text,side text,decision jsonb,direct_source_id text);
+   CREATE TABLE v13_production_position(id text,account_id text,market text,side text,quantity_hundredths bigint,basis_micros bigint,realized_pnl_micros bigint);
+   CREATE TABLE v13_production_event(account_id text,event_id text PRIMARY KEY,intent_id text,kind text,digest text,
+    payload jsonb,cash_delta_micros bigint,pnl_micros bigint,occurred_at timestamptz);
+   CREATE TABLE v13_production_observation(account_id text,id text PRIMARY KEY,kind text,payload jsonb,digest text,observed_at timestamptz);
+   GRANT USAGE ON SCHEMA proof_cash TO proof_cash_reader;
+   GRANT SELECT ON ALL TABLES IN SCHEMA proof_cash TO proof_cash_reader;
+   GRANT UPDATE(event_id) ON v13_production_event TO proof_cash_reader;`);
+  const owner='11111111-1111-4111-8111-111111111111',account='cash-fixture',at=1800000000000;
+  const identity={subaccount:1,exchangeIndex:2,keyFingerprint:'b'.repeat(64)};
+  await c.query('INSERT INTO v13_production_account VALUES ($1,$2)',[account,owner]);
+  const snapshot:Snapshot={identity,observedAtMs:at,historyFromMs:0,complete:true,authenticated:true,
+   cashExact:true,cashMicros:'25000000',orders:[],fills:[],positions:[],settlements:[],unexplainedCashActivity:false};
+  const event=async(id:string,kind:string,value:Fill|Settlement,cash:number,pnl:number)=>{
+   await c.query('INSERT INTO v13_production_event VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+    [account,kind.toLowerCase()+':'+value.id,id,kind,digest(value),value,cash,pnl,new Date(value.occurredAtMs)]);
+  };
+  for(let i=0;i<31;i++){
+   const id='i'+i,market='KXBTC15M-TEST-'+i,n=i===0?1:i<=19?3:2;
+   const request={clientOrderId:'v13p-'+id,market,side:'YES',action:'BUY',limitMicros:450000,
+    contracts:n,reduceOnly:false,timeInForce:'IOC'} as const;
+   snapshot.orders.push({orderId:id,request,terminal:true,filledHundredths:String(n*100)});
+   for(let j=0;j<n;j++){
+    const f:Fill={id:id+'-'+j,orderId:id,clientOrderId:request.clientOrderId,market,side:'YES',action:'BUY',
+     priceMicros:450000,quantityHundredths:'100',grossMicros:'450000',feeMicros:'10000',occurredAtMs:at-5000+j};
+    snapshot.fills.push(f);await event(id,'FILL',f,-460000,0);
+   }
+   const s:Settlement={id:'s'+i,market,side:'YES',result:'NO',quantityHundredths:String(n*100),
+    payoutMicros:'0',feeMicros:'0',occurredAtMs:at-4000};
+   snapshot.settlements.push(s);await event(id,'SETTLEMENT',s,0,-460000*n);
+  }
+  assert.equal(snapshot.fills.length,80);
+  const intents:Record<string,unknown>[]=[];
+  for(let i=0;i<13;i++){
+   const id='z'+i,market='KXBTC15M-ZERO-'+i,request={clientOrderId:'v13p-'+id,market,side:'YES',action:'BUY',
+    limitMicros:450000,contracts:1,reduceOnly:false,timeInForce:'IOC'} as const;
+   const decision={identity},policyHash='c'.repeat(64),fee='d'.repeat(64);
+   intents.push({id,account_id:account,request,decision,market,kind:'ENTRY',state:'TERMINAL',terminal:true,side:'YES',
+    filled_hundredths:'0',reserved_micros:'0',cancel_attempted:false,parent_id:null,exchange_order_id:id,
+    client_order_id:request.clientOrderId,created_at:new Date(at-3000),dispatch_at:new Date(at-2800),
+    policy_hash:policyHash,fee_fingerprint:fee,capability_digest:digest({id,request,decision,policyHash,fee})});
+   const source=structuredClone(snapshot);source.observedAtMs=at-2000+i;
+   source.orders.push({orderId:id,request,filledHundredths:'0',terminal:true});
+   const summary=reconciliationObservation(source);
+   const payload={accountId:account,ownerId:owner,intentId:id,sourceObservationId:'source'+i,version:1,
+    authority:'OPERATOR_HISTORY_RECOVERY_ONLY',sourceObservationDigest:digest(summary),
+    sourceSnapshotDigest:summary.fullSnapshotDigest,snapshot:source,tradingAuthorized:false};
+   await c.query(`INSERT INTO v13_production_observation VALUES
+    ($1,$2,'RECONCILIATION',$3,$4,$5),($1,$6,'TERMINAL_ZERO_FILL_ARCHIVE_V1',$7,$8,$9)`,
+    [account,'source'+i,summary,digest(summary),new Date(source.observedAtMs+1),'receipt'+i,payload,digest(payload),new Date(at-100)]);
+  }
+  snapshot.settlements.shift();
+  const original=digest(snapshot);
+  await c.query('SET LOCAL ROLE proof_cash_reader');
+  process.env.STRATA_EXECUTION_RUNTIME_ROLE='CHAMPION';
+  const db={query:(sql:string,args?:unknown[])=>{
+   assert.match(sql,/^SELECT/);
+   return c.query(sql.replaceAll('public.','proof_cash.').replaceAll('private.','proof_cash.'),args);
+  }};
+  const start=performance.now();
+  const refs=await readRetainedZeroFillOrders(db,account,intents,true);
+  assert.equal(refs.length,13);
+  const deadline=()=>{const elapsed=performance.now()-start;assert.ok(elapsed<5000);return at+Math.floor(elapsed);};
+  await verifyChampionCashEvents(db,owner,account,refs,snapshot,snapshot.settlements,true,deadline);
+  t.diagnostic('synthetic locked projection in '+Math.ceil(performance.now()-start)+' ms');
+  assert.equal(digest(snapshot),original);
+  await assert.rejects(verifyChampionCashEvents(db,'22222222-2222-4222-8222-222222222222',account,refs,snapshot,snapshot.settlements,true,()=>at),/owner_scope/);
+  const changed=structuredClone(snapshot);changed.fills[0]!.feeMicros='0';
+  await assert.rejects(verifyChampionCashEvents(db,owner,account,refs,changed,changed.settlements,true,()=>at),/champion_archived_loss_unverified/);
+ }finally{
+  if(role===undefined)delete process.env.STRATA_EXECUTION_RUNTIME_ROLE;else process.env.STRATA_EXECUTION_RUNTIME_ROLE=role;
+  try{await c.query('ROLLBACK');}finally{await c.end();}
+ }
+});

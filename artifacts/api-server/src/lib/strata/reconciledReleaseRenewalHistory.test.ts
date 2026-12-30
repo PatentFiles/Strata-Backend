@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {digest} from '../v13-production/types';
-import {readChampionLossPairs,championAccountingLosses} from './championArchivedLoss';
+import {verifyChampionCashEvents,readChampionLossPairs,championAccountingLosses} from './championArchivedLoss';
 import type {RetainedZeroFillOrder} from './retainedZeroFillOrderEvidence';
 import {reconciliationObservation} from '../v13-production/reconciliationObservation';
 import {readReconciledReleaseRenewalHistory,verifyReconciledReleaseRenewalSnapshot as verify} from './reconciledReleaseRenewalHistory';
@@ -62,7 +62,7 @@ function losses(){
  const a=structuredClone(f.snapshot),b=structuredClone(a);a.observedAtMs-=1000;b.observedAtMs-=500;
  f.snapshot.settlements=[];
  const data={bot:null as string|null,sources:['one','two'],captures:[a,b],tamper:false};
- async function read(){
+ function accountingFixture(){
   const refs:RetainedZeroFillOrder[]=[];
   const rows=data.captures.map((s,i)=>{
    const source=data.sources[i]!,id='archive-'+i,intentId='zero-'+i;
@@ -73,14 +73,26 @@ function losses(){
   });
   const db={async query(sql:string,values?:unknown[]){
    assert.match(sql,/^SELECT/);assert.equal(values?.[0],account);
+   if(sql.includes('FROM public.v13_production_event WHERE')){
+    assert.match(sql,/account_id=\$1 ORDER BY event_id LIMIT 3001 FOR SHARE/);
+    return {rows:f.history.events};
+   }
    if(sql.includes('strata_owner_bot_selection')){
     assert.equal(values?.[1],owner);return {rows:[{id:account,position_bots:[],bot_id:data.bot}]};
    }
    assert.match(sql,/v13_production_observation/);return {rows};
   }};
+  return {refs,db};
+ }
+ async function read(){
+  const {db,refs}=accountingFixture();
   return readChampionLossPairs(db,owner,account,refs,f.history.events);
  }
- return {...f,data,read};
+ async function cash(covered=true,deadline=()=>f.snapshot.observedAtMs){
+  const {db,refs}=accountingFixture();
+  await verifyChampionCashEvents(db,owner,account,refs,f.snapshot,f.snapshot.settlements,covered,deadline);
+ }
+ return {...f,data,read,cash};
 }
 function check(name:string,run:(f:ReturnType<typeof losses>)=>Promise<void>){
  test(name,async t=>{
@@ -192,6 +204,39 @@ check('real history reader revalidates archive commitments under the final accou
  const final=await readReconciledReleaseRenewalHistory(db,account,owner,true);
  assert.equal(locked,true);assert.equal(first.reconciliationDigest,final.reconciliationDigest);
  assert.doesNotThrow(()=>verify(final,f.snapshot));
+ assert.ok(final.retainedZeroFillOrders);
+ const hook={async query(sql:string){
+  if(sql.includes('FROM public.v13_production_event WHERE'))return {rows:f.history.events};
+  return db.query(sql);
+ }};
+ await verifyChampionCashEvents(hook,owner,account,final.retainedZeroFillOrders,f.snapshot,[],true,()=>now);
  archives[0]!.payload.snapshot.settlements[0].result='YES';
  await assert.rejects(readReconciledReleaseRenewalHistory(db,account,owner,true));
+});
+
+check('locked cash verification reconciles an archived loss without adding to the signed snapshot',async f=>{
+ const before=digest(f.snapshot);
+ await f.cash();
+ assert.equal(digest(f.snapshot),before);
+ await assert.rejects(f.cash(false));
+});
+check('the original deadline is enforced on both sides of the archive read',async f=>{
+ for(const stop of [1,2,3,4]){
+  let calls=0;
+  await assert.rejects(f.cash(true,()=>{if(++calls===stop)throw Error('expired');return f.snapshot.observedAtMs;}),/expired/);
+ }
+});
+for(const [name,mutate] of [
+ ['unavailable archive',f=>f.data.captures.pop()],
+ ['unrelated runtime',f=>f.data.bot='strike-quantitative-v4'],
+ ['another owner',f=>f.history.events[0].account_id='not-the-owner'],
+ ['unaccounted ledger event',f=>f.history.events.push({...f.history.events[1],event_id:'settlement:extra'})],
+ ['contradictory current result',f=>f.snapshot.settlements=[{...f.settlement,result:'YES'}]],
+ ['unmatched current fill',f=>f.snapshot.fills.push({...f.fill,id:'another',market:'another'})],
+ ['changed P&L',f=>f.history.events[1].pnl_micros='1'],
+ ['changed current balance state',f=>f.snapshot.cashExact=false],
+ ['ambiguous record',f=>f.history.events.push(f.history.events[0])],
+ ['corrupt prior digest',f=>f.data.tamper=true],
+] as [string,(f:ReturnType<typeof losses>)=>unknown][])check('locked cash rejects '+name,async f=>{
+ mutate(f);await assert.rejects(f.cash());
 });

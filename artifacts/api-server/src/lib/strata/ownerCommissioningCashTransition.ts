@@ -1,3 +1,4 @@
+import {verifyChampionCashEvents} from './championArchivedLoss';
 import {commissioningCashProofRefusal} from './ownerCommissioningCashFailure';
 import {accountingSettlements} from './retainedZeroFillOrderEvidence';
 import {orderedOwnerReads} from './economicRecoveryReadBatch';
@@ -140,8 +141,14 @@ export async function commitCommissioningCashEvidence(owner:string,evidence:Matc
    ensure(prior.rows.length===1&&prior.rows[0].digest===digest(loss)&&digest(prior.rows[0].payload)===digest(loss)&&String(prior.rows[0].cash_delta_micros)==="0"&&String(prior.rows[0].pnl_micros)==="-1432200","commissioning_cash_event_history_mismatch");
   }
   const eventIds=[...snapshot.fills.map(f=>"fill:"+f.id),...settlements.map(s=>"settlement:"+s.id)].sort();
-  const recordedEvents=(await tx.query("SELECT event_id FROM public.v13_production_event WHERE account_id=$1 ORDER BY event_id FOR SHARE",[id])).rows.map(r=>String(r.event_id)).sort();
-  ensure(digest(eventIds)===digest(recordedEvents),"commissioning_cash_event_history_mismatch");
+  const refs=history.retainedZeroFillOrders;
+  if(process.env.STRATA_EXECUTION_RUNTIME_ROLE==='CHAMPION'&&refs&&refs.length>=2){
+   ensure(!evidence.initialFundingCandidate,"commissioning_cash_event_history_mismatch");
+   await verifyChampionCashEvents(tx,owner,id,refs,snapshot,settlements,evidence.feeds.historicalCoverageComplete===true,check);
+  }else{
+   const recordedEvents=(await tx.query("SELECT event_id FROM public.v13_production_event WHERE account_id=$1 ORDER BY event_id FOR SHARE",[id])).rows.map(r=>String(r.event_id)).sort();
+   ensure(digest(eventIds)===digest(recordedEvents),"commissioning_cash_event_history_mismatch");
+  }
   const ledger=new ProductionLedger(db,id);
   await ledger.assertConservation(tx,a);
   if(evidence.initialFundingCandidate){
