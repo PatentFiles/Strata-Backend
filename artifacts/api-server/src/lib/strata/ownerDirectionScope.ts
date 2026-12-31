@@ -101,6 +101,36 @@ export async function readDirectionLink(
   priorDigest?: string,
   continuation?: DirectionContinuation,
 ): Promise<DirectionLink | undefined> {
+  return lockedDirectionLink(db, scope, priorDigest, continuation);
+}
+
+type HistoricalIssuer = Readonly<{ custodyId: string; issuerSource: string }>;
+
+// Private integration callback only. Pins are server configuration, never
+// browser inputs. The result cannot be submitted as a direction permission.
+// The already committed preference is recomputed under the original lock.
+export async function compareRecordedDirection(
+  db: ArmDatabase, scope: Scope, issuer: HistoricalIssuer,
+) {
+  requireProof(!ownerArmFence() && !!issuer && hex(issuer.issuerSource) &&
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(issuer.custodyId), denied);
+  const session = authenticatedArmSession(scope.ownerId);
+  const link = await lockedDirectionLink(db, scope, undefined, undefined,
+    Object.freeze({ custodyId: issuer.custodyId, issuerSource: issuer.issuerSource }));
+  const current = authenticatedArmSession(scope.ownerId);
+  requireProof(link?.mode === "REVERSED" && current.digest === session.digest &&
+    current.expires === session.expires, denied);
+  return Object.freeze({ verifiedHistory: true, executionAuthority: "NONE",
+    tradingAuthorized: false, releaseAuthorized: false } as const);
+}
+
+async function lockedDirectionLink(
+  db: ArmDatabase,
+  scope: Scope,
+  priorDigest?: string,
+  continuation?: DirectionContinuation,
+  issuer?: HistoricalIssuer,
+): Promise<DirectionLink | undefined> {
   if (scope.botId !== V13_CHAMPION_PARAMETER_SET.id) {
     requireProof(!continuation, denied);
     return;
@@ -417,7 +447,37 @@ export async function readDirectionLink(
       commitment,
       executionAuthority: "NONE" as const,
     });
-    if (!fence)
+    if (issuer) {
+      requireProof(!fence && !continuation, denied);
+      const binding = digest([
+        "DIRECTION_RECEIPT_V1", commitment, session.digest, session.expires,
+        issuer.custodyId, release, issuer.issuerSource,
+      ]);
+      await tx.query(
+        "SELECT set_config('strata.direction_session',$1,true),set_config('strata.direction_receipt_binding',$2,true)",
+        [session.digest, binding],
+      );
+      const proof = await tx.query(
+        `SELECT decision_digest,observed_ms::text,deadline_ms::text FROM private.strata_direction_receipt_v1
+          WHERE review_id=$1 AND binding=$2 AND execution_authority IS FALSE
+            AND recorded_at<=clock_timestamp()
+            AND extract(epoch FROM recorded_at)*1000 >= observed_ms
+            AND extract(epoch FROM recorded_at)*1000 < deadline_ms
+            AND deadline_ms-observed_ms BETWEEN 1 AND 5000`,
+        [row.review_id, binding],
+      );
+      const receipt = proof.rows[0];
+      const observed = Number(receipt?.observed_ms);
+      // A witness cannot move the observation time. Verify it against the
+      // immutable V2 confirmation, even when the binding and amounts match.
+      requireProof(proof.rows.length === 1 && receipt && hex(receipt.decision_digest) &&
+        Number.isSafeInteger(observed) && observed > 0 &&
+        Number(receipt.deadline_ms) === Math.min(observed + 5000, session.expires, r.expiresAt) &&
+        row.evidence_digest === digest([
+          "STOPPED_DIRECTION_CONFIRMATION_V2", receipt.decision_digest, session.digest,
+          session.expires, observed, r.reviewedAt, r.expiresAt, row.review_id,
+        ]), "direction_receipt_scope_changed");
+    } else if (!fence)
       originals.set(
         link,
         Object.freeze({
