@@ -1,6 +1,7 @@
 import {canonical,digest,requireProof,type Request,type Snapshot} from '../v13-production/types';
 import {requestQuantityHundredths} from '../v13-production/requestQuantity';
 import {reconciliationObservation} from '../v13-production/reconciliationObservation';
+import type {StrikeZeroSource} from './strikeZeroFillHistory';
 
 type Row=Record<string,unknown>;
 type Query={query(sql:string,args?:unknown[]):Promise<{rows:Row[]}>};
@@ -120,17 +121,28 @@ export async function readRetainedZeroFillOrders(db:Query,accountId:string,inten
  * identity disagreement is a contradiction, not an excuse to hide the row.
  * Absent proven historical zero-fill orders do not change cash or positions.
  */
-export function currentExpectedHistoryRequests(history:{expectedRequests:Request[];reviewedZeros?:ReviewedZero[];retainedZeroFillOrders?:RetainedZeroFillOrder[]},snapshot:Snapshot):Request[]{
- const archives=[...(history.retainedZeroFillOrders??[]),...(history.reviewedZeros??[])];
+export function currentExpectedHistoryRequests(history:{expectedRequests:Request[];reviewedZeros?:ReviewedZero[];retainedZeroFillOrders?:RetainedZeroFillOrder[];strikeZeroSources?:StrikeZeroSource[]},snapshot:Snapshot):Request[]{
+ const sources=history.strikeZeroSources??[];
+ const archives=[...(history.retainedZeroFillOrders??[]),...(history.reviewedZeros??[]),...sources];
  if(!archives.length)return history.expectedRequests;
  requireProof(snapshot.complete&&snapshot.authenticated&&snapshot.cashExact&&!snapshot.unexplainedCashActivity,FAIL);
+ if(sources.length){
+  const clients=new Map(history.expectedRequests.map(r=>[r.clientOrderId,r]));
+  requireProof(snapshot.historyFromMs===0 && clients.size===history.expectedRequests.length &&
+   new Set(snapshot.orders.map(o=>o.orderId)).size===snapshot.orders.length &&
+   new Set(snapshot.orders.map(o=>o.request.clientOrderId)).size===snapshot.orders.length &&
+   snapshot.orders.every(o=>canonical(clients.get(o.request.clientOrderId))===canonical(o.request)),FAIL);
+ }
  const omitted=new Set<string>();
  for(const p of archives){
   const expected=history.expectedRequests.filter(r=>r.clientOrderId===p.clientOrderId);
   requireProof(expected.length===1&&digest(expected[0])===p.requestDigest&&snapshot.observedAtMs>=p.sourceObservedAtMs,FAIL);
   requireProof(!snapshot.fills.some(f=>f.clientOrderId===p.clientOrderId||f.orderId===p.orderId),FAIL);
   const present=snapshot.orders.filter(o=>o.orderId===p.orderId||o.request.clientOrderId===p.clientOrderId);
-  if(!present.length){omitted.add(p.clientOrderId);continue;}
+  if(!present.length){
+   if("identityDigest" in p)requireProof(p.identityDigest===digest(snapshot.identity),FAIL);
+   omitted.add(p.clientOrderId);continue;
+  }
   requireProof(present.length===1&&present[0]!.orderId===p.orderId&&present[0]!.terminal===true&&
    present[0]!.filledHundredths==='0'&&digest(present[0]!.request)===p.requestDigest,FAIL);
  }
