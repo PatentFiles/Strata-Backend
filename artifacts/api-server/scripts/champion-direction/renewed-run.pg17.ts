@@ -341,4 +341,6 @@ export function verifyRenewalCase(
   console.log(
     "PASS substituted verification identity, duplicate comparison and retained completion refused",
   );
+  // Shape fixture only. No issuer handle can escape the stopped callback.
+  return {pin,view,receipt,identity,observed};
 }

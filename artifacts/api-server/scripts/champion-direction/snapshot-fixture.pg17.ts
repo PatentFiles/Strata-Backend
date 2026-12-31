@@ -751,6 +751,9 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   await operator.query("ROLLBACK");
   const journal = readFileSync("docs/qualification/direction-receipt-disabled.review.sql","utf8");
   await operator.query(journal);
+  const runSchema=readFileSync("docs/qualification/direction-run-check.review.sql","utf8");
+  await operator.query(runSchema);
+  assert.equal((await root.query("SELECT rolcanlogin FROM pg_roles WHERE rolname='strata_direction_run_witness'")).rows[0].rolcanlogin,false);
   assert.equal((await root.query("SELECT rolcanlogin FROM pg_roles WHERE rolname='strata_direction_recorder'")).rows[0].rolcanlogin,false);
   assert.deepEqual(await beforeRows(),beforeInstall);
   operator.release();await managed.end();
@@ -758,6 +761,8 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   // Only the disposable socket database can simulate a distinct probe connection.
   assert.equal((await root.query("SELECT current_setting('listen_addresses')='' AND inet_server_addr() IS NULL AND session_user='supabase_admin' AS isolated")).rows[0].isolated,true);
   await root.query("ALTER ROLE strata_direction_probe LOGIN; ALTER ROLE strata_direction_recorder LOGIN");
+  // Test only. The proposed installation leaves this role unable to log in.
+  await root.query("ALTER ROLE strata_direction_run_witness LOGIN");
   const recorder = db("strata_direction_recorder");
   await assert.rejects(recorder.query("SELECT * FROM private.strata_direction_receipt_v1"),{code:"42501"});
   await assert.rejects(recorder.query("DELETE FROM private.strata_direction_receipt_v1"),{code:"42501"});
@@ -872,6 +877,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
 
   // Verify a second synthetic private request. No bearer is relayed by the API.
   let comparedOnce = false;
+  let trial:ReturnType<typeof verifyRenewalCase> | undefined;
   const runPrivate = async (override: any = {}) => {
     const token = await new SignJWT({
       aal: override.aal ?? "aal2",
@@ -915,7 +921,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
         if (override.exercise) override.exercise(match, () => response.emit("close"));
         if (override.bound === captured[0] && !comparedOnce) {
           assert.ok(stored);
-          verifyRenewalCase(data,match,p,heldRelease,release,b.issuerSourceDigest,custody,stored);
+          trial=verifyRenewalCase(data,match,p,heldRelease,release,b.issuerSourceDigest,custody,stored);
           comparedOnce = true;
         }
       },override.pool ?? observer, override.scope ?? scope, data,
@@ -1050,7 +1056,9 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   const armFence=async()=>{
     const reader=await runtime.connect();
     try {
-      await reader.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      // Match the production lock order. No writes, always roll back.
+      await reader.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      assert.equal((await reader.query("SELECT id FROM public.v13_production_account WHERE id=$1 AND owner_user_id=$2::uuid FOR SHARE",[account,first])).rowCount,1);
       await assertChampionDirectionDormant(reader,first,account,true);
     } finally {await reader.query("ROLLBACK");reader.release(true)}
   };
@@ -1259,6 +1267,318 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   assert.deepEqual(await history(),historyOnly);
   const { beginOwnerArm,beginPreparedStart }=await import("../../src/lib/strata/ownerArmStore");
   const requestId="00000000-0000-4000-8000-000000000019";
+  // Check the real lease SELECT against a synthetic, explicitly disabled
+  // account. This never invokes the supervisor, creates a grant or changes
+  // the original financial policy.
+  await root.query(`ALTER TABLE private.strata_owner_arm_attempt ADD COLUMN release_commit_sha text,
+    ADD COLUMN final_policy_hash text, ADD COLUMN updated_at timestamptz, ADD COLUMN expires_at timestamptz, ADD COLUMN final_stake_cents integer, ADD COLUMN final_key_fingerprint text;
+    ALTER TABLE private.kalshi_account_worker_lease ADD COLUMN holder_id text,
+      ADD COLUMN heartbeat_at timestamptz`);
+  const accountBefore=(await beforeRows())[0]!;
+  const witness=db("strata_direction_run_witness");
+  const {compareDirectionCheck,checkDirectionWorker}=
+    await import("../../src/lib/strata/directionRunCheck");
+  // The past match never supplies a current decision. Prepare synthetic test
+  // records only in the disposable socket database, with submission disabled.
+  const example=trial!;
+  const held=example.pin;
+  const gate=await import("../../src/lib/strata/directionRunCheck");
+  const fresh=()=> {
+    const issuedAt=Date.now();
+    const record={...example.receipt,issuedAt};
+    const decision={record,recordDigest:digest(record),revoked:false,superseded:false};
+    const checked={
+      start:{phase:"STARTING" as const,requestId:held.runId,ownerId:first,accountId:account,sha:release,epoch:held.epoch},
+      stoppedProof:bound.input,decision,current:example.identity,issuerSource:b.issuerSourceDigest,
+      sessionDigest:bound.sessionDigest,ownerSessionExpires:bound.sessionExpires,
+      selectedRevision:record.selectionRevision,predecessor:initialInput.predecessor,
+      currentClass:initialInput.classDecision,priorPolicy:p,storedPolicy:stored!.row,
+      custodyId:custody,custodyExpires:issuedAt+60000,issuedAt,
+    };
+    return {checked,observation:{...example.observed,observedAtMs:issuedAt,expiresAtMs:issuedAt+15000}};
+  };
+  // Re-enter the authenticated middleware for the private service. Its
+  // independent fixture record is not reconstructed from the API claim.
+  const {attestStarting}=await import("../../src/direct-review/attestStarting");
+  type Attest=import("../../src/direct-review/attestStarting").CompareStarting;
+  const privateCall=(v:ReturnType<typeof fresh>,client=witness,sid=session1,
+     change="none",privateScope:import("../../src/direct-review/config").IssuerScope=scope):Attest=>async (claim,signal)=>{
+    let reads=0;
+    const own=async()=>{
+      const x=v.checked.decision.record;
+      const live=await runtime.query(`SELECT floor(extract(epoch FROM expires_at)*1000)::bigint::text AS cutoff
+        FROM private.strata_owner_arm_attempt WHERE request_id=$1 AND state='STARTING'`,[x.request]);
+      if(live.rows.length!==1)throw Error("unavailable");
+      const admissionDeadline=Math.min(Number(live.rows[0].cutoff),x.issuedAt+5000,
+        v.checked.custodyExpires,x.sessionExpires,v.observation.expiresAtMs);
+      return Object.freeze({
+        admissionDeadline,request:x.request,account:x.account,owner:x.owner,epoch:x.epoch,
+        review:x.review,revision:x.revision,statementDigest:digest(x),policyHash:x.policyHash,
+        issuedAt:x.issuedAt,custodyExpires:v.checked.custodyExpires,custody:x.custody,
+        session:x.session,sessionExpires:x.sessionExpires,release:x.release,issuerSource:x.issuerSource,
+        ...(change==="late" && ++reads===2?{revision:x.revision+1}:{}),
+      });
+    };
+    return authenticatedRead(()=>attestStarting(client,privateScope,claim,own,signal),sid);
+  };
+  const startCheck=(v:ReturnType<typeof fresh>,abort=new AbortController().signal,
+    privateCompare=privateCall(v))=>
+    gate.recordStartingComparison(runtime,privateCompare,v.checked,v.observation,abort);
+  const denial=/direction_witness_refused|champion_direction_run_check_changed|owner_arm_current_session_required|champion_direction_run_binding_unverified/;
+  const stopped=fresh();
+  await assert.rejects(startCheck(stopped),denial);
+  await assert.rejects(authenticatedRead(()=>startCheck(stopped)),denial);
+  console.log("PASS no run comparison while stopped and no reuse after the original session closes");
+  await root.query("UPDATE public.v13_production_account SET owner_control_epoch=$1 WHERE id=$2 AND kill_switch AND NOT execution_enabled",[held.epoch,account]);
+  await root.query(`INSERT INTO private.strata_owner_arm_attempt(execution_account_id,owner_user_id,state,control_epoch,request_id,release_commit_sha,final_stake_cents,final_key_fingerprint,final_policy_hash,updated_at,expires_at)
+    VALUES($1,$2,'STARTING',$3,$4,$5,$6,$7,$8,clock_timestamp(),clock_timestamp()+interval '60 seconds')`,
+    [account,first,held.epoch,held.runId,release,stake,held.credentialFingerprint,p.policyHash]);
+  // Prevent timestamp rounding from silently widening the issuance interval.
+  await root.query("SELECT pg_sleep(0.003)");
+  const freshRun=fresh();
+  await assert.rejects(authenticatedRead(()=>startCheck(stopped)),denial);
+  await assert.rejects(authenticatedRead(()=>startCheck(freshRun),session2),denial);
+  await assert.rejects(authenticatedRead(()=>startCheck(freshRun,AbortSignal.abort())),denial);
+  for(const invalid of [{holder:held.holder},{token:held.token},{executionAuthority:"LIVE"},{unexpected:null}]) {
+    const changed=fresh();
+    Object.assign(changed.checked.decision.record,invalid);
+    changed.checked.decision.recordDigest=digest(changed.checked.decision.record);
+    await assert.rejects(authenticatedRead(()=>startCheck(changed)),denial);
+  }
+  console.log("PASS rehashed future holder, fencing token, authority and unrecognized input refused before claim");
+  const expired=fresh();
+  expired.checked.issuedAt-=5001;
+  expired.checked.decision.record.issuedAt=expired.checked.issuedAt;
+  expired.checked.decision.recordDigest=digest(expired.checked.decision.record);
+  await assert.rejects(authenticatedRead(()=>startCheck(expired)),denial);
+  const altered=fresh();
+  altered.checked.decision.record.allInCents=2000;
+  altered.checked.decision.recordDigest=digest(altered.checked.decision.record);
+  await assert.rejects(authenticatedRead(()=>startCheck(altered)),denial);
+  const alteredRelease=fresh();
+  alteredRelease.checked.start.sha=heldRelease;
+  await assert.rejects(authenticatedRead(()=>startCheck(alteredRelease)),denial);
+  const staleRun=fresh();
+  staleRun.checked.start.epoch=String(BigInt(held.epoch)+1n);
+  await assert.rejects(authenticatedRead(()=>startCheck(staleRun)),denial);
+  const revoked=fresh();
+  revoked.checked.decision.revoked=true;
+  await assert.rejects(authenticatedRead(()=>startCheck(revoked)),denial);
+  const shiftedBot=async (check:()=>Promise<unknown>)=>{
+    await root.query("INSERT INTO private.strata_owner_bot_selection VALUES ($1,$2,9,'another',NULL,NULL,NULL)",[account,first]);
+    try { await assert.rejects(check,denial); }
+    finally { await root.query("DELETE FROM private.strata_owner_bot_selection WHERE execution_account_id=$1 AND revision=9",[account]); }
+  };
+  await shiftedBot(()=>authenticatedRead(()=>startCheck(freshRun)));
+  const changedScope=Object.freeze({...scope,custodyId:second});
+  const privateCheck=(port:Attest)=>authenticatedRead(()=>startCheck(freshRun,new AbortController().signal,port));
+  for(const port of [privateCall(freshRun,witness,session2),privateCall(freshRun,witness,session1,"late"),
+     privateCall(freshRun,witness,session1,"none",changedScope),privateCall(freshRun,runtime)])
+    await assert.rejects(privateCheck(port),denial);
+  await root.query("GRANT SELECT ON private.strata_direction_run_check_v1 TO strata_direction_run_witness");
+  try {await assert.rejects(privateCheck(privateCall(freshRun)),denial);}
+  finally {await root.query("REVOKE SELECT ON private.strata_direction_run_check_v1 FROM strata_direction_run_witness");}
+  console.log("PASS second AAL2 context required, changed custody, late decision change, runtime login and excess read privilege denied");
+  const broken=Object.create(witness);
+  broken.connect=async()=>{throw Error("private_database_error_must_be_redacted")};
+  await assert.rejects(privateCheck(privateCall(freshRun,broken)),/^Error: champion_direction_run_check_changed$/);
+  await assert.rejects(privateCheck(async()=>{throw Error("unknown_after_remote_handoff")}),/direction_record_outcome_unknown/);
+  const short=fresh();
+  short.observation.expiresAtMs=short.checked.issuedAt+100;
+  const latePort:Attest=async(claim,signal)=>{
+    await new Promise(done=>setTimeout(done,110));
+    return privateCall(short)(claim,signal);
+  };
+  await assert.rejects(authenticatedRead(()=>startCheck(short,new AbortController().signal,latePort)),denial);
+  console.log("PASS short observation expiry, hidden connection error and unknown remote outcome refused without retry");
+  const gone=new AbortController();
+  const early=await witness.connect();
+  const oldConnect=Object.create(witness);
+  oldConnect.connect=async()=>{gone.abort();return early};
+  await assert.rejects(authenticatedRead(()=>gate.recordStartingComparison(
+    runtime,privateCall(freshRun,oldConnect),freshRun.checked,freshRun.observation,gone.signal)),denial);
+  assert.equal((await root.query("SELECT count(*)::int AS n FROM private.strata_direction_run_check_v1")).rows[0].n,0);
+  console.log("PASS previous epoch, replaced session, cancellation, late clock, late disconnect, changed stake, release, revocation refused before append");
+  const sealed={pin:held,view:example.view,decision:freshRun.checked.decision};
+
+  await assert.rejects(runtime.query("SELECT id FROM private.strata_direct_review_custody_v1"),{code:"42501"});
+  await assert.rejects(witness.query("SELECT matched FROM private.strata_direction_slot_matches_v1"),{code:"42501"});
+  const emptySlot=await runtime.query("SELECT * FROM private.strata_direction_slot_matches_v1");
+  assert.deepEqual(emptySlot.rows,[{matched:false}]);
+  console.log("CASE restricted run storage");
+  const checkDenied=/champion_direction_run_check_changed/;
+  const {selectEntry}=await import("../../src/lib/v13-production/championDirection");
+  const crossing=(dir:"UP"|"DOWN"="UP",cls:"SCOUT"|"CONFIRM"="CONFIRM")=>{
+    const pin=held, tick=Date.now(), offer=5100, opposite=5000, market="KXBTC15M-TEST-000";
+    const up = dir === "UP",
+      buffer = (cls === "CONFIRM" ? 20 : 10) * (up ? 1 : -1);
+    const y = up ? offer : opposite,
+      n = up ? opposite : offer;
+    const s: Parameters<typeof selectEntry>[1] = {
+      account_id: account,
+      owner_user_id: first,
+      evaluation_source: "direct_simulation_v1",
+      execution_environment: "SIMULATION",
+      strategy_parameter_set_id: p.strategyParameterSetId,
+      strategy_parameter_hash: p.strategyParameterHash,
+      worker_pin: {
+        releaseSha: release,
+        holderId: pin.holder,
+        fencingToken: pin.token,
+        credentialFingerprint: pin.credentialFingerprint,
+      },
+      id: "obs-1",
+      market_ticker: market,
+      crossing_key: market + ":first",
+      entry_policy_version: V13_ENTRY_POLICY_VERSION,
+      evaluated_at: new Date(tick).toISOString(),
+      original_oldest_ms: tick - 300,
+      market_open_ms: tick-4000,
+      market_close_ms: tick+896000,
+      btc_price: 50000 + buffer,
+      target: 50000,
+      signed_buffer: buffer,
+      velocity: up ? 26 : -26,
+      previous_side: up ? "DOWN" : "UP",
+      up_offer: y / 10000,
+      down_offer: n / 10000,
+      entry_offer: offer / 10000,
+      signal: cls,
+      direction: dir,
+      qualifying_trigger: true,
+      fresh_cross: true,
+      crossing_consumed: true,
+      position_was_open: false,
+      feed_freshness: "current",
+      btc_provider_age_ms: 100,
+      btc_receive_age_ms: 75,
+      market_age_ms: 300,
+      direct_quote_evidence: {
+        timestampAuthority: "LOCAL_RECEIPT_ONLY",
+        started: tick - 50,
+        headers: tick - 25,
+        completed: tick - 10,
+        yesBid: 10000 - n,
+        noBid: 10000 - y,
+        digest: "d".repeat(64),
+        normalizedBookDigest: "f".repeat(64),
+      },
+    };
+      return {s,choice:selectEntry(pin,s,tick)};
+  };
+  const mapped=await runtime.query(`WITH cases AS (
+    SELECT m,d,sig,cap,CASE WHEN (m='REVERSED')=(d='DOWN') THEN 'YES' ELSE 'NO' END side
+    FROM (VALUES ('ORIGINAL'),('REVERSED')) modes(m)
+    CROSS JOIN (VALUES ('UP'),('DOWN')) directions(d)
+    CROSS JOIN (VALUES ('SCOUT',5200),('CONFIRM',5300)) classes(sig,cap))
+    SELECT count(*)::int AS cases, bool_and(private.strata_direction_side_matches_v1(m,d,side,sig,cap,cap)
+      AND NOT private.strata_direction_side_matches_v1(m,d,CASE side WHEN 'YES' THEN 'NO' ELSE 'YES' END,sig,cap,cap)
+      AND NOT private.strata_direction_side_matches_v1(m,d,side,sig,cap+1,cap)
+      AND NOT private.strata_direction_side_matches_v1(m,d,side,sig,cap,cap+1)
+      AND NOT private.strata_direction_side_matches_v1(NULL,d,side,sig,cap,cap)) AS ok FROM cases`);
+  assert.deepEqual(mapped.rows,[{cases:8,ok:true}]);
+  console.log("PASS SQL 8 mappings, both classes, wrong side, invalid cap, over cap and missing mode denied");
+  await root.query(`CREATE TABLE public.v13_production_observation(id text primary key,account_id text,kind text,payload jsonb,digest text);
+    GRANT SELECT ON public.v13_production_observation TO strata_api_runtime`);
+  const validateStored=async (live=false,d=sealed.decision, pin=sealed.pin) => {
+    const reader=await runtime.connect();
+    try {
+      await reader.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      if(!live) return await compareDirectionCheck(reader,pin,sealed.view,d,stored!.row);
+      const {s,choice}=crossing();
+      return await checkDirectionWorker(reader,pin,sealed.view,d,stored!.row,s,choice);
+    } finally {await reader.query("ROLLBACK");reader.release(true);}
+  };
+  await assert.rejects(validateStored(),checkDenied);
+  await assert.rejects(witness.query("SELECT * FROM private.strata_direction_run_check_v1"),{code:"42501"});
+  await assert.rejects(witness.query("DELETE FROM private.strata_direction_run_check_v1"),{code:"42501"});
+  await assert.rejects(runtime.query("INSERT INTO private.strata_direction_run_check_v1 DEFAULT VALUES"),{code:"42501"});
+  console.log("CASE fresh STARTING session");
+  const comparedRun=await authenticatedRead(()=>startCheck(freshRun));
+  assert.deepEqual(comparedRun,{matched:true,executionAuthority:"NONE",tradingAuthorized:false});
+  await assert.rejects(authenticatedRead(()=>startCheck(freshRun)),denial);
+  console.log("PASS fresh authenticated STARTING check committed exactly once, no holder or token supplied");
+  await witness.end();
+  assert.equal((await runtime.query("SELECT * FROM private.strata_direction_run_check_v1")).rowCount,0);
+  console.log("CASE scoped readback");
+  const comparison={matched:true,executionAuthority:"NONE",tradingAuthorized:false};
+  assert.deepEqual(await validateStored(),comparison);
+  await assert.rejects(validateStored(true),checkDenied);
+  console.log("PASS $5 PostgreSQL run comparison, separate insert-only witness, missing evidence, replay, API write and unscoped reads denied. Worker refuses absent live run");
+  await root.query("UPDATE private.strata_direct_review_custody_v1 SET revoked_at=clock_timestamp() WHERE id=$1",[custody]);
+  try {await assert.rejects(validateStored(),checkDenied);}
+  finally {await root.query("UPDATE private.strata_direct_review_custody_v1 SET revoked_at=NULL WHERE id=$1",[custody]);}
+  await root.query("UPDATE private.strata_direct_review_custody_v1 SET service_binding=$1 WHERE id=$2",[{...b,issuerSourceDigest:"1".repeat(64)},custody]);
+  try {await assert.rejects(validateStored(),checkDenied);}
+  finally {await root.query("UPDATE private.strata_direct_review_custody_v1 SET service_binding=$1 WHERE id=$2",[b,custody]);}
+  assert.deepEqual(await validateStored(),comparison);
+  console.log("PASS one boolean service match, raw custody denied, unscoped false, changed issuer and revoked slot refused");
+  for (const edit of [{revoked:true},{superseded:true},{recordDigest:"0".repeat(64)}])
+    await assert.rejects(validateStored(false,{...sealed.decision,...edit}),checkDenied);
+  for (const edit of [{epoch:"41"},{runId:second},{ownerId:second},{accountId:"other"},
+    {revision:sealed.pin.revision+1},{directionRevision:sealed.pin.directionRevision+1},
+    {stakeCents:2000},{releaseSha:heldRelease}])
+    await assert.rejects(validateStored(false,sealed.decision,{...sealed.pin,...edit}),checkDenied);
+  await root.query("UPDATE public.strata_configured_stake SET revision=revision+1");
+  try {await assert.rejects(validateStored(),checkDenied);}
+  finally {await root.query("UPDATE public.strata_configured_stake SET revision=revision-1");}
+  assert.deepEqual(await validateStored(),comparison);
+  console.log("PASS altered owner, account, epoch, run, release, stake, direction, digest, revocation, supersession and independently changed stake revision refused");
+
+  const {compareDirectionLease}=await import("../../src/lib/strata/directionRunCheck");
+  const leaseTest=async (pin=sealed.pin) => {
+    const reader=await runtime.connect();
+    try {
+      await reader.query("BEGIN");
+      await reader.query("SELECT id FROM public.v13_production_account WHERE id=$1 FOR SHARE",[account]);
+      return await compareDirectionLease(reader,pin);
+    } finally {await reader.query("ROLLBACK");reader.release(true);}
+  };
+  await assert.rejects(leaseTest(),checkDenied);
+  await root.query("UPDATE private.strata_owner_arm_attempt SET state='STARTED' WHERE request_id=$1 AND state='STARTING'",[held.runId]);
+  await root.query(`UPDATE private.kalshi_account_worker_lease SET state='owned',arm_requested=true,
+    holder_id=$1,fencing_token=$2,heartbeat_at=clock_timestamp() WHERE execution_account_id=$3`,
+    [sealed.pin.holder,sealed.pin.token,account]);
+  try {
+    assert.deepEqual(await leaseTest(),{accountEnabled:false,executionAuthority:"NONE"});
+    await assert.rejects(validateStored(true),checkDenied);
+    const claimed=async (dir:"UP"|"DOWN"="UP",wrong=false,cls:"SCOUT"|"CONFIRM"="CONFIRM")=>{
+      const tx=await runtime.connect();
+      try {
+        await tx.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+        const {s,choice}=crossing(dir,cls);
+        const evaluated=wrong?{...choice,side:choice.side==="YES"?"NO" as const:"YES" as const}:choice;
+        return await gate.checkClaimedDirection(tx,held,sealed.view,sealed.decision,stored!.row,s,evaluated,Date.now());
+      } finally {await tx.query("ROLLBACK");tx.release(true);}
+    };
+    await assert.rejects(claimed(),checkDenied);
+    await root.query(`WITH v AS (SELECT jsonb_build_object('request',$1::text,'epoch',$2::text,'owner',$3::text,
+      'release',$4::text,'decision',$5::text,'firstFence',$6::text,'holder',encode(sha256(convert_to($7::text,'UTF8')),'hex')) AS j)
+      INSERT INTO public.v13_production_observation SELECT 'direct-run-claim:'||$1::text,$8,'DIRECT_OWNER_RUN_CLAIM_V2',j,
+        encode(sha256(convert_to(j::text,'UTF8')),'hex') FROM v`,
+      [held.runId,held.epoch,first,release,held.ownerDecision,held.token,held.holder,account]);
+    for(const dir of ["UP","DOWN"] as const) {
+      assert.deepEqual(await claimed(dir),{accountEnabled:false,executionAuthority:"NONE"});
+      await assert.rejects(claimed(dir,true),checkDenied);
+    }
+    await assert.rejects(validateStored(true),checkDenied);
+    await shiftedBot(()=>claimed());
+    await assert.rejects(claimed("UP",false,"SCOUT"),checkDenied);
+    console.log("PASS changed bot before append and after claim refused, CONFIRM terms cannot authorize SCOUT");
+    await root.query("UPDATE public.v13_production_observation SET digest=repeat('0',64)");
+    await assert.rejects(claimed(),checkDenied);
+    console.log("PASS claimed $5 reversed UP + DOWN compared against original claim, forged side, missing and corrupt claim denied, execution still disabled");
+    for (const edited of [{runId:second},{token:"22"},{holder:"unrelated"},{stakeCents:2000},{epoch:"9"},{releaseSha:heldRelease}])
+      await assert.rejects(leaseTest({...sealed.pin,...edited}),checkDenied);
+    await root.query("UPDATE private.kalshi_account_worker_lease SET heartbeat_at=clock_timestamp()-interval '16 seconds'");
+    await assert.rejects(leaseTest(),checkDenied);
+  } finally {
+    await root.query("DELETE FROM private.strata_owner_arm_attempt WHERE request_id=$1",[sealed.pin.runId]);
+    await root.query("UPDATE private.kalshi_account_worker_lease SET state='released',arm_requested=false,holder_id=NULL,fencing_token=NULL,heartbeat_at=NULL WHERE execution_account_id=$1",[account]);
+    await root.query("UPDATE public.v13_production_account SET owner_control_epoch=$1 WHERE id=$2",[initialInput.epoch,account]);
+  }
+  assert.deepEqual((await beforeRows())[0],accountBefore);
+  console.log("PASS synthetic worker lease at 500 cents, account remains disabled, wrong request, token, holder, amount, epoch, release and stale heartbeat refused");
   const before=await beforeRows();
   const noGrant=/champion_direction_separate_authority_required/;
   await assert.rejects(authenticatedRead(()=>beginOwnerArm({
@@ -1301,9 +1621,65 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   console.log("PASS latest choice in different authenticated session supersedes prior evidence, Original restored at 500 cents");
   await assert.rejects(history(),/owner_arm_direction_scope_changed/);
   assert.equal(await countReceipts(),1);
-  console.log("PASS switching to Original supersedes the record without deleting it");
+  await assert.rejects(validateStored(),checkDenied);
+  assert.equal((await root.query("SELECT count(*)::int AS n FROM private.strata_direction_run_check_v1 WHERE execution_authority IS FALSE")).rows[0].n,1);
+  console.log("PASS switching to Original invalidates the run comparison and preserves the independent record");
   await armFence();
   console.log("PASS Original clears only the separate direction refusal, no ARM or START");
+  // Deliberately install a stale reference ONLY in this disposable database.
+  // The most recent preference is Original. Both the account and hold now
+  // identify a legitimate-looking reversed successor with the same dollar limit.
+  assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED,"true");
+  assert.equal((await root.query("SELECT inet_server_addr() IS NULL AS isolated")).rows[0].isolated,true);
+  const saved = (await beforeRows())[0]!;
+  assert.equal(await reread(),undefined);
+  const successor = stored!.policy;
+  assert.equal(successor.championDirectionMode,REVERSED);
+  assert.equal(successor.maxEntryAllInCents,stake);
+  await root.query(`ALTER TABLE public.v13_live_money_policy
+    ADD COLUMN champion_direction_mode text, ADD COLUMN champion_direction_revision integer`);
+  assert.equal((await root.query(`INSERT INTO public.v13_live_money_policy
+    SELECT * FROM private.fixture_direction_policy WHERE id=$1`,[successor.id])).rowCount,1);
+  const setFixturePolicy = async (id:string, hold:Record<string,unknown>) => {
+    const changed = await root.query(`UPDATE public.v13_production_account
+      SET policy_id=$1,owner_held_policy=$2::jsonb WHERE id=$3 AND owner_user_id=$4::uuid
+      AND execution_enabled IS FALSE AND kill_switch IS TRUE`,[id,hold,account,first]);
+    assert.equal(changed.rowCount,1);
+  };
+  const originalHold = saved.account.owner_held_policy;
+  const refused = /owner_arm_direction_scope_changed/;
+  const refuseStale = async () => {
+    const frozen=await beforeRows();
+    await assert.rejects(reread(),refused);
+    await assert.rejects(authenticatedRead(()=>beginOwnerArm({
+      owner:first,account,requestId,scopeDigest:"f".repeat(64),sha:release,
+      expectedEpoch:initialInput.epoch,
+    },runtime),session2),refused);
+    await assert.rejects(authenticatedRead(()=>beginPreparedStart(first,requestId,release,runtime),session2),refused);
+    assert.deepEqual(await beforeRows(),frozen);
+  };
+  await setFixturePolicy(successor.id,{...originalHold,policyId:successor.id,policyHash:successor.policyHash});
+  await refuseStale();
+  console.log("PASS Original plus persisted reversed policy refused at readback, ARM and START without mutation");
+  await setFixturePolicy(p.id,{...originalHold,policyHash:successor.policyHash});
+  await refuseStale();
+  await setFixturePolicy(p.id,originalHold);
+  await root.query("UPDATE public.v13_live_money_policy SET champion_direction_revision=1 WHERE id=$1",[p.id]);
+  await refuseStale();
+  await root.query(`UPDATE public.v13_live_money_policy SET champion_direction_revision=NULL,
+    max_quote_age_ms=max_quote_age_ms-1 WHERE id=$1`,[p.id]);
+  await refuseStale();
+  console.log("PASS stale hold, partial direction and tampered terms refused at all three checks");
+  await root.query("UPDATE public.v13_live_money_policy SET max_quote_age_ms=$2 WHERE id=$1",[p.id,p.maxQuoteAgeMs]);
+  const clean=(await beforeRows())[0]!;
+  assert.deepEqual(clean.account,saved.account);
+  assert.deepEqual(clean.stake,saved.stake);
+  assert.deepEqual(clean.lease,saved.lease);
+  assert.deepEqual(clean.policy,{...saved.policy,champion_direction_revision:null,champion_direction_mode:null});
+  assert.equal(await reread(),undefined);
+  await armFence();
+  assert.equal(await countReceipts(),1);
+  console.log("PASS verified Original financial anchor restored in fixture, same amount, stake revision, lease, history");
   await observer.end();await priorService.end();
   assert.equal(
     (
