@@ -58,7 +58,13 @@ CREATE TABLE private.strata_direction_run_check_v1 (
   mode text NOT NULL DEFAULT 'REVERSED' CHECK(mode='REVERSED'),
   statement_digest text NOT NULL UNIQUE CHECK(statement_digest~'^[0-9a-f]{64}$'),
   policy_hash text NOT NULL CHECK(policy_hash~'^[0-9a-f]{64}$'),
-  issued_ms bigint NOT NULL CHECK(issued_ms>0),
+  -- Only the independently compared direction delta. The one approved
+  -- financial policy remains in its original account-scoped relation.
+  parent_policy_id text NOT NULL CHECK(parent_policy_id ~ '^class-v2-[0-9a-f]{40}-[0-9a-f]{64}$'),
+  parent_hash text NOT NULL CHECK(parent_hash ~ '^[0-9a-f]{64}$' AND parent_hash<>policy_hash),
+  projection_id text NOT NULL CHECK(projection_id ~ '^class-v2-[0-9a-f]{40}-[0-9a-f]{64}$' AND projection_id<>parent_policy_id),
+  projection_ms bigint NOT NULL CHECK(projection_ms>0),
+  issued_ms bigint NOT NULL CHECK(issued_ms>=projection_ms),
   expires_ms bigint NOT NULL CHECK(expires_ms>issued_ms),
   admission_deadline_ms bigint NOT NULL CHECK(admission_deadline_ms>issued_ms AND admission_deadline_ms<=least(expires_ms,issued_ms+5000)),
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -81,7 +87,8 @@ BEGIN
   EXECUTE format('REVOKE ALL ON private.strata_direction_run_check_v1 FROM %I',recipient);
  END LOOP;
 END $acl$;
-GRANT INSERT(request_id,execution_account_id,owner_user_id,epoch,review_id,revision,statement_digest,policy_hash,issued_ms,expires_ms,admission_deadline_ms)
+GRANT INSERT(request_id,execution_account_id,owner_user_id,epoch,review_id,revision,statement_digest,policy_hash,issued_ms,expires_ms,admission_deadline_ms,
+ parent_policy_id,parent_hash,projection_id,projection_ms)
  ON private.strata_direction_run_check_v1 TO strata_direction_run_witness;
 CREATE POLICY issuer_append ON private.strata_direction_run_check_v1
  FOR INSERT TO strata_direction_run_witness WITH CHECK (
@@ -160,4 +167,128 @@ BEGIN
  OR has_schema_privilege('strata_direction_slot_match','private','CREATE')
  THEN RAISE EXCEPTION 'direction_run_access_drift'; END IF;
 END $post$;
+-- Independent STARTING read. Only the issuer's separate reader can see the
+-- two deadlines, for the authenticated review and request in this transaction.
+-- No base table, fingerprint, owner, amount or ability to append is exposed.
+CREATE ROLE strata_direction_pending_owner NOLOGIN NOINHERIT NOREPLICATION
+ NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+CREATE ROLE strata_direction_pending_reader NOLOGIN NOINHERIT NOREPLICATION
+ NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE CONNECTION LIMIT 1;
+GRANT USAGE ON SCHEMA private TO strata_direction_pending_owner,strata_direction_pending_reader;
+GRANT USAGE ON SCHEMA public TO strata_direction_pending_owner;
+GRANT SELECT(request_id,owner_user_id,execution_account_id,control_epoch,state,updated_at,
+ release_commit_sha,final_stake_cents,final_policy_hash,final_key_fingerprint,expires_at)
+ ON private.strata_owner_arm_attempt TO strata_direction_pending_owner;
+GRANT SELECT(review_id,execution_account_id,owner_user_id,session_digest,mode,direction_revision)
+ ON private.strata_champion_direction_review TO strata_direction_pending_owner;
+GRANT SELECT(review_id,execution_account_id,owner_user_id,mode,direction_revision,confirmed_at,
+ execution_authority,evidence_digest) ON private.strata_champion_direction_choice TO strata_direction_pending_owner;
+GRANT SELECT(id,owner_user_id,account_id,configured_at,valid_until,revoked_at,service_binding,
+ execution_fingerprint,verification_fingerprint) ON private.strata_direct_review_custody_v1 TO strata_direction_pending_owner;
+GRANT SELECT(execution_account_id,configured_stake_cents,revision,risk_preset_id,
+ risk_preset_revision,risk_capital_cents) ON public.strata_configured_stake TO strata_direction_pending_owner;
+GRANT SELECT(id,owner_user_id,policy_id,owner_control_epoch,key_fingerprint,reserved_micros,blocked_reason)
+ ON public.v13_production_account TO strata_direction_pending_owner;
+GRANT SELECT(execution_account_id,owner_user_id,state,arm_requested,account_kill,credential_fingerprint)
+ ON private.kalshi_account_worker_lease TO strata_direction_pending_owner;
+DO $pending_rls$
+DECLARE item record;
+BEGIN
+ FOR item IN SELECT * FROM (VALUES
+   ('private.strata_owner_arm_attempt'::regclass,'execution_account_id'),
+   ('private.strata_champion_direction_review'::regclass,'execution_account_id'),
+   ('private.strata_champion_direction_choice'::regclass,'execution_account_id'),
+   ('private.strata_direct_review_custody_v1'::regclass,'account_id'),
+   ('public.strata_configured_stake'::regclass,'execution_account_id'),
+   ('public.v13_production_account'::regclass,'id'),
+   ('private.kalshi_account_worker_lease'::regclass,'execution_account_id')
+ ) t(rel,account_key) LOOP
+  IF NOT EXISTS (SELECT FROM pg_class c WHERE c.oid=item.rel AND c.relowner=current_user::regrole
+         AND c.relrowsecurity AND c.relkind='r' AND c.relpersistence='p') THEN
+    RAISE EXCEPTION 'direction_pending_rls_required';
+  END IF;
+  EXECUTE format('CREATE POLICY pending_scope_v1 ON %s FOR SELECT TO strata_direction_pending_owner
+   USING (%I::text=current_setting(''strata.dp_account'',true))', item.rel,item.account_key);
+ END LOOP;
+END $pending_rls$;
+CREATE VIEW private.strata_direction_pending_v1 WITH (security_barrier=true) AS
+ SELECT floor(extract(epoch FROM t.expires_at)*1000)::bigint AS request_ms,
+        floor(extract(epoch FROM k.valid_until)*1000)::bigint AS custody_ms
+ FROM private.strata_owner_arm_attempt t
+ JOIN public.v13_production_account a ON a.id=t.execution_account_id AND a.owner_user_id=t.owner_user_id
+ JOIN private.kalshi_account_worker_lease l ON l.execution_account_id=a.id AND l.owner_user_id=a.owner_user_id
+ JOIN public.strata_configured_stake s ON s.execution_account_id=a.id
+ JOIN private.strata_champion_direction_choice c ON c.execution_account_id=a.id AND c.owner_user_id=a.owner_user_id
+ JOIN private.strata_champion_direction_review d ON d.execution_account_id=a.id AND d.owner_user_id=a.owner_user_id
+   AND d.review_id=c.review_id AND d.mode=c.mode AND d.direction_revision=c.direction_revision
+ JOIN private.strata_direct_review_custody_v1 k ON k.owner_user_id=a.owner_user_id AND k.account_id=a.id
+ CROSS JOIN LATERAL (SELECT current_setting('strata.dp_match',true)::jsonb AS v) z
+ WHERE current_user=session_user AND session_user='strata_direction_pending_reader'
+ AND current_setting('role')='none' AND current_setting('row_security')='on'
+ AND current_setting('transaction_read_only')='on' AND current_setting('transaction_isolation')='read committed'
+ AND current_setting('session_replication_role')='origin' AND NOT pg_is_in_recovery()
+ AND t.request_id::text=v->>'request' AND t.owner_user_id::text=v->>'owner'
+ AND a.id=current_setting('strata.dp_account',true) AND t.state='STARTING'
+ AND t.control_epoch::text=v->>'epoch' AND t.control_epoch=a.owner_control_epoch
+ AND t.final_policy_hash=v->>'parent' AND a.policy_id=v->>'parentId'
+ AND t.final_key_fingerprint=a.key_fingerprint AND a.key_fingerprint=v->>'execution'
+ AND t.release_commit_sha=v->>'release' AND t.final_stake_cents=s.configured_stake_cents
+ AND t.expires_at>clock_timestamp() AND isfinite(t.expires_at)
+ AND a.reserved_micros=0 AND a.blocked_reason IS NULL
+ AND l.state='released' AND l.arm_requested IS FALSE AND l.account_kill IS FALSE
+ AND l.credential_fingerprint=a.key_fingerprint
+ AND s.configured_stake_cents::text=v->>'amount' AND s.revision::text=v->>'stakeRevision'
+ AND s.risk_capital_cents=s.configured_stake_cents AND s.risk_preset_revision=1
+ AND s.risk_preset_id='strata-cash-all-in-no-loss-v1'
+ AND c.execution_authority IS FALSE AND c.mode='REVERSED' AND c.review_id=v->>'review'
+ AND c.direction_revision::text=v->>'revision' AND c.evidence_digest=v->>'confirmation'
+ AND d.session_digest=v->>'session' AND c.confirmed_at<=t.updated_at
+ AND extract(epoch FROM t.updated_at)*1000<=(v->>'issuedAt')::bigint
+ AND (v->>'issuedAt')::bigint <= extract(epoch FROM clock_timestamp())*1000
+ AND extract(epoch FROM clock_timestamp())*1000 < (v->>'issuedAt')::bigint+5000
+ AND k.id::text=v->>'custody' AND k.revoked_at IS NULL AND k.configured_at<=c.confirmed_at
+ AND k.valid_until>clock_timestamp() AND isfinite(k.valid_until)
+ AND k.execution_fingerprint=a.key_fingerprint AND k.verification_fingerprint=v->>'verification'
+ AND k.service_binding=v->'binding' AND k.service_binding->>'issuerRevision'=t.release_commit_sha
+ AND NOT EXISTS(SELECT FROM private.strata_owner_arm_attempt x WHERE x.execution_account_id=a.id
+    AND (x.control_epoch IS NULL OR x.control_epoch>t.control_epoch OR
+       (x.control_epoch=t.control_epoch AND x.request_id IS DISTINCT FROM t.request_id)))
+ AND NOT EXISTS(SELECT FROM private.strata_champion_direction_choice n
+    WHERE n.execution_account_id=a.id AND n.direction_revision>c.direction_revision)
+ AND NOT EXISTS(SELECT FROM private.strata_direct_review_custody_v1 o
+    WHERE o.account_id=a.id AND o.revoked_at IS NULL AND o.id IS DISTINCT FROM k.id);
+REVOKE ALL ON private.strata_direction_pending_v1 FROM PUBLIC;
+DO $pending_acl$
+DECLARE target name;
+BEGIN
+ FOR target IN SELECT DISTINCT r.rolname FROM pg_class t CROSS JOIN LATERAL aclexplode(t.relacl) p
+ JOIN pg_roles r ON r.oid=p.grantee
+ WHERE t.oid='private.strata_direction_pending_v1'::regclass AND p.grantee<>t.relowner
+ LOOP
+  EXECUTE format('REVOKE ALL ON private.strata_direction_pending_v1 FROM %I',target);
+ END LOOP;
+END $pending_acl$;
+GRANT SELECT ON private.strata_direction_pending_v1 TO strata_direction_pending_reader;
+GRANT CREATE ON SCHEMA private TO strata_direction_pending_owner;
+GRANT strata_direction_pending_owner TO postgres WITH SET TRUE, INHERIT FALSE GRANTED BY postgres;
+ALTER VIEW private.strata_direction_pending_v1 OWNER TO strata_direction_pending_owner;
+REVOKE strata_direction_pending_owner FROM postgres GRANTED BY postgres;
+REVOKE CREATE ON SCHEMA private FROM strata_direction_pending_owner;
+DO $pending_post$
+BEGIN
+ IF EXISTS (SELECT FROM pg_roles WHERE rolname IN ('strata_direction_pending_reader','strata_direction_pending_owner')
+   AND (rolcanlogin OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication OR rolinherit
+      OR has_schema_privilege(oid,'private','CREATE')))
+   OR EXISTS(SELECT FROM pg_auth_members WHERE member IN ('strata_direction_pending_reader'::regrole,'strata_direction_pending_owner'::regrole)
+     OR (roleid IN ('strata_direction_pending_reader'::regrole,'strata_direction_pending_owner'::regrole)
+       AND (member<>'postgres'::regrole OR set_option OR inherit_option)))
+   OR EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+    WHERE n.nspname IN ('private','public','auth') AND c.relkind IN ('r','p','m','f','v')
+    AND (has_any_column_privilege('strata_direction_pending_reader',c.oid,'INSERT,UPDATE,REFERENCES') OR
+      has_table_privilege('strata_direction_pending_reader',c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN') OR
+      (c.oid<>'private.strata_direction_pending_v1'::regclass AND has_any_column_privilege('strata_direction_pending_reader',c.oid,'SELECT'))))
+   OR has_any_column_privilege('strata_api_runtime','private.strata_direction_pending_v1','SELECT')
+   OR has_any_column_privilege('strata_direction_run_witness','private.strata_direction_pending_v1','SELECT')
+ THEN RAISE EXCEPTION 'direction_pending_access_drift'; END IF;
+END $pending_post$;
 COMMIT;

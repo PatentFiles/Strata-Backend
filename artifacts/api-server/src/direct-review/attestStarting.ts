@@ -1,3 +1,4 @@
+import { readStartingDirection, type PrivateStartRead } from "./readStartingDirection";
 import type { Pool } from "pg";
 import type { IssuerScope } from "./config";
 import { authenticatedArmSession } from "../lib/strata/supabaseAuth";
@@ -41,7 +42,8 @@ const profile = `SELECT current_user=session_user AND session_user='strata_direc
        WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
        AND has_column_privilege(session_user,c.oid,a.attnum,'INSERT')) =
           ARRAY['admission_deadline_ms','epoch','execution_account_id','expires_ms','issued_ms','owner_user_id',
-            'policy_hash','request_id','review_id','revision','statement_digest']) AS ok`;
+            'parent_hash','parent_policy_id','policy_hash','projection_id','projection_ms',
+            'request_id','review_id','revision','statement_digest']) AS ok`;
 
 export type StartStatement = Readonly<{
   owner: string;
@@ -58,6 +60,10 @@ export type StartStatement = Readonly<{
   custodyExpires: number;
   statementDigest: string;
   policyHash: string;
+  parentPolicyId: string;
+  parentHash: string;
+  projectionId: string;
+  projectionMs: number;
   issuedAt: number;
   admissionDeadline: number;
 }>;
@@ -77,7 +83,7 @@ export async function attestStarting(
   pool: Pool,
   scope: IssuerScope,
   claim: StartStatement,
-  readCurrent: () => Promise<StartStatement>,
+  privateRead: PrivateStartRead,
   signal: AbortSignal,
 ) {
   let sent = false,
@@ -117,13 +123,20 @@ export async function attestStarting(
           Number.isSafeInteger(claim.issuedAt) &&
           Number.isSafeInteger(claim.custodyExpires) &&
           /^[a-f0-9]{64}$/.test(claim.statementDigest) &&
+          /^class-v2-[a-f0-9]{40}-[a-f0-9]{64}$/.test(claim.parentPolicyId) &&
+          /^[a-f0-9]{64}$/.test(claim.parentHash) && claim.parentHash !== claim.policyHash &&
+          /^class-v2-[a-f0-9]{40}-[a-f0-9]{64}$/.test(claim.projectionId) &&
+          claim.projectionId.startsWith("class-v2-" + b.issuerRevision + "-") &&
+          claim.projectionId !== claim.parentPolicyId && Number.isSafeInteger(claim.projectionMs) &&
+          claim.projectionMs > 0 && claim.projectionMs <= claim.issuedAt &&
           /^[a-f0-9]{64}$/.test(claim.policyHash),
         refused,
       );
     };
     const same = async () => {
       active();
-      const current = await readCurrent();
+      requireProof(privateRead.pool !== pool, refused);
+      const current = await readStartingDirection(privateRead,scope,signal);
       active();
       requireProof(
         current !== claim &&
@@ -145,8 +158,9 @@ export async function attestStarting(
       active();
       const inserted = await writer.query(
         `INSERT INTO private.strata_direction_run_check_v1
-      (request_id,execution_account_id,owner_user_id,epoch,review_id,revision,statement_digest,policy_hash,issued_ms,expires_ms,admission_deadline_ms)
-      VALUES ($1::uuid,$2,$3::uuid,$4::bigint,$5,$6::int,$7,$8,$9::bigint,$10::bigint,$11::bigint)`,
+      (request_id,execution_account_id,owner_user_id,epoch,review_id,revision,statement_digest,policy_hash,issued_ms,expires_ms,admission_deadline_ms,
+       parent_policy_id,parent_hash,projection_id,projection_ms)
+      VALUES ($1::uuid,$2,$3::uuid,$4::bigint,$5,$6::int,$7,$8,$9::bigint,$10::bigint,$11::bigint,$12,$13,$14,$15::bigint)`,
         [
           claim.request,
           claim.account,
@@ -159,6 +173,10 @@ export async function attestStarting(
           claim.issuedAt,
           Math.min(claim.custodyExpires, claim.sessionExpires),
           deadline,
+          claim.parentPolicyId,
+          claim.parentHash,
+          claim.projectionId,
+          claim.projectionMs,
         ],
       );
       requireProof(inserted.rowCount === 1, refused);

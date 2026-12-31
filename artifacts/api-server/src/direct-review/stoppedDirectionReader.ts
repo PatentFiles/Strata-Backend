@@ -9,7 +9,7 @@ import { digest } from "../lib/v13-production/types";
 
 import { directionPins, verifyDirectionCatalog } from "./directionProbeProfile";
 const expectedViews = Object.keys(directionPins.views).sort();
-const readSQL = 'SELECT private.strata_direction_probe_v2($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS matched';
+const readSQL = 'SELECT private.strata_direction_probe_v3($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS matched';
 export async function inspectStoppedPreference(
   db: Pool, issuer: IssuerScope, proof: ConfirmedDirection, signal: AbortSignal,
   pins: Readonly<{ body: string; views: Record<string,string> }>,

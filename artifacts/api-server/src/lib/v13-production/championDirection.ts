@@ -162,6 +162,33 @@ export type LockedView = Readonly<{
 }>;
 /** Both PREPARE and FINAL call this with independently loaded current values. */
 export function assertScoped(pin: DirectionPin, view: LockedView) {
+  assertDirectionTerms(pin,view,view.policy);
+}
+
+// A projected direction can never take the place of the held financial
+// policy. Require the exact predecessor and a direction-only projection.
+// This validator returns no capability and is not a live dispatch route.
+export function assertComparedScope(
+  pin: DirectionPin, view: LockedView, financial: Readonly<V13ApprovedLiveMoneyPolicy>,
+) {
+  const p=view.policy;
+  requireProof(pin.mode===REVERSED && financial!==p &&
+    financial.championDirectionMode==null && financial.championDirectionRevision==null &&
+    hash(financial.policyHash) && financial.policyHash!==pin.policyHash &&
+    computeV13LiveMoneyPolicyHash(financial)===financial.policyHash &&
+    financial.id===p.supersedesPolicyId && financial.id!==p.id &&
+    p.id.startsWith("class-v2-"+pin.releaseSha+"-") &&
+    p.version===financial.version+1 && Number.isSafeInteger(p.version) &&
+    p.approvedAt instanceof Date && financial.approvedAt instanceof Date &&
+    p.approvedAt.getTime()>=financial.approvedAt.getTime() &&
+    computeV13LiveMoneyPolicyHash({...financial,id:p.id,version:p.version,
+      supersedesPolicyId:financial.id,approvedAt:p.approvedAt,
+      championDirectionMode:pin.mode,championDirectionRevision:pin.directionRevision})===pin.policyHash,fail);
+  assertDirectionTerms(pin,view,financial);
+}
+function assertDirectionTerms(
+  pin: DirectionPin, view: LockedView, financial: Readonly<V13ApprovedLiveMoneyPolicy>,
+) {
   const p = view.policy,
     c = view.terms,
     amount = pin.stakeCents;
@@ -177,9 +204,9 @@ export function assertScoped(pin: DirectionPin, view: LockedView) {
       p.policyHash === pin.policyHash &&
       hash(pin.policyHash) &&
       computeV13LiveMoneyPolicyHash(p) === pin.policyHash &&
-      view.holdPolicyHash === p.policyHash &&
+      view.holdPolicyHash === financial.policyHash &&
       p.entryLimitSource === CLASS_IOC_V2 &&
-      matchesClassPolicy(c, p) &&
+      matchesClassPolicy(c, financial) &&
       c.approvedCashCents === amount &&
       p.id === pin.policyId &&
       p.maxEntryStakeCents === amount &&

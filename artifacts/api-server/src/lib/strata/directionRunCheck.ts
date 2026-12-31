@@ -6,7 +6,7 @@ import { currentDirectAccountRoundingEvidence } from "./directAccountRoundingEvi
 import { controlledRunRules, policyDigest } from "./directRoundingReviewEvidence";
 import { createHash } from "node:crypto";
 import {
-  assertScoped,
+  assertComparedScope,
   REVERSED,
   selectEntry,
   type DirectionPin,
@@ -367,6 +367,10 @@ export async function recordStartingComparison(
         revision: c.directionRevision,
         statementDigest: proofDigest,
         policyHash: next.policyHash,
+        parentPolicyId: prior.id,
+        parentHash: c.predecessor,
+        projectionId: next.id,
+        projectionMs: next.approvedAt!.getTime(),
         issuedAt: checked.issuedAt,
         custodyExpires: checked.custodyExpires,
         custody: checked.custodyId,
@@ -403,6 +407,48 @@ export async function recordStartingComparison(
   }
 }
 
+async function readComparedProjection(tx:ArmQuery,pin:DirectionPin,statement:string) {
+  // These settings only narrow the row security predicates. The issuer-only
+  // writer, the independent digest and the locked financial anchor are mandatory.
+  await tx.query(`SELECT set_config('strata.direction_owner',$1,true),
+    set_config('strata.direction_request',$2,true),set_config('strata.direction_statement',$3,true)`,
+    [pin.ownerId,pin.runId,statement]);
+  const {rows}=await tx.query(`
+    SELECT to_jsonb(p) AS base,d.projection_id, d.projection_ms::text,d.revision,
+           d.policy_hash, c.mode
+    FROM public.v13_production_account a
+    JOIN public.v13_live_money_policy p ON p.execution_account_id=a.id AND p.id=a.policy_id
+    JOIN private.strata_direction_run_check_v1 d
+      ON d.execution_account_id=a.id AND d.owner_user_id=a.owner_user_id
+      AND d.parent_policy_id=p.id AND d.parent_hash=p.policy_hash
+    JOIN private.strata_champion_direction_choice c
+      ON c.execution_account_id=a.id AND c.owner_user_id=a.owner_user_id
+      AND c.direction_revision=d.revision AND c.review_id=d.review_id AND c.mode=d.mode
+    WHERE a.id=$1 AND a.owner_user_id=$2::uuid AND a.owner_control_epoch=d.epoch
+      AND a.key_fingerprint=$3 AND current_setting('transaction_isolation')='read committed'
+      AND current_setting('row_security')='on'
+      AND p.state='APPROVED' AND p.approved_by=$2::uuid::text AND p.created_by=p.approved_by
+      AND d.request_id=$4::uuid AND d.statement_digest=$5 AND d.epoch=$6::bigint
+      AND d.policy_hash=$7 AND d.projection_id=$8 AND d.revision=$9::int
+      AND d.mode='REVERSED' AND d.execution_authority IS FALSE AND c.execution_authority IS FALSE
+      AND d.projection_ms>=floor(extract(epoch FROM p.approved_at)*1000)
+      AND d.projection_ms<=d.issued_ms AND d.issued_ms<=extract(epoch FROM d.recorded_at)*1000
+      AND extract(epoch FROM clock_timestamp())*1000<d.expires_ms
+    FOR SHARE OF a,p`,
+    [pin.accountId,pin.ownerId,pin.credentialFingerprint,pin.runId,statement,pin.epoch,
+      pin.policyHash,pin.policyId,pin.directionRevision]);
+  const x=rows.length===1 ? rows[0] : undefined;
+  requireProof(x && x.base && typeof x.base==="object" && !Array.isArray(x.base) &&
+    x.mode==="REVERSED" && x.revision===pin.directionRevision &&
+    Number.isSafeInteger(Number(x.projection_ms)),rejected);
+  const base=x.base as Record<string,unknown>;
+  requireProof(typeof base.version==="number" && Number.isSafeInteger(base.version)
+    && base.champion_direction_mode==null && base.champion_direction_revision==null,rejected);
+  return Object.freeze({...base, supersedes_policy_id:base.id, version:base.version+1,
+    id:x.projection_id, policy_hash:x.policy_hash,approved_at:new Date(Number(x.projection_ms)),
+    champion_direction_revision:x.revision,champion_direction_mode:REVERSED});
+}
+
 // Compare a fresh snapshot with the immutable evidence. This check alone does
 // not establish an active lease. The financial anchor stays in place, even
 // when a distinct direction projection is bound to this particular run.
@@ -411,7 +457,6 @@ export async function compareDirectionCheck(
   pin: DirectionPin,
   view: LockedView,
   decision: Decision,
-  stored: Record<string, unknown>,
 ) {
   const r = decision.record as Record<string, unknown>;
   requireProof(
@@ -443,16 +488,20 @@ export async function compareDirectionCheck(
       Date.now() < r.sessionExpires,
     rejected,
   );
+  // Read the immutable financial policy, the issuer's comparison and the
+  // chosen revision in the same locked transaction. A caller cannot substitute
+  // a policy row. The projection never becomes the account's active policy.
+  const stored = await readComparedProjection(tx,pin,decision.recordDigest);
   const next = approvedDirectionFromRow(stored, pin);
   requireProof(
     next &&
       next.supersedesPolicyId &&
       next.approvedAt &&
       next.policyHash === pin.policyHash &&
+      typeof r.issuedAt === 'number' && next.approvedAt.getTime()<=r.issuedAt &&
       computeV13LiveMoneyPolicyHash(next) === pin.policyHash,
     rejected,
   );
-  assertScoped(pin, view);
   const lock = await tx.query(
     `SELECT id FROM public.v13_production_account
     WHERE id=$1 AND owner_user_id=$2::uuid AND key_fingerprint=$3
@@ -478,6 +527,13 @@ export async function compareDirectionCheck(
       }) === pin.policyHash,
     rejected,
   );
+  // The input is the locked financial view. The direction identity comes
+  // from the independent comparison above, never from a caller's policy row.
+  requireProof(view.policy.id===prior.id && view.policy.policyHash===prior.policyHash &&
+    computeV13LiveMoneyPolicyHash(view.policy)===prior.policyHash &&
+    view.holdPolicyHash===prior.policyHash && view.terms.policyId===prior.id &&
+    view.terms.policyHash===prior.policyHash,rejected);
+  assertComparedScope(pin,{...view,policy:next},prior);
   await checkSelection(
     tx,
     pin.ownerId,
@@ -557,12 +613,11 @@ export async function checkClaimedDirection(
   pin: DirectionPin,
   view: LockedView,
   decision: Decision,
-  stored: Record<string, unknown>,
   source: Parameters<typeof selectEntry>[1],
   choice: EntryChoice,
   now: number,
 ) {
-  await compareDirectionCheck(tx, pin, view, decision, stored);
+  await compareDirectionCheck(tx, pin, view, decision);
   const lease = await compareDirectionLease(tx, pin);
   const observed = selectEntry(pin, source, now);
   requireProof(
@@ -614,11 +669,10 @@ export async function checkDirectionWorker(
   pin: DirectionPin,
   view: LockedView,
   decision: Decision,
-  stored: Record<string, unknown>,
   source: Parameters<typeof selectEntry>[1],
   choice: EntryChoice,
 ) {
-  const lease = await checkClaimedDirection(tx, pin, view, decision, stored, source, choice, Date.now());
+  const lease = await checkClaimedDirection(tx, pin, view, decision, source, choice, Date.now());
   const r = decision.record as Record<string, unknown>;
   const active = await readDirectRun(tx, {
     ownerId: pin.ownerId,

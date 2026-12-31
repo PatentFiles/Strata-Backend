@@ -6,7 +6,7 @@ import { verifiedStoppedHandoff } from "../../src/direct-review/verifiedDirectio
 import { verifyRenewalCase } from "./renewed-run.pg17";
 import { assertChampionDirectionDormant } from "../../src/lib/strata/championDirectionFence";
 import type { ConfirmedDirection } from "../../src/lib/strata/ownerChampionDirection";
-const readSQL = 'SELECT private.strata_direction_probe_v2($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS matched';
+const readSQL = 'SELECT private.strata_direction_probe_v3($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS matched';
 // Only on an empty disposable PG17 cluster inside the orders-disabled test sandbox.
 import assert from "node:assert/strict";
 import {
@@ -22,7 +22,8 @@ import {
 import { computeV13LiveMoneyPolicyHash } from "../../src/lib/v13MoneyPolicyCodec";
 import { CLASS_IOC_V2 } from "../../src/lib/v13ClassIocTerms";
 import type { V13ApprovedLiveMoneyPolicy } from "../../src/lib/v13LiveMoneyRisk";
-const heldRelease = "1".repeat(40), release = "2".repeat(40),
+const currentSlot = process.argv[3] === "current-slot";
+const heldRelease = (currentSlot ? "2" : "1").repeat(40), release = "2".repeat(40),
   preset = "strata-cash-all-in-no-loss-v1";
 const policy = (): V13ApprovedLiveMoneyPolicy => {
   const p: V13ApprovedLiveMoneyPolicy = {
@@ -134,7 +135,7 @@ async function main() {
     connection = "00000000-0000-4000-8000-000000000006";
   const custody = "00000000-0000-4000-8000-000000000007",
     oldCustody = "00000000-0000-4000-8000-000000000010",
-    source = "7".repeat(64);
+    source = (currentSlot ? "8" : "7").repeat(64);
   const account =
     "strata-account-" + sha256("strata:v13:" + provider + ":1:2").slice(0, 24);
   const p = policy(),
@@ -161,7 +162,7 @@ async function main() {
   p.feeSourceUrl = "strata-durable-owner-fee://fixture";
   Object.assign(p,{executionAccountId:account});
   const evidence = {
-    custody: oldCustody,
+    custody: currentSlot ? custody : oldCustody,
     source,
     verification: "b".repeat(64),
     feeVersion: p.feePolicyVersion,
@@ -530,13 +531,15 @@ async function main() {
       [first, connection, provider, fp.repeat(64), role],
     );
   const originBinding={...b, issuerRevision:heldRelease, issuerSourceDigest:source};
-  await root.query(
+  if(currentSlot) await root.query("UPDATE private.strata_direct_review_custody_v1 SET configured_at='2026-10-06Z' WHERE id=$1",[custody]);
+  else await root.query(
     "INSERT INTO private.strata_direct_review_custody_v1 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'2026-10-06Z','2026-10-09Z','2026-10-10Z')",
     [oldCustody,first,account,connection,provider,originBinding,"a".repeat(64),"b".repeat(64)]
   );
   // The original single-build predicate admits no mixed-build class receipt.
   const same = await root.query("SELECT count(*)::int AS n FROM private.strata_class_review_v2 cr WHERE cr.release_sha=($1::jsonb->>'issuerRevision')", [b]);
-  assert.equal(same.rows[0].n,0);
+  assert.equal(same.rows[0].n,currentSlot ? 1 : 0);
+  if(!currentSlot)
   console.log("PASS held receipt and replacement differ; prior single-release condition matches zero rows");
   const snapshotSQL=readFileSync("snapshot.fragment.sql","utf8");
   // Use the actual review definitions. Never trust hashes read from this fixture
@@ -715,6 +718,13 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   const proposed=readFileSync("docs/qualification/direction-reader-disabled.review.sql","utf8");
   const objects=inactive.slice(inactive.indexOf("CREATE ROLE strata_direction_snapshot"),inactive.lastIndexOf("COMMIT;"));
   assert.ok(proposed.includes(objects));
+  // The fixture must include the production attempt and lease columns
+  // before the immutable pre-install snapshot is taken.
+  await root.query("ALTER TABLE private.strata_owner_arm_attempt ADD COLUMN request_id uuid");
+  await root.query(`ALTER TABLE private.strata_owner_arm_attempt ADD COLUMN release_commit_sha text,
+    ADD COLUMN final_policy_hash text, ADD COLUMN updated_at timestamptz, ADD COLUMN expires_at timestamptz, ADD COLUMN final_stake_cents integer, ADD COLUMN final_key_fingerprint text;
+    ALTER TABLE private.kalshi_account_worker_lease ADD COLUMN holder_id text,
+      ADD COLUMN heartbeat_at timestamptz`);
   const beforeRows=async()=> (await root.query(`SELECT to_jsonb(a) AS account,to_jsonb(w) AS lease,
     to_jsonb(t) AS stake,to_jsonb(p) AS policy FROM public.v13_production_account a
     JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id
@@ -753,6 +763,28 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   await operator.query(journal);
   const runSchema=readFileSync("docs/qualification/direction-run-check.review.sql","utf8");
   await operator.query(runSchema);
+  assert.equal((await root.query(`SELECT count(*)::int AS n FROM pg_roles WHERE
+    rolname IN ('strata_direction_pending_owner','strata_direction_pending_reader')
+    AND NOT (rolcanlogin OR rolsuper OR rolcreaterole OR rolbypassrls OR rolinherit)`)).rows[0].n,2);
+  const chain = readFileSync("docs/qualification/direction-chain.pg17.sql","utf8");
+  async function upgradeRefused(ddl:string,reason:RegExp) {
+    const snapshot=()=>root.query(`SELECT p.oid::text, p.proowner::text,p.proacl::text,
+      encode(sha256(convert_to(p.prosrc,'UTF8')),'hex') AS body
+      FROM pg_proc p WHERE p.pronamespace='private'::regnamespace
+      AND p.proname IN ('strata_direction_probe_v2','strata_direction_probe_v3') ORDER BY p.proname`);
+    const prior=await snapshot();
+    try {await assert.rejects(operator.query(ddl),reason);}
+    finally {await operator.query('ROLLBACK');}
+    assert.deepEqual((await snapshot()).rows,prior.rows);
+  }
+  await root.query("UPDATE private.kalshi_account_worker_lease SET arm_requested=true");
+  try { await upgradeRefused(chain,/direction_stopped_flat_required/); }
+  finally { await root.query("UPDATE private.kalshi_account_worker_lease SET arm_requested=false"); }
+  await upgradeRefused(chain.replace("continuous sequence", "corrupt sequence"),/disabled_comparison_acl_mismatch/);
+  await operator.query(chain);
+  await upgradeRefused(chain,/direction_unexpected_access|chain_reader_already_installed/);
+  assert.deepEqual(await beforeRows(),beforeInstall);
+  console.log("PASS upgrade refused active lease, altered body, reinstall; standing policy and balances unchanged");
   assert.equal((await root.query("SELECT rolcanlogin FROM pg_roles WHERE rolname='strata_direction_run_witness'")).rows[0].rolcanlogin,false);
   assert.equal((await root.query("SELECT rolcanlogin FROM pg_roles WHERE rolname='strata_direction_recorder'")).rows[0].rolcanlogin,false);
   assert.deepEqual(await beforeRows(),beforeInstall);
@@ -770,7 +802,8 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   await assert.rejects(runtime.query("INSERT INTO private.strata_direction_receipt_v1 DEFAULT VALUES"),{code:"42501"});
   console.log("PASS disabled appender, no reads or deletion, ordinary API cannot record");
   await root.query("SET search_path=pg_catalog");
-  const snapshotPins=Object.freeze({body:sha256(snapshotSQL),views:Object.freeze((await root.query(`
+  assert.equal(sha256(snapshotSQL),"1fbcd2f327fd09707345e8d1e056d249ad927390a8c414db96b587b2ed089a73");
+  const snapshotPins=Object.freeze({body:sha256(chain.split("AS $check$")[1]!.split("$check$;")[0]!),views:Object.freeze((await root.query(`
     SELECT jsonb_object_agg(relname,encode(sha256(convert_to(pg_get_viewdef(oid,false),'UTF8')),'hex')) AS pins
       FROM pg_class WHERE oid IN ('private.strata_maintenance_flat_v1'::regclass,
        'private.strata_runtime_auth_user_v1'::regclass,'private.strata_current_class_v2'::regclass)
@@ -796,7 +829,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   const oldPrivileges=await root.query(`
     SELECT NOT EXISTS(
       SELECT FROM pg_roles r WHERE r.rolname IN ('strata_direct_review_writer','strata_direct_review_service','strata_api_runtime')
-        AND has_function_privilege(r.oid,'private.strata_direction_probe_v2(uuid,jsonb,uuid,text,text,text,jsonb,text,bigint,bigint,bigint,bigint)'::regprocedure,'EXECUTE')
+        AND has_function_privilege(r.oid,'private.strata_direction_probe_v3(uuid,jsonb,uuid,text,text,text,jsonb,text,bigint,bigint,bigint,bigint)'::regprocedure,'EXECUTE')
     ) AND NOT EXISTS(
       SELECT FROM pg_roles r WHERE r.rolname IN ('strata_direction_probe','strata_direction_snapshot')
         AND has_function_privilege(r.oid,'private.strata_direct_review_gate_v1(uuid,jsonb,uuid,text,text)'::regprocedure,'EXECUTE')
@@ -1038,6 +1071,18 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   const now = Date.now();
   assert.deepEqual(captured[0]!.input, input);
   const bound = captured[0]!;
+  if (currentSlot) {
+    assert.equal(initialInput.policyId, "class-v2-"+release+"-"+decision);
+    assert.equal(await countReceipts(),1);
+    const safe=await root.query(`SELECT NOT execution_enabled AND kill_switch
+       AND NOT EXISTS(SELECT FROM private.strata_champion_direction_choice WHERE execution_authority)
+       AND NOT EXISTS(SELECT FROM public.v13_production_intent) AS stopped FROM public.v13_production_account`);
+    assert.deepEqual(safe.rows,[{stopped:true}]);
+    assert.deepEqual(await beforeRows(),beforeInstall);
+    console.log("PASS same-slot owner confirmation, restricted receipt, same class and amount, zero grants/orders");
+    await recorder.end();await observer.end();await priorService.end();root.release();
+    await runtime.end();await admin.end();return;
+  }
   assert.equal(comparedOnce,false);
   assert.equal((await runPrivate({bound})).executionAuthority,"NONE");
   assert.ok(comparedOnce);
@@ -1137,6 +1182,39 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
     "UPDATE public.v13_production_account SET cash_micros=40000000","snapshot_terms_refused");
   const slots="private.strata_direct_review_custody_v1";
   const change=(id:string,field:string,value:string)=>`UPDATE ${slots} SET ${field}=${value} WHERE id='${id}'`;
+  // The same v2 evidence must survive a second genuine technical replacement.
+  const middle="00000000-0000-4000-8000-000000000031";
+  const addMiddle=async()=>{
+    await root.query("UPDATE private.strata_direct_review_custody_v1 SET revoked_at='2026-10-09Z' WHERE id=$1",[oldCustody]);
+    await root.query("INSERT INTO private.strata_direct_review_custody_v1 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'2026-10-09Z','2026-10-09 12:00Z','2026-10-10Z')",
+      [middle,first,account,connection,provider,{...b,issuerRevision:"3".repeat(40),issuerSourceDigest:"9".repeat(64)},"a".repeat(64),"b".repeat(64)]);
+  };
+  const removeMiddle=async()=>{
+    await root.query("DELETE FROM private.strata_direct_review_custody_v1 WHERE id=$1",[middle]);
+    await root.query("UPDATE private.strata_direct_review_custody_v1 SET revoked_at='2026-10-10Z' WHERE id=$1",[oldCustody]);
+  };
+  await addMiddle();
+  try {
+    assert.equal((await runPrivate({bound})).executionAuthority,"NONE");
+    const cases=[
+      ["configured_at","'2026-10-09Z'::timestamptz-interval '1 microsecond'"],
+      ["configured_at","'2026-10-09Z'::timestamptz+interval '1 microsecond'"],
+      ["revoked_at","NULL"],["revoked_at","'2026-10-09 11:59Z'"],
+      ["owner_user_id","'"+second+"'"],["provider_connection_id","'"+second+"'"],
+      ["financial_account_id","'"+second+"'"],["execution_fingerprint","repeat('9',64)"],
+      ["verification_fingerprint","repeat('8',64)"],
+      ["service_binding","service_binding||jsonb_build_object('issuerRevision',repeat('2',40))"],
+      ["service_binding","service_binding||jsonb_build_object('issuerRevision',NULL)"],
+      ["service_binding","service_binding||jsonb_build_object('serviceId','other')"]
+    ] as const;
+    for (const [column,value] of cases) {
+      await root.query(change(middle,column,value));
+      try {await assert.rejects(runPrivate({bound}), /snapshot_terms_refused/);}
+      finally {await removeMiddle();await addMiddle();}
+    }
+    assert.equal((await runPrivate({bound})).executionAuthority,"NONE");
+    console.log("PASS two technical replacements, twelve link, identity, time, source and scope refusals");
+  } finally {await removeMiddle();}
   await refusal(change(custody,"revoked_at","clock_timestamp()"),change(custody,"revoked_at","NULL"),"snapshot_terms_refused");
   for(const [field, value, original] of [
     ["revoked_at","NULL","'2026-10-10Z'"],
@@ -1178,8 +1256,8 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
     "ALTER VIEW private.strata_maintenance_flat_v1 SET (security_barrier=true)","snapshot_profile_refused");
   await refusal("GRANT SELECT(fixture_excluded) ON private.kalshi_connection_credentials TO strata_direction_snapshot",
     "REVOKE SELECT(fixture_excluded) ON private.kalshi_connection_credentials FROM strata_direction_snapshot","snapshot_profile_refused");
-  await refusal("GRANT EXECUTE ON FUNCTION private.strata_direction_probe_v2(uuid,jsonb,uuid,text,text,text,jsonb,text,bigint,bigint,bigint,bigint) TO PUBLIC",
-    "REVOKE EXECUTE ON FUNCTION private.strata_direction_probe_v2(uuid,jsonb,uuid,text,text,text,jsonb,text,bigint,bigint,bigint,bigint) FROM PUBLIC","snapshot_profile_refused");
+  await refusal("GRANT EXECUTE ON FUNCTION private.strata_direction_probe_v3(uuid,jsonb,uuid,text,text,text,jsonb,text,bigint,bigint,bigint,bigint) TO PUBLIC",
+    "REVOKE EXECUTE ON FUNCTION private.strata_direction_probe_v3(uuid,jsonb,uuid,text,text,text,jsonb,text,bigint,bigint,bigint,bigint) FROM PUBLIC","snapshot_profile_refused");
   console.log("PASS 9 stopped-state changes, 3 access/view drifts, positive readback after each restore");
   for (const rel of ["strata_owner_arm_attempt","strata_direct_rounding_authority","strata_owner_bot_selection","strata_champion_direction_choice"]) {
     await refusal("CREATE POLICY hide_conflict ON private."+rel+" AS RESTRICTIVE FOR SELECT TO strata_direction_snapshot USING(false)",
@@ -1199,7 +1277,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   // This checks consistency only. It never requests or mints a run permission.
   assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED, "true");
   assert.equal((await root.query("SELECT inet_server_addr() IS NULL AS offline")).rows[0].offline,true);
-  await root.query("ALTER TABLE private.strata_owner_arm_attempt ADD COLUMN request_id uuid");
+
   const { readDirectionLink } = await import("../../src/lib/strata/ownerDirectionScope");
   const authenticatedRead = async <T>(read:()=>Promise<T>, sid=session1) => {
     const token = await new SignJWT({ aal: "aal2", session_id: sid, role: "authenticated" })
@@ -1270,12 +1348,22 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   // Check the real lease SELECT against a synthetic, explicitly disabled
   // account. This never invokes the supervisor, creates a grant or changes
   // the original financial policy.
-  await root.query(`ALTER TABLE private.strata_owner_arm_attempt ADD COLUMN release_commit_sha text,
-    ADD COLUMN final_policy_hash text, ADD COLUMN updated_at timestamptz, ADD COLUMN expires_at timestamptz, ADD COLUMN final_stake_cents integer, ADD COLUMN final_key_fingerprint text;
-    ALTER TABLE private.kalshi_account_worker_lease ADD COLUMN holder_id text,
-      ADD COLUMN heartbeat_at timestamptz`);
   const accountBefore=(await beforeRows())[0]!;
   const witness=db("strata_direction_run_witness");
+  await root.query("ALTER ROLE strata_direction_pending_reader LOGIN");
+  const pendingDb=db("strata_direction_pending_reader");
+  const pendingView="private.strata_direction_pending_v1";
+  for(const actor of [runtime,witness,observer]) {
+    await assert.rejects(actor.query("SELECT * FROM "+pendingView),{code:"42501"});
+  }
+  for(const tab of ["private.strata_owner_arm_attempt","private.strata_direction_run_check_v1",
+      "private.strata_direct_review_custody_v1","public.strata_configured_stake"]) {
+    await assert.rejects(pendingDb.query("SELECT * FROM "+tab),{code:"42501"});
+  }
+  await assert.rejects(pendingDb.query("INSERT INTO private.strata_direction_run_check_v1 DEFAULT VALUES"),{code:"42501"});
+  assert.equal((await pendingDb.query("SELECT * FROM "+pendingView)).rowCount,0);
+  const dbCutoff=Number((await root.query("SELECT floor(extract(epoch FROM valid_until)*1000)::bigint::text AS ms FROM private.strata_direct_review_custody_v1 WHERE id=$1",[custody])).rows[0].ms);
+  console.log("PASS independent expiry reader cannot read base tables, write or see an unscoped request; API, writer and probe denied");
   const {compareDirectionCheck,checkDirectionWorker}=
     await import("../../src/lib/strata/directionRunCheck");
   // The past match never supplies a current decision. Prepare synthetic test
@@ -1293,7 +1381,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
       sessionDigest:bound.sessionDigest,ownerSessionExpires:bound.sessionExpires,
       selectedRevision:record.selectionRevision,predecessor:initialInput.predecessor,
       currentClass:initialInput.classDecision,priorPolicy:p,storedPolicy:stored!.row,
-      custodyId:custody,custodyExpires:issuedAt+60000,issuedAt,
+      custodyId:custody,custodyExpires:dbCutoff,issuedAt,
     };
     return {checked,observation:{...example.observed,observedAtMs:issuedAt,expiresAtMs:issuedAt+15000}};
   };
@@ -1303,23 +1391,18 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   type Attest=import("../../src/direct-review/attestStarting").CompareStarting;
   const privateCall=(v:ReturnType<typeof fresh>,client=witness,sid=session1,
      change="none",privateScope:import("../../src/direct-review/config").IssuerScope=scope):Attest=>async (claim,signal)=>{
-    let reads=0;
-    const own=async()=>{
-      const x=v.checked.decision.record;
-      const live=await runtime.query(`SELECT floor(extract(epoch FROM expires_at)*1000)::bigint::text AS cutoff
-        FROM private.strata_owner_arm_attempt WHERE request_id=$1 AND state='STARTING'`,[x.request]);
-      if(live.rows.length!==1)throw Error("unavailable");
-      const admissionDeadline=Math.min(Number(live.rows[0].cutoff),x.issuedAt+5000,
-        v.checked.custodyExpires,x.sessionExpires,v.observation.expiresAtMs);
-      return Object.freeze({
-        admissionDeadline,request:x.request,account:x.account,owner:x.owner,epoch:x.epoch,
-        review:x.review,revision:x.revision,statementDigest:digest(x),policyHash:x.policyHash,
-        issuedAt:x.issuedAt,custodyExpires:v.checked.custodyExpires,custody:x.custody,
-        session:x.session,sessionExpires:x.sessionExpires,release:x.release,issuerSource:x.issuerSource,
-        ...(change==="late" && ++reads===2?{revision:x.revision+1}:{}),
-      });
-    };
-    return authenticatedRead(()=>attestStarting(client,privateScope,claim,own,signal),sid);
+    // This fixture supplies only the independently held owner inputs. The
+    // private reader obtains the two cutoffs directly through isolated SQL.
+    // No API statement, credential or claimed expiry is a substitute.
+    const pending=structuredClone(v.checked);
+    if(change==="expiry")pending.custodyExpires++;
+    if(change==="parent")pending.priorPolicy.version+=1;
+    if(change==="extra") {
+      Object.assign(pending.decision.record,{unverified:"extra"});
+      pending.decision.recordDigest=digest(pending.decision.record);
+    }
+    const request={pool:change==="runtimeReader"?runtime:pendingDb,pending,observation:structuredClone(v.observation)};
+    return authenticatedRead(()=>attestStarting(client,privateScope,claim,request,signal),sid);
   };
   const startCheck=(v:ReturnType<typeof fresh>,abort=new AbortController().signal,
     privateCompare=privateCall(v))=>
@@ -1372,9 +1455,52 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   await shiftedBot(()=>authenticatedRead(()=>startCheck(freshRun)));
   const changedScope=Object.freeze({...scope,custodyId:second});
   const privateCheck=(port:Attest)=>authenticatedRead(()=>startCheck(freshRun,new AbortController().signal,port));
-  for(const port of [privateCall(freshRun,witness,session2),privateCall(freshRun,witness,session1,"late"),
+  for(const port of [privateCall(freshRun,witness,session2),privateCall(freshRun,witness,session1,"expiry"),
+     privateCall(freshRun,witness,session1,"runtimeReader"),
+     privateCall(freshRun,witness,session1,"parent"),privateCall(freshRun,witness,session1,"extra"),
      privateCall(freshRun,witness,session1,"none",changedScope),privateCall(freshRun,runtime)])
     await assert.rejects(privateCheck(port),denial);
+  // Change the independently observed slot between the pre- and post-insert
+  // reads. The public path holds the request lock. Only the slot changes.
+  const mutateBetweenReads=Object.create(witness);
+  mutateBetweenReads.connect=async()=>{
+    const db=await witness.connect();
+    const proxy=Object.create(db);
+    proxy.release=(destroy:boolean)=>db.release(destroy);
+    proxy.query=async(sql:string,values:unknown[])=>{
+      const response=await db.query(sql,values);
+      if(sql.includes("INSERT INTO private.strata_direction_run_check_v1")) {
+        await root.query("UPDATE private.strata_direct_review_custody_v1 SET revoked_at=clock_timestamp() WHERE id=$1",[custody]);
+      }
+      return response;
+    };
+    return proxy;
+  };
+  try {
+    await assert.rejects(privateCheck(privateCall(freshRun,mutateBetweenReads)),denial);
+    assert.equal((await root.query("SELECT revoked_at IS NOT NULL AS changed FROM private.strata_direct_review_custody_v1 WHERE id=$1",[custody])).rows[0].changed,true);
+    assert.equal((await root.query("SELECT count(*)::int AS n FROM private.strata_direction_run_check_v1")).rows[0].n,0);
+  } finally {
+    await root.query("UPDATE private.strata_direct_review_custody_v1 SET revoked_at=NULL WHERE id=$1",[custody]);
+  }
+  await root.query("GRANT SELECT(request_id) ON private.strata_owner_arm_attempt TO strata_direction_pending_reader");
+  try{await assert.rejects(privateCheck(privateCall(freshRun)),denial);}
+  finally{await root.query("REVOKE SELECT(request_id) ON private.strata_owner_arm_attempt FROM strata_direction_pending_reader");}
+  await root.query("ALTER VIEW private.strata_direction_pending_v1 SET (security_barrier=false)");
+  try{await assert.rejects(privateCheck(privateCall(freshRun)),denial);}
+  finally{await root.query("ALTER VIEW private.strata_direction_pending_v1 SET (security_barrier=true)");}
+  for(const [rel,predicate] of [
+    ["private.strata_champion_direction_choice","direction_revision<9999"],
+    ["private.strata_owner_arm_attempt","control_epoch<9999"],
+    ["private.strata_direct_review_custody_v1","revoked_at IS NULL"]
+  ]) {
+    await root.query("CREATE POLICY pending_hide ON "+rel+" AS RESTRICTIVE FOR SELECT TO strata_direction_pending_owner USING("+predicate+")");
+    try{await assert.rejects(privateCheck(privateCall(freshRun)),denial);}
+    finally{await root.query("DROP POLICY pending_hide ON "+rel);}
+  }
+  assert.equal((await root.query("SELECT count(*)::int AS n FROM private.strata_direction_run_check_v1")).rows[0].n,0);
+  console.log("PASS private parent substitution, rehashed excess field and three policy drifts rejected with no witness");
+  console.log("PASS false custody cutoff, wrong reader, excess read, barrier drift and concurrent issuer revocation refused with no recorded check");
   await root.query("GRANT SELECT ON private.strata_direction_run_check_v1 TO strata_direction_run_witness");
   try {await assert.rejects(privateCheck(privateCall(freshRun)),denial);}
   finally {await root.query("REVOKE SELECT ON private.strata_direction_run_check_v1 FROM strata_direction_run_witness");}
@@ -1399,7 +1525,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
     runtime,privateCall(freshRun,oldConnect),freshRun.checked,freshRun.observation,gone.signal)),denial);
   assert.equal((await root.query("SELECT count(*)::int AS n FROM private.strata_direction_run_check_v1")).rows[0].n,0);
   console.log("PASS previous epoch, replaced session, cancellation, late clock, late disconnect, changed stake, release, revocation refused before append");
-  const sealed={pin:held,view:example.view,decision:freshRun.checked.decision};
+  const sealed={pin:held,view:{...example.view,policy:p},decision:freshRun.checked.decision};
 
   await assert.rejects(runtime.query("SELECT id FROM private.strata_direct_review_custody_v1"),{code:"42501"});
   await assert.rejects(witness.query("SELECT matched FROM private.strata_direction_slot_matches_v1"),{code:"42501"});
@@ -1480,13 +1606,13 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   console.log("PASS SQL 8 mappings, both classes, wrong side, invalid cap, over cap and missing mode denied");
   await root.query(`CREATE TABLE public.v13_production_observation(id text primary key,account_id text,kind text,payload jsonb,digest text);
     GRANT SELECT ON public.v13_production_observation TO strata_api_runtime`);
-  const validateStored=async (live=false,d=sealed.decision, pin=sealed.pin) => {
+  const validateStored=async (live=false,d=sealed.decision, pin=sealed.pin, financial=sealed.view) => {
     const reader=await runtime.connect();
     try {
       await reader.query("BEGIN ISOLATION LEVEL READ COMMITTED");
-      if(!live) return await compareDirectionCheck(reader,pin,sealed.view,d,stored!.row);
+      if(!live) return await compareDirectionCheck(reader,pin,financial,d);
       const {s,choice}=crossing();
-      return await checkDirectionWorker(reader,pin,sealed.view,d,stored!.row,s,choice);
+      return await checkDirectionWorker(reader,pin,financial,d,s,choice);
     } finally {await reader.query("ROLLBACK");reader.release(true);}
   };
   await assert.rejects(validateStored(),checkDenied);
@@ -1498,11 +1624,37 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   assert.deepEqual(comparedRun,{matched:true,executionAuthority:"NONE",tradingAuthorized:false});
   await assert.rejects(authenticatedRead(()=>startCheck(freshRun)),denial);
   console.log("PASS fresh authenticated STARTING check committed exactly once, no holder or token supplied");
-  await witness.end();
+  await witness.end();await pendingDb.end();
   assert.equal((await runtime.query("SELECT * FROM private.strata_direction_run_check_v1")).rowCount,0);
   console.log("CASE scoped readback");
   const comparison={matched:true,executionAuthority:"NONE",tradingAuthorized:false};
+  // Only the test issuer needed the fixture projection at ingress. From now
+  // on the runtime has no access to it, even in the disposable database.
+  await root.query("REVOKE SELECT ON private.fixture_direction_policy FROM strata_api_runtime");
+  await assert.rejects(runtime.query("SELECT * FROM private.fixture_direction_policy"),{code:"42501"});
   assert.deepEqual(await validateStored(),comparison);
+  for (const [column,expr] of [
+    ["parent_hash", "repeat('0',64)"],["projection_ms","projection_ms-1"],
+    ["projection_id","'class-v2-'||repeat('4',40)||'-'||repeat('5',64)"],
+    ["parent_policy_id","'class-v2-'||repeat('6',40)||'-'||repeat('7',64)"]
+  ] as const) {
+    const table="private.strata_direction_run_check_v1";
+    const old=(await root.query("SELECT "+column+" AS value FROM "+table)).rows[0].value;
+    await root.query("UPDATE "+table+" SET "+column+"="+expr);
+    try {await assert.rejects(validateStored(),checkDenied);}
+    finally {await root.query("UPDATE "+table+" SET "+column+"=$1",[old]);}
+  }
+  assert.deepEqual(await validateStored(),comparison);
+  assert.equal(sealed.view.holdPolicyHash,p.policyHash);
+  assert.notEqual(sealed.view.holdPolicyHash,held.policyHash);
+  for(const swapped of [
+    {...sealed.view,holdPolicyHash:held.policyHash},
+    {...sealed.view,terms:{...sealed.view.terms,policyHash:held.policyHash,policyId:held.policyId}},
+    {...sealed.view,policy:stored!.policy},
+    {...sealed.view,policy:{...p,capitalLimitCents:2000}},
+  ]) await assert.rejects(validateStored(false,sealed.decision,held,swapped),checkDenied);
+  console.log("PASS Original financial identity required for HOLD, class and fee budget. Substituted direction identity and altered capital refused");
+  console.log("PASS locked issuer projection, worker cannot read fixture policy; parent hash, timestamp, parent ID and projection ID changes refused");
   await assert.rejects(validateStored(true),checkDenied);
   console.log("PASS $5 PostgreSQL run comparison, separate insert-only witness, missing evidence, replay, API write and unscoped reads denied. Worker refuses absent live run");
   await root.query("UPDATE private.strata_direct_review_custody_v1 SET revoked_at=clock_timestamp() WHERE id=$1",[custody]);
@@ -1548,7 +1700,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
         await tx.query("BEGIN ISOLATION LEVEL READ COMMITTED");
         const {s,choice}=crossing(dir,cls);
         const evaluated=wrong?{...choice,side:choice.side==="YES"?"NO" as const:"YES" as const}:choice;
-        return await gate.checkClaimedDirection(tx,held,sealed.view,sealed.decision,stored!.row,s,evaluated,Date.now());
+        return await gate.checkClaimedDirection(tx,held,sealed.view,sealed.decision,s,evaluated,Date.now());
       } finally {await tx.query("ROLLBACK");tx.release(true);}
     };
     await assert.rejects(claimed(),checkDenied);
@@ -1710,6 +1862,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   await admin.end();
 }
 main().catch((e) => {
-  console.error("offline_isolated_reader_refused", e.code || e.name);
+  const at=String(e.stack??"").match(/v2[.]cjs:([0-9]+):([0-9]+)/g);
+  console.error("offline_isolated_reader_refused", e.code || e.name,at?.slice(0,5));
   process.exit(1);
 });
