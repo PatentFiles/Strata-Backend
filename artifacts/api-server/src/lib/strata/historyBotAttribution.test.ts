@@ -61,3 +61,10 @@ test('unknown or unrelated evidence adds no text and existing detail wins',async
  assert.equal(attributeBot({...row,reason_detail:'recorded'},[]).reason_detail,'recorded');
  assert.equal(attributeBot({...row,record_type:'LEDGER_INTENT',details:{...row.details,botId:champion}},[]).reason_detail,null);
 });
+test('V5 IOC and observation-only identities remain distinguishable in history',()=>{
+ for (const [botId,name] of [['strike-quantitative-v5','STRIKE V5 Reversal'],
+   ['strike-quantitative-v5-data','Warren V5 Data Collection (No Orders)']] as const){
+   assert.equal(attributeBot({...base,details:{facts:{botId}}},[]).bot_name,name);
+   assert.equal(attributeBot({...base,record_type:'LEDGER',details:{botId}},[]).bot_name,name);
+ }
+});

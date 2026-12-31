@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS private.strata_warren_v5_live_source (
     (outcome IS NOT NULL AND outcome_verified_at IS NOT NULL AND outcome_receipt_digest IS NOT NULL)
   ),
   CONSTRAINT warren_v5_source_unique_market_horizon UNIQUE(execution_account_id, market_ticker, score_horizon_seconds),
-  CONSTRAINT warren_v5_source_exact_intent_fk UNIQUE(id, execution_account_id)
+  CONSTRAINT warren_v5_source_exact_intent_fk UNIQUE(id, execution_account_id, market_ticker)
 );
 ALTER TABLE private.strata_warren_v5_live_source
   ADD CONSTRAINT warren_v5_source_account_owner_fk
@@ -56,29 +56,50 @@ ALTER TABLE public.v13_production_intent
   ADD COLUMN IF NOT EXISTS v5_source_id uuid;
 ALTER TABLE public.v13_production_intent
   ADD CONSTRAINT v13_production_v5_source_owner_fk
-  FOREIGN KEY (v5_source_id, account_id)
-  REFERENCES private.strata_warren_v5_live_source(id, execution_account_id)
+  FOREIGN KEY (v5_source_id, account_id, market)
+  REFERENCES private.strata_warren_v5_live_source(id, execution_account_id, market_ticker)
   NOT VALID;
-ALTER TABLE public.v13_production_intent
-  DROP CONSTRAINT v13_production_entry_source;
-ALTER TABLE public.v13_production_intent
-  ADD CONSTRAINT v13_production_entry_source CHECK (
-    (
-      kind = 'ENTRY' AND parent_id IS NULL AND crossing_key IS NOT NULL
-      AND num_nonnulls(evaluation_id, direct_source_id, v5_source_id) = 1
-      AND (v5_source_id IS NULL OR (
-        decision->>'strategyId' = 'strike-quantitative-v5'
-        AND request->>'timeInForce' IN ('IOC','GTC')
-        AND request->>'action' = 'BUY'
-      ))
-    )
-    OR
-    (kind = 'EXIT' AND parent_id IS NOT NULL AND direct_source_id IS NULL
-      AND v5_source_id IS NULL)
-  ) NOT VALID;
-CREATE INDEX IF NOT EXISTS v13_production_v5_source_id_v1
-  ON public.v13_production_intent(v5_source_id)
-  WHERE v5_source_id IS NOT NULL;
+-- Extend the installed predicate verbatim. Older hosts lack strike_source_id,
+-- while production already enforces exclusive V4 source ownership.
+DO $extend$
+DECLARE prior text; exclude_v4 text := 'TRUE';
+BEGIN
+  SELECT pg_get_expr(conbin,conrelid) INTO STRICT prior FROM pg_constraint
+    WHERE conrelid='public.v13_production_intent'::regclass
+      AND conname='v13_production_entry_source' AND contype='c';
+  IF EXISTS (SELECT FROM pg_attribute WHERE attrelid='public.v13_production_intent'::regclass
+      AND attname='strike_source_id' AND NOT attisdropped) THEN
+    exclude_v4 := 'strike_source_id IS NULL';
+  END IF;
+  ALTER TABLE public.v13_production_intent DROP CONSTRAINT v13_production_entry_source;
+  EXECUTE format($ddl$
+    ALTER TABLE public.v13_production_intent ADD CONSTRAINT v13_production_entry_source CHECK (
+      (v5_source_id IS NULL AND (%s)
+        AND (kind <> 'ENTRY' OR decision->>'strategyId' IS DISTINCT FROM 'strike-quantitative-v5'))
+      OR (v5_source_id IS NOT NULL AND (%s) AND evaluation_id IS NULL AND direct_source_id IS NULL
+        AND (kind='ENTRY' AND parent_id IS NULL AND crossing_key IS NOT NULL
+          AND decision->>'strategyId'='strike-quantitative-v5'
+          AND decision->>'sourceId'=v5_source_id::text
+          AND request->>'market'=market AND request->>'action'='BUY'
+          AND request->>'timeInForce' IN ('IOC','GTC')) IS TRUE)
+    ) NOT VALID
+  $ddl$,prior,exclude_v4);
+  IF EXISTS (SELECT FROM pg_constraint WHERE conrelid='private.strata_owner_bot_selection'::regclass
+      AND conname='strata_owner_bot_selection_bot_id_check') THEN
+    SELECT pg_get_expr(conbin,conrelid) INTO STRICT prior FROM pg_constraint
+      WHERE conrelid='private.strata_owner_bot_selection'::regclass
+        AND conname='strata_owner_bot_selection_bot_id_check';
+    ALTER TABLE private.strata_owner_bot_selection DROP CONSTRAINT strata_owner_bot_selection_bot_id_check;
+    EXECUTE format($ddl$ALTER TABLE private.strata_owner_bot_selection
+      ADD CONSTRAINT strata_owner_bot_selection_bot_id_check CHECK ((%s)
+        OR bot_id IN ('strike-quantitative-v5-data','strike-quantitative-v5'))$ddl$,prior);
+  END IF;
+END $extend$;
+CREATE UNIQUE INDEX v13_production_v5_source_id_v1
+  ON public.v13_production_intent(v5_source_id) WHERE v5_source_id IS NOT NULL;
+CREATE UNIQUE INDEX v13_production_v5_single_reversal_v1
+  ON public.v13_production_intent(account_id,market)
+  WHERE v5_source_id IS NOT NULL AND decision->>'fundedRule' IS NOT NULL;
 
 -- Owner and exact-SHA model release receipts remain empty until backed by
 -- original, independently settled public observations and signed real fills.
@@ -97,9 +118,12 @@ CREATE TABLE IF NOT EXISTS private.strata_warren_v5_model_release (
   authorized_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   expires_at timestamptz NOT NULL,
   admitted boolean NOT NULL DEFAULT false,
+  signed_manifest jsonb,
+  reviewer_signature text,
+  CONSTRAINT v5_manifest_pair CHECK ((signed_manifest IS NULL) = (reviewer_signature IS NULL)),
   CONSTRAINT warren_v5_release_expiry CHECK (expires_at > authorized_at AND
     expires_at <= authorized_at + INTERVAL '24 hours'),
-  CONSTRAINT warren_v5_release_owner_sha UNIQUE(execution_account_id, owner_user_id, release_sha)
+  CONSTRAINT warren_v5_release_owner_sha UNIQUE(execution_account_id, owner_user_id, release_sha, authorized_at)
 );
 ALTER TABLE private.strata_warren_v5_model_release
   ADD CONSTRAINT warren_v5_model_account_owner_fk

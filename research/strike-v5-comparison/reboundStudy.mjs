@@ -91,7 +91,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const api = (await loadVersions())['4.6.0'];
   const tape = JSON.parse(readFileSync(process.argv[2],'utf8'));
   const cases = [];
-  for (const lagMs of [500,1000,2000,REBOUND.entryDelayMs,4000]) {
+  for (const lagMs of [500,REBOUND.entryDelayMs,2000,3000,4000]) {
     for (const mode of ['volume','initial']) {
       for (const quantity of new Set([10,25,maxContracts].filter(n=>n<=maxContracts))) {
         for (const buffer of [0,5000]) {
