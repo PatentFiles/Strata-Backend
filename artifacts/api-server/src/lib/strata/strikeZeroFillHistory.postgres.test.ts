@@ -7,7 +7,8 @@ import {digest, type Request, type Snapshot} from "../v13-production/types";
 import {readFileSync} from "node:fs";
 import {readNeverPostedReleaseHistory} from "./neverPostedReleaseHistory";
 import {migrationFlatHistoryCheck} from "./ownerApiFeePolicyMigration";
-import {verifyStrikeZeroSources} from "./strikeZeroFillHistory";
+import {readStrikeZeroSources,verifyStrikeZeroSources} from "./strikeZeroFillHistory";
+import {withOwnerArmFence} from "./ownerArmContext";
 import {zeroFillExitFixture} from "./retainedZeroFillExitFixture";
 import {currentExpectedHistoryRequests} from "./retainedZeroFillOrderEvidence";
 
@@ -117,6 +118,31 @@ test("two stopped Warren accounts can reconcile omitted terminal IOC orders with
     const fill=zeroFillExitFixture().snapshot.fills[0]!;
     assert.throws(()=>currentExpectedHistoryRequests(history,{...absent,fills:[{...fill,orderId:o.orderId}]}));
     const [z]=await captures(account);
+    // Instrument actual PostgreSQL reads. A subsequent read must hit the
+    // original rows, and each new attempt must rediscover them independently.
+    const fence={ownerId:owner,accountId:account,requestId:randomUUID(),epoch:"1",
+      sha:"a".repeat(40),phase:"PREPARING" as const};
+    const parameters:number[]=[];
+    const read=(tamper?:"missing"|"changed")=>readStrikeZeroSources({
+      async query(sql,args=[]){
+        parameters.push(args.length);
+        if(args.length===3)assert.deepEqual(args[2],[z.id]);
+        const {rows}=await db.query(sql,args);
+        if(tamper==="missing")return {rows:[]};
+        if(tamper==="changed")return {rows:rows.map(r=>({...r,source_digest:digest("changed")}))};
+        return {rows};
+      }
+    },account,owner,history.rows);
+    await withOwnerArmFence(fence,async()=>{
+      assert.deepEqual(await read(),history.strikeZeroSources);
+      assert.deepEqual(await read(),history.strikeZeroSources);
+      await assert.rejects(read("missing"),/strike_terminal_zero_evidence_unverified/);
+      await assert.rejects(read("changed"),/strike_terminal_zero_evidence_unverified/);
+    });
+    await withOwnerArmFence({...fence,requestId:randomUUID()},async()=>{
+      assert.deepEqual(await read(),history.strikeZeroSources);
+    });
+    assert.deepEqual(parameters,[2,3,3,3,2]);
     const s=(await db.query("SELECT * FROM v13_production_observation WHERE account_id=$1 AND id=$2",
       [account,z.payload.sourceObservationId])).rows[0];
     const joined={...z,owner_id:owner,co_written:true,source_kind:s.kind,source_id:s.id,source_digest:s.digest,

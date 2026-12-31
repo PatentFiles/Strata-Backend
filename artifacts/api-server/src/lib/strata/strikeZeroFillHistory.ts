@@ -1,6 +1,7 @@
 import {canonical, digest, requireProof, type Snapshot} from "../v13-production/types";
 import {requestQuantityHundredths} from "../v13-production/requestQuantity";
 import {reconciliationObservation} from "../v13-production/reconciliationObservation";
+import {ownerArmFence} from "./ownerArmContext";
 
 type Row = Record<string, unknown>;
 type Query = {query(sql:string, args?:unknown[]):Promise<{rows:Row[]}>};
@@ -101,11 +102,21 @@ export function verifyStrikeZeroSources(rows:Row[], intents:Row[], account:strin
   return result;
 }
 
+// Avoid a table scan under the account lock or after the exchange clock starts.
+// Only the addresses of previously verified rows survive within one ARM attempt.
+// Never reuse a snapshot, a proof result or an absence across reads.
+const addresses=new WeakMap<object,{scope:string;captures:string[];commitment:string}>();
+
 export async function readStrikeZeroSources(db:Query, account:string, owner:string, intents:Row[]):Promise<StrikeZeroSource[]> {
   if(process.env.STRATA_EXECUTION_RUNTIME_ROLE!=="WARREN")return [];
   const ids=intents.filter(i=>isStrike(i) && i.state==="TERMINAL" && i.terminal===true &&
     String(i.filled_hundredths)==="0" && i.account_id===account).map(i=>i.id);
   if(!ids.length)return [];
+  const fence=ownerArmFence();
+  const attempt=fence?.ownerId===owner && fence.accountId===account ? fence : undefined;
+  const scope=digest({owner,account,ids});
+  const prior=attempt && addresses.get(attempt);
+  if(prior)requireProof(prior.scope===scope,fail);
   // Account lock and immutable observation rows fence the final recheck.
   // Read-only privileges suffice. A missing capture leaves its order required.
   // Extract the intent IDs once per capture. Otherwise each conflict check
@@ -115,6 +126,7 @@ export async function readStrikeZeroSources(db:Query, account:string, owner:stri
       z.payload->'intentIds' AS intent_ids,z.payload->>'sourceObservationId' AS ref_id
     FROM public.v13_production_observation z
     WHERE z.account_id=$1 AND z.kind='TERMINAL_ZERO_FILL_SOURCE_V1' AND (z.payload->'intentIds') ?| $2::text[]
+      ${prior?"AND z.id=ANY($3::text[])":""}
     ORDER BY z.id LIMIT 1001
   )
   SELECT z.id,z.account_id,z.kind,z.payload,z.digest,z.observed_at,
@@ -128,6 +140,15 @@ export async function readStrikeZeroSources(db:Query, account:string, owner:stri
     FROM caps z
     JOIN public.v13_production_account a ON a.id=z.account_id
     JOIN public.v13_production_observation s ON s.account_id=z.account_id AND s.id=z.ref_id
-    ORDER BY z.id`,[account,ids]);
-  return verifyStrikeZeroSources(rows,intents,account,owner);
+    ORDER BY z.id`,prior?[account,ids,prior.captures]:[account,ids]);
+  const verified=verifyStrikeZeroSources(rows,intents,account,owner);
+  if(prior)requireProof(digest(verified)===prior.commitment,fail);
+  else if(attempt && verified.length===ids.length){
+    // Pin only complete coverage. An unproven order always requires the
+    // original full query and the corresponding authenticated exchange order.
+    const covered=new Set(verified.map(r=>r.intentId));
+    requireProof(ids.every(id=>typeof id==="string" && covered.has(id)),fail);
+    addresses.set(attempt,{scope,captures:[...new Set(verified.map(r=>r.captureId))],commitment:digest(verified)});
+  }
+  return verified;
 }
