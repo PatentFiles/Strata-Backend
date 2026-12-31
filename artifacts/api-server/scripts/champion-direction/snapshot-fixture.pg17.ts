@@ -1,3 +1,5 @@
+import { attestStoppedDirection } from "../../src/direct-review/attestStoppedDirection";
+import { compareRecordedDirection } from "../../src/lib/strata/ownerDirectionScope";
 import { directionPins } from "../../src/direct-review/directionProbeProfile";
 import { readDirectionProfile } from "../../src/direct-review/directionProbePreflight";
 import { verifiedStoppedHandoff } from "../../src/direct-review/verifiedDirectionHandoff";
@@ -329,7 +331,13 @@ async function main() {
         // The issuer must be able to read the committed row on another session.
         assert.ok(Object.isFrozen(bound) && Object.isFrozen(bound.input) && Object.isFrozen(bound.input.request));
         captured.push(bound);
-        if (captured.length === 1) stored = await prepareStorage(bound);
+        if (captured.length === 1) {
+          // Exercise the restricted writer through the real post-commit hook.
+          // At this point no synthetic successor exists, even in the fixture.
+          const result=await recordOnce(bound,signal);
+          stored = await prepareStorage(bound);
+          return result;
+        }
         return runPrivate({ bound, signal, session:sid });
       },
       scheduled: () => false,
@@ -741,11 +749,21 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   assert.equal((await root.query("SELECT count(*)::int AS total FROM pg_roles WHERE rolname IN ('strata_direction_probe','strata_direction_snapshot') AND NOT rolcanlogin")).rows[0].total,2);
   await assert.rejects(operator.query(inactive),/fresh_stopped_managed_profile_required/);
   await operator.query("ROLLBACK");
+  const journal = readFileSync("docs/qualification/direction-receipt-disabled.review.sql","utf8");
+  await operator.query(journal);
+  assert.equal((await root.query("SELECT rolcanlogin FROM pg_roles WHERE rolname='strata_direction_recorder'")).rows[0].rolcanlogin,false);
+  assert.deepEqual(await beforeRows(),beforeInstall);
   operator.release();await managed.end();
   console.log("PASS managed non-superuser installed two disabled roles, active lease, altered SQL, privilege leak and repeated installation refused");
   // Only the disposable socket database can simulate a distinct probe connection.
   assert.equal((await root.query("SELECT current_setting('listen_addresses')='' AND inet_server_addr() IS NULL AND session_user='supabase_admin' AS isolated")).rows[0].isolated,true);
-  await root.query("ALTER ROLE strata_direction_probe LOGIN");
+  await root.query("ALTER ROLE strata_direction_probe LOGIN; ALTER ROLE strata_direction_recorder LOGIN");
+  const recorder = db("strata_direction_recorder");
+  await assert.rejects(recorder.query("SELECT * FROM private.strata_direction_receipt_v1"),{code:"42501"});
+  await assert.rejects(recorder.query("DELETE FROM private.strata_direction_receipt_v1"),{code:"42501"});
+  await assert.rejects(recorder.query("SELECT * FROM private.strata_champion_direction_choice"),{code:"42501"});
+  await assert.rejects(runtime.query("INSERT INTO private.strata_direction_receipt_v1 DEFAULT VALUES"),{code:"42501"});
+  console.log("PASS disabled appender, no reads or deletion, ordinary API cannot record");
   await root.query("SET search_path=pg_catalog");
   const snapshotPins=Object.freeze({body:sha256(snapshotSQL),views:Object.freeze((await root.query(`
     SELECT jsonb_object_agg(relname,encode(sha256(convert_to(pg_get_viewdef(oid,false),'UTF8')),'hex')) AS pins
@@ -888,6 +906,11 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
       Object.freeze(data.input.request);Object.freeze(data.input);
       if (!override.mutable) Object.freeze(data);
       if (override.close) response.emit("close");
+      if (override.record) {
+        result = attestStoppedDirection(observer, override.record, scope, data,
+          override.signal ?? new AbortController().signal);
+        return;
+      }
       result = verifiedStoppedHandoff((match) => {
         if (override.exercise) override.exercise(match, () => response.emit("close"));
         if (override.bound === captured[0] && !comparedOnce) {
@@ -904,6 +927,34 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
     } finally {
       response.emit("close");
     }
+  };
+  const countReceipts = async () => (await root.query(
+    "SELECT count(*)::int AS n FROM private.strata_direction_receipt_v1 WHERE NOT execution_authority",
+  )).rows[0].n;
+  const recordOnce = async (bound: ConfirmedDirection, signal: AbortSignal) => {
+    assert.equal(await countReceipts(),0);
+    await assert.rejects(runPrivate({bound,record:runtime}), /direction_receipt_refused/);
+    await assert.rejects(runPrivate({bound,record:recorder,session:session2}));
+    await assert.rejects(runPrivate({bound,record:recorder,owner:second}));
+    await assert.rejects(runPrivate({bound,record:recorder,close:true}));
+    await assert.rejects(runPrivate({bound,record:recorder,signal:AbortSignal.abort()}));
+    await assert.rejects(runPrivate({bound:{...bound,observedAt:Date.now()-5001},record:recorder}));
+    await root.query("GRANT SELECT ON private.strata_direction_receipt_v1 TO strata_direction_recorder");
+    try { await assert.rejects(runPrivate({bound,record:recorder}), /direction_receipt_refused/); }
+    finally { await root.query("REVOKE SELECT ON private.strata_direction_receipt_v1 FROM strata_direction_recorder"); }
+    assert.equal(await countReceipts(),0);
+    console.log("PASS seven writer, identity, close, cancellation, expiry and access-drift denials");
+    const duplicate = await Promise.allSettled([
+      runPrivate({bound,record:recorder,signal}), runPrivate({bound,record:recorder,signal}),
+    ]);
+    assert.equal(duplicate.filter(x=>x.status==="fulfilled" && x.value.executionAuthority==="NONE").length,1);
+    assert.equal(duplicate.filter(x=>x.status==="rejected" && x.reason.message==="direction_receipt_refused").length,1);
+    assert.equal(await countReceipts(),1);
+    assert.equal((await runtime.query("SELECT * FROM private.strata_direction_receipt_v1")).rowCount,0);
+    const accepted=duplicate.find(x=>x.status==="fulfilled");
+    assert.ok(accepted && accepted.status==="fulfilled");
+    console.log("PASS concurrent restricted append committed once, replay refused, no session cannot read");
+    return accepted.value;
   };
   assert.equal(postCommitCalls, 0, "no comparison on rollback, stale revision or active run");
   const pairResults = await Promise.all([
@@ -981,7 +1032,10 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   const now = Date.now();
   assert.deepEqual(captured[0]!.input, input);
   const bound = captured[0]!;
+  assert.equal(comparedOnce,false);
+  assert.equal((await runPrivate({bound})).executionAuthority,"NONE");
   assert.ok(comparedOnce);
+  await recorder.end();
   const exercise = (match:Awaited<ReturnType<typeof verifiedStoppedHandoff>>) =>
     verifyRenewalCase(bound,match,p,heldRelease,release,b.issuerSourceDigest,custody,stored!);
   const escaped = await runPrivate({ bound });
@@ -1139,23 +1193,17 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   assert.equal((await root.query("SELECT inet_server_addr() IS NULL AS offline")).rows[0].offline,true);
   await root.query("ALTER TABLE private.strata_owner_arm_attempt ADD COLUMN request_id uuid");
   const { readDirectionLink } = await import("../../src/lib/strata/ownerDirectionScope");
-  const reread = async () => {
-    const token = await new SignJWT({ aal: "aal2", session_id: session1, role: "authenticated" })
+  const authenticatedRead = async <T>(read:()=>Promise<T>, sid=session1) => {
+    const token = await new SignJWT({ aal: "aal2", session_id: sid, role: "authenticated" })
       .setProtectedHeader({ alg: "ES256" }).setSubject(first).setAudience("authenticated")
       .setIssuer(host + "/auth/v1").setExpirationTime(expiration).sign(pair.privateKey);
     const request = { socket: { destroyed: false }, header: () => "Bearer " + token, headers: {} };
     const response = Object.assign(new EventEmitter(), { locals: {}, status() { return this; },
       json() { throw Error("authentication refused"); } });
-    let result: ReturnType<typeof readDirectionLink> | undefined;
+    let result: Promise<T> | undefined;
     try {
       await access.requireUser(request as never, response as never, () => {
-        result = readDirectionLink(runtime, {
-          ownerId: first, accountId: account, releaseSha: release,
-          policyId: initialInput.policyId, policyHash: initialInput.predecessor,
-          botId: V13_CHAMPION_PARAMETER_SET.id, botSpecHash: V13_CHAMPION_PARAMETER_HASH,
-          botRevision: initialInput.selectionRevision, controlEpoch: initialInput.epoch,
-          stakeCents: initialInput.allInCents, fingerprint: initialInput.credential,
-        });
+        result = read();
       });
       assert.ok(result);
       return await result;
@@ -1163,9 +1211,64 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
       response.emit("close");
     }
   };
+  const reviewedScope = {
+    ownerId: first, accountId: account, releaseSha: release,
+    policyId: initialInput.policyId, policyHash: initialInput.predecessor,
+    botId: V13_CHAMPION_PARAMETER_SET.id, botSpecHash: V13_CHAMPION_PARAMETER_HASH,
+    botRevision: initialInput.selectionRevision, controlEpoch: initialInput.epoch,
+    stakeCents: initialInput.allInCents, fingerprint: initialInput.credential,
+  };
+  const reread = () => authenticatedRead(() => readDirectionLink(runtime,reviewedScope));
   const linked = await reread();
   assert.equal(linked?.commitment, input.commitment);
   assert.equal(linked?.executionAuthority, "NONE");
+  const pins = { custodyId:custody, issuerSource:b.issuerSourceDigest };
+  const history = (issuer=pins,sid=session1) =>
+    authenticatedRead(() => compareRecordedDirection(runtime,reviewedScope,issuer),sid);
+  const historyOnly = {verifiedHistory:true,executionAuthority:"NONE",tradingAuthorized:false,releaseAuthorized:false};
+  assert.deepEqual(await history(),historyOnly);
+  await assert.rejects(history({...pins,custodyId:oldCustody}),/direction_receipt_scope_changed/);
+  await assert.rejects(history({...pins,issuerSource:"c".repeat(64)}),/direction_receipt_scope_changed/);
+  await assert.rejects(history(pins,session2),/owner_arm_direction_scope_changed/);
+  // A fixture administrator changes only the witness input. An independent
+  // read must detect even a validly formatted substitute and shifted window.
+  const receiptRow=(await root.query("SELECT * FROM private.strata_direction_receipt_v1")).rows[0];
+  for(const edit of [
+    "decision_digest=repeat('f',64)",
+    "observed_ms=observed_ms-1,deadline_ms=deadline_ms-1",
+  ]) {
+    await root.query("UPDATE private.strata_direction_receipt_v1 SET "+edit);
+    try { await assert.rejects(history(),/direction_receipt_scope_changed/); }
+    finally {
+      await root.query(`UPDATE private.strata_direction_receipt_v1
+        SET decision_digest=$1,observed_ms=$2,deadline_ms=$3`,
+        [receiptRow.decision_digest,receiptRow.observed_ms,receiptRow.deadline_ms]);
+    }
+  }
+  console.log("PASS original confirmation independently rejects a changed witness digest and shifted clock");
+  for (const [change,restore] of [
+    ["UPDATE public.strata_configured_stake SET configured_stake_cents=configured_stake_cents+1","UPDATE public.strata_configured_stake SET configured_stake_cents=configured_stake_cents-1"],
+    ["UPDATE public.strata_configured_stake SET revision=revision+1","UPDATE public.strata_configured_stake SET revision=revision-1"],
+    ["UPDATE public.v13_production_account SET owner_control_epoch=owner_control_epoch+1","UPDATE public.v13_production_account SET owner_control_epoch=owner_control_epoch-1"],
+    ["UPDATE private.kalshi_account_worker_lease SET arm_requested=true","UPDATE private.kalshi_account_worker_lease SET arm_requested=false"],
+  ] as const) {
+    await root.query(change);
+    try { await assert.rejects(history(),/owner_arm_direction_scope_changed/); }
+    finally { await root.query(restore); }
+  }
+  assert.deepEqual(await history(),historyOnly);
+  const { beginOwnerArm,beginPreparedStart }=await import("../../src/lib/strata/ownerArmStore");
+  const requestId="00000000-0000-4000-8000-000000000019";
+  const before=await beforeRows();
+  const noGrant=/champion_direction_separate_authority_required/;
+  await assert.rejects(authenticatedRead(()=>beginOwnerArm({
+    owner:first, account, requestId, scopeDigest:"f".repeat(64), sha:release,
+    expectedEpoch:initialInput.epoch,reviewedDirection:"REVERSED",
+  },runtime)),noGrant);
+  await assert.rejects(authenticatedRead(()=>beginPreparedStart(first,requestId,release,runtime)),noGrant);
+  assert.deepEqual(await beforeRows(),before);
+  console.log("PASS actual ARM and START refuse the receipt alone and preserve account, lease, policy and stake");
+  console.log("PASS $5 authenticated readback, changed custody, source, session, amount, revision, epoch and lease refused");
   for (const [column, original, changed] of [
     ["max_quote_age_ms", p.maxQuoteAgeMs, p.maxQuoteAgeMs - 1],
     ["max_fee_evidence_age_ms", p.maxFeeEvidenceAgeMs, p.maxFeeEvidenceAgeMs - 1],
@@ -1196,6 +1299,9 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   assert.equal((await reload()).mode,ORIGINAL);
   assert.equal((await reload()).allInCents,stake);
   console.log("PASS latest choice in different authenticated session supersedes prior evidence, Original restored at 500 cents");
+  await assert.rejects(history(),/owner_arm_direction_scope_changed/);
+  assert.equal(await countReceipts(),1);
+  console.log("PASS switching to Original supersedes the record without deleting it");
   await armFence();
   console.log("PASS Original clears only the separate direction refusal, no ARM or START");
   await observer.end();await priorService.end();
