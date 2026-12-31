@@ -5,6 +5,7 @@ on:
       - "research/strike-v5-comparison/**"
       - "research/strike-v4/archive.py"
       - "artifacts/api-server/src/lib/strike/v5/extremeReversal.ts"
+      - "artifacts/api-server/src/lib/strike/v5/confirmedRebound.ts"
       - ".github/workflows/strike-comparison.yml"
   push:
     branches: [main]
@@ -12,6 +13,7 @@ on:
       - "research/strike-v5-comparison/**"
       - "research/strike-v4/archive.py"
       - "artifacts/api-server/src/lib/strike/v5/extremeReversal.ts"
+      - "artifacts/api-server/src/lib/strike/v5/confirmedRebound.ts"
       - ".github/workflows/strike-comparison.yml"
 
 permissions:
