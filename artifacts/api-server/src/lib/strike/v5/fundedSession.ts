@@ -12,15 +12,16 @@ import {STRIKE} from "../v4/spec";
 import {feeTermsDigest} from "../../warren-value/v3/fees";
 import {digest} from "../../warren-value/v3/spec";
 import {trialRisk,trialBudget} from "./trialRisk";
-import {V5_TRIAL_ID,V5_TRIAL_HASH,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH} from "./spec";
-import {liveV5Enabled,releaseQuery,verifiedRelease,type ReleaseScope} from "./modelRelease";
+import {activeReceipt} from "./fixedRelease";
+import {FIXED_ID,FIXED_HASH,FIXED_RULE,type V5Mode,V5_TRIAL_ID,V5_TRIAL_HASH,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH} from "./spec";
+import {liveV5Enabled,type ReleaseScope} from "./modelRelease";
 import {REBOUND} from "./confirmedRebound";
-import {planV5,type V5Input} from "./opportunity";
+import {planV5,type OrderSnapshot} from "./opportunity";
 import {PostgresV5Custody} from "./postgresCustody";
 import {claimRecoveryOnly} from "./reversalRecovery";
 import {reversalMarket} from "./reversalMarket";
 
-type Task=ReleaseScope & {trial:boolean;fence:number;holder:string;stopping:boolean;nextReview:number;
+type Task=ReleaseScope & {trial:V5Mode;fence:number;holder:string;stopping:boolean;nextReview:number;
   custody:PostgresV5Custody;lastClose:number;exposed:boolean;releaseDigest:string;
   expires:number;timer?:ReturnType<typeof setTimeout>;running?:Promise<void>};
 const refuse=(reason:string)=>({ok:false,reason,workerStarted:false});
@@ -52,8 +53,8 @@ export function createV5FundedSession(db:Pool):PersonalSessionControl {
     const now=Date.now(), closeMs=Math.ceil(now/900_000)*900_000;
     const due=closeMs-now<=67_000 && closeMs-now>60_000 && t.lastClose!==closeMs;
     if(!t.exposed&&!due&&!t.stopping&&now<t.nextReview)return;
-    const receipt=t.stopping?null:verifiedRelease((await db.query(releaseQuery,
-      [t.accountId,t.ownerId,t.trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH,t.releaseSha])).rows[0],t,Date.now(),t.trial);
+    const receipt=t.stopping?null:await activeReceipt(db,t,
+      t.trial==="fixed"?FIXED_HASH:t.trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH,t.trial,Date.now());
     t.nextReview=now+30_000;
     if(!receipt||receipt.releaseDigest!==t.releaseDigest)t.stopping=true;
     if(!current(t))return;
@@ -72,7 +73,7 @@ export function createV5FundedSession(db:Pool):PersonalSessionControl {
         FROM public.v13_live_money_policy WHERE id=$1 AND execution_account_id=$2 AND policy_hash=$3
         AND state='APPROVED'`,[a.policy_id,a.id,t.policyHash])).rows[0];
       const stake=policy?approvedStrikeStakeMicros(policy.max_entry_stake_cents,policy.max_entry_all_in_cents):null;
-      const available=t.trial&&stake&&!exposed?trialBudget(stake,await trialRisk(tx,a.id,t.ownerId)):stake;
+      const available=t.trial&&stake&&!exposed?trialBudget(stake,await trialRisk(tx,a.id,t.ownerId,t.trial==="fixed")):stake;
       return {a,stake,available,exposed};
     });
     t.exposed=state.exposed;
@@ -91,12 +92,12 @@ export function createV5FundedSession(db:Pool):PersonalSessionControl {
       scheduleDigest:a.fee_artifact_digest,marketMetadataDigest:market.marketMetadataDigest,
       precision:"DIRECT_0_0001" as const,makerRatePpm:STRIKE.makerRatePpm,
       takerRatePpm:STRIKE.takerRatePpm,settlementFeeMicrosPerHundredth:"0"};
-    const input:V5Input={...market,accountBinding,fees:{...terms,termsDigest:feeTermsDigest(terms)},
+    const input:OrderSnapshot={...market,accountBinding,fees:{...terms,termsDigest:feeTermsDigest(terms)},
       cashMicros:String(a.cash_micros),reservedMicros:String(a.reserved_micros),
-      stakeLimitMicros:stake,allocationRemainingMicros:available,exchangeRemainingContracts:REBOUND.maxContracts,
+      stakeLimitMicros:stake,allocationRemainingMicros:available,exchangeRemainingContracts:t.trial==="fixed"?FIXED_RULE.maximumContracts:REBOUND.maxContracts,
       tradesInMarket:0,lastSubmittedAtMs:null,held:null,activeMaker:null,unresolvedOrder:false,
-      stop:false,kill:false,calibration:receipt.model,taker:receipt.manifest.taker,
-      maker:{...receipt.manifest.taker,verified:false}};
+      stop:false,kill:false,...("fixed" in receipt?{fixedHash:FIXED_HASH}:
+        {calibration:receipt.model,taker:receipt.manifest.taker,maker:{...receipt.manifest.taker,verified:false}})};
     if(planV5(input).action!=="BUY_IOC")return;
     // From this point even a thrown network/DB error requires signed recovery.
     t.exposed=true;
@@ -150,22 +151,21 @@ export function createV5FundedSession(db:Pool):PersonalSessionControl {
           FROM public.v13_production_account a JOIN public.v13_live_money_policy p ON p.id=a.policy_id
           JOIN private.strata_owner_bot_selection s ON s.execution_account_id=a.id AND s.owner_user_id=a.owner_user_id
           WHERE a.id=$1 AND a.owner_user_id=$2::uuid AND s.release_sha=$5
-          AND ((s.bot_id=$3 AND s.bot_fingerprint=$4) OR (s.bot_id=$6 AND s.bot_fingerprint=$7))
+          AND ((s.bot_id=$3 AND s.bot_fingerprint=$4) OR (s.bot_id=$6 AND s.bot_fingerprint=$7) OR (s.bot_id=$8 AND s.bot_fingerprint=$9))
           AND p.execution_account_id=a.id AND p.policy_hash=s.policy_hash AND p.state='APPROVED'
           AND p.created_by=a.owner_user_id::text AND p.approved_by=a.owner_user_id::text
           AND a.subaccount=1 AND a.exchange_index=2 AND a.execution_enabled AND NOT a.kill_switch
           AND a.commissioned AND a.cash_precision_verified AND a.blocked_reason IS NULL AND a.reserved_micros=0
-          FOR SHARE OF s,p`,[f.accountId,f.ownerId,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH,sha,V5_TRIAL_ID,V5_TRIAL_HASH])).rows[0];
+          FOR SHARE OF s,p`,[f.accountId,f.ownerId,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH,sha,V5_TRIAL_ID,V5_TRIAL_HASH,FIXED_ID,FIXED_HASH])).rows[0];
         if(!a||await readStopExposure(tx,f.accountId))throw Error("v5_owner_not_flat");
         const stake=approvedStrikeStakeMicros(a.max_entry_stake_cents,a.max_entry_all_in_cents);
         if(BigInt(a.cash_micros)<BigInt(stake)||opt&&(opt.policyHash!==a.policy_hash||
            BigInt(opt.ceilingCents)*10_000n!==BigInt(stake)))throw Error("v5_stake_changed");
-        const trial=a.bot_id===V5_TRIAL_ID;
-        if(trial&&trialBudget(stake,await trialRisk(tx,a.id,f.ownerId))==="0")
-          throw Error("v5_trial_budget_exhausted");
+        const trial:V5Mode=a.bot_id===FIXED_ID?"fixed":a.bot_id===V5_TRIAL_ID;
+        if(trial&&trialBudget(stake,await trialRisk(tx,a.id,f.ownerId,trial==="fixed"))==="0")
+          throw Error(trial==="fixed"?"fixed_reversal_loss_limit":"v5_trial_budget_exhausted");
         const scope={accountId:f.accountId,ownerId:f.ownerId,releaseSha:sha,policyHash:String(a.policy_hash)};
-        const receipt=verifiedRelease((await tx.query(releaseQuery,
-          [a.id,f.ownerId,trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH,sha])).rows[0],scope,Date.now(),trial);
+        const receipt=await activeReceipt(tx,scope,trial==="fixed"?FIXED_HASH:trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH,trial,Date.now());
         if(!receipt || receipt.manifest.feeScheduleDigest!==a.fee_artifact_digest)throw Error("v5_release_unverified");
         const leased=await tx.query(`UPDATE private.kalshi_account_worker_lease SET state='owned',arm_requested=true,
           holder_id=$3,fencing_token=fencing_token+1,released_at=NULL,heartbeat_at=clock_timestamp(),acquired_at=clock_timestamp()

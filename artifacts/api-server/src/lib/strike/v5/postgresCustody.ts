@@ -1,5 +1,7 @@
 import type { Exchange, Identity } from "../../v13-production/types";
 type ReversalExchange = Pick<Exchange, "submit"> & { readonly mode:"LIVE"; readonly identity:Identity };
+import {fixedReceipt,fixedInput} from "./fixedRelease";
+import {FIXED_ID,FIXED_HASH,FIXED_RULE,type V5Mode} from "./spec";
 import { REBOUND } from "./confirmedRebound";
 import { deployedGitSha } from "../../strata/deployedGitSha";
 import { unresolvedEconomicExposureSQL } from "../../strata/economicExitDischargeScope";
@@ -13,7 +15,7 @@ import { ProductionLedger, type Account } from "../../v13-production/ledger";
 import type { Request, Snapshot as AccountSnapshot } from "../../v13-production/types";
 import { approvedStrikeStakeMicros } from "../v4/stakeBudget";
 import { buildV5WireCandidate } from "./requestBridge";
-import { planV5, type V5Input } from "./opportunity";
+import { planV5, type OrderSnapshot } from "./opportunity";
 import {trialRisk,trialBudget} from "./trialRisk";
 import { TRIAL_LIMITS,V5_TRIAL_ID,V5_TRIAL_HASH,WARREN_V5_BOT_ID, WARREN_V5_PARAMETER_HASH, WARREN_V5_VERSION } from "./spec";
 import type { CalibrationArtifact } from "./probability";
@@ -32,18 +34,18 @@ export type V5PrepareResult = Readonly<{
 
 export class PostgresV5Custody {
   readonly ledger: ProductionLedger;
-  private get id(){return this.trial?V5_TRIAL_ID:WARREN_V5_BOT_ID;}
-  private get fingerprint(){return this.trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH;}
+  private get id(){return this.trial==="fixed"?FIXED_ID:this.trial?V5_TRIAL_ID:WARREN_V5_BOT_ID;}
+  private get fingerprint(){return this.trial==="fixed"?FIXED_HASH:this.trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH;}
   // On claim/send the exact order is already reserved. Count it once,
   // with every prior realized loss and any remaining position basis.
   private async checkReserved(tx:PoolClient) {
     if (!this.trial) return;
-    const risk=await trialRisk(tx,this.accountId,this.ownerId);
-    if(risk.overLimit||risk.completed>=TRIAL_LIMITS.completedMarkets)throw Error("v5_trial_budget_exceeded");
+    const risk=await trialRisk(tx,this.accountId,this.ownerId,this.trial==="fixed");
+    if(risk.overLimit||(this.trial===true&&risk.completed>=TRIAL_LIMITS.completedMarkets))throw Error(this.trial==="fixed"?"fixed_reversal_budget_exceeded":"v5_trial_budget_exceeded");
   }
   constructor(private readonly pool:Pool,readonly ownerId:string,
     readonly accountId:string,readonly policyHash:string,readonly releaseSha:string,
-    private readonly now:()=>number=Date.now,private readonly trial=false) {
+    private readonly now:()=>number=Date.now,private readonly trial:V5Mode=false) {
     if(!UUID.test(ownerId)||!HASH.test(policyHash)||!SHA.test(releaseSha)||
       !/^[A-Za-z0-9:_-]{1,128}$/.test(accountId))throw Error("v5_custody_scope_invalid");
     this.ledger=new ProductionLedger(pool,accountId);
@@ -78,6 +80,13 @@ export class PostgresV5Custody {
     // reviewer, NEVER by the ordinary restricted API runtime role.
     const release=(await tx.query(releaseQuery,
       [this.accountId,this.ownerId,this.fingerprint,this.releaseSha])).rows;
+    if(this.trial==="fixed"){
+      const receipt=fixedReceipt(release[0],this,this.now());
+      if(!receipt||receipt.manifest.feeScheduleDigest!==a.fee_artifact_digest||
+        (opts.modelDigest&&opts.modelDigest!==fixedInput))throw Error("fixed_signed_release_required");
+      return {stake:approvedStrikeStakeMicros(p[0].max_entry_stake_cents,p[0].max_entry_all_in_cents),
+        model:null,receipt,workerFence:Number(w[0]?.fencing_token??0)};
+    }
     const receipt=verifiedRelease(release[0] as ReleaseRow,this,this.now(),this.trial);
     if((this.trial||process.env.NODE_ENV==="production") && !receipt)throw Error("v5_signed_release_required");
     if(release.length!==1||release[0].admitted!==true||
@@ -117,7 +126,8 @@ export class PostgresV5Custody {
     const age=this.now()-(a.reconciled_at?.getTime()??0);
     return age>=0 && age<=15_000 && HASH.test(String(a.evidence_digest));
   }
-  async prepare(snapshot:V5Input):Promise<V5PrepareResult> {
+  async prepare(snapshot:OrderSnapshot):Promise<V5PrepareResult> {
+    if((this.trial==="fixed")!==("fixedHash" in snapshot))throw Error("fixed_strategy_mismatch");
     const decision=planV5(snapshot);
     if(decision.action!=="BUY_IOC"&&decision.action!=="QUOTE_MAKER")
       throw Error("v5_entry_not_economically_qualified");
@@ -138,22 +148,24 @@ export class PostgresV5Custody {
     if(!UUID.test(id))throw Error("v5_original_wire_id_invalid");
     return this.ledger.transaction(async(tx,a)=>{
       const {stake,model,workerFence,receipt}=await this.fencedOwner(tx,a,
-        {mustArm:true,modelDigest:snapshot.calibration.inputDigest});
+        {mustArm:true,modelDigest:("fixedHash" in snapshot?fixedInput:snapshot.calibration.inputDigest)});
       if (this.trial) {
-        const available=trialBudget(stake,await trialRisk(tx,a.id,this.ownerId));
+        const available=trialBudget(stake,await trialRisk(tx,a.id,this.ownerId,this.trial==="fixed"));
         if (available!==snapshot.allocationRemainingMicros || reserved>BigInt(available))
-          throw Error("v5_trial_budget_exceeded");
+          throw Error(this.trial==="fixed"?"fixed_reversal_budget_exceeded":"v5_trial_budget_exceeded");
       }
       if (this.trial || snapshot.reversal || process.env.NODE_ENV==="production") {
         if (!receipt || receipt.manifest.feeScheduleDigest!==a.fee_artifact_digest || !snapshot.reversal || !liveV5Enabled() || this.releaseSha!==deployedGitSha() ||
-            digest(snapshot.taker)!==digest(receipt.manifest.taker) ||
+            ("fixedHash" in snapshot
+              ? (!("fixed" in receipt)||snapshot.fixedHash!==FIXED_HASH||qty>FIXED_RULE.maximumContracts*100)
+              : (!("taker" in receipt.manifest)||digest(snapshot.taker)!==digest(receipt.manifest.taker))) ||
             snapshot.cashMicros!==String(a.cash_micros) || BigInt(a.reserved_micros)!==0n ||
             BigInt(a.cash_micros)<BigInt(stake) || snapshot.stakeLimitMicros!==stake ||
             !this.reconciled(a) || decision.action!=="BUY_IOC" || decision.side!=="YES" ||
             planV5({...snapshot,nowMs:this.now()}).action!=="BUY_IOC")
           throw Error("v5_reversal_authority_changed");
       }
-      if(digest(snapshot.calibration)!==digest(model)||workerFence<1)
+      if(("fixedHash" in snapshot?model!==null:digest(snapshot.calibration)!==digest(model))||workerFence<1)
         throw Error("v5_calibration_not_original");
       if(a.fee_artifact_digest!==snapshot.fees.scheduleDigest)
         throw Error("v5_fee_source_not_pinned");
@@ -168,14 +180,16 @@ export class PostgresV5Custody {
       if(prior.length||held.length)throw Error("v5_prior_order_or_position_unreconciled");
       if((await tx.query("SELECT id FROM v13_production_intent WHERE client_order_id=$1 LIMIT 1",
         [candidate.request.clientOrderId])).rows.length)throw Error("v5_duplicate_order_id");
+      if(this.trial==="fixed"&&(await tx.query("SELECT 1 FROM public.v13_production_intent WHERE account_id=$1 AND market=$2 AND kind='ENTRY' AND decision->>'strategyId'=$3 LIMIT 1",[a.id,snapshot.market,FIXED_ID])).rows.length)
+        throw Error("fixed_market_already_attempted");
       const sourceId=randomUUID();
       const horizon=Math.round((snapshot.closeMs-snapshot.nowMs)/1000);
       if(horizon<5||horizon>850)throw Error("v5_source_horizon_invalid");
-      const original={...(snapshot.reversal?{reversal:snapshot.reversal}:{}),strategy:this.id,version:WARREN_V5_VERSION,
+      const original={...(snapshot.reversal?{reversal:snapshot.reversal}:{}),strategy:this.id,version:this.trial==="fixed"?FIXED_RULE.version:WARREN_V5_VERSION,
         market:snapshot.market,observedAtMs:snapshot.nowMs,closeMs:snapshot.closeMs,
         yes:snapshot.yes,no:snapshot.no,modelProbability:snapshot.rawYesProbability,
         uncertainty:snapshot.modelUncertainty,bookObservedAtMs:snapshot.bookObservedAtMs,
-        modelInputDigest:snapshot.calibration.inputDigest,
+        modelInputDigest:("fixedHash" in snapshot?fixedInput:snapshot.calibration.inputDigest),
         feeTermsDigest:snapshot.fees.termsDigest,
         candidateDigest:candidate.implementationDigest};
       const sourceDigest=digest(original);
@@ -193,11 +207,11 @@ export class PostgresV5Custody {
         reduceOnly:false,clientOrderId:candidate.request.clientOrderId,
         contracts:qty/100,
       };
-      const evidence={strategyId:this.id,version:WARREN_V5_VERSION,
+      const evidence={strategyId:this.id,version:this.trial==="fixed"?FIXED_RULE.version:WARREN_V5_VERSION,
         parameterHash:this.fingerprint,workerFence,
         ...(snapshot.reversal?{fundedRule:REBOUND.id,releaseDigest:receipt!.releaseDigest}:{}),
         implementationDigest:candidate.implementationDigest,
-        sourceId,sourceDigest,modelInputDigest:snapshot.calibration.inputDigest,
+        sourceId,sourceDigest,modelInputDigest:("fixedHash" in snapshot?fixedInput:snapshot.calibration.inputDigest),
         feeTermsDigest:snapshot.fees.termsDigest,
         risk:{allInMicros:required.allInMicros,exitFeeMicros:required.exitCashMicros,
           quantityHundredths:String(qty),priceMicros:price,
@@ -217,7 +231,7 @@ export class PostgresV5Custody {
       a.reserved_micros=String(BigInt(a.reserved_micros)+reserved);
       await this.ledger.observe(tx,"V5_PREPARED",
         {id,sourceId,clientOrderId:request.clientOrderId,
-         modelInputDigest:snapshot.calibration.inputDigest,
+         modelInputDigest:("fixedHash" in snapshot?fixedInput:snapshot.calibration.inputDigest),
          reservedMicros:required.allInMicros,notAFill:true});
       await this.ledger.persist(tx,a);
       await this.ledger.assertConservation(tx,a);
@@ -241,6 +255,8 @@ export class PostgresV5Custody {
         i.cancel_attempted||i.exchange_order_id!==null||
         i.decision?.strategyId!==this.id||
         i.decision?.parameterHash!==this.fingerprint||
+        (this.trial==="fixed"&&(i.request.contracts>10||i.request.side!=="YES"||i.request.timeInForce!=="IOC"||
+          i.request.limitMicros>FIXED_RULE.maxPriceMicros||i.request.action!=="BUY"))||
         i.decision?.workerFence!==workerFence||!i.v5_source_id||
         i.capability_digest!==digest({id:i.id,request:i.request,decision:i.decision,
           policyHash:i.policy_hash,fee:i.fee_fingerprint})||
@@ -259,7 +275,7 @@ export class PostgresV5Custody {
 
   /** ONLY production entry point. Persist a one-shot claim before networking.
    * A caller cannot submit a stored ID or supply a replacement order body. */
-  async executeReversal(input:V5Input,exchange:ReversalExchange,fence:number,stopped:()=>boolean) {
+  async executeReversal(input:OrderSnapshot,exchange:ReversalExchange,fence:number,stopped:()=>boolean) {
     const snapshot=structuredClone(input);
     if (!liveV5Enabled() || deployedGitSha()!==this.releaseSha || !snapshot.reversal ||
         exchange.mode!=="LIVE" || exchange.identity.subaccount!==1 || exchange.identity.exchangeIndex!==2 ||
@@ -285,7 +301,7 @@ export class PostgresV5Custody {
             i.fee_fingerprint!==snapshot.fees.termsDigest || i.policy_hash!==this.policyHash ||
             i.capability_digest!==digest({id:i.id,request:i.request,decision:i.decision,
               policyHash:i.policy_hash,fee:i.fee_fingerprint})) throw Error("v5_claim_changed");
-        const release=await this.fencedOwner(tx,a,{mustArm:true,modelDigest:snapshot.calibration.inputDigest});
+        const release=await this.fencedOwner(tx,a,{mustArm:true,modelDigest:("fixedHash" in snapshot?fixedInput:snapshot.calibration.inputDigest)});
         await this.checkReserved(tx);
         const finalCheck=async()=>{
           if(admitted || stopped() || !liveV5Enabled() || deployedGitSha()!==this.releaseSha ||

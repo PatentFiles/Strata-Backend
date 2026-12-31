@@ -1,4 +1,4 @@
-import {V5_TRIAL_HASH,V5_TRIAL_ID} from "../strike/v5/spec";
+import {FIXED_ID,FIXED_HASH,V5_TRIAL_HASH,V5_TRIAL_ID} from "../strike/v5/spec";
 import {STRIKE_WARREN_BOT,WARREN_V5_DATA_BOT_ID} from "../strategies/warrenStrikeIdentity";
 
 /** Pure, read-only projection of the exact approved bot identity that ARM
@@ -25,7 +25,9 @@ export function ownerArmBotBinding(bot:Catalog){
   requireBinding((bot.currentPolicyVerified===true||releaseOnly||approvedPolicyChange)&&!!bot.currentBotId,
     'owner_arm_bot_selection_unverified');
   const spec=bot.bots?.find(x=>x.id===bot.currentBotId);
-  requireBinding(bot.currentBotId===V5_TRIAL_ID
+  requireBinding(bot.currentBotId===FIXED_ID
+    ? spec?.status==='LIVE_FIXED'&&spec.parameterHash===FIXED_HASH&&bot.currentPolicyVerified===true
+    : bot.currentBotId===V5_TRIAL_ID
     ? spec?.status==='LIVE_TRIAL'&&spec.parameterHash===V5_TRIAL_HASH&&bot.currentPolicyVerified===true
     : spec&&typeof spec.parameterHash==='string'&&(spec.status==='LIVE_QUALIFIED'||(bot.currentBotId===WARREN_V5_DATA_BOT_ID&&spec.status==='DATA_COLLECTION_ONLY')),
     'owner_arm_bot_release_not_qualified');

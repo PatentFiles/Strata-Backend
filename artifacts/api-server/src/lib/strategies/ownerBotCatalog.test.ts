@@ -218,3 +218,18 @@ test('V5 trial selection requires trial consent and exact trial status and finge
  for(const bad of [{...spec,status:'LIVE_QUALIFIED'},{...spec,parameterHash:policyHash}])
    assert.throws(()=>ownerArmBotBinding({...catalog,bots:[bad]}));
 });
+
+test('Live reversal requires its own consent, live rule status and fingerprint at ARM',async()=>{
+ const {FIXED_ID:id,FIXED_HASH:parameterHash}=await import('../strike/v5/spec');
+ assert.equal(parameterHash,'f3616bfac63e1bc4c0eeea6c7f2e7c1a7c7aeed18e6d6da6ee2544e506579f83');
+ const request={botId:id,confirmation:'I_SELECT_THIS_EXACT_BOT_FOR_MY_OWN_STOPPED_ACCOUNT_V1',
+   requestId:'10000000-0000-4000-8000-000000000099',expectedPolicyHash:policyHash,expectedRevision:0,expectedSha:sha};
+ const denied=await selectOwnedBot(owner,request,{} as never);
+ assert.equal(denied.ok,false);
+ const spec={id,parameterHash,status:'LIVE_FIXED'};
+ const catalog={ok:true,currentBotId:id,currentPolicyVerified:true,selectionRevision:3,bots:[spec]};
+ assert.equal(ownerArmBotBinding(catalog).botId,id);
+ assert.throws(()=>ownerArmBotBinding({...catalog,currentPolicyVerified:false,releaseOnlyReauthorization:true}));
+ for(const bad of [{...spec,status:'LIVE_TRIAL'},{...spec,status:'LIVE_QUALIFIED'},{...spec,parameterHash:policyHash}])
+   assert.throws(()=>ownerArmBotBinding({...catalog,bots:[bad]}));
+});

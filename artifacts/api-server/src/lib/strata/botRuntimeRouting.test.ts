@@ -99,7 +99,7 @@ test('missing DATA engine fails closed, never trades through V4',async()=>{
  assert.equal(result.ok,false);
  assert.equal(c.calls.length+w.calls.length+s.calls.length,0);
 });
-for(const bot of ["strike-quantitative-v5","strike-quantitative-v5-trial"])test(bot+' dispatches only to V5, never to V5 data, V4 or Champion',async()=>{
+for(const bot of ["strike-quantitative-v5","strike-quantitative-v5-trial","strike-fixed-reversal-ten"])test(bot+' dispatches only to V5, never to V5 data, V4 or Champion',async()=>{
  const [c,w,s,d,v]=[engine(),engine(),engine(),engine(),engine()] as const;
  const scope=db([{id:account,bot_id:bot,position_bots:[]}]);
  assert.equal((await createBotRuntimeRouter(scope,c.api,w.api,s.api,d.api).start(input)).ok,false);

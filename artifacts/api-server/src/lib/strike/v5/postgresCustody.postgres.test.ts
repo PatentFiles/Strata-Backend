@@ -5,6 +5,8 @@ import {readFileSync} from "node:fs";
 import {pool} from "@workspace/db";
 import {feeTermsDigest} from "../../warren-value/v3/fees";
 import {digest} from "../../warren-value/v3/spec";
+import {FIXED_ID,FIXED_RULE,FIXED_HISTORY,FIXED_HASH} from "./spec";
+import {fixedManifest,fixedInput,fixedBytes,fixedReceipt,publishFixed} from "./fixedRelease";
 import {trialRisk,trialBudget} from "./trialRisk";
 import {V5_TRIAL_ID,V5_TRIAL_HASH,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH} from "./spec";
 import {PostgresV5Custody} from "./postgresCustody";
@@ -89,6 +91,7 @@ async function setup() {
  const path="../../supabase/migrations/20261223131609_warren_v5_owned_intent_source.sql";
  await pool.query(readFileSync(path,"utf8"));
  await pool.query(readFileSync("../../supabase/migrations/20261231183921_strike_v5_live_trial.sql","utf8"));
+ await pool.query(readFileSync("../../supabase/migrations/20261231194814_strike_fixed_reversal_ten.sql","utf8"));
  await pool.query("INSERT INTO auth.users(id) VALUES($1),($2)",[owner,foreign]);
  await pool.query("INSERT INTO v13_live_money_policy(id,version,state,champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,champion_selected_at,capital_limit_cents,max_entry_stake_cents,max_entry_all_in_cents,max_daily_loss_cents,max_total_loss_cents,max_quote_age_ms,max_fee_evidence_age_ms,fee_policy_version,fee_source_url,fee_formula_version,policy_hash,created_by,approved_by,approved_at) VALUES($1,1,'APPROVED','v5-test',$2,$3,now(),10000,500,550,1000,1500,5000,15000,'v5-fee','https://invalid.test','v5',$4,$3,$3,now())",
   [policyId,digest("fee-test"),owner,policyHash]);
@@ -97,8 +100,8 @@ async function setup() {
  await pool.query("UPDATE v13_live_money_policy SET execution_account_id=$1 WHERE id=$2",[account,policyId]);
  await pool.query("INSERT INTO private.strata_owner_bot_selection(execution_account_id,owner_user_id,bot_id,bot_fingerprint,policy_hash,release_sha) VALUES($1,$2::uuid,$3,$4,$5,$6)",
   [account,owner,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH,policyHash,releaseSha]);
- await pool.query("INSERT INTO private.kalshi_account_worker_lease(execution_account_id,owner_user_id,state,arm_requested,account_kill,fencing_token,heartbeat_at) VALUES($1,$2::uuid,'owned',true,false,1,clock_timestamp())",
-  [account,owner]);
+ await pool.query("INSERT INTO private.kalshi_account_worker_lease(execution_account_id,owner_user_id,state,arm_requested,account_kill,fencing_token,heartbeat_at) VALUES($1,$2::uuid,'owned',true,false,1,$3)",
+  [account,owner,new Date(now)]);
  await pool.query("INSERT INTO private.strata_warren_v5_model_release(id,execution_account_id,owner_user_id,bot_parameter_hash,release_sha,calibration_input_digest,calibration_artifact,qualification_report,qualification_digest,model_evidence_observed_at,expires_at,admitted) VALUES($1,$2,$3::uuid,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,clock_timestamp()+interval '1 hour',true)",
   [randomUUID(),account,owner,WARREN_V5_PARAMETER_HASH,releaseSha,modelHash,
    JSON.stringify(calibration),JSON.stringify(mockReport),mockReport.evidenceDigest,
@@ -186,7 +189,7 @@ test("native disposable PG: complete terminal zero-fill signed history releases 
 test("native disposable PG: maker partial fill, cancel and settlement conserve cash and holdings",async()=>{
  // The first market was a verified terminal zero fill. New market starts flat.
  await pool.query("UPDATE v13_production_account SET execution_enabled=true,kill_switch=false,blocked_reason=NULL,reconciled_at=clock_timestamp() WHERE id=$1",[account]);
- await pool.query("UPDATE private.kalshi_account_worker_lease SET state='owned',arm_requested=true,account_kill=false,heartbeat_at=clock_timestamp() WHERE execution_account_id=$1",[account]);
+ await pool.query("UPDATE private.kalshi_account_worker_lease SET state='owned',arm_requested=true,account_kill=false,heartbeat_at=$2 WHERE execution_account_id=$1",[account,new Date(now+1000)]);
  let current=now+1_000;
  const custody=new PostgresV5Custody(pool,owner,account,policyHash,releaseSha,()=>current);
  const x=decision(true);
@@ -283,12 +286,13 @@ test("native disposable PG: import one ORIGINAL live observation per market with
    /v5_source_account_owner_mismatch/);
 });
 
-for(const trial of [false,true])test("disposable PG: "+(trial?"live trial without prior trades":"full release")+" one-second IOC consumes one claim and retains uncertainty",async()=>{
- const bot=trial?V5_TRIAL_ID:WARREN_V5_BOT_ID,hash=trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH;
+for(const trial of [false,true,"fixed"] as const)test("disposable PG: "+(trial==="fixed"?"fixed live rule":trial?"live trial without prior trades":"full release")+" one-second IOC consumes one claim and retains uncertainty",async()=>{
+ const fixed=trial==="fixed";
+ const bot=fixed?FIXED_ID:trial?V5_TRIAL_ID:WARREN_V5_BOT_ID,hash=fixed?FIXED_HASH:trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH;
  const {generateKeyPairSync,sign}=await import("node:crypto");
  const {manifestBytes}=await import("./modelRelease");
  const {REBOUND}=await import("./confirmedRebound");
- const account=trial?"trial-owner":"v5-wire-account",owner=randomUUID(),foreign=randomUUID(),policyId=trial?"trial-policy":"v5-wire-policy";
+ const account=fixed?"fixed-owner":trial?"trial-owner":"v5-wire-account",owner=randomUUID(),foreign=randomUUID(),policyId=fixed?"fixed-policy":trial?"trial-policy":"v5-wire-policy";
  const policyHash=digest([account,"wirePolicy"]);
  await pool.query("INSERT INTO auth.users(id) VALUES($1),($2)",[owner,foreign]);
  await pool.query("INSERT INTO v13_live_money_policy(id,version,state,champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,champion_selected_at,capital_limit_cents,max_entry_stake_cents,max_entry_all_in_cents,max_daily_loss_cents,max_total_loss_cents,max_quote_age_ms,max_fee_evidence_age_ms,fee_policy_version,fee_source_url,fee_formula_version,policy_hash,created_by,approved_by,approved_at) VALUES($1,1,'APPROVED','v5-test',$2,$3,now(),10000,500,550,1000,1500,5000,15000,'v5-fee','https://invalid.test','v5',$4,$3,$3,now())",
@@ -298,15 +302,15 @@ for(const trial of [false,true])test("disposable PG: "+(trial?"live trial withou
  await pool.query("UPDATE v13_live_money_policy SET execution_account_id=$1 WHERE id=$2",[account,policyId]);
  await pool.query("INSERT INTO private.strata_owner_bot_selection(execution_account_id,owner_user_id,bot_id,bot_fingerprint,policy_hash,release_sha) VALUES($1,$2::uuid,$3,$4,$5,$6)",
   [account,owner,bot,hash,policyHash,releaseSha]);
- await pool.query("INSERT INTO private.kalshi_account_worker_lease(execution_account_id,owner_user_id,state,arm_requested,account_kill,fencing_token,heartbeat_at) VALUES($1,$2::uuid,'owned',true,false,1,clock_timestamp())",
-  [account,owner]);
+ await pool.query("INSERT INTO private.kalshi_account_worker_lease(execution_account_id,owner_user_id,state,arm_requested,account_kill,fencing_token,heartbeat_at) VALUES($1,$2::uuid,'owned',true,false,1,$3)",
+  [account,owner,new Date(now)]);
  await pool.query("INSERT INTO private.strata_warren_v5_model_release(id,execution_account_id,owner_user_id,bot_parameter_hash,release_sha,calibration_input_digest,calibration_artifact,qualification_report,qualification_digest,model_evidence_observed_at,expires_at,admitted) VALUES($1,$2,$3::uuid,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,clock_timestamp()+interval '1 hour',true)",
   [randomUUID(),account,owner,hash,releaseSha,modelHash,
    JSON.stringify(calibration),JSON.stringify(mockReport),mockReport.evidenceDigest,
    new Date(now-100_000)]);
  const oldEnv=process.env;
  const pair=generateKeyPairSync("ed25519");
- const clock=Math.ceil((now+900_000)/900_000)*900_000-58_800;
+ const clock=Math.ceil((Math.max(now,FIXED_HISTORY.last*1000)+900_000)/900_000)*900_000-58_800;
  // This process is hard-pinned to the runner's ephemeral loopback cluster.
  // No credentials or network transport. Exercise exactly the production proofs.
  const custody=new PostgresV5Custody(pool,owner,account,policyHash,releaseSha,()=>clock,trial);
@@ -328,6 +332,37 @@ for(const trial of [false,true])test("disposable PG: "+(trial?"live trial withou
   await pool.query(`UPDATE private.strata_warren_v5_model_release SET signed_manifest=$2,reviewer_signature=$3,
     authorized_at=$4,expires_at=$5,model_evidence_observed_at=$6,qualification_report=$7 WHERE id=$1`,
     [current.id,manifest,sig,new Date(manifest.issuedMs),new Date(manifest.expiresMs),new Date(manifest.evidenceMs),trueReport]);
+  if(fixed){
+    assert.equal(FIXED_HASH,"f3616bfac63e1bc4c0eeea6c7f2e7c1a7c7aeed18e6d6da6ee2544e506579f83");
+    assert.equal(fixedInput,"50c18f7ac046b7d4dad1d8dd6de2e3e1a5516a7b6056ea805c35f841f0ee944e");
+    const fm=fixedManifest({accountId:account,ownerId:owner,policyHash,releaseSha,feeScheduleDigest:feeHash,
+      issuedMs:clock-500,expiresMs:clock+3600000});
+    const proof=sign(null,fixedBytes(fm),pair.privateKey).toString("base64");
+    await pool.query(`UPDATE private.strata_warren_v5_model_release SET signed_manifest=$2,reviewer_signature=$3,
+      calibration_artifact=$4,calibration_input_digest=$5,qualification_report=$6,qualification_digest=$5,
+      model_evidence_observed_at=$7 WHERE id=$1`,
+      [current.id,fm,proof,{kind:"FIXED_RULE_NO_CALIBRATION",inputDigest:fixedInput,rule:FIXED_RULE},fixedInput,
+       FIXED_HISTORY,new Date(FIXED_HISTORY.last*1000)]);
+    const row=(await pool.query("SELECT * FROM private.strata_warren_v5_model_release WHERE id=$1",[current.id])).rows[0];
+    assert.ok(fixedReceipt(row,fm,clock));
+    assert.equal(fixedReceipt(row,{...fm,ownerId:foreign},clock),null);
+    assert.equal(fixedReceipt({...row,qualification_report:{}},fm,clock),null);
+    assert.equal(fixedReceipt({...row,reviewer_signature:sig},fm,clock),null);
+    assert.equal(fixedReceipt(row,fm,fm.expiresMs),null);
+    // Production publish path with a disposable key and disabled account. Roll back all writes.
+    if(Date.now()>=FIXED_HISTORY.last*1000+5000){
+      const tx=await pool.connect();
+      try{
+        await tx.query("BEGIN");
+        const t={...fm,issuedMs:Date.now()-1000,expiresMs:Date.now()+60_000};
+        const signed=sign(null,fixedBytes(fixedManifest(t)),pair.privateKey).toString("base64");
+        await assert.rejects(publishFixed(tx,t,proof),/signature/);
+        await assert.rejects(publishFixed(tx,t,signed),/stopped_account/);
+        await tx.query("UPDATE v13_production_account SET execution_enabled=false WHERE id=$1",[account]);
+        assert.ok(await publishFixed(tx,t,signed));
+      }finally{await tx.query("ROLLBACK");tx.release();}
+    }
+  }
   await pool.query("UPDATE private.kalshi_account_worker_lease SET heartbeat_at=$2 WHERE execution_account_id=$1",[account,new Date(clock)]);
   await pool.query("UPDATE v13_production_account SET reconciled_at=$2,evidence_digest=$3 WHERE id=$1",
     [account,new Date(clock),digest("disposable-signed-reconciliation")]);
@@ -336,17 +371,21 @@ for(const trial of [false,true])test("disposable PG: "+(trial?"live trial withou
     const {termsDigest:_,...base}=x.fees;
     const body={...base,accountBinding:digest({accountId:account,ownerId:owner}),market,verifiedAtMs:clock-100,validUntilMs:clock+950};
     const bar={endMs:boundary,closeAsk:60000,lowAsk:15000,lowTrade:14000,volumeHundredths:500};
-    return {...x,market,taker,accountBinding:body.accountBinding,cashMicros:String(initial.cash_micros),fees:{...body,termsDigest:feeTermsDigest(body)},
+    const input={...x,market,taker,accountBinding:body.accountBinding,cashMicros:String(initial.cash_micros),fees:{...body,termsDigest:feeTermsDigest(body)},
       nowMs:clock,sourceObservedAtMs:clock-200,bookObservedAtMs:clock-100,closeMs:boundary+60000,
-      tickMicros:1000,yes:{...x.yes,bidMicros:54000,askMicros:62000},no:{...x.no,bidMicros:938000,askMicros:946000},
+      tickMicros:1000,yes:{...x.yes,askDepthContracts:fixed?50:5,bidMicros:54000,askMicros:62000},no:{...x.no,bidMicros:938000,askMicros:946000},
       reversal:{publishedMs:boundary+500,bars:{ticker:market,closeMs:boundary+60000,
         previous:{...bar,endMs:boundary-60000},recovery:bar},book:{ticker:market,requestedMs:boundary+1000,
-          receivedMs:clock-100,yesBidMicros:54000,yesAskMicros:62000,yesAskDepthHundredths:500}}};
+          receivedMs:clock-100,yesBidMicros:54000,yesAskMicros:62000,yesAskDepthHundredths:fixed?5000:500}}};
+    if(!fixed)return input;
+    const {calibration:_cal,maker:_maker,taker:_taker,...raw}=input;
+    return {...raw,fixedHash:FIXED_HASH,rawYesProbability:0.01};
   };
   let writes=0,refused=false;
   const exchange={mode:"LIVE",identity:{keyFingerprint:initial.key_fingerprint,subaccount:1,exchangeIndex:2},
-    async submit(r:{action:string;side:string;timeInForce:string},check:()=>Promise<void>){
+    async submit(r:{action:string;side:string;timeInForce:string;contracts:number},check:()=>Promise<void>){
       assert.deepEqual([r.action,r.side,r.timeInForce],["BUY","YES","IOC"]);
+      if(fixed)assert.equal(r.contracts,10);
       refused=true;
       await check();
       writes++;
@@ -360,18 +399,37 @@ for(const trial of [false,true])test("disposable PG: "+(trial?"live trial withou
    await assert.rejects(trialRisk(pool,account,foreign),/ledger_incomplete/);
   }
   const first=create("KXBTC15M-26DEC231315-15");
+  if(fixed && "fixedHash" in first){
+    const {planV5}=await import("./opportunity");
+    const exact=planV5(first);
+    assert.equal(exact.action,"BUY_IOC");
+    if(exact.action==="BUY_IOC"){
+      assert.equal(exact.quantityContracts,10);
+      assert.equal(exact.expectedNetMicros,null);
+      assert.equal(exact.pYes,null);
+    }
+    assert.notEqual(planV5({...first,allocationRemainingMicros:"1"}).action,"BUY_IOC");
+    assert.notEqual(planV5({...first,nowMs:first.closeMs-58000}).action,"BUY_IOC");
+    assert.notEqual(planV5({...first,tradesInMarket:1}).action,"BUY_IOC");
+    assert.notEqual(planV5({...first,unresolvedOrder:true}).action,"BUY_IOC");
+  }
   const blocked=await custody.executeReversal(first,exchange,Number(lease.fencing_token),()=>refused);
   assert.equal(blocked.submitted,false);
   assert.equal(writes,0);
   assert.equal(String((await custody.ledger.readAccount()).reserved_micros),"0");
   await assert.rejects(custody.executeReversal(first,exchange,Number(lease.fencing_token),()=>false));
+  if(fixed){
+    for(const tamper of [{contracts:11},{contracts:1.1},{side:"NO"},{limitMicros:101000},{timeInForce:"GTC"}])
+      await assert.rejects(pool.query("UPDATE public.v13_production_intent SET request=request||$2::jsonb WHERE account_id=$1",[account,tamper]),/violates check constraint/);
+    await assert.rejects(pool.query("UPDATE public.v13_production_intent SET decision=decision-'parameterHash' WHERE account_id=$1",[account]),/violates check constraint/);
+  }
   const second=create("KXBTC15M-26DEC231330-30");
   if(trial){
    // Inject an older settled loss on the disposable ledger only. The next
    // order is refused before any wire call, including after reconstruction.
    const old=(await pool.query("SELECT id FROM v13_production_position WHERE account_id=$1",[account])).rows[0].id;
    await pool.query("UPDATE v13_production_position SET realized_pnl_micros=-14999999 WHERE id=$1",[old]);
-   const restart=new PostgresV5Custody(pool,owner,account,policyHash,releaseSha,()=>clock,true);
+   const restart=new PostgresV5Custody(pool,owner,account,policyHash,releaseSha,()=>clock,trial);
    assert.equal((await trialRisk(pool,account,owner)).remainingMicros,"1");
    await assert.rejects(restart.prepare(second),/budget_exceeded/);
    assert.equal(writes,0);
