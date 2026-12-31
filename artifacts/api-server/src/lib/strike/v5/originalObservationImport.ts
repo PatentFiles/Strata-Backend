@@ -86,7 +86,7 @@ export function selectOriginalV5Observations(
 /** Source page is account+owner scoped. Missing a page is never imputed as zero. */
 export async function readOriginalV5Observations(pool:Pick<Pool,"query">,
   accountId:string,ownerId:string,
-  range:{fromMs:number;throughMs:number;maxRows?:number}) {
+  range:{fromMs:number;throughMs:number;maxRows?:number;reversalOnly?:boolean}) {
   if(!/^[A-Za-z0-9:_-]{1,128}$/.test(accountId)||!UUID.test(ownerId)||
     !Number.isSafeInteger(range.fromMs)||!Number.isSafeInteger(range.throughMs)||
     range.fromMs>=range.throughMs||range.throughMs-range.fromMs>86_400_000||
@@ -104,6 +104,8 @@ export async function readOriginalV5Observations(pool:Pick<Pool,"query">,
   const {rows}=await pool.query<OriginalLiveDecision>(sql,
     [accountId,ownerId,new Date(range.fromMs),new Date(range.throughMs),maxRows+1]);
   if(rows.length>maxRows)throw Error("v5_source_history_truncated");
+  if(range.reversalOnly) return selectOriginalV5Observations(rows.filter(r=>
+    r.strategy_version==="5.0.0-data" && numericFact(r.facts,"remainingMs")>58_000),58_500,500);
   return selectOriginalV5Observations(rows);
 }
 /** Append original point-in-time evidence; no maker quote, trade or cash write. */

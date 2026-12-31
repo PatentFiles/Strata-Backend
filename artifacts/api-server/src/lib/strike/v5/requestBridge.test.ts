@@ -4,7 +4,7 @@ import { feeTermsDigest } from "../../warren-value/v3/fees";
 import { planV5, type V5Input } from "./opportunity";
 import { buildV5WireCandidate } from "./requestBridge";
 
-const NOW=Date.parse("2026-12-23T12:00:00Z");
+const NOW=Date.parse("2026-12-23T12:14:01.200Z");
 const MARKET="KXBTC15M-26DEC231215-15";
 const hash="a".repeat(64);
 function fixture(): V5Input {
@@ -75,4 +75,49 @@ test("stop, unqualified calibration and empty economics never emit V5 order body
   assert.throws(()=>buildV5WireCandidate(x,planV5(x)),/no_orderable_decision/);
   x.kill=false;x.calibration.admittedForOpportunityScreening=false;
   assert.throws(()=>buildV5WireCandidate(x,planV5(x)),/no_orderable_decision/);
+});
+
+import { cashReservation } from "../v4/cashReservation";
+import { REBOUND } from "./confirmedRebound";
+
+function reversal():V5Input {
+  const x=fixture();
+  const end=NOW-1200;
+  const bar={endMs:end,closeAsk:60_000,lowAsk:15_000,lowTrade:14_000,volumeHundredths:4500};
+  return {...x,closeMs:end+60_000,tickMicros:1000,
+    yes:{bidMicros:54000,askMicros:62000,bidDepthContracts:10,askDepthContracts:80},
+    no:{bidMicros:938000,askMicros:946000,bidDepthContracts:80,askDepthContracts:10},
+    maker:{...x.maker,verified:true},
+    reversal:{publishedMs:end+900,bars:{ticker:MARKET,closeMs:end+60_000,
+      previous:{...bar,endMs:end-60000,closeAsk:80000},recovery:bar},
+      book:{ticker:MARKET,requestedMs:end+1000,receivedMs:NOW-100,yesBidMicros:54000,
+        yesAskMicros:62000,yesAskDepthHundredths:8050}}};
+}
+test("reversal allows a single YES IOC inside the one-second window and all-in ceiling",()=>{
+  assert.equal(REBOUND.entryDelayMs,1000);
+  const x=reversal();
+  const candidate=buildV5WireCandidate(x,planV5(x));
+  assert.equal(candidate.request.mode,"IOC");
+  assert.equal(candidate.request.side,"YES");
+  assert.equal(candidate.request.priceMicros,62000);
+  assert.equal(candidate.request.quantityHundredths,5000);
+  const budget=cashReservation(x.fees,"IOC",62000,300).allInMicros;
+  for(const field of ["allocationRemainingMicros","stakeLimitMicros","cashMicros"] as const){
+    const reduced=planV5({...x,[field]:budget});
+    assert.ok(reduced.action==="BUY_IOC");
+    assert.equal(reduced.quantityContracts,3);
+  }
+  assert.equal(planV5({...x,nowMs:NOW+800}).action,"ABSTAIN");
+  for(const patch of [{kill:true},{tradesInMarket:1},{rawYesProbability:.31},
+    {taker:{...x.taker,verified:false}},{modelUncertainty:.3},
+    {yes:{...x.yes,askDepthContracts:81}},{stakeLimitMicros:"1"}])
+    assert.equal(planV5({...x,...patch}).action,"ABSTAIN");
+});
+test("reversal rejects late publication, book substitutions, lookahead and stale evidence",()=>{
+  const x=reversal(),r=x.reversal!,b=r.book;
+  for(const patch of [{publishedMs:NOW-200},{publishedMs:NOW-1201},
+    {book:{...b,ticker:MARKET+"A"}},{book:{...b,requestedMs:NOW-201}},
+    {book:{...b,yesAskMicros:66000}},{bars:{...r.bars,closeMs:x.closeMs+900000}},
+    {bars:{...r.bars,recovery:{...r.bars.recovery,endMs:x.closeMs}}}])
+    assert.equal(planV5({...x,reversal:{...r,...patch}}).action,"ABSTAIN");
 });

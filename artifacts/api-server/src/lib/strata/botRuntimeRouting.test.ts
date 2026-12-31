@@ -99,3 +99,13 @@ test('missing DATA engine fails closed, never trades through V4',async()=>{
  assert.equal(result.ok,false);
  assert.equal(c.calls.length+w.calls.length+s.calls.length,0);
 });
+test('funded V5 only dispatches to its own registered engine, never to V5 data, V4 or Champion',async()=>{
+ const [c,w,s,d,v]=[engine(),engine(),engine(),engine(),engine()] as const;
+ const scope=db([{id:account,bot_id:"strike-quantitative-v5",position_bots:[]}]);
+ assert.equal((await createBotRuntimeRouter(scope,c.api,w.api,s.api,d.api).start(input)).ok,false);
+ const router=createBotRuntimeRouter(scope,c.api,w.api,s.api,d.api,v.api);
+ assert.equal((await router.start(input)).workerStarted,true);
+ await router.stop({...input,action:"STOP"});
+ assert.deepEqual(v.calls,["start","STOP"]);
+ for(const e of [c,w,s,d])assert.equal(e.calls.length,0);
+});

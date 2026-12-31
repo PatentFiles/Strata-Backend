@@ -80,3 +80,26 @@ test("no source price can be substituted by a missing-book or guessed record",as
   assert.equal(result.recorded,false);
   assert.equal(calls,0);
 });
+
+import {reversalBars,reversalListing} from "./reversalMarket";
+import {publicKalshiEndpoint} from "../../readOnlyRateLimit";
+test("funded market reader accepts only completed bars and a scoped candle request",()=>{
+ const end=Date.parse("2026-12-23T12:15:00Z");
+ const m={ticker:"KXBTC15M-26DEC231215-15",status:"active",
+  open_time:new Date(end-900000).toISOString(),close_time:new Date(end).toISOString(),
+  strike_type:"greater_or_equal",floor_strike:50000,rules_primary:"BRTI",price_level_structure:"tapered_deci_cent",
+  price_ranges:[{start:"0",end:"0.1",step:"0.001"},{start:"0.1",end:"0.9",step:"0.01"},
+    {start:"0.9",end:"1.0",step:"0.001"}]};
+ assert.equal(reversalListing([m],end)?.ticker,m.ticker);
+ assert.equal(reversalListing([m,m],end),null);
+ assert.equal(reversalListing([{...m,price_level_structure:"linear_cent"}],end),null);
+ const bar={end_period_ts:end/1000-120,yes_ask:{close_dollars:"0.0600",low_dollars:"0.0150"},
+   price:{low_dollars:"0.0140"},volume_fp:"20.00"};
+ const second={...bar,end_period_ts:end/1000-60};
+ assert.equal(reversalBars(m.ticker,end,[bar,second])?.recovery.closeAsk,60000);
+ assert.equal(reversalBars(m.ticker,end,[bar,second,second]),null);
+ assert.equal(reversalBars(m.ticker,end,[bar,{...second,end_period_ts:end/1000}]),null);
+ const path="/series/KXBTC15M/markets/"+m.ticker+"/candlesticks?start_ts=1798063921&end_ts=1798064040&period_interval=1";
+ assert.match(publicKalshiEndpoint(path),/candlesticks$/);
+ assert.throws(()=>publicKalshiEndpoint(path+"&extra=true"));
+});

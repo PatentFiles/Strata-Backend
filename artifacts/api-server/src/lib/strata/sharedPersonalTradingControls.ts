@@ -4,6 +4,7 @@ import { pool } from "@workspace/db";
 import {createBotRuntimeRouter} from './botRuntimeRouting';
 import {CHAMPION_RUNTIME_BOT,WARREN_RUNTIME_BOT} from './ownedRuntimeScope';
 import {createStrikeOwnerSession} from '../strike/v4/ownerSession';
+import {createV5FundedSession} from '../strike/v5/fundedSession';
 import {createV5DataOnlyOwnerSession} from '../strike/v5/dataOnlyOwnerSession';
 import {closedRuntime as closedStrikeRuntime} from './warrenRuntimeBoundary';
 import {createProductionPersonalSession as createFrozenWarrenSession} from '../warren-runtime/v1/strata/personalExecutionSupervisor';
@@ -78,7 +79,8 @@ const v5DataSession=(runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStr
 export const personalTradingSession = createBotRuntimeRouter(pool,
  (runtimeRole==='WARREN'||runtimeRole==='ROUTER')?closedRuntime():championSession,
  (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRuntime():warrenSession,
- strikeSession,v5DataSession);
+ strikeSession,v5DataSession,
+ (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStrikeRuntime():createV5FundedSession(pool));
 export const personalTradingControls = createDatabaseUserScopePort(pool, {
   session: personalTradingSession,
 });

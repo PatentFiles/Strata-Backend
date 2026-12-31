@@ -1,5 +1,7 @@
 import type { Pool } from "@workspace/db";
-import { WARREN_V5_RULES, WARREN_V5_PARAMETER_HASH } from "./spec";
+import { deployedGitSha } from "../../strata/deployedGitSha";
+import { liveV5Enabled, releaseQuery, verifiedRelease } from "./modelRelease";
+import { WARREN_V5_BOT_ID, WARREN_V5_RULES, WARREN_V5_PARAMETER_HASH } from "./spec";
 import { STRIKE_WARREN_BOT } from "../../strategies/warrenStrikeIdentity";
 import { CHAMPION_RUNTIME_BOT } from "../../strata/ownedRuntimeScope";
 
@@ -27,9 +29,9 @@ export type V5OwnerReadiness = Readonly<{
   hasV5Schema: boolean;
   hasOwnerModelRelease: boolean;
   modelReleaseAdmitted: boolean;
-  v5LiveOrdersEnabled: false;
-  v5ArmReady: false;
-  v5StartReady: false;
+  v5LiveOrdersEnabled: boolean;
+  v5ArmReady: boolean;
+  v5StartReady: boolean;
   v4RemainsSelected: boolean;
   submittedOrders: 0;
   financialWrites: 0;
@@ -37,7 +39,7 @@ export type V5OwnerReadiness = Readonly<{
 }>;
 
 /** Query the original owner-bound, source-timestamped rows from the existing
- * production history. A valid 120s market is ONE observation, regardless of
+ * production history. A valid one-second reversal window is ONE observation, regardless of
  * whether it produced PASS or BLOCKED decisions.
  */
 export async function readV5OwnerReadiness(
@@ -48,7 +50,10 @@ export async function readV5OwnerReadiness(
   if (!UUID.test(owner) || !Number.isSafeInteger(nowMs) || nowMs <= 0)
     throw Error("v5_readiness_owner_invalid");
   const selected = await db.query(
-    "SELECT a.id,s.bot_id AS selected_bot FROM public.v13_production_account a "+
+    "SELECT a.id,s.bot_id AS selected_bot,s.policy_hash,s.bot_fingerprint,s.release_sha,a.execution_enabled,a.kill_switch,a.blocked_reason, "+
+    "EXISTS(SELECT 1 FROM private.kalshi_account_worker_lease w WHERE w.execution_account_id=a.id "+
+    "AND w.owner_user_id=a.owner_user_id AND w.state='owned' AND w.arm_requested AND NOT w.account_kill "+
+    "AND w.heartbeat_at>clock_timestamp()-interval '15 seconds') AS lease_active FROM public.v13_production_account a "+
     "LEFT JOIN private.strata_owner_bot_selection s ON "+
     "s.execution_account_id=a.id AND s.owner_user_id=a.owner_user_id "+
     "WHERE a.owner_user_id=$1::uuid AND a.subaccount=1 AND a.exchange_index=2 LIMIT 2",
@@ -62,12 +67,12 @@ export async function readV5OwnerReadiness(
     "MAX(observed_at) AS last_observed "+
     "FROM private.strata_live_decision_log_v1 "+
     "WHERE execution_account_id=$1 AND owner_user_id=$2::uuid "+
-    "AND strategy_version IN ('4.1.0','5.0.0-data') AND stage='OBSERVATION' "+
+    "AND strategy_version IN ('5.0.0-data') AND stage='OBSERVATION' "+
     "AND outcome IN ('PASS','BLOCKED') "+
     "AND market_ticker LIKE 'KXBTC15M-%' AND facts ? 'yesProbability' "+
     "AND CASE WHEN (facts->>'remainingMs') ~ '^[0-9]+$' "+
     "THEN (facts->>'remainingMs')::bigint ELSE NULL END "+
-    "BETWEEN 115000 AND 125000",
+    "BETWEEN 58001 AND 59000",
     [account,owner]);
   const originalMarkets = count(recorded.rows[0]?.market_count);
   const lastValue = recorded.rows[0]?.last_observed;
@@ -87,30 +92,23 @@ export async function readV5OwnerReadiness(
   let hasRelease = false;
   let admitted = false;
   if (ready) {
-    const releases = await db.query(
-      "SELECT admitted,expires_at,qualification_report "+
-      "FROM private.strata_warren_v5_model_release "+
-      "WHERE execution_account_id=$1 AND owner_user_id=$2::uuid "+
-      "AND bot_parameter_hash=$3 "+
-      "ORDER BY authorized_at DESC LIMIT 1",
-      [account,owner,WARREN_V5_PARAMETER_HASH]);
-    hasRelease = releases.rows.length === 1;
-    const row = releases.rows[0];
-    const expiryMs = row?.expires_at ? Date.parse(String(row.expires_at)) : Number.NaN;
-    const report = row?.qualification_report;
-    admitted = hasRelease && row.admitted === true && expiryMs > nowMs &&
-      typeof report === "object" && report !== null && !Array.isArray(report) &&
-      (report as Record<string,unknown>).admitted === true;
+    const releaseSha=deployedGitSha();
+    const releases=await db.query(releaseQuery,[account,owner,WARREN_V5_PARAMETER_HASH,releaseSha]);
+    hasRelease=releases.rows.length===1;
+    admitted=!!verifiedRelease(releases.rows[0],{releaseSha,accountId:account,ownerId:owner,
+      policyHash:String(selected.rows[0].policy_hash)},nowMs);
   }
   const reasons: string[] = [];
   if (!ready) reasons.push("V5_PRODUCTION_SCHEMA_NOT_APPLIED");
   if (originalMarkets < WARREN_V5_RULES.minIndependentSettledMarkets)
     reasons.push("V5_ORIGINAL_MARKET_SAMPLE_INSUFFICIENT");
   if (!admitted) reasons.push("V5_SIGNED_MODEL_RELEASE_NOT_QUALIFIED");
-  // These are VERIFIED facts of the CURRENT code. A deployed future V5
-  // runtime must replace them with verified signed readiness evidence.
-  reasons.push("V5_LIVE_OWNER_ARM_START_NOT_CONNECTED",
-    "V5_PRODUCTION_ORDER_TRANSPORT_NOT_QUALIFIED");
+  const a=selected.rows[0];
+  const exact=bot===WARREN_V5_BOT_ID && a.bot_fingerprint===WARREN_V5_PARAMETER_HASH &&
+    a.release_sha===deployedGitSha();
+  if(!exact)reasons.push("V5_EXACT_OWNER_SELECTION_REQUIRED");
+  if(!liveV5Enabled())reasons.push("V5_FUNDED_TRANSPORT_DISABLED");
+  const qualified=exact && admitted && liveV5Enabled() && !a.blocked_reason;
   return {
     version: V5_READINESS_VERSION,
     accountId: account, activeSelection: bot,
@@ -124,9 +122,9 @@ export async function readV5OwnerReadiness(
     hasV5Schema: ready,
     hasOwnerModelRelease: hasRelease,
     modelReleaseAdmitted: admitted,
-    v5LiveOrdersEnabled: false,
-    v5ArmReady: false,
-    v5StartReady: false,
+    v5LiveOrdersEnabled: qualified && a.execution_enabled===true && a.kill_switch===false && a.lease_active===true,
+    v5ArmReady: qualified,
+    v5StartReady: qualified && a.execution_enabled===true && a.kill_switch===false,
     v4RemainsSelected: bot === STRIKE_WARREN_BOT,
     submittedOrders: 0,
     financialWrites: 0,

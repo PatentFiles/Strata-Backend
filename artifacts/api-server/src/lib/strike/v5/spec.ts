@@ -1,3 +1,4 @@
+import { REBOUND } from "./confirmedRebound";
 import { digest } from "../../warren-value/v3/spec";
 
 /**
@@ -16,7 +17,9 @@ export const WARREN_V5_RULES = Object.freeze({
   minIndependentSettledMarkets: 400,
   requiredActualFilledMarkets: 100,
   maxCalibrationECE: 0.065,
-  entryDelayMs: 3000,
+  fundedRule: REBOUND,
+  fundedMode: "YES_IOC_ONCE_HOLD_TO_SETTLEMENT",
+  entryDelayMs: REBOUND.entryDelayMs,
   bookMaxAgeMs: 1000,
   minRemainingMs: 20_000,
   maxEntriesPerMarket: 4,

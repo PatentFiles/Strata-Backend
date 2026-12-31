@@ -70,16 +70,16 @@ test("read-only V5 status shows 20 genuine markets, zero financial writes and un
   assert.ok(result.reasons.includes("V5_ORIGINAL_MARKET_SAMPLE_INSUFFICIENT"));
   assert.equal(calls.length,3);
 });
-test("even a synthetic fully admitted release cannot bypass missing V5 live routing",async()=>{
+test("an unsigned admitted flag cannot qualify a release or change the V4 selection",async()=>{
   const {db,calls}=fake({hasSchema:true,markets:500,release:true,eligible:true});
   const result=await readV5OwnerReadiness(db,owner,NOW);
   assert.equal(result.hasV5Schema,true);
   assert.equal(result.hasOwnerModelRelease,true);
-  assert.equal(result.modelReleaseAdmitted,true);
+  assert.equal(result.modelReleaseAdmitted,false);
   assert.equal(result.independentMarketsRemaining,0);
   assert.equal(result.v5ArmReady,false);
   assert.equal(result.v5StartReady,false);
-  assert.ok(result.reasons.includes("V5_LIVE_OWNER_ARM_START_NOT_CONNECTED"));
+  assert.ok(result.reasons.includes("V5_EXACT_OWNER_SELECTION_REQUIRED"));
   assert.equal(calls.length,4);
 });
 test("unauthorized owner, missing account, and inconsistent live receipts refuse",async()=>{

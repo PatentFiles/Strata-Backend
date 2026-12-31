@@ -127,7 +127,7 @@ const history = [
 const sample = candleFrame(market,history);
 const bookData = {orderbook_fp:{yes_dollars:[['0.0540','30.00']],
   no_dollars:[['0.9380','50.10'],['0.9200','52.00']]}};
-const snapshot = parseBook(ticker,bookData,boundary+3000,boundary+3050);
+const snapshot = parseBook(ticker,bookData,boundary+1000,boundary+1050);
 
 test('rebound consumes two completed minutes, recognizes historical decimals and respects tick bounds',()=>{
   assert.equal(confirmedRebound(sample).limitMicros,65000);
@@ -147,14 +147,14 @@ test('rebound consumes two completed minutes, recognizes historical decimals and
 });
 
 test('public ask derives from NO bids and never verifies a stale, crossed or mismatched quote',()=>{
-  const inspect = (patch={},now=boundary+3060) => inspectRebound(sample,{...snapshot,...patch},now);
+  const inspect = (patch={},now=boundary+1060) => inspectRebound(sample,{...snapshot,...patch},now);
   assert.equal(inspect().status,'ASK_OBSERVED');
   assert.equal(inspect().askMicros,62000);
   assert.equal(inspect().displayedHundredths,5010);
   assert.equal(inspect({yesAskMicros:66000}).status,'ABOVE_LIMIT');
-  for (const patch of [{requestedMs:boundary+2999},{ticker:'other'},{receivedMs:boundary+3999},
+  for (const patch of [{requestedMs:boundary+999},{ticker:'other'},{receivedMs:boundary+1999},
     {yesBidMicros:63000},{yesAskDepthHundredths:0}]) assert.equal(inspect(patch).status,'UNVERIFIED_QUOTE');
-  assert.equal(inspect({},boundary+4000).status,'UNVERIFIED_QUOTE');
+  assert.equal(inspect({},boundary+2000).status,'UNVERIFIED_QUOTE');
   assert.equal(parseBook(ticker,{orderbook_fp:{...bookData.orderbook_fp,no_dollars:[]}},1,2),null);
 });
 
@@ -166,7 +166,7 @@ test('one-shot observer reads public endpoints only, and rejects late candles',a
     if(path==='/markets') return {markets:[market]};
     if(path.endsWith('/candlesticks')) {clock+=delay;return {candlesticks:history};}
     assert.equal(path,'/markets/'+ticker+'/orderbook');
-    assert.equal(clock,boundary+3000);
+    assert.equal(clock,boundary+1000);
     clock+=80;
     return bookData;
   };
