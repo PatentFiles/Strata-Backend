@@ -2,6 +2,7 @@ import {startPortalIssuer} from './portalIssuer';
 import {planFlexOwnerConnection,readFlexOwnerConnection} from './flexOwnerConnection';
 import {serviceReadiness,mountPrivateReadiness,waitingForCustody,awaitOwnerScope} from './readiness';
 import {Pool} from "pg";
+import {planDirectionProbe,readDirectionProfile} from "./directionProbePreflight";
 import {once} from "node:events";
 import {BUILD_PROVENANCE} from "../lib/buildProvenance";
 import {remoteJwks} from "../lib/strata/supabaseAuth";
@@ -23,6 +24,7 @@ async function main() {
       b.projectId!==stagedService.projectId||b.environmentId!==stagedService.environmentId||
       b.authIssuer!==stagedService.authIssuer||BUILD_PROVENANCE?.dirty===true)throw Error();
   const flexConnection=planFlexOwnerConnection(process.env,mode,config.db,config.scope);
+  const direction=planDirectionProbe(process.env,mode,config.db,config.scope);
   const db=new Pool(config.db);
   db.on("error",()=>console.error("direct_review_connection_closed"));
   let serving=false;
@@ -47,6 +49,16 @@ async function main() {
           !process.env.STRATA_DIRECT_OWNER_PUBLISHABLE_KEY){
         console.error("private_held_preflight_refused");
         process.exitCode=1;
+      }else if(direction){
+        // The ordinary issuer and current custody must pass first. No standby
+        // shortcut, listener, held queue or private action is admitted here.
+        if(!ownerReady || standby)throw Error("direction_current_issuer_required");
+        const probe=new Pool(direction);
+        probe.on("error",()=>console.error("private_direction_connection_closed"));
+        try{
+          const profile=await readDirectionProfile(probe);
+          console.info(JSON.stringify(profile));
+        }finally{await probe.end();}
       }else if(standby){
         console.info(JSON.stringify({event:"direct_review_standby_preflight",ownerReviewReady:false,
           portalReady:false,heldEditorReady:false,executionAuthority:"NONE",tradingAuthorized:false}));
