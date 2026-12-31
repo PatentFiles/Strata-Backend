@@ -4,6 +4,7 @@ import {
 } from "@workspace/v13-strategy";
 import { CLASS_IOC_V2, championCashTerms } from "../v13ClassIocTerms";
 import { computeV13LiveMoneyPolicyHash } from "../v13MoneyPolicyCodec";
+import { assertOriginalAnchor } from "./championDirectionFence";
 import { approvedFromRow } from "./approvedPolicyRow";
 import { digest, requireProof } from "../v13-production/types";
 import {
@@ -212,6 +213,7 @@ async function lockedDirectionLink(
     requireProof(latestRow.execution_authority === false, denied);
     if (latestRow.mode === "ORIGINAL") {
       requireProof(!expectedLink, denied);
+      await assertOriginalAnchor(tx, owner, account, scope);
       return;
     }
     requireProof(fence ? !!expectedLink : !expectedLink, denied);

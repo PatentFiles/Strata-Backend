@@ -970,6 +970,13 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
       if (q.startsWith("SELECT revision,bot_id"))
         return selected === "Champion" ? rows() : rows({ bot_id: "other" });
       if (q.startsWith("SELECT * FROM public.v13_live_money_policy")) return rows(p);
+      if (q.startsWith("SELECT to_jsonb(p) AS policy")) {
+        assert.deepEqual(args.slice(0,2),[account,who]);
+        assert.match(q,/strata_current_class_v2/);
+        if (revoked) return rows();
+        return rows({policy:Object.fromEntries(Object.entries(p).map(([k,v])=>
+          [k.replace(/[A-Z]/g,c=>"_"+c.toLowerCase()),v]))});
+      }
       if (q.startsWith("SELECT configured_stake_cents"))
         return rows({
           revision: rev,
