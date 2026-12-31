@@ -65,7 +65,6 @@ const DIAGNOSTIC_ENDPOINTS = new Set([
   "/trade-api/v2/account/limits", "/trade-api/v2/series/KXBTC15M",
   "/trade-api/v2/markets", "/trade-api/v2/markets/:ticker",
   "/trade-api/v2/markets/:ticker/orderbook",
-  "/trade-api/v2/series/KXBTC15M/markets/:ticker/candlesticks",
 ]);
 /** Emit at the trusted transport boundary before callers collapse errors into
  * stable categories. Never serialize an Error, URL, query, headers or payload. */
@@ -96,8 +95,6 @@ export function publicKalshiEndpoint(path: string): string {
   }
   if (/^\/markets\/KXBTC15M-[A-Za-z0-9-]+$/.test(path)) return "/trade-api/v2/markets/:ticker";
   if (/^\/markets\/KXBTC15M-[A-Za-z0-9-]+\/orderbook$/.test(path)) return "/trade-api/v2/markets/:ticker/orderbook";
-  if (/^\/series\/KXBTC15M\/markets\/KXBTC15M-[A-Z0-9-]{8,64}\/candlesticks\?start_ts=\d{10}&end_ts=\d{10}&period_interval=1$/.test(path))
-    return "/trade-api/v2/series/KXBTC15M/markets/:ticker/candlesticks";
   if (path === "/series/KXBTC15M") return "/trade-api/v2/series/KXBTC15M";
   if (path === "/series/fee_changes?series_ticker=KXBTC15M&show_historical=false") return "/trade-api/v2/series/fee_changes";
   if (/^\/events\/KXBTC15M-[A-Za-z0-9-]+$/.test(path)) return "/trade-api/v2/events/:ticker";

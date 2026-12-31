@@ -1,4 +1,3 @@
-import { setTimeout as sleep } from "node:timers/promises";
 import type { StrikeOwnedExchange } from "../v4/ownedExchange";
 import { buildMarketInput } from "../v4/marketFeed";
 import { intelligence } from "../v4/market";
@@ -7,6 +6,7 @@ import { beginPublicKalshiRead, emitReadRateLimitDiagnostic } from "../../readOn
 import { collectV5LiveMarketEvidence } from "./liveMarketEvidence";
 import { confirmedRebound, REBOUND, validPrice, type ReboundMarket } from "./confirmedRebound";
 
+const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
 type Row=Record<string,unknown>;
 const row=(r:unknown):Row=>r && typeof r==="object" && !Array.isArray(r) ? r as Row : {};
 function units(s:unknown,places:number) {
@@ -49,6 +49,13 @@ export function reversalListing(list:unknown,closeMs:number) {
 
 // The minute-14 bar must actually be published before the quote request.
 // No later polling for a better price and no final-minute candle or outcome.
+export function reversalCandlePath(ticker:string,boundary:number) {
+  if(!/^KXBTC15M-[A-Z0-9-]{8,64}$/.test(ticker)||!Number.isSafeInteger(boundary)||
+      boundary<1_000_000_000_000 || (boundary+60_000)%900_000!==0)throw Error("v5_candle_scope_invalid");
+  return "/series/KXBTC15M/markets/"+ticker+"/candlesticks?start_ts="+(boundary/1000-119)+
+    "&end_ts="+boundary/1000+"&period_interval=1";
+}
+
 export async function reversalMarket(exchange:StrikeOwnedExchange,closeMs:number,stopped:()=>boolean) {
   const boundary=closeMs-60_000, target=boundary+REBOUND.entryDelayMs;
   const deadline=target+REBOUND.maxBookAgeMs;
@@ -58,10 +65,11 @@ export async function reversalMarket(exchange:StrikeOwnedExchange,closeMs:number
   const {ticker,targetUsd}=selected;
   if(Date.now()<boundary)await sleep(boundary-Date.now());
   let bars:ReboundMarket|null=null;
-  const path="/series/KXBTC15M/markets/"+ticker+"/candlesticks?start_ts="+(boundary/1000-119)+
-    "&end_ts="+boundary/1000+"&period_interval=1";
+  const path=reversalCandlePath(ticker,boundary);
   for(let tries=0;tries<3 && Date.now()>=boundary && Date.now()<target && !stopped();tries++) {
-    const attempt=beginPublicKalshiRead(fetch,path);
+    // Share the existing KXBTC15M series cooldown across every ticker.
+    // Never create a new throttle bucket when the market rolls over.
+    const attempt=beginPublicKalshiRead(fetch,"/series/KXBTC15M");
     if(attempt.blocked){emitReadRateLimitDiagnostic(attempt.blocked);return null;}
     const response=await fetch("https://external-api-read.kalshi.com/trade-api/v2"+path,
       {redirect:"error",credentials:"omit",signal:AbortSignal.timeout(Math.max(1,target-Date.now()))});

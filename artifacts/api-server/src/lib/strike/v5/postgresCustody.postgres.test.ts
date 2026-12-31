@@ -421,3 +421,52 @@ test("only stale V5 leases are claimed for recovery and never for another buy",a
  assert.equal(lease.arm_requested,false);
  assert.equal((await claimRecoveryOnly(pool)).length,0);
 });
+
+test("independent release publisher requires every matching original observation and verified settlement",async()=>{
+ const {generateKeyPairSync,sign}=await import("node:crypto");
+ const {manifestBytes,verifiedRelease}=await import("./modelRelease");
+ const {REBOUND}=await import("./confirmedRebound");
+ const {buildRelease,publishReviewedRelease}=await import("./releasePublisher");
+ const pair=generateKeyPairSync("ed25519"),prior=process.env.STRATA_V5_REVIEW_PUBLIC_KEY;
+ const issued=Date.now()-1000;
+ const closed=Math.floor(issued/900000)*900000-900000;
+ const window=(i:number)=>{
+   const closeMs=closed-(499-i)*900000;
+   return {ticker:"KXBTC15M-REHEARSAL-"+i,closeMs,observedAtMs:closeMs-58900};
+ };
+ const review={ownerId:owner,accountId:account,policyHash,releaseSha,feeScheduleDigest:feeHash,
+   evidenceMs:issued-100,issuedMs:issued,expiresMs:issued+60000,
+   taker:{...decision(false).taker,observedAtMs:issued-1000},
+   samples:Array.from({length:400},(_,i)=>({...window(i),actualYes:i%2===0,rawYesProbability:.5,
+    observationDigest:digest(["observation",i]),outcomeReceiptDigest:digest(["outcome",i])})),
+   trades:Array.from({length:100},(_,i)=>({...window(400+i),rule:REBOUND.id,accountId:account,
+    ownerId:owner,source:"SIGNED_KALSHI_FILL_AND_SETTLEMENT_V1" as const,filledContracts:1,
+    closedWin:i<70,realizedNetMicros:i<70?"920000":"-80000",actualTotalFeesMicros:"4000",
+    cashLedgerDigest:digest(["ledger",i]),settlementReceiptDigest:digest(["receipt",i])}))};
+ const {manifest}=buildRelease(review);
+ const signature=sign(null,manifestBytes(manifest),pair.privateKey).toString("base64");
+ const tx=await pool.connect();
+ try {
+   process.env.STRATA_V5_REVIEW_PUBLIC_KEY=pair.publicKey.export({type:"spki",format:"der"}).toString("base64");
+   await tx.query("BEGIN");
+   await tx.query("UPDATE v13_production_account SET execution_enabled=false WHERE id=$1",[account]);
+   await assert.rejects(publishReviewedRelease(tx,review,signature),/publish_owner_policy_or_clock_changed/);
+   await tx.query(`INSERT INTO private.strata_warren_v5_live_source
+      (id,execution_account_id,owner_user_id,market_ticker,observed_at,market_close_at,
+      score_horizon_seconds,raw_yes_probability_ppm,model_uncertainty_ppm,yes_ask_micros,
+      no_ask_micros,evidence_digest,original_evidence,outcome,outcome_verified_at,outcome_receipt_digest)
+     SELECT gen_random_uuid(),$1,$2,x.ticker,to_timestamp(x."observedAtMs"/1000.0),to_timestamp(x."closeMs"/1000.0),
+      59,500000,1000,500000,510000,x."observationDigest",'{"strategy_version":"5.0.0-data"}',
+      CASE WHEN x."actualYes" THEN 'YES' ELSE 'NO' END,to_timestamp(x."closeMs"/1000.0+2),x."outcomeReceiptDigest"
+     FROM jsonb_to_recordset($3::jsonb) AS x(ticker text,"observedAtMs" bigint,"closeMs" bigint,
+       "observationDigest" text,"outcomeReceiptDigest" text,"actualYes" boolean)`,
+     [account,owner,JSON.stringify(review.samples)]);
+   const id=await publishReviewedRelease(tx,review,signature);
+   const actual=(await tx.query("SELECT * FROM private.strata_warren_v5_model_release WHERE id=$1",[id])).rows[0];
+   assert.ok(verifiedRelease(actual,review,Date.now()));
+   assert.equal(verifiedRelease(actual,{...review,ownerId:foreign},Date.now()),null);
+ }finally{
+   await tx.query("ROLLBACK");tx.release();
+   if(prior===undefined)delete process.env.STRATA_V5_REVIEW_PUBLIC_KEY;else process.env.STRATA_V5_REVIEW_PUBLIC_KEY=prior;
+ }
+});
