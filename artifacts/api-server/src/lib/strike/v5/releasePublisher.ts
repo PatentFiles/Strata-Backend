@@ -4,13 +4,14 @@ import { digest } from "../../warren-value/v3/spec";
 import { trainV5Calibration, type SettledMarketSample } from "./probability";
 import { assessV5ReleaseQualification, type V5ExecutedMarketOutcome } from "./qualification";
 import { REBOUND } from "./confirmedRebound";
-import { WARREN_V5_PARAMETER_HASH } from "./spec";
+import { V5_TRIAL_HASH, WARREN_V5_PARAMETER_HASH } from "./spec";
 import type { ExecutionEstimate } from "./opportunity";
 import { verifiedRelease, type ReleaseScope, type Manifest } from "./modelRelease";
 
 // Offline reviewer input. No HTTP route, runtime signer, self-approval or
 // synthetic fallback. Reviewer independently checks original venue receipts.
 export type Review = ReleaseScope & {
+  mode?:"LIVE_TRIAL";
   feeScheduleDigest:string;
   samples: readonly (SettledMarketSample & {observationDigest:string;outcomeReceiptDigest:string})[];
   trades: readonly (V5ExecutedMarketOutcome & {rule:string;accountId:string;ownerId:string})[];
@@ -48,10 +49,16 @@ export function buildRelease(review:Review) {
   }
   const report=assessV5ReleaseQualification({calibration,completedTrades:review.trades,
     evidenceObservedAtMs:review.evidenceMs});
-  if (!report.admitted) throw Error(report.reason);
+  const trial=review.mode==="LIVE_TRIAL";
+  if (review.mode!==undefined && !trial) throw Error("v5_release_mode_invalid");
+  if (trial) {
+    if (review.trades.length || report.reason!=="V5_INSUFFICIENT_ACTUAL_CLOSED_FILLED_MARKETS")
+      throw Error("v5_trial_requires_independent_calibration_and_no_trade_claims");
+  } else if (!report.admitted) throw Error(report.reason);
   const {accountId,ownerId,releaseSha,policyHash,evidenceMs,issuedMs,expiresMs,taker}=review;
   const manifest:Manifest={accountId,ownerId,releaseSha,policyHash,feeScheduleDigest:review.feeScheduleDigest,rule:REBOUND.id,
-    parameterHash:WARREN_V5_PARAMETER_HASH,evidenceDigest:digest(review),calibrationDigest:digest(calibration),
+    ...(trial?{mode:"LIVE_TRIAL" as const}:{}),
+    parameterHash:trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH,evidenceDigest:digest(review),calibrationDigest:digest(calibration),
     reportDigest:digest(report),evidenceMs,issuedMs,expiresMs,taker};
   return {manifest,calibration,report};
 }
@@ -63,7 +70,7 @@ export async function publishReviewedRelease(db:Pick<Pool,"query">,review:Review
     qualification_report:r,qualification_digest:r.evidenceDigest,signed_manifest:m,
     reviewer_signature:signature,admitted:true,authorized_at:new Date(m.issuedMs),
     expires_at:new Date(m.expiresMs),model_evidence_observed_at:new Date(m.evidenceMs)};
-  if(!verifiedRelease(row,review,Date.now())) throw Error("v5_review_signature_or_expiry_invalid");
+  if(!verifiedRelease(row,review,Date.now(),review.mode==="LIVE_TRIAL")) throw Error("v5_review_signature_or_expiry_invalid");
   const result=await db.query(`INSERT INTO private.strata_warren_v5_model_release
     (id,execution_account_id,owner_user_id,bot_parameter_hash,release_sha,calibration_input_digest,
      calibration_artifact,qualification_report,qualification_digest,model_evidence_observed_at,

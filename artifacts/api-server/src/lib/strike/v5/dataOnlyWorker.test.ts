@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { collectV5DataOnlyCycle } from "./dataOnlyWorker";
+import { nextV5ObservationDelay, collectV5DataOnlyCycle } from "./dataOnlyWorker";
 import { digest } from "../../warren-value/v3/spec";
 import { WARREN_V5_DATA_BOT_ID, WARREN_V5_DATA_PARAMETER_HASH } from "./spec";
 import { collectV5LiveMarketEvidence } from "./liveMarketEvidence";
@@ -104,4 +104,12 @@ test("funded market reader accepts only completed bars and a scoped candle reque
    "&end_ts="+(end/1000-60)+"&period_interval=1");
  assert.throws(()=>reversalCandlePath(m.ticker+"&extra=true",end-60000));
  assert.throws(()=>reversalCandlePath(m.ticker,end));
+});
+
+test("collector targets the genuine one-second window without immediate retry loops",()=>{
+ const target=CLOSE-59_000;
+ for(const ms of [1,500,1900,2150,3899])assert.equal(nextV5ObservationDelay(target-ms),ms);
+ for(const instant of [target,target+1,target+1100,CLOSE,CLOSE-70_000])
+  assert.equal(nextV5ObservationDelay(instant),2_000);
+ assert.equal(nextV5ObservationDelay(target+900_000-500),500);
 });

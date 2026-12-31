@@ -128,3 +128,42 @@ test("training rejects duplicate sources, overlap, missing fills and historical 
    {observedAtMs:x.trades[0]!.closeMs-57000},{ticker:x.samples[0]!.ticker}])
    assert.throws(()=>buildRelease({...x,trades:[{...x.trades[0]!,...patch},...x.trades.slice(1)]}),/v5_release/);
 });
+
+test("reviewed trial needs calibration but no previous orders and can never pass full admission",async()=>{
+ const {V5_TRIAL_HASH}=await import("./spec");
+ const input:Review={...reviewFixture(),mode:"LIVE_TRIAL",trades:[]};
+ const {manifest:m,calibration:c,report:r}=buildRelease(input);
+ assert.equal(m.parameterHash,V5_TRIAL_HASH);
+ assert.equal(r.admitted,false);
+ assert.equal(r.reconciledCompletedMarkets,0);
+ assert.throws(()=>buildRelease({...input,samples:input.samples.slice(1)}),/calibration/);
+ assert.throws(()=>buildRelease({...input,trades:reviewFixture().trades}),/calibration/);
+ assert.throws(()=>buildRelease({...input,mode:undefined}),/INSUFFICIENT/);
+ const pair=generateKeyPairSync("ed25519"),prior=process.env.STRATA_V5_REVIEW_PUBLIC_KEY;
+ try{
+  process.env.STRATA_V5_REVIEW_PUBLIC_KEY=pair.publicKey.export({type:"spki",format:"der"}).toString("base64");
+  const row:ReleaseRow={execution_account_id:m.accountId,owner_user_id:m.ownerId,release_sha:m.releaseSha,
+    bot_parameter_hash:m.parameterHash,calibration_artifact:c,calibration_input_digest:c.inputDigest,
+    qualification_report:r,qualification_digest:r.evidenceDigest,signed_manifest:m,
+    reviewer_signature:sign(null,manifestBytes(m),pair.privateKey).toString("base64"),admitted:true,
+    authorized_at:new Date(m.issuedMs),expires_at:new Date(m.expiresMs),model_evidence_observed_at:new Date(m.evidenceMs)};
+  assert.ok(verifiedRelease(row,input,at,true)?.trial);
+  assert.equal(verifiedRelease(row,input,at),null);
+  assert.equal(verifiedRelease({...row,admitted:false},input,at,true),null);
+  assert.equal(verifiedRelease(row,{...input,ownerId:"another"},at,true),null);
+  assert.equal(verifiedRelease(row,input,m.expiresMs,true),null);
+ }finally{
+  if(prior===undefined)delete process.env.STRATA_V5_REVIEW_PUBLIC_KEY;else process.env.STRATA_V5_REVIEW_PUBLIC_KEY=prior;
+ }
+});
+
+test("trial stops at either 100 settled entries or the last microdollar, independently",async()=>{
+ const {trialRisk}=await import("./trialRisk");
+ const read=(completed:number,losses:string,exposure:string)=>trialRisk({query:async()=>({
+  rows:[{completed,losses,exposure,missing:0}]
+ })},"account","owner");
+ assert.equal((await read(99,"9000000","5999999")).remainingMicros,"1");
+ assert.equal((await read(99,"9000000","6000000")).remainingMicros,"0");
+ assert.equal((await read(100,"0","0")).remainingMicros,"0");
+ await assert.rejects(read(1,"-100","0"));
+});
