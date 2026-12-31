@@ -1,4 +1,4 @@
-import {readConfirmedDirectionInput} from "./championDirectionIssuerInput";
+import { directionEvidenceV2, readConfirmedDirectionInput } from "./championDirectionIssuerInput";
 import { Router, type RequestHandler } from "express";
 import { V13_CHAMPION_PARAMETER_HASH } from "@workspace/v13-strategy";
 import { authenticatedArmSession } from "./supabaseAuth";
@@ -28,7 +28,28 @@ type Input =
   | { action: "review"; mode: Name }
   | { action: "confirm"; mode: Name; reviewId: string; acknowledged: true };
 type Session = ReturnType<typeof authenticatedArmSession>;
+type InternalInput = Awaited<ReturnType<typeof readConfirmedDirectionInput>>;
+export type ConfirmedDirection = Readonly<{
+  input: InternalInput;
+  decisionDigest: string;
+  sessionDigest: string;
+  sessionExpires: number;
+  observedAt: number;
+  reviewedAt: number;
+  reviewExpires: number;
+}>;
+export type DirectionComparison = Readonly<{
+  commitment: string;
+  reason: "direction_terms_match_review_only";
+  executionAuthority: "NONE";
+  tradingAuthorized: false;
+  releaseAuthorized: false;
+  reviewRecorded: false;
+}>;
 type Dependencies = {
+  // A trusted server transport is optional. Do not attach an issuer DB or any
+  // owner token to the API. No comparison result is an authorization.
+  compareCommitted?: (proof: ConfirmedDirection, signal: AbortSignal) => Promise<DirectionComparison>;
   db: ArmDatabase;
   scheduled: (owner: string, account: string) => boolean;
   signedFlat: (owner: string) => Promise<MaintenanceFlatEvidence>;
@@ -82,6 +103,45 @@ export async function lastDirection(tx: ArmQuery, owner: string, account: string
   requireProof(valid(v.mode) && Number.isSafeInteger(n) && n > 0, closed);
   return { mode: v.mode, directionRevision: n };
 }
+// Server-only values. This closure is never part of a response, log or queue.
+// The caller may only execute it after an unambiguous COMMIT and client release.
+function comparisonAfterCommit(
+  compare: NonNullable<Dependencies["compareCommitted"]>,
+  proof: ConfirmedDirection,
+  session: Session,
+) {
+  const deadline = Math.min(proof.observedAt + 5000, proof.reviewExpires, session.expires);
+  return async (): Promise<"MATCHED_REVIEW_ONLY" | "UNAVAILABLE"> => {
+    const start = Date.now();
+    const owner = proof.input.request.owner;
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      actor(owner, session);
+      if (!Number.isSafeInteger(deadline) || start < proof.observedAt || start >= deadline)
+        return "UNAVAILABLE";
+      const timeout = new Promise<null>((resolve) => {
+        timer = setTimeout(() => { resolve(null); abort.abort(); }, deadline - start);
+      });
+      const reply = await Promise.race([timeout, compare(proof, abort.signal)]);
+      actor(owner, session);
+      const end = Date.now();
+      if (!reply || abort.signal.aborted || end < start || end >= deadline ||
+          reply.commitment !== proof.input.commitment ||
+          reply.reason !== "direction_terms_match_review_only" ||
+          reply.executionAuthority !== "NONE" || reply.tradingAuthorized !== false ||
+          reply.releaseAuthorized !== false || reply.reviewRecorded !== false)
+        return "UNAVAILABLE";
+      return "MATCHED_REVIEW_ONLY";
+    } catch {
+      // A failed comparison cannot undo a confirmed preference or justify retrying it.
+      return "UNAVAILABLE";
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      abort.abort();
+    }
+  };
+}
 // Production port uses the existing account lock, AAL2 context and signed flat reader.
 // Preview and confirmation are independent. No issuer key or order route is present.
 async function processChoice(
@@ -102,7 +162,8 @@ async function processChoice(
       await loadReview(tx, owner, session, input);
     });
   const proof = write ? await d.signedFlat(owner) : null;
-  return armTransaction(d.db, async (tx) => {
+  const pending: { check?: ReturnType<typeof comparisonAfterCommit> } = {};
+  const saved = await armTransaction(d.db, async (tx) => {
     await tx.query(
       write
         ? "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
@@ -336,7 +397,9 @@ async function processChoice(
       { next: tag(input.mode), acknowledged: true, binding: input.reviewId },
       Date.now(),
     );
-    const evidence = digest({ decision, history: proof.historyDigest, snapshot: proof.snapshotDigest });
+    const compare = d.compareCommitted;
+    const decisionDigest = digest({ decision, history: proof.historyDigest, snapshot: proof.snapshotDigest });
+    const evidence = compare ? directionEvidenceV2(snap, review, decisionDigest) : decisionDigest;
     const inserted = await tx.query(
       `INSERT INTO private.strata_champion_direction_choice
    (execution_account_id,owner_user_id,direction_revision,mode,review_id,evidence_digest)
@@ -355,12 +418,25 @@ async function processChoice(
         !d.scheduled(owner, a.id),
       closed,
     );
-    const handoff=await readConfirmedDirectionInput(tx,snap,review,proof,Date.now());
+    const handoff = await readConfirmedDirectionInput(tx, snap, review, proof, Date.now(), compare ? 2 : 1);
     actor(owner, session);
     requireProof(Date.now() < review.expiresAt && Date.now() - proof.observedAtMs <= 5000, closed);
+    if (compare) {
+      pending.check = comparisonAfterCommit(compare, Object.freeze({
+        decisionDigest,
+        input: handoff,
+        sessionDigest: session.digest,
+        sessionExpires: session.expires,
+        observedAt: proof.observedAtMs,
+        reviewedAt: review.reviewedAt,
+        reviewExpires: review.expiresAt,
+      }), session);
+    }
     return { ...state, mode: input.mode, directionRevision: prior.directionRevision + 1,
       directionReviewCommitment:handoff.commitment };
   });
+  if (!pending.check) return saved;
+  return { ...saved, directionComparison: await pending.check(), liveReady: false };
 }
 async function setActor(tx: ArmQuery, owner: string, session: Session) {
   actor(owner, session);

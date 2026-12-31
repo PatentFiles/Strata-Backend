@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
+import type { ConfirmedDirection, DirectionComparison } from "../lib/strata/ownerChampionDirection";
 import type { IssuerScope } from "./config";
 import { authenticatedArmSession } from "../lib/strata/supabaseAuth";
 import { inspectDirectionInput } from "./inspectDirectionInput";
@@ -49,10 +51,59 @@ const pinned = async (c: PoolClient) => {
   return q.rows.length === 1 && q.rows[0]?.valid === true;
 };
 
+// Separate authenticated private context. No HTTP input, bearer relay, scope
+// construction, DB grants or writer operation. The original API proof deadline
+// is an upper bound even when the database comparison has a later expiry.
+export async function inspectCommittedDirection(
+  db: Pool,
+  scope: IssuerScope,
+  proof: ConfirmedDirection,
+  signal: AbortSignal,
+): Promise<DirectionComparison> {
+  const { input, sessionDigest, sessionExpires, observedAt, reviewExpires } = proof;
+  // Recompute the timing envelope independent of the API encoder. The
+  // comparison also requires byte agreement with the immutable confirmation
+  // returned by the pinned function in a separate database session.
+  const receipt = createHash("sha256").update(JSON.stringify([
+    "STOPPED_DIRECTION_CONFIRMATION_V2",
+    proof.decisionDigest, sessionDigest, sessionExpires, observedAt,
+    proof.reviewedAt, reviewExpires, input.request.reviewId,
+  ])).digest("hex");
+  if (!isDigest(proof.decisionDigest) || receipt !== input.request.confirmation) throw deny();
+  const deadline = Math.min(observedAt + 5000, sessionExpires, reviewExpires);
+  const start = Date.now();
+  const check = () => {
+    const session = authenticatedArmSession(input.request.owner);
+    const now = Date.now();
+    if (signal.aborted || !isDigest(sessionDigest) || session.digest !== sessionDigest ||
+        session.expires !== sessionExpires || !Number.isSafeInteger(sessionExpires) ||
+        !Number.isSafeInteger(observedAt) || !Number.isSafeInteger(reviewExpires) ||
+        observedAt <= 0 || observedAt > start || now < start || now >= deadline ||
+        !Number.isSafeInteger(proof.reviewedAt) || proof.reviewedAt > start ||
+        reviewExpires !== Math.min(sessionExpires, proof.reviewedAt + 60000))
+      throw deny();
+  };
+  check();
+  const match = await inspect(db, scope, input, { observedAt, deadline, check });
+  check();
+  return Object.freeze({ ...match, commitment: input.commitment });
+}
+
+// Original offline comparison. The post-commit adapter always supplies the
+// bound window to the common private read below.
 export async function inspectPrivateDirection(
   db: Pool,
   scope: IssuerScope,
   input: Parameters<typeof inspectDirectionInput>[0],
+) {
+  return inspect(db, scope, input);
+}
+
+async function inspect(
+  db: Pool,
+  scope: IssuerScope,
+  input: Parameters<typeof inspectDirectionInput>[0],
+  window?: Readonly<{ observedAt: number; deadline: number; check: () => void }>,
 ) {
   const x = input?.request;
   const b = scope?.binding;
@@ -79,13 +130,18 @@ export async function inspectPrivateDirection(
   const c = await db.connect();
   let discard = true;
   try {
+    window?.check();
     await c.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
     await c.query(
       "SET LOCAL search_path=pg_catalog; SET LOCAL lock_timeout='1500ms'; SET LOCAL statement_timeout='5s'",
     );
     if (!(await pinned(c))) throw deny();
+    window?.check();
+    const gate = window
+      ? " WHERE clock_timestamp() >= to_timestamp($7::double precision/1000) AND clock_timestamp() < to_timestamp($8::double precision/1000)"
+      : "";
     const res = await c.query(
-      `SELECT private.strata_direction_compare_v1($1::uuid,$2::jsonb,$3::uuid,$4::text,$5::text,$6::text) AS result`,
+      `SELECT private.strata_direction_compare_v1($1::uuid,$2::jsonb,$3::uuid,$4::text,$5::text,$6::text) AS result` + gate,
       [
         scope.custodyId,
         JSON.stringify(b),
@@ -93,6 +149,7 @@ export async function inspectPrivateDirection(
         x.account,
         session.digest,
         x.reviewId,
+        ...(window ? [window.observedAt, window.deadline] : []),
       ],
     );
     const v = res.rows[0]?.result;
@@ -111,6 +168,15 @@ export async function inspectPrivateDirection(
       v.validBefore - v.observedAt > 5000
     )
       throw deny();
+    if (window) {
+      window.check();
+      if (v.observedAt < window.observedAt || v.observedAt >= window.deadline) throw deny();
+      const end = await c.query(
+        "SELECT clock_timestamp() >= to_timestamp($1::double precision/1000) AND clock_timestamp() < to_timestamp($2::double precision/1000) AS fresh",
+        [v.observedAt, Math.min(window.deadline, v.validBefore)],
+      );
+      if (end.rows.length !== 1 || end.rows[0]?.fresh !== true) throw deny();
+    }
     await c.query("ROLLBACK");
     discard = false;
     const live = authenticatedArmSession(x.owner),
