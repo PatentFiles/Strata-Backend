@@ -54,12 +54,14 @@ export function verifyRenewalCase(
     issuedAt: now,
     currentClass: r.classDecision,
     predecessor: r.predecessor,
+    current: { verificationCredentialFingerprint: "b".repeat(64) },
   };
-  assert.deepEqual(inspectHandoff(compared, proof.input, scope, now), {
-    heldRevision: held,
-    executionAuthority: "NONE",
-  });
-  assert.throws(() => inspectHandoff(structuredClone(compared), proof.input, scope, now));
+  const preview = inspectHandoff(compared, proof.input, scope, now);
+  assert.equal(preview.heldRevision, held);
+  assert.equal(preview.executionAuthority, "NONE");
+  assert.throws(() =>
+    inspectHandoff(structuredClone(compared), proof.input, scope, now),
+  );
   for (const edit of [
     { issuerSource: "9".repeat(64) },
     { custodyId: "other" },
@@ -69,7 +71,9 @@ export function verifyRenewalCase(
     { currentClass: "c".repeat(64) },
     { predecessor: "d".repeat(64) },
   ])
-    assert.throws(() => inspectHandoff(compared, proof.input, { ...scope, ...edit }, now));
+    assert.throws(() =>
+      inspectHandoff(compared, proof.input, { ...scope, ...edit }, now),
+    );
   for (const edit of [
     { owner: "other" },
     { account: "other" },
@@ -82,10 +86,17 @@ export function verifyRenewalCase(
   ]) {
     const request = { ...r, ...edit };
     assert.throws(() =>
-      inspectHandoff(compared, { request, commitment: digest(request) }, scope, now),
+      inspectHandoff(
+        compared,
+        { request, commitment: digest(request) },
+        scope,
+        now,
+      ),
     );
   }
-  assert.throws(() => inspectHandoff(compared, proof.input, scope, proof.observedAt + 5000));
+  assert.throws(() =>
+    inspectHandoff(compared, proof.input, scope, proof.observedAt + 5000),
+  );
 
   // No calls to ARM, START, a worker or the exchange. Represent the next
   // epoch and a separate proposed decision only in this test's memory.
@@ -215,7 +226,12 @@ export function verifyRenewalCase(
       epoch,
       sha: current,
     },
-    decision: { record: receipt, recordDigest: digest(receipt), revoked: false, superseded: false },
+    decision: {
+      record: receipt,
+      recordDigest: digest(receipt),
+      revoked: false,
+      superseded: false,
+    },
     current: identity,
     custodyExpires: now + 60000,
     selectedRevision: r.selectionRevision,
@@ -229,17 +245,17 @@ export function verifyRenewalCase(
   };
   const check = (x: CheckedRunInputs, t = now) =>
     inspectDirectionRun(pin, structuredClone(view), x, observed, t);
-  assert.deepEqual(check(checked), {
-    scopeConsistent: true,
-    executionAuthority: "NONE",
-    tradingAuthorized: false,
-    releaseAuthorized: false,
-  });
   const { stopComparison: _, ...noLink } = checked;
   assert.throws(() => check(noLink));
-  assert.throws(() => check({ ...checked, stopComparison: structuredClone(compared) }));
-  assert.throws(() => check({ ...checked, decision: { ...checked.decision, revoked: true } }));
-  assert.throws(() => check({ ...checked, start: { ...checked.start, epoch: r.epoch } }));
+  assert.throws(() =>
+    check({ ...checked, stopComparison: structuredClone(compared) }),
+  );
+  assert.throws(() =>
+    check({ ...checked, decision: { ...checked.decision, revoked: true } }),
+  );
+  assert.throws(() =>
+    check({ ...checked, start: { ...checked.start, epoch: r.epoch } }),
+  );
   assert.throws(() => check({ ...checked, issuerSource: "f".repeat(64) }));
   assert.throws(() => check(checked, proof.observedAt + 5000));
   const bad = { ...receipt, heldRevision: current };
@@ -249,7 +265,44 @@ export function verifyRenewalCase(
       decision: { ...checked.decision, record: bad, recordDigest: digest(bad) },
     }),
   );
+  // A self-consistent substitution across the three newer inputs must
+  // still disagree with the independent PostgreSQL custody commitment.
+  const replacement = "7".repeat(64);
+  const altered = { ...receipt, verification: replacement };
+  assert.throws(
+    () =>
+      inspectDirectionRun(
+        pin,
+        structuredClone(view),
+        {
+          ...checked,
+          current: {
+            ...identity,
+            verificationCredentialFingerprint: replacement,
+          },
+          decision: {
+            ...checked.decision,
+            record: altered,
+            recordDigest: digest(altered),
+          },
+        },
+        { ...observed, verificationCredentialFingerprint: replacement },
+        now,
+      ),
+    /direction_renewal_unverified/,
+  );
+  assert.deepEqual(check(checked), {
+    scopeConsistent: true,
+    executionAuthority: "NONE",
+    tradingAuthorized: false,
+    releaseAuthorized: false,
+  });
+  assert.throws(() => check(checked), /direction_renewal_unverified/);
+  assert.throws(() => preview.finish(), /direction_renewal_unverified/);
   console.log(
     "PASS renewed 500c: exact origin + current issuer, next epoch comparison, 24 refusals and NO authority",
+  );
+  console.log(
+    "PASS substituted verification identity, duplicate comparison and retained completion refused",
   );
 }

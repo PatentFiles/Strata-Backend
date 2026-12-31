@@ -1,5 +1,13 @@
 import { inspectStoppedPreference } from "./stoppedDirectionReader";
-import type { ConfirmedDirection, DirectionComparison } from "../lib/strata/ownerChampionDirection";
+import type {
+  ConfirmedDirection,
+  DirectionComparison,
+} from "../lib/strata/ownerChampionDirection";
+import { authenticatedArmSession } from "../lib/strata/supabaseAuth";
+import {
+  matchesDiagnostic,
+  type Diagnostic,
+} from "../lib/strata/directRoundingReviewEvidence";
 import { digest } from "../lib/v13-production/types";
 
 // A stopped comparison is not a grant. Only a private process which performed
@@ -14,15 +22,22 @@ type Verified = Readonly<{
   sessionExpires: number;
   commitment: string;
   checkedAt: number;
+  diagnostic: Diagnostic;
+  signal: AbortSignal;
   deadline: number;
 }>;
 const checks = new WeakMap<DirectionComparison, Verified>();
 const denied = () => Error("direction_renewal_unverified");
 
 export async function verifiedStoppedHandoff(
+  compare: (result: DirectionComparison) => undefined,
   ...args: Parameters<typeof inspectStoppedPreference>
 ): Promise<DirectionComparison> {
   const [, issuer, proof, signal] = args;
+  // The database validates the complete binding, including its historical
+  // credential commitment. Keep that exact immutable value for the later check.
+  if (!Object.isFrozen(issuer.binding.diagnostic) || !issuer.binding.diagnostic)
+    throw denied();
   // The pinned v2 SQL compares the class receipt to its original custody,
   // both credential identities, and exactly one contiguous replacement.
   // The v1 check is deliberately not a fallback.
@@ -30,7 +45,11 @@ export async function verifiedStoppedHandoff(
   const r = proof.input.request;
   const id = /^class-v2-([a-f0-9]{40})-([a-f0-9]{64})$/.exec(r.policyId);
   const checkedAt = Date.now();
-  const deadline = Math.min(proof.observedAt + 5000, proof.reviewExpires, proof.sessionExpires);
+  const deadline = Math.min(
+    proof.observedAt + 5000,
+    proof.reviewExpires,
+    proof.sessionExpires,
+  );
   if (
     !id ||
     id[1] === r.release ||
@@ -59,10 +78,19 @@ export async function verifiedStoppedHandoff(
       sessionExpires: proof.sessionExpires,
       commitment: check.commitment,
       checkedAt,
+      diagnostic: issuer.binding.diagnostic,
+      signal,
       deadline,
     }),
   );
-  return check;
+  try {
+    // Only the synchronous comparison in this private authenticated request
+    // can use the local evidence. The API receives no transferable capability.
+    if (compare(check) !== undefined) throw denied();
+    return check;
+  } finally {
+    checks.delete(check);
+  }
 }
 
 // Use with independent locked values only. A proof is local to this request.
@@ -78,15 +106,34 @@ export function inspectHandoff(
     issuedAt: number;
     currentClass: string;
     predecessor: string;
+    current: Readonly<{ verificationCredentialFingerprint: string }>;
   }>,
   now: number,
 ) {
   const row = checks.get(check);
   const r = input.request;
+  if (!row) throw denied();
+  const active = authenticatedArmSession(r.owner);
+  const wall = Date.now();
   if (
-    !row ||
+    row.signal.aborted ||
+    active.digest !== row.session ||
+    active.expires !== row.sessionExpires ||
+    wall < row.checkedAt ||
+    wall >= row.deadline ||
+    !matchesDiagnostic(
+      row.diagnostic,
+      {
+        accountId: r.account,
+        executionFingerprint: r.credential,
+        verificationFingerprint:
+          scope.current.verificationCredentialFingerprint,
+      },
+      wall,
+    ) ||
     !Number.isSafeInteger(now) ||
     !Number.isSafeInteger(scope.issuedAt) ||
+    now > wall ||
     row.checkedAt > scope.issuedAt ||
     scope.issuedAt > now ||
     now >= row.deadline ||
@@ -102,5 +149,26 @@ export function inspectHandoff(
     r.policyId !== "class-v2-" + row.heldRevision + "-" + scope.currentClass
   )
     throw denied();
-  return Object.freeze({ heldRevision: row.heldRevision, executionAuthority: "NONE" as const });
+  return Object.freeze({
+    heldRevision: row.heldRevision,
+    executionAuthority: "NONE" as const,
+    // One successful comparison, no database grant or durable mutation.
+    finish() {
+      if (
+        checks.get(check) !== row ||
+        row.signal.aborted ||
+        !checks.delete(check)
+      )
+        throw denied();
+      const last = authenticatedArmSession(r.owner);
+      const end = Date.now();
+      if (
+        last.digest !== row.session ||
+        last.expires !== row.sessionExpires ||
+        end < wall ||
+        end >= row.deadline
+      )
+        throw denied();
+    },
+  });
 }

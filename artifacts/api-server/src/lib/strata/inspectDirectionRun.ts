@@ -208,6 +208,7 @@ export function inspectDirectionRun(
       canonical(decision.record) === canonical(expected),
     code,
   );
+  renewal?.finish();
   return Object.freeze({
     scopeConsistent: true,
     executionAuthority: "NONE" as const,

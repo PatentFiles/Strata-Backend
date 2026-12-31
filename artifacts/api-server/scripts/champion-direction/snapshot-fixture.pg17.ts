@@ -481,7 +481,7 @@ async function main() {
     issuerRevision: release,
     issuerSourceDigest: "8".repeat(64),
     authIssuer: host + "/auth/v1",
-    diagnostic,
+    diagnostic:Object.freeze(diagnostic),
     documentationPolicyDigest: policyDigest,
   });
   const scope = Object.freeze({
@@ -648,7 +648,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   console.log("PASS legacy role separation, no V1 call permission, excluded credential column denied");
 
   // Verify a second synthetic private request. No bearer is relayed by the API.
-  let checkedMatch: Awaited<ReturnType<typeof verifiedStoppedHandoff>> | undefined;
+  let comparedOnce = false;
   const runPrivate = async (override: any = {}) => {
     const token = await new SignJWT({
       aal: override.aal ?? "aal2",
@@ -683,14 +683,18 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
       Object.freeze(data.input.request);Object.freeze(data.input);
       if (!override.mutable) Object.freeze(data);
       if (override.close) response.emit("close");
-      result = verifiedStoppedHandoff(override.pool ?? observer, override.scope ?? scope, data,
+      result = verifiedStoppedHandoff((match) => {
+        if (override.exercise) override.exercise(match, () => response.emit("close"));
+        if (override.bound === captured[0] && !comparedOnce) {
+          verifyRenewalCase(data,match,p,heldRelease,release,b.issuerSourceDigest,custody);
+          comparedOnce = true;
+        }
+      },override.pool ?? observer, override.scope ?? scope, data,
         override.signal ?? new AbortController().signal,override.pins ?? snapshotPins);
     });
     if (!result) throw Error("missing private response");
     try {
-      const reply = await result;
-      if (override.bound===captured[0] && !checkedMatch) checkedMatch=reply;
-      return reply;
+      return await result;
     } finally {
       response.emit("close");
     }
@@ -771,8 +775,18 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   const now = Date.now();
   assert.deepEqual(captured[0]!.input, input);
   const bound = captured[0]!;
-  assert.ok(checkedMatch);
-  verifyRenewalCase(bound,checkedMatch,p,heldRelease,release,b.issuerSourceDigest,custody);
+  assert.ok(comparedOnce);
+  const exercise = (match:Awaited<ReturnType<typeof verifiedStoppedHandoff>>) =>
+    verifyRenewalCase(bound,match,p,heldRelease,release,b.issuerSourceDigest,custody);
+  const escaped = await runPrivate({ bound });
+  assert.throws(() => exercise(escaped), /direction_renewal_unverified/);
+  const closed = (match:typeof escaped, close:()=>void) => { close(); exercise(match); };
+  await assert.rejects(runPrivate({ bound, exercise:closed }), /owner_arm_current_session_required/);
+  const cancellation = new AbortController();
+  const interrupted = (match:typeof escaped) => { cancellation.abort(); exercise(match); };
+  await assert.rejects(runPrivate({ bound, signal:cancellation.signal, exercise:interrupted }), /direction_renewal_unverified/);
+  await assert.rejects(runPrivate({ bound, scope:Object.freeze({...scope,binding:Object.freeze({...b,diagnostic:{...b.diagnostic}})}) }), /direction_renewal_unverified/);
+  console.log("PASS escaped comparison, closed response, cancellation after DB read and mutable binding refused");
   const armFence=async()=>{
     const reader=await runtime.connect();
     try {
