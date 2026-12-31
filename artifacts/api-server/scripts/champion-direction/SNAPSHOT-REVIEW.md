@@ -22,3 +22,13 @@ Use the frozen workspace dependencies with Node 24. Use a new Unix socket-only P
 ## Boundaries
 
 The views, authentication, custody pair and role identities are synthetic. The managed check verifies the expected role structure and the reader rejects extra role links, changed view definitions and hidden rows. A deployed service would need independent view and code pins, separately authenticated protected delivery, and an exact review of the production catalog. No runtime registration or credential provisioning is part of this test. No production permission, owner decision, live balance, actual deployment or exchange result can be inferred from the test.
+
+## Direction-bound policy readback
+
+A direction preference still grants no execution authority. The legacy SAVE and renewal reader refuses populated or incomplete direction fields. A separate reader requires the current release, policy, owner, account, approved amount, mode, and numeric revision to agree. It recomputes the stored hash. The run comparison also checks the independently loaded predecessor and requires unchanged selection, financial and freshness terms. A direction switch cannot change the amount.
+
+The account-locked preparation read recomputes the held policy hash. When the reviewed selection was Reversed, a concurrent switch back, hidden selection or missing choice refuses that stale preparation. A matching selection still requires separate authority. Disabling the review feature does not turn a pending reversal into an Original run.
+
+The PostgreSQL test creates a table only in the empty socket-only test cluster. It stores a synthetic successor and reads it through a different restricted connection joined to the committed choice, prior policy and stake revision. That connection cannot write to the fixture table or see a different owner's row. The test covers an absent row, changed mode and revision, wrong scope, changed economics, revocation, and switch-back. It does not exercise a production issuer write, alter an installed policy, or authorize a live run. No schema installation or release command is included.
+
+Run the existing offline PG17 procedure above with the tested revision. Also run the direction tests in README.md and the standalone championDirectionFence.test.ts using the same offline build settings. Run the isolated ownerArmFeeSuccessor.test.mjs regression with outbound networking denied. Keep the fee-only fixture incapable of issuing a direction continuation.

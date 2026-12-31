@@ -109,13 +109,16 @@ export async function readOwnerArmOutcome(owner: string, requestId: string, db: 
  * Incrementing the account epoch fences older requests across tabs/processes. */
 export async function beginOwnerArm(input: {
   owner: string; account: string; requestId: string; scopeDigest: string; sha: string; expectedEpoch:string;
+  /** Server-only. A reviewed reversal can never fall through to Original. */
+  reviewedDirection?: 'REVERSED';
 }, db: ArmDatabase = pool): Promise<OwnerArmFence | null> {
   return armTransaction(db, async tx => {
     const account = await tx.query(`SELECT id,owner_control_epoch::text AS epoch,
       to_regclass('private.strata_champion_direction_choice') IS NOT NULL AS direction_installed
       FROM public.v13_production_account WHERE id=$1 AND owner_user_id=$2::uuid FOR UPDATE`, [input.account,input.owner]);
     requireArm(account.rows.length === 1, 'owner_arm_account_unavailable');
-    await assertChampionDirectionDormant(tx,input.owner,input.account,account.rows[0]!.direction_installed===true);
+    await assertChampionDirectionDormant(tx,input.owner,input.account,account.rows[0]!.direction_installed===true,
+      input.reviewedDirection);
     const existing = await tx.query(`SELECT owner_user_id::text,scope_digest FROM private.strata_owner_arm_attempt
       WHERE request_id=$1::uuid`, [input.requestId]);
     if (existing.rows.length) {

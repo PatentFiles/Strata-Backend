@@ -1,3 +1,4 @@
+import {bindDirectionRecheck} from './ownerDirectionScope';
 import {recoverStrikeExitFeeHold} from './ownerStrikeFeeRecovery';
 import {withApprovedPolicyReleaseRenewal} from './ownerPolicyReleaseRenewal';
 import {createHash} from 'node:crypto';
@@ -135,8 +136,10 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
     // heartbeat. Its existing signed recovery service is used only when the
     // real process registry can prove this owner is not scheduled.
     const needsLeaseRecovery=view.workerLeaseState==='owned';
+    const recheck=scope.directionLink?bindDirectionRecheck(scope.directionLink,owner,parsed.requestId,scope.scopeDigest):undefined;
     const started=await beginOwnerArm({owner,account:scope.accountId,requestId:parsed.requestId,
-      scopeDigest:parsed.scopeDigest,sha:scope.releaseSha,expectedEpoch:scope.controlEpoch});
+      scopeDigest:parsed.scopeDigest,sha:scope.releaseSha,expectedEpoch:scope.controlEpoch,
+      reviewedDirection:scope.directionLink?.mode});
     if(!started)return readOwnerArmOutcome(owner,parsed.requestId);
     fence=started;
     // beginOwnerArm has committed before this point. A fast PREPARING receipt
@@ -204,7 +207,7 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
           return {ok:result.ok&&result.readyToTrade,reason:result.reason};
         }),
         final:async()=>{
-          const next=await readOwnerArmScope(owner);
+          const next=await readOwnerArmScope(owner,{priorDirectionScope:scope.scopeDigest,recheck});
           requireArm(unchangedArmMoney(scope,next),'owner_arm_changed_financial_terms_require_review');
           const release=await verifyPersonalStartupAuthority(pool,owner);
           requireArm(release.ok,release.ok?'owner_arm_release_unverified':release.reason);
