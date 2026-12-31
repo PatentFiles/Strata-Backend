@@ -1,4 +1,5 @@
-import { inspectStoppedPreference } from "../../src/direct-review/stoppedDirectionReader";
+import { verifiedStoppedHandoff } from "../../src/direct-review/verifiedDirectionHandoff";
+import { verifyRenewalCase } from "./renewed-run.pg17";
 import { assertChampionDirectionDormant } from "../../src/lib/strata/championDirectionFence";
 import type { ConfirmedDirection } from "../../src/lib/strata/ownerChampionDirection";
 const readSQL = 'SELECT private.strata_direction_probe_v2($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS matched';
@@ -647,6 +648,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   console.log("PASS legacy role separation, no V1 call permission, excluded credential column denied");
 
   // Verify a second synthetic private request. No bearer is relayed by the API.
+  let checkedMatch: Awaited<ReturnType<typeof verifiedStoppedHandoff>> | undefined;
   const runPrivate = async (override: any = {}) => {
     const token = await new SignJWT({
       aal: override.aal ?? "aal2",
@@ -681,12 +683,14 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
       Object.freeze(data.input.request);Object.freeze(data.input);
       if (!override.mutable) Object.freeze(data);
       if (override.close) response.emit("close");
-      result = inspectStoppedPreference(override.pool ?? observer, override.scope ?? scope, data,
+      result = verifiedStoppedHandoff(override.pool ?? observer, override.scope ?? scope, data,
         override.signal ?? new AbortController().signal,override.pins ?? snapshotPins);
     });
     if (!result) throw Error("missing private response");
     try {
-      return await result;
+      const reply = await result;
+      if (override.bound===captured[0] && !checkedMatch) checkedMatch=reply;
+      return reply;
     } finally {
       response.emit("close");
     }
@@ -767,6 +771,8 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   const now = Date.now();
   assert.deepEqual(captured[0]!.input, input);
   const bound = captured[0]!;
+  assert.ok(checkedMatch);
+  verifyRenewalCase(bound,checkedMatch,p,heldRelease,release,b.issuerSourceDigest,custody);
   const armFence=async()=>{
     const reader=await runtime.connect();
     try {
