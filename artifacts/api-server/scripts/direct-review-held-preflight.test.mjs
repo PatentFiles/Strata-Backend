@@ -19,7 +19,39 @@ const metadata={revision:'a'.repeat(40),tree:'b'.repeat(40),dirty:false,provenan
  sourceSha256:'c'.repeat(64),executionAuthority:'NONE'};
 const traps="throw new Error('unexpected_capability')";
 const deps={
- pg:'export class Pool{on(){}async connect(){return {async query(s){if(!/^(BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY|SET LOCAL |ROLLBACK)/.test(s))throw Error();},release(){}}}async end(){}}',
+ pg:`export class Pool {
+   constructor(config) {
+     this.probe=config.user==="strata_direction_probe";
+     if(this.probe && (config.port!==5432||config.database!=="postgres"||config.max!==1||
+       config.ssl?.servername!==config.host||config.ssl.rejectUnauthorized!==true||
+       config.password!==process.env.STRATA_DIRECTION_PROBE_PASSWORD||
+       !config.options.includes("default_transaction_read_only=on"))) throw Error();
+   }
+   on(){}
+   async connect(){
+     const {probe}=this;
+     let n=0;
+     return {
+       async query(s,params){
+         if(!probe){
+           if(!/^(BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY|SET LOCAL |ROLLBACK)/.test(s))throw Error();
+           return;
+         }
+         n++;
+         if(n===1&&s==="BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")return;
+         if(n===2&&s.startsWith("SET LOCAL search_path=pg_catalog;"))return;
+         if(n===3&&s.startsWith("WITH principals AS (")&&params?.length===2&&
+            !s.includes("SELECT private.strata_direction_probe_v2(")){
+           return {rowCount:1,rows:[{ok:process.env.PROFILE_TEST_DRIFT!=="1"}]};
+         }
+         if(n===4&&s==="ROLLBACK")return;
+         throw Error();
+       },
+       release(discard){if(probe&&discard!==true)throw Error();}
+     };
+   }
+   async end(){}
+ }`,
  './preflight':'export const checkIssuerRoles=async()=>process.env.SCENARIO!=="roles"',
  './service':'export const preflight=async()=>process.env.SCENARIO==="ready"?{ok:true,reason:"issuer_preflight_only"}:{ok:false,reason:"direct_review_scope_unavailable"};export const reviewApp=()=>{console.error("UNEXPECTED_APP");'+traps+'}',
  './portalIssuer':'export const startPortalIssuer=()=>{console.error("UNEXPECTED_PORTAL");'+traps+'}',
@@ -77,6 +109,42 @@ test('held startup admission and immutable bundle checks',async t=>{
   return {exit:r.status,out:r.stdout,err:r.stderr};
  }
  install();
+ const probe={STRATA_DIRECTION_PROBE_SHA:metadata.revision, STRATA_DIRECTION_PROBE_PASSWORD:'fixture-only-reader'};
+ await t.test('private direction profile uses the dedicated read-only connection and never issues',()=>{
+  const check=run('ready','check',probe);
+  assert.equal(check.exit,0);
+  const receipt=check.out.trim().split('\n').map(x=>JSON.parse(x)).filter(x=>x.event==='private_direction_profile_verified');
+  assert.deepEqual(receipt,[{event:'private_direction_profile_verified',executionAuthority:'NONE',
+   ownerDecisionRecorded:false,workerStarted:false,tradingAuthorized:false,directionRunReady:false}]);
+  assert.doesNotMatch(run('ready','check').out,/private_direction_profile_verified/);
+ });
+ await t.test('a request for direction verification never accepts expired custody, even in standby',()=>{
+  for(const scenario of ['expired','mixed','roles']){
+   const x=run(scenario,'check',{...probe,STRATA_DIRECT_PRIVATE_STANDBY_ENABLED:'true'});
+   assert.equal(x.exit,1);assert.doesNotMatch(x.out,/private_direction_profile_verified/);
+  }
+ });
+ await t.test('the profile is preflight only',()=>{
+  const x=run('ready','serve',probe);
+  assert.equal(x.exit,1);assert.doesNotMatch(x.out,/private_direction_profile_verified/);
+ });
+ for(const [reason,change] of Object.entries({
+  'wrong release':{STRATA_DIRECTION_PROBE_SHA:'d'.repeat(40)},
+  'missing release':{STRATA_DIRECTION_PROBE_SHA:undefined},
+  'missing identity':{STRATA_DIRECTION_PROBE_PASSWORD:undefined},
+  'shared identity':{STRATA_DIRECTION_PROBE_PASSWORD:'fixture-only'},
+  'ambient DB':{PGHOST:'fixture.invalid'},
+  'missing held profile':{STRATA_DIRECT_HELD_CASH_ENABLED:'false'},
+  'other issuer':{STRATA_FLEX_OWNER_PREFLIGHT_SHA:metadata.revision},
+  'missing order block':{STRATA_OFFLINE_ORDERS_DISABLED:undefined},
+  'missing execution block':{V13_PRODUCTION_EXECUTION_ENABLED:undefined},
+  'wrong catalog':{PROFILE_TEST_DRIFT:'1'},
+ })){
+  await t.test('direction preflight rejects '+reason,()=>{
+   const x=run('ready','check',{...probe,...change});
+   assert.equal(x.exit,1);assert.doesNotMatch(x.out,/private_direction_profile_verified/);
+  });
+ }
  await t.test('scope unavailable blocks held pre-deploy, including with healthy infrastructure',()=>{
   const x=run('expired');
   assert.match(x.out,/"ownerReviewReady":false/);assert.match(x.out,/direct_review_scope_unavailable/);

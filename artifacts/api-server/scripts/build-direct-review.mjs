@@ -15,6 +15,8 @@ const paths = [...heldInputs,heldRoot+"heldCashQueue.review.sql",heldRoot+"heldS
   heldRoot+"heldPolicy.fragment.sql",heldRoot+"heldWriters.fragment.sql",heldRoot+"heldTarget.fragment.sql",
   heldRoot+"heldWorkerPreflight.sql",heldRoot+"heldRecross.fragment.sql","artifacts/api-server/src/direct-review","artifacts/api-server/src/lib/buildProvenance.ts",
   "artifacts/api-server/src/direct-review/flexOwnerConnection.ts",
+  "artifacts/api-server/src/direct-review/directionProbePreflight.ts",
+  "artifacts/api-server/src/direct-review/directionProbeProfile.ts",
   "artifacts/api-server/src/direct-review/market-reader/pg17RoleIsolation.ts",
   "artifacts/api-server/src/lib/strata/directRoundingReviewEvidence.ts","artifacts/api-server/src/lib/strata/supabaseAuth.ts",
   "artifacts/api-server/scripts/build-direct-review.mjs","scripts/build-metadata.mjs","scripts/railway-review-launch.mjs",

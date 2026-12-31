@@ -1,3 +1,5 @@
+import { directionPins } from "../../src/direct-review/directionProbeProfile";
+import { readDirectionProfile } from "../../src/direct-review/directionProbePreflight";
 import { verifiedStoppedHandoff } from "../../src/direct-review/verifiedDirectionHandoff";
 import { verifyRenewalCase } from "./renewed-run.pg17";
 import { assertChampionDirectionDormant } from "../../src/lib/strata/championDirectionFence";
@@ -529,15 +531,94 @@ async function main() {
   assert.equal(same.rows[0].n,0);
   console.log("PASS held receipt and replacement differ; prior single-release condition matches zero rows");
   const snapshotSQL=readFileSync("snapshot.fragment.sql","utf8");
-  // The private views are approximations in this disposable test. Their hashes
-  // are pinned here before exercising deliberate view drift, never at runtime.
+  // Use the actual review definitions. Never trust hashes read from this fixture
+  // as the expected values. Extract just the three views, not the migrations.
+  const readView = (path:string, name:string) => {
+    const sql = readFileSync(path,"utf8");
+    const key = "CREATE VIEW private." + name + " WITH";
+    const start = sql.indexOf(key), end = sql.indexOf(";", start);
+    assert.ok(start >= 0 && start === sql.lastIndexOf(key) && end > start);
+    return sql.slice(start,end+1);
+  };
   await root.query(`
     ALTER TABLE private.strata_runtime_auth_user_v1 RENAME TO auth_record_fixture;
-    CREATE VIEW private.strata_runtime_auth_user_v1 WITH (security_barrier=true) AS
-     SELECT id,email_confirmed_at,banned_until FROM private.auth_record_fixture;
     ALTER TABLE private.strata_current_class_v2 RENAME TO class_record_fixture;
-    CREATE VIEW private.strata_current_class_v2 WITH (security_barrier=true) AS
-     SELECT policy_id,decision FROM private.class_record_fixture;
+    ALTER TABLE auth.users ADD COLUMN email text, ADD COLUMN email_confirmed_at timestamptz, ADD COLUMN banned_until timestamptz;
+    UPDATE auth.users u SET email_confirmed_at=f.email_confirmed_at FROM private.auth_record_fixture f WHERE u.id=f.id;
+    GRANT USAGE ON SCHEMA auth TO postgres;
+    GRANT SELECT(id,email,email_confirmed_at,banned_until) ON auth.users TO postgres;
+    CREATE TABLE private.strata_class_revocation_v2(policy_id text PRIMARY KEY,decision text NOT NULL);
+    CREATE TABLE private.strata_economic_exit_discharge_cancel(owner_user_id uuid,request_id uuid);
+    ALTER TABLE private.kalshi_account_worker_lease ADD COLUMN fencing_token bigint, ADD COLUMN financial_account_id uuid, ADD COLUMN released_at timestamptz;
+    CREATE TABLE private.strata_economic_exit_discharge (
+      booking_digest text,
+      booking_request_id uuid,
+      client_order_id text,
+      control_epoch bigint,
+      entry_intent_id text,
+      execution_account_id text,
+      exit_capability_digest text,
+      exit_dispatch_at timestamp with time zone,
+      exit_intent_id text,
+      exit_request jsonb,
+      marker_order_digest text,
+      owner_user_id uuid,
+      posted_revision bigint,
+      prior_control_epoch bigint,
+      prior_revision bigint,
+      prior_worker_fence bigint,
+      request_id uuid,
+      reservation_id uuid,
+      settlement_digest text,
+      settlement_event_id text,
+      trading_authorized boolean,
+      transport_outcome text,
+      worker_fence bigint
+    );
+    CREATE TABLE private.strata_economic_settlement_cancel (
+      owner_user_id uuid,
+      request_id uuid
+    );
+    CREATE TABLE private.strata_economic_settlement_receipt (
+      control_epoch bigint,
+      entry_intent_id text,
+      execution_account_id text,
+      exit_intent_id text,
+      owner_user_id uuid,
+      payload jsonb,
+      payload_digest text,
+      posted_revision bigint,
+      request_id uuid,
+      reservation_id uuid,
+      settlement_digest text,
+      settlement_event_id text,
+      trading_authorized boolean,
+      transport_outcome text,
+      worker_fencing_token bigint
+    );
+    ALTER TABLE private.strata_emergency_exit_reservations ADD COLUMN order_digest text, ADD COLUMN owner_user_id uuid, ADD COLUMN reservation_id uuid, ADD COLUMN trading_authorized boolean, ADD COLUMN worker_fencing_token bigint;
+    CREATE TABLE private.strata_protective_exit_local_no_send (
+      client_order_id text,
+      reservation_id uuid
+    );
+    ALTER TABLE public.v13_production_account ADD COLUMN revision bigint;
+    CREATE TABLE public.v13_production_event (
+      account_id text,
+      cash_delta_micros bigint,
+      digest text,
+      event_id text,
+      intent_id text,
+      kind text,
+      occurred_at timestamp with time zone,
+      payload jsonb,
+      pnl_micros bigint
+    );
+    ALTER TABLE public.v13_production_intent ADD COLUMN id text, ADD COLUMN capability_digest text, ADD COLUMN dispatch_at timestamp with time zone, ADD COLUMN filled_hundredths bigint, ADD COLUMN kind text, ADD COLUMN parent_id text, ADD COLUMN request jsonb;
+    ALTER TABLE public.v13_production_position ADD COLUMN id text, ADD COLUMN basis_micros bigint;
+    DROP VIEW private.strata_maintenance_flat_v1;
+    ${readView("docs/qualification/owner-maintenance.sql","strata_maintenance_flat_v1")}
+    ${readView("docs/qualification/champion-v2-install.sql","strata_current_class_v2")}
+    ${readView("supabase/migrations/20261125183143_audit_runtime_least_privilege.sql","strata_runtime_auth_user_v1")}
     GRANT SELECT ON private.strata_current_class_v2 TO strata_api_runtime;
     ALTER TABLE private.kalshi_connection_credentials ADD COLUMN fixture_excluded text;
     ALTER TABLE private.strata_champion_direction_choice ENABLE ROW LEVEL SECURITY;
@@ -598,7 +679,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
       const code=state?.code ?? "NO_REFUSAL";
       console.log("CASE installer", String(expected instanceof RegExp ? expected.source : expected.code),
         /^([A-Z0-9]{5}|NO_REFUSAL)$/.test(code)?code:"OTHER",
-        ["disposable_comparison_only","fresh_stopped_managed_profile_required","disabled_comparison_acl_mismatch"].find(s=>state?.message===s) ?? "unclassified");
+        ["disposable_comparison_only","fresh_stopped_managed_profile_required","disabled_comparison_acl_mismatch","direction_operator_required","direction_stopped_flat_required","direction_catalog_ineligible","direction_unexpected_access"].find(s=>state?.message===s) ?? "unclassified");
       throw e;
     } finally {await operator.query("ROLLBACK")}
     assert.equal((await root.query("SELECT to_regrole('strata_direction_probe') IS NULL AND to_regrole('strata_direction_snapshot') IS NULL AND NOT EXISTS(SELECT FROM pg_proc WHERE proname='strata_direction_probe_v2') AS clean")).rows[0].clean,true);
@@ -619,7 +700,44 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   await installationRefused(inactive.replace("BEGIN\n  IF (session_user='strata_direction_probe'", "BEGIN\n  -- drift\n  IF (session_user='strata_direction_probe'"),/disabled_comparison_acl_mismatch/);
   await installationRefused(inactive.replace("REVOKE CREATE ON SCHEMA private FROM strata_direction_snapshot;",""),/disabled_comparison_acl_mismatch/);
   assert.match(inactive,/NOLOGIN/);
-  await operator.query(inactive);
+  // Exercise the disposable installer with all its own checks. The independent
+  // managed review file must then install the same disabled objects on its own.
+  assert.ok(inactive.endsWith("COMMIT;\n"));
+  await operator.query(inactive.slice(0,inactive.lastIndexOf("COMMIT;"))+"ROLLBACK;");
+  const proposed=readFileSync("docs/qualification/direction-reader-disabled.review.sql","utf8");
+  const objects=inactive.slice(inactive.indexOf("CREATE ROLE strata_direction_snapshot"),inactive.lastIndexOf("COMMIT;"));
+  assert.ok(proposed.includes(objects));
+  const beforeRows=async()=> (await root.query(`SELECT to_jsonb(a) AS account,to_jsonb(w) AS lease,
+    to_jsonb(t) AS stake,to_jsonb(p) AS policy FROM public.v13_production_account a
+    JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id
+    JOIN public.strata_configured_stake t ON t.execution_account_id=a.id
+    JOIN public.v13_live_money_policy p ON p.execution_account_id=a.id AND p.id=a.policy_id`)).rows;
+  const beforeInstall=await beforeRows();
+  assert.equal(beforeInstall.length,1);
+  await root.query("BEGIN");
+  try {
+    await root.query("SELECT execution_account_id FROM private.kalshi_account_worker_lease FOR UPDATE");
+    await installationRefused(proposed,{code:"55P03"});
+  } finally {await root.query("ROLLBACK");}
+  const stoppedCases=[
+    ["UPDATE private.kalshi_account_worker_lease SET arm_requested=true","UPDATE private.kalshi_account_worker_lease SET arm_requested=false"],
+    ["UPDATE public.v13_production_account SET reserved_micros=1","UPDATE public.v13_production_account SET reserved_micros=0"],
+    ["UPDATE private.strata_owner_arm_attempt SET control_epoch=10,state='READY'","UPDATE private.strata_owner_arm_attempt SET control_epoch=9,state='STARTED'"],
+    ["UPDATE public.v13_production_account SET execution_enabled=true,kill_switch=false","UPDATE public.v13_production_account SET execution_enabled=false,kill_switch=true"],
+  ];
+  for(const [change,restore] of stoppedCases) {
+    await root.query(change!);
+    try { await installationRefused(proposed,/direction_stopped_flat_required/); }
+    finally {await root.query(restore!);}
+  }
+  await installationRefused(proposed.replace("DO $read_only$", "UPDATE public.v13_production_account SET reserved_micros=1; DO $read_only$"),/direction_stopped_flat_required/);
+  await installationRefused(proposed.replace("DO $read_only$", "GRANT SELECT ON public.v13_live_money_policy TO strata_direction_probe; DO $read_only$"),/direction_unexpected_access/);
+  await installationRefused(proposed.replace(directionPins.views.strata_runtime_auth_user_v1,"0".repeat(64)),/direction_catalog_ineligible/);
+  await operator.query(proposed);
+  await assert.rejects(operator.query(proposed),/direction_catalog_ineligible/);
+  await operator.query("ROLLBACK");
+  assert.deepEqual(await beforeRows(),beforeInstall);
+  console.log("PASS managed proposal, lock conflict, four stopped checks, late drift, extra read, view drift, repeat and unchanged account/lease/policy/stake");
   assert.equal((await root.query("SELECT count(*)::int AS total FROM pg_roles WHERE rolname IN ('strata_direction_probe','strata_direction_snapshot') AND NOT rolcanlogin")).rows[0].total,2);
   await assert.rejects(operator.query(inactive),/fresh_stopped_managed_profile_required/);
   await operator.query("ROLLBACK");
@@ -635,8 +753,23 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
        'private.strata_runtime_auth_user_v1'::regclass,'private.strata_current_class_v2'::regclass)
   `)).rows[0].pins)});
   await root.query("RESET search_path");
+  assert.deepEqual(snapshotPins, directionPins);
   const observer=db("strata_direction_probe");
   const priorService=db("strata_direct_review_service");
+  const statusOnly=await readDirectionProfile(observer);
+  assert.deepEqual(statusOnly, {
+    event:"private_direction_profile_verified", executionAuthority:"NONE",
+    ownerDecisionRecorded:false,workerStarted:false,tradingAuthorized:false,directionRunReady:false,
+  });
+  await assert.rejects(readDirectionProfile(priorService));
+  await root.query("ALTER VIEW private.strata_maintenance_flat_v1 SET (security_barrier=false)");
+  try { await assert.rejects(readDirectionProfile(observer),/snapshot_profile_refused/); }
+  finally { await root.query("ALTER VIEW private.strata_maintenance_flat_v1 SET (security_barrier=true)"); }
+  await root.query("GRANT SELECT ON private.strata_class_revocation_v2 TO strata_direction_probe");
+  try { await assert.rejects(readDirectionProfile(observer),/snapshot_profile_refused/); }
+  finally { await root.query("REVOKE SELECT ON private.strata_class_revocation_v2 FROM strata_direction_probe"); }
+  assert.deepEqual(await readDirectionProfile(observer),statusOnly);
+  console.log("PASS restricted profile, three release-pinned views; legacy login, lost barrier and excess read access rejected");
   const oldPrivileges=await root.query(`
     SELECT NOT EXISTS(
       SELECT FROM pg_roles r WHERE r.rolname IN ('strata_direct_review_writer','strata_direct_review_service','strata_api_runtime')
@@ -902,10 +1035,13 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
     { bound: { ...bound, input: { ...input, request: { ...initialInput, allInCents: stake + 1 } } } },
   ]) await assert.rejects(runPrivate({ bound, ...override }));
   console.log("PASS one post-commit handoff, 16 session, expiry, scope and receipt refusals");
+  let phase = 0;
   async function refusal(deny: string, restore: string, expected: string) {
+    phase++;
     await root.query(deny);
     try {await assert.rejects(runPrivate({bound}),new RegExp(expected))} finally {await root.query(restore)}
     assert.equal((await runPrivate({bound})).executionAuthority,"NONE");
+    if(phase===1||phase%8===0)console.log("PASS restored case",phase,"elapsed ms",Date.now()-bound.observedAt);
   }
   await assert.rejects(observer.query("SELECT * FROM private.strata_champion_direction_choice"),{code:"42501"});
   await assert.rejects(observer.query("UPDATE public.strata_configured_stake SET revision=revision"),{code:"42501"});
@@ -968,8 +1104,11 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
     "UPDATE private.kalshi_connection_credentials SET revoked_at=NULL","snapshot_terms_refused");
   await refusal("UPDATE public.strata_configured_stake SET revision=6",
     "UPDATE public.strata_configured_stake SET revision=5","snapshot_terms_refused");
-  await refusal("UPDATE private.auth_record_fixture SET banned_until=clock_timestamp()+interval '1 hour'",
-    "UPDATE private.auth_record_fixture SET banned_until=NULL","snapshot_terms_refused");
+  await refusal("INSERT INTO private.strata_class_revocation_v2 SELECT policy_id,decision FROM private.strata_class_review_v2",
+    "DELETE FROM private.strata_class_revocation_v2","snapshot_terms_refused");
+  console.log("PASS class revocation invalidates private comparison");
+  await refusal("UPDATE auth.users SET banned_until=clock_timestamp()+interval '1 hour'",
+    "UPDATE auth.users SET banned_until=NULL","snapshot_terms_refused");
   await refusal("INSERT INTO private.strata_owner_bot_selection SELECT id,owner_user_id,9,'another',NULL,NULL,NULL FROM public.v13_production_account",
     "DELETE FROM private.strata_owner_bot_selection","snapshot_terms_refused");
   // Purely negative test, no approval or authority row is created.
@@ -992,6 +1131,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   console.log("PASS extra memberships on both roles refused");
   await refusal("ALTER ROLE strata_direction_probe CONNECTION LIMIT 3",
     "ALTER ROLE strata_direction_probe CONNECTION LIMIT 2","snapshot_profile_refused");
+  assert.equal(phase,32);
   console.log("PASS changed reader connection budget refused and restored");
   // Re-read the same stored terms through an authenticated restricted request.
   // This checks consistency only. It never requests or mints a run permission.
