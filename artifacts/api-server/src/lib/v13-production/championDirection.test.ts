@@ -174,10 +174,12 @@ const proposed = (
   offer = 5100,
   opposite = 5000,
   amount = 500,
+  party = owner,
 ) => {
   const p = policy(),
     account = evidence().accountId;
   Object.assign(p, {
+    createdBy: party, approvedBy: party, championSelectedBy: party,
     id: "class-v2-" + release + "-" + "2".repeat(64),
     version: 3,
     supersedesPolicyId: "prior",
@@ -199,7 +201,7 @@ const proposed = (
   const ph = (p.policyHash = computeV13LiveMoneyPolicyHash(p));
   const pin: DirectionPin = {
     mode,
-    ownerId: owner,
+    ownerId: party,
     accountId: account,
     runId: run,
     epoch: "7",
@@ -221,7 +223,7 @@ const proposed = (
     n = up ? opposite : offer;
   const s: DirectEvaluation = {
     account_id: account,
-    owner_user_id: owner,
+    owner_user_id: party,
     evaluation_source: "direct_simulation_v1",
     execution_environment: "SIMULATION",
     strategy_parameter_set_id: p.strategyParameterSetId,
@@ -271,15 +273,15 @@ const proposed = (
   };
   return { s, p, pin };
 };
-function inspect(mode: Mode, dir: "UP" | "DOWN", cls: "SCOUT" | "CONFIRM", ask = 5000, amount = 500) {
-  const { s, p, pin } = proposed(mode, dir, cls, 5100, 5000, amount);
+function inspect(mode: Mode, dir: "UP" | "DOWN", cls: "SCOUT" | "CONFIRM", ask = 5000, amount = 500, party = owner) {
+  const { s, p, pin } = proposed(mode, dir, cls, 5100, 5000, amount, party);
   const start = JSON.stringify(s);
   assertDirectEntryQuoteEvidence(s, tick + 50);
   const choice = selectEntry(pin, s, tick + 50);
   const side = choice.side,
     fee = fixture(ask / 10000, side, Math.max(31, Math.ceil(amount / 10)), pin.policyHash);
   fee.verifiedAtMs = tick + 55;
-  const c = bindClassCeiling(p, s.account_id, owner, s, fee.cashRisk, env);
+  const c = bindClassCeiling(p, s.account_id, party, s, fee.cashRisk, env);
   assert.ok(c, "synthetic class binding");
   const locked: LockedView = {
     pin,
@@ -1241,4 +1243,478 @@ test("AAL2 Wallets direction endpoints keep owner stake separate and never start
     if (sha === undefined) delete process.env.RAILWAY_GIT_COMMIT_SHA;
     else process.env.RAILWAY_GIT_COMMIT_SHA = sha;
   }
+});
+
+import {
+  readConfirmedDirectionInput,
+  directionEvidenceV2,
+} from "../strata/championDirectionIssuerInput";
+import { inspectDirectionInput } from "../../direct-review/inspectDirectionInput";
+import { authenticatedArmSession } from "../strata/supabaseAuth";
+import {
+  inspectDirectionRun,
+  inspectDirectionOwnerRequest,
+  type CheckedRunInputs,
+} from "../strata/inspectDirectionRun";
+import type { DirectAccountRoundingIdentity } from "../strata/directAccountRoundingEvidence";
+
+// Enter the independently expected registry values, never extract an identity
+// from the observed receipt. A disagreement must fail even for the same owner.
+const registryFixture = (): DirectAccountRoundingIdentity => ({
+  version: DIRECT_ROUNDING_EVIDENCE_VERSION,
+  subaccount: 1,
+  exchangeIndex: 2,
+  accountId: "12345678-1234-1234-1234-123456789abc",
+  runId: "00000000-1111-4222-b333-444444444444",
+  executionCredentialFingerprint: "a".repeat(64),
+  verificationCredentialFingerprint: "b".repeat(64),
+  documentationPolicyDigest: policyDigest,
+  routingRulesDigest: controlledRunRules,
+  scopeGeneration: 1,
+  authorityIssuedAtMs: 1000,
+  authorityExpiresAtMs: null,
+  controlEpoch: "7",
+  releaseSha: "1".repeat(40),
+  ownerDecisionDigest: "b".repeat(64),
+});
+
+test("standalone direction binding requires physical isolation and rejects a prior approval at the same stake", () => {
+  assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED, "true");
+  assert.equal(process.env.DATABASE_URL, undefined);
+  assert.ok(
+    process.permission &&
+      !process.permission.has("net") &&
+      !process.permission.has("child") &&
+      !process.permission.has("addons"),
+  );
+  const a = inspect(REVERSED, "UP", "SCOUT", 5200, 500);
+  const value = a.book.fee.cashRisk!.roundingEvidence!;
+  const current = registryFixture();
+  const fields = directionCase(a, current);
+  const check = (c: CheckedRunInputs) => inspectDirectionRun(a.pin, a.locked, c, value, tick + 80);
+  for (const record of [
+    undefined,
+    fields.stoppedProof.request,
+    { kind: "DIRECT_OWNER_RUN_V2" },
+    { kind: "STOPPED_CHAMPION_DIRECTION_INPUT_V1" },
+    { ...(fields.decision.record as object), mode: ORIGINAL },
+  ]) {
+    assert.throws(() => check({ ...fields, decision: { ...fields.decision, record } }));
+  }
+  for (const edit of [
+    { epoch: "5" },
+    { epoch: "7" },
+    { epoch: "06" },
+    { epoch: "9223372036854775807" },
+    { policyId: "bad" },
+    { allInCents: 2000 },
+    { directionRevision: 8 },
+    { stakeRevision: 4 },
+    { confirmation: "a".repeat(64) },
+    { release: "b".repeat(40) },
+    { credential: "d".repeat(64) },
+    { owner: "other" },
+  ]) {
+    const request = { ...fields.stoppedProof.request, ...edit };
+    const stoppedProof = { request, commitment: digest(request) };
+    // Even a recomputed digest must not resurrect stale or inconsistent scope.
+    const record = {
+      ...(fields.decision.record as object),
+      stoppedCommitment: stoppedProof.commitment,
+    };
+    assert.throws(() =>
+      check({
+        ...fields,
+        stoppedProof,
+        decision: { ...fields.decision, record, recordDigest: digest(record) },
+      }),
+    );
+  }
+  for (const candidate of [
+    { ...fields, start: { ...fields.start, phase: "PREPARING" as const } },
+    { ...fields, decision: { ...fields.decision, revoked: true } },
+    { ...fields, decision: { ...fields.decision, superseded: true } },
+    { ...fields, stoppedProof: { ...fields.stoppedProof, commitment: "1".repeat(64) } },
+    { ...fields, ownerSessionExpires: fields.issuedAt },
+    { ...fields, ownerSessionExpires: tick + 80 },
+    { ...fields, current: value },
+    { ...fields, custodyExpires: tick + 80 },
+    { ...fields, issuedAt: tick + 81 },
+    { ...fields, selectedRevision: fields.selectedRevision + 1 },
+    { ...fields, currentClass: "a".repeat(64) },
+    { ...fields, predecessor: "f".repeat(64) },
+    { ...fields, sessionDigest: "b".repeat(64) },
+    { ...fields, issuerSource: "0".repeat(64) },
+    { ...fields, custodyId: "00000000-1111-4222-b333-444444444446" },
+    { ...fields, current: { ...current, verificationCredentialFingerprint: "c".repeat(64) } },
+  ])
+    assert.throws(() => check(candidate));
+  assert.throws(() =>
+    inspectDirectionRun(
+      a.pin,
+      a.locked,
+      fields,
+      { ...value, verificationCredentialFingerprint: "e".repeat(64) },
+      tick + 80,
+    ),
+  );
+  for (const key of ["ownerId", "accountId", "requestId", "epoch", "sha"])
+    assert.throws(() => check({ ...fields, start: { ...fields.start, [key]: "other" } }));
+  for (const [key, value] of Object.entries(fields.decision.record as Record<string, unknown>)) {
+    const record = {
+      ...(fields.decision.record as object),
+      [key]: typeof value === "number" ? value + 1 : "different",
+    };
+    assert.throws(() =>
+      check({ ...fields, decision: { ...fields.decision, record, recordDigest: digest(record) } }),
+    );
+  }
+  assert.throws(() =>
+    inspectDirectionRun(a.pin, { ...a.locked, revoked: true }, fields, value, tick + 80),
+  );
+  assert.throws(() =>
+    inspectDirectionRun(a.pin, { ...a.locked, active: false }, fields, value, tick + 80),
+  );
+  for (const key of [
+    "holder",
+    "token",
+    "ownerId",
+    "runId",
+    "directionRevision",
+    "revision",
+    "stakeCents",
+  ])
+    assert.throws(() =>
+      inspectDirectionRun(
+        a.pin,
+        { ...a.locked, pin: { ...a.pin, [key]: "changed" } },
+        fields,
+        value,
+        tick + 80,
+      ),
+    );
+  assert.throws(() => inspectDirectionRun(a.pin, a.locked, fields, value, value.expiresAtMs));
+});
+
+// No issuer credentials or owner signatures. These are synthetic records, never
+// written or treated as live evidence. Use the same 500-cent planner fixture.
+function directionCase(
+  a: ReturnType<typeof inspect>,
+  current: DirectAccountRoundingIdentity,
+  source?: CheckedRunInputs["stoppedProof"],
+): CheckedRunInputs {
+  const owner = a.pin.ownerId;
+  const choice = source?.request ?? {
+    kind: "STOPPED_CHAMPION_DIRECTION_INPUT_V1" as const,
+    release,
+    epoch: "6",
+    credential: "a".repeat(64),
+    policyId: "class-v2-" + release + "-" + "2".repeat(64),
+    executionAuthority: "NONE" as const,
+    owner,
+    account: evidence().accountId,
+    mode: a.pin.mode,
+    directionRevision: 7,
+    reviewId: "5".repeat(64),
+    confirmation: "6".repeat(64),
+    stakeRevision: 3,
+    allInCents: 500,
+    selectionRevision: 4,
+    predecessor: "7".repeat(64),
+    classDecision: "2".repeat(64),
+  };
+  const stoppedProof = source ?? { request: choice, commitment: digest(choice) };
+  const record = {
+    kind: "CHAMPION_DIRECTION_RUN_V1",
+    stoppedCommitment: stoppedProof.commitment,
+    owner,
+    account: choice.account,
+    consent: "OWNER_CONFIRMED_DIRECTION_FOR_RUN",
+    assurance: "aal2",
+    session: "c".repeat(64),
+    sessionExpires: 16000,
+    issuedAt: 1500,
+    release,
+    issuerSource: "3".repeat(64),
+    custody: "00000000-1111-4222-b333-444444444445",
+    request: run,
+    epoch: "7",
+    execution: "a".repeat(64),
+    verification: "b".repeat(64),
+    generation: 1,
+    directDecision: "b".repeat(64),
+    review: choice.reviewId,
+    confirmation: choice.confirmation,
+    mode: choice.mode,
+    revision: 7,
+    selectionRevision: 4,
+    stakeRevision: 3,
+    allInCents: 500,
+    preset,
+    currentClass: "2".repeat(64),
+    predecessor: "7".repeat(64),
+    policy: a.p.id,
+    policyHash: a.p.policyHash,
+    hold: "HOLD_TO_SETTLEMENT_V1",
+  };
+  return {
+    start: {
+      phase: "STARTING",
+      ownerId: owner,
+      accountId: choice.account,
+      requestId: run,
+      epoch: "7",
+      sha: release,
+    },
+    current,
+    stoppedProof,
+    decision: { record, recordDigest: digest(record), revoked: false, superseded: false },
+    sessionDigest: "c".repeat(64),
+    ownerSessionExpires: 16000,
+    issuerSource: "3".repeat(64),
+    custodyId: record.custody,
+    custodyExpires: 20000,
+    issuedAt: 1500,
+    selectedRevision: 4,
+    currentClass: choice.classDecision,
+    predecessor: choice.predecessor,
+  };
+}
+for (const mode of [ORIGINAL, REVERSED] as const)
+  for (const dir of ["UP", "DOWN"] as const)
+    for (const cls of ["SCOUT", "CONFIRM"] as const)
+      test(`standalone direction binding 500 cents ${mode} ${dir} ${cls}`, () => {
+        const a = inspect(mode, dir, cls, cls === "SCOUT" ? 5200 : 5300, 500);
+        const value = a.book.fee.cashRisk!.roundingEvidence!;
+        const terms = directionCase(a, registryFixture());
+        for (const offset of [80, 2256]) {
+          const result = inspectDirectionRun(
+            a.pin,
+            structuredClone(a.locked),
+            structuredClone(terms),
+            value,
+            tick + offset,
+          );
+          assert.deepEqual(result, {
+            scopeConsistent: true,
+            executionAuthority: "NONE",
+            tradingAuthorized: false,
+            releaseAuthorized: false,
+          });
+        }
+        assert.equal(a.request.side, (mode === REVERSED) === (dir === "UP") ? "NO" : "YES");
+        assert.equal(a.proof.budgetCents, 500);
+        assert.ok(Number(a.reserved) > 0 && Number(a.reserved) <= 5000000);
+        a.final();
+      });
+
+test("standalone direction binding checks the open AAL2 request and detects a closed one", async () => {
+  const keys = await generateKeyPair("ES256");
+  const host = "https://owner-session.invalid",
+    subject = "00000000-0000-4000-8000-000000000001";
+  const second = "00000000-0000-4000-8000-000000000002",
+    sessionId = "00000000-0000-4000-8000-000000000003";
+  const access = createStrataAccess({
+    roleOf: async () => "STANDARD",
+    verifyToken: async (token) =>
+      verifySupabaseAccessToken(token, { supabaseUrl: host, keys: async () => keys.publicKey }),
+  });
+  const token = await new SignJWT({ role: "authenticated", aal: "aal2", session_id: sessionId })
+    .setProtectedHeader({ alg: "ES256" })
+    .setSubject(subject)
+    .setIssuer(host + "/auth/v1")
+    .setAudience("authenticated")
+    .setExpirationTime(Math.floor(Date.now() / 1000) + 60)
+    .sign(keys.privateKey);
+  const req = { header: () => "Bearer " + token, socket: { destroyed: false } };
+  const res = Object.assign(new EventEmitter(), {
+    locals: {},
+    status() {
+      return this;
+    },
+    json() {
+      assert.fail("unexpected auth refusal");
+    },
+  });
+  let count = 0;
+  let completed: Promise<void> | undefined;
+  await access.requireUser(req as never, res as never, () => {
+    completed = (async () => {
+      const current = authenticatedArmSession(subject);
+      const a = inspect(REVERSED, "UP", "CONFIRM", 5300, 500, subject);
+      const when = Date.now();
+      const before = {
+        ...stopped,
+        ownerId: subject,
+        stakeRevision: 3,
+        directionRevision: 6,
+        sessionHash: current.digest,
+        sessionExpires: current.expires,
+        controlEpoch: "6",
+        policyId: "class-v2-" + release + "-" + "2".repeat(64),
+        policyHash: "7".repeat(64),
+        signedFlatAt: when - 105,
+      };
+      const review = stageStoppedChoice(before, REVERSED, when - 100);
+      const after = { ...before, signedFlatAt: when - 50 };
+      const reply = { next: REVERSED, acknowledged: true, binding: review.binding };
+      const rechecked = recheckStoppedChoice(review, after, reply, when);
+      const proof = { historyDigest: "d".repeat(64), snapshotDigest: "e".repeat(64) };
+      const inner = digest({
+        decision: rechecked,
+        history: proof.historyDigest,
+        snapshot: proof.snapshotDigest,
+      });
+      const confirmation = directionEvidenceV2(after, review, inner);
+      // This row and the private locked read are synthetic. Never call the database.
+      const input = await readConfirmedDirectionInput(
+        {
+          query: async (_sql, values) => {
+            assert.deepEqual(values?.slice(0, 5), [
+              after.accountId,
+              subject,
+              current.digest,
+              500,
+              3,
+            ]);
+            return {
+              rows: [
+                {
+                  review_id: review.binding,
+                  evidence_digest: confirmation,
+                  direction_revision: 7,
+                  mode: "REVERSED",
+                  execution_authority: false,
+                  scoped_review: review,
+                  confirmed: String(when),
+                },
+              ],
+            };
+          },
+        },
+        after,
+        review,
+        proof,
+        when,
+        2,
+      );
+      const independent = {
+        kind: "STOPPED_CHAMPION_DIRECTION_INPUT_V1" as const,
+        executionAuthority: "NONE" as const,
+        owner: subject,
+        account: registryFixture().accountId,
+        release,
+        epoch: "6",
+        credential: registryFixture().executionCredentialFingerprint,
+        selectionRevision: 4,
+        policyId: "class-v2-" + release + "-" + "2".repeat(64),
+        predecessor: "7".repeat(64),
+        classDecision: "2".repeat(64),
+        stakeRevision: 3,
+        allInCents: 500,
+        mode: REVERSED,
+        directionRevision: 7,
+        reviewId: review.binding,
+        confirmation,
+      } as const;
+      const privateRead = {
+        current: independent,
+        authenticatedOwner: subject,
+        issuerRevision: release,
+        currentSessionMfa: true,
+        reviewRevoked: false,
+        released: true,
+        flat: true,
+        activeRun: false,
+        custodyValidUntil: when + 60000,
+        sessionValidUntil: current.expires,
+        observedAt: when,
+      };
+      assert.equal(inspectDirectionInput(input, privateRead, when).executionAuthority, "NONE");
+      assert.throws(() => inspectDirectionInput(input, { ...privateRead, activeRun: true }, when));
+      assert.throws(() =>
+        inspectDirectionInput(input, { ...privateRead, reviewRevoked: true }, when),
+      );
+      assert.throws(() =>
+        inspectDirectionInput(
+          input,
+          { ...privateRead, current: { ...independent, allInCents: 2000 } },
+          when,
+        ),
+      );
+      const previous = directionCase(a, registryFixture(), input);
+      const start = previous.start;
+      const now = Date.now();
+      const record = {
+        ...(previous.decision.record as object),
+        session: current.digest,
+        sessionExpires: current.expires,
+        issuedAt: now,
+      };
+      const decision = { ...previous.decision, record, recordDigest: digest(record) };
+      assert.deepEqual(inspectDirectionOwnerRequest(start, decision), {
+        sessionMatches: true,
+        executionAuthority: "NONE",
+      });
+      const locked = {
+        ...previous,
+        current: { ...previous.current, authorityIssuedAtMs: now - 100 },
+        sessionDigest: current.digest,
+        ownerSessionExpires: current.expires,
+        custodyExpires: now + 60000,
+        issuedAt: now,
+        decision,
+      };
+      const observed = {
+        ...evidence(),
+        authorityIssuedAtMs: now - 100,
+        observedAtMs: now,
+        expiresAtMs: now + 15000,
+      };
+      // Carry the same synthetic AAL2 decision through both independent reads.
+      for (const offset of [80, 2256]) {
+        assert.equal(
+          inspectDirectionRun(
+            a.pin,
+            structuredClone(a.locked),
+            structuredClone(locked),
+            observed,
+            now + offset,
+          ).executionAuthority,
+          "NONE",
+        );
+      }
+      assert.equal(a.pin.ownerId, subject);
+      assert.equal(a.request.side, "NO");
+      assert.equal(a.proof.budgetCents, 500);
+      assert.throws(() => inspectDirectionOwnerRequest({ ...start, ownerId: second }, decision));
+      for (const edit of [
+        { session: "0".repeat(64) },
+        { sessionExpires: current.expires - 1 },
+        { owner: second },
+        { assurance: "aal1" },
+        { request: second },
+        { consent: "REVIEW_ONLY" },
+        { kind: "DIRECT_OWNER_RUN_V2" },
+        { issuedAt: current.expires },
+      ]) {
+        const changed = { ...record, ...edit };
+        assert.throws(() =>
+          inspectDirectionOwnerRequest(start, {
+            ...decision,
+            record: changed,
+            recordDigest: digest(changed),
+          }),
+        );
+      }
+      res.emit("close");
+      assert.throws(
+        () => inspectDirectionOwnerRequest(start, decision),
+        /owner_arm_current_session_required/,
+      );
+      count++;
+    })();
+  });
+  await completed;
+  assert.equal(count, 1);
 });
