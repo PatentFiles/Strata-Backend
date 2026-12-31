@@ -6,6 +6,7 @@ import type {
   DirectionComparison,
 } from "../../src/lib/strata/ownerChampionDirection";
 import {
+  inspectDirectionOwnerRequest,
   inspectDirectionRun,
   type CheckedRunInputs,
 } from "../../src/lib/strata/inspectDirectionRun";
@@ -310,6 +311,22 @@ export function verifyRenewalCase(
       ),
     /direction_renewal_unverified/,
   );
+  // Same authenticated owner request, independent of the checker below.
+  // Ownership alone is insufficient. Each tampered record is rehashed.
+  for (const edit of [
+    { consent: "REVIEW_ONLY" }, { assurance: "aal1" },
+    { session: "0".repeat(64) }, { sessionExpires: now-1 },
+    { request: "other" }, { owner: "other" }, { epoch: r.epoch }, { release: held },
+  ]) {
+    const changed = { ...receipt, ...edit };
+    assert.throws(() => inspectDirectionOwnerRequest(checked.start, {
+      ...checked.decision, record: changed, recordDigest: digest(changed),
+    }), /champion_direction_run_binding_unverified/);
+  }
+  assert.deepEqual(inspectDirectionOwnerRequest(checked.start, checked.decision), {
+    sessionMatches: true, executionAuthority: "NONE",
+  });
+  console.log("PASS same authenticated owner and run, eight rehashed identity or consent substitutions refused");
   assert.deepEqual(check(checked), {
     scopeConsistent: true,
     executionAuthority: "NONE",
