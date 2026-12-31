@@ -5,7 +5,8 @@ import {readFileSync} from "node:fs";
 import {pool} from "@workspace/db";
 import {feeTermsDigest} from "../../warren-value/v3/fees";
 import {digest} from "../../warren-value/v3/spec";
-import {WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH} from "./spec";
+import {trialRisk,trialBudget} from "./trialRisk";
+import {V5_TRIAL_ID,V5_TRIAL_HASH,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH} from "./spec";
 import {PostgresV5Custody} from "./postgresCustody";
 import {assessV5ReleaseQualification} from "./qualification";
 import type {V5Input} from "./opportunity";
@@ -87,6 +88,7 @@ async function setup() {
 
  const path="../../supabase/migrations/20261223131609_warren_v5_owned_intent_source.sql";
  await pool.query(readFileSync(path,"utf8"));
+ await pool.query(readFileSync("../../supabase/migrations/20261231183921_strike_v5_live_trial.sql","utf8"));
  await pool.query("INSERT INTO auth.users(id) VALUES($1),($2)",[owner,foreign]);
  await pool.query("INSERT INTO v13_live_money_policy(id,version,state,champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,champion_selected_at,capital_limit_cents,max_entry_stake_cents,max_entry_all_in_cents,max_daily_loss_cents,max_total_loss_cents,max_quote_age_ms,max_fee_evidence_age_ms,fee_policy_version,fee_source_url,fee_formula_version,policy_hash,created_by,approved_by,approved_at) VALUES($1,1,'APPROVED','v5-test',$2,$3,now(),10000,500,550,1000,1500,5000,15000,'v5-fee','https://invalid.test','v5',$4,$3,$3,now())",
   [policyId,digest("fee-test"),owner,policyHash]);
@@ -281,24 +283,25 @@ test("native disposable PG: import one ORIGINAL live observation per market with
    /v5_source_account_owner_mismatch/);
 });
 
-test("disposable PG: one-second IOC consumes one claim, releases local refusal, retains uncertainty",async()=>{
+for(const trial of [false,true])test("disposable PG: "+(trial?"live trial without prior trades":"full release")+" one-second IOC consumes one claim and retains uncertainty",async()=>{
+ const bot=trial?V5_TRIAL_ID:WARREN_V5_BOT_ID,hash=trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH;
  const {generateKeyPairSync,sign}=await import("node:crypto");
  const {manifestBytes}=await import("./modelRelease");
  const {REBOUND}=await import("./confirmedRebound");
- const account="v5-wire-account",owner=randomUUID(),foreign=randomUUID(),policyId="v5-wire-policy";
- const policyHash=digest("wirePolicy");
+ const account=trial?"trial-owner":"v5-wire-account",owner=randomUUID(),foreign=randomUUID(),policyId=trial?"trial-policy":"v5-wire-policy";
+ const policyHash=digest([account,"wirePolicy"]);
  await pool.query("INSERT INTO auth.users(id) VALUES($1),($2)",[owner,foreign]);
  await pool.query("INSERT INTO v13_live_money_policy(id,version,state,champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,champion_selected_at,capital_limit_cents,max_entry_stake_cents,max_entry_all_in_cents,max_daily_loss_cents,max_total_loss_cents,max_quote_age_ms,max_fee_evidence_age_ms,fee_policy_version,fee_source_url,fee_formula_version,policy_hash,created_by,approved_by,approved_at) VALUES($1,1,'APPROVED','v5-test',$2,$3,now(),10000,500,550,1000,1500,5000,15000,'v5-fee','https://invalid.test','v5',$4,$3,$3,now())",
   [policyId,digest("fee-test"),owner,policyHash]);
  await pool.query("INSERT INTO v13_production_account(id,policy_id,subaccount,exchange_index,key_fingerprint,commissioning_digest,minimum_exit_micros,fee_artifact_digest,cash_precision_verified,commissioned,kill_switch,execution_enabled,cash_micros,initial_cash_micros,reconciled_at,owner_user_id) VALUES($1,$2,1,2,$3,$4,10000,$5,true,true,false,true,100000000,100000000,clock_timestamp(),$6::uuid)",
-  [account,policyId,digest("wire-key"),digest("wire-commission"),feeHash,owner]);
+  [account,policyId,digest([account,"wire-key"]),digest([account,"wire-commission"]),feeHash,owner]);
  await pool.query("UPDATE v13_live_money_policy SET execution_account_id=$1 WHERE id=$2",[account,policyId]);
  await pool.query("INSERT INTO private.strata_owner_bot_selection(execution_account_id,owner_user_id,bot_id,bot_fingerprint,policy_hash,release_sha) VALUES($1,$2::uuid,$3,$4,$5,$6)",
-  [account,owner,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH,policyHash,releaseSha]);
+  [account,owner,bot,hash,policyHash,releaseSha]);
  await pool.query("INSERT INTO private.kalshi_account_worker_lease(execution_account_id,owner_user_id,state,arm_requested,account_kill,fencing_token,heartbeat_at) VALUES($1,$2::uuid,'owned',true,false,1,clock_timestamp())",
   [account,owner]);
  await pool.query("INSERT INTO private.strata_warren_v5_model_release(id,execution_account_id,owner_user_id,bot_parameter_hash,release_sha,calibration_input_digest,calibration_artifact,qualification_report,qualification_digest,model_evidence_observed_at,expires_at,admitted) VALUES($1,$2,$3::uuid,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,clock_timestamp()+interval '1 hour',true)",
-  [randomUUID(),account,owner,WARREN_V5_PARAMETER_HASH,releaseSha,modelHash,
+  [randomUUID(),account,owner,hash,releaseSha,modelHash,
    JSON.stringify(calibration),JSON.stringify(mockReport),mockReport.evidenceDigest,
    new Date(now-100_000)]);
  const oldEnv=process.env;
@@ -306,12 +309,13 @@ test("disposable PG: one-second IOC consumes one claim, releases local refusal, 
  const clock=Math.ceil((now+900_000)/900_000)*900_000-58_800;
  // This process is hard-pinned to the runner's ephemeral loopback cluster.
  // No credentials or network transport. Exercise exactly the production proofs.
- const custody=new PostgresV5Custody(pool,owner,account,policyHash,releaseSha,()=>clock);
+ const custody=new PostgresV5Custody(pool,owner,account,policyHash,releaseSha,()=>clock,trial);
  const initial=await custody.ledger.readAccount();
- const trueReport={...mockReport,reason:"V5_RELEASE_EVIDENCE_QUALIFIED"};
+ const trueReport=trial?{...mockReport,admitted:false,reconciledCompletedMarkets:0,
+   actualWinRate:null,lower95WinRate:null,realizedNetMicros:"0",reason:"V5_INSUFFICIENT_ACTUAL_CLOSED_FILLED_MARKETS"}:{...mockReport,reason:"V5_RELEASE_EVIDENCE_QUALIFIED"};
  const taker={...decision(false).taker,observedAtMs:clock-1000};
  const manifest={accountId:account,ownerId:owner,policyHash,releaseSha,feeScheduleDigest:feeHash,rule:REBOUND.id,
-   parameterHash:WARREN_V5_PARAMETER_HASH,calibrationDigest:digest(calibration),
+   ...(trial?{mode:"LIVE_TRIAL" as const}:{}),parameterHash:hash,calibrationDigest:digest(calibration),
    reportDigest:digest(trueReport),evidenceDigest:digest("disposable-only"),taker,
    evidenceMs:clock-1000,issuedMs:clock-500,expiresMs:clock+3600000};
  const sig=sign(null,manifestBytes(manifest),pair.privateKey).toString("base64");
@@ -348,6 +352,13 @@ test("disposable PG: one-second IOC consumes one claim, releases local refusal, 
       writes++;
       throw Error("response_lost");
     }} as Parameters<PostgresV5Custody["executeReversal"]>[1];
+  if(trial){
+   const risk=await trialRisk(pool,account,owner);
+   assert.equal(risk.remainingMicros,"15000000");
+   assert.equal(trialBudget("500000000",risk),"15000000");
+   assert.equal(trialBudget("2000000",risk),"2000000");
+   await assert.rejects(trialRisk(pool,account,foreign),/ledger_incomplete/);
+  }
   const first=create("KXBTC15M-26DEC231315-15");
   const blocked=await custody.executeReversal(first,exchange,Number(lease.fencing_token),()=>refused);
   assert.equal(blocked.submitted,false);
@@ -355,12 +366,40 @@ test("disposable PG: one-second IOC consumes one claim, releases local refusal, 
   assert.equal(String((await custody.ledger.readAccount()).reserved_micros),"0");
   await assert.rejects(custody.executeReversal(first,exchange,Number(lease.fencing_token),()=>false));
   const second=create("KXBTC15M-26DEC231330-30");
+  if(trial){
+   // Inject an older settled loss on the disposable ledger only. The next
+   // order is refused before any wire call, including after reconstruction.
+   const old=(await pool.query("SELECT id FROM v13_production_position WHERE account_id=$1",[account])).rows[0].id;
+   await pool.query("UPDATE v13_production_position SET realized_pnl_micros=-14999999 WHERE id=$1",[old]);
+   const restart=new PostgresV5Custody(pool,owner,account,policyHash,releaseSha,()=>clock,true);
+   assert.equal((await trialRisk(pool,account,owner)).remainingMicros,"1");
+   await assert.rejects(restart.prepare(second),/budget_exceeded/);
+   assert.equal(writes,0);
+   await pool.query("UPDATE v13_production_position SET realized_pnl_micros=0 WHERE id=$1",[old]);
+  }
   const unknown=await custody.executeReversal(second,exchange,Number(lease.fencing_token),()=>false);
   assert.equal(unknown.needsReconciliation,true);
   assert.equal(writes,1);
   await assert.rejects(custody.executeReversal(second,exchange,Number(lease.fencing_token),()=>false));
   assert.equal(writes,1);
   assert.ok(BigInt((await custody.ledger.readAccount()).reserved_micros)>0n);
+  if(trial){
+   const risk=await trialRisk(pool,account,owner);
+   assert.equal(risk.exposureMicros,String((await custody.ledger.readAccount()).reserved_micros));
+   assert.equal(BigInt(risk.remainingMicros)+BigInt(risk.exposureMicros),15000000n);
+   assert.equal(risk.completed,0);
+   const ids=(await pool.query("SELECT id FROM v13_production_position WHERE account_id=$1 ORDER BY id",[account])).rows;
+   const tx=await pool.connect();
+   try{
+    await tx.query("BEGIN");
+    await tx.query("UPDATE v13_production_position SET realized_pnl_micros=90000000 WHERE id=$1",[ids[0].id]);
+    await tx.query("UPDATE v13_production_position SET realized_pnl_micros=-14000000,basis_micros=1000000,quantity_hundredths=2000 WHERE id=$1",[ids[1].id]);
+    const exhausted=await trialRisk(tx,account,owner);
+    assert.equal(exhausted.lossMicros,"14000000");
+    assert.equal(exhausted.remainingMicros,"0");
+    assert.equal(exhausted.overLimit,true);
+   }finally{await tx.query("ROLLBACK");tx.release();}
+  }
  }finally{process.env=oldEnv;}
 });
 test("native disposable PG: changed worker fence rejects an old V5 prepared order before any POST",async()=>{
@@ -389,7 +428,7 @@ test("the installed entry constraint retains V4, Champion, direct and exit route
   const actual=await pool.query(`SELECT (${expr}) IS TRUE ok FROM
     (SELECT $1::text kind,$2::text parent_id,'key'::text crossing_key,$3::text evaluation_id,
      $4::text direct_source_id,$5::uuid strike_source_id,$6::uuid v5_source_id,
-     $7::jsonb decision,$8::jsonb request,'market'::text market) AS candidate`,
+     $7::jsonb decision,$8::jsonb request,'market'::text market,'YES'::text side,0::bigint reserved_micros) AS candidate`,
     [kind,kind==="EXIT"?id:null,...ids,{strategyId:strategy,sourceId:id},{market:"market",action:"BUY",timeInForce:"IOC"}]);
   return actual.rows[0].ok;
  };
@@ -398,6 +437,9 @@ test("the installed entry constraint retains V4, Champion, direct and exit route
  assert.equal(await check("legacy",[null,id,null,null]),true);
  assert.equal(await check("legacy",[null,null,null,null],"EXIT"),true);
  assert.equal(await check(WARREN_V5_BOT_ID,[null,null,null,id]),true);
+ // A valid source id alone cannot authorize a trial. The receipt, side, and bounded request are mandatory.
+ assert.equal(await check(V5_TRIAL_ID,[null,null,null,id]),false);
+ assert.equal(await check(V5_TRIAL_ID,[null,null,id,null]),false);
  assert.equal(await check(WARREN_V5_BOT_ID,[null,null,id,id]),false);
  assert.equal(await check(WARREN_V5_BOT_ID,[id,null,null,id]),false);
  assert.equal(await check(WARREN_V5_BOT_ID,[id,null,null,null]),false);

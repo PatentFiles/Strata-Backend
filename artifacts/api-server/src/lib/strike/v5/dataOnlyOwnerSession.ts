@@ -3,7 +3,7 @@ import { disarmWorkerLease, type PersonalSessionControl } from "../../strata/per
 import { deployedGitSha } from "../../strata/deployedGitSha";
 import { startStrikeLiveBrtiSampler } from "../v4/liveBrtiBuffer";
 import { WARREN_V5_DATA_BOT_ID, WARREN_V5_DATA_PARAMETER_HASH } from "./spec";
-import { collectV5DataOnlyCycle, type V5DataAccount } from "./dataOnlyWorker";
+import { nextV5ObservationDelay, collectV5DataOnlyCycle, type V5DataAccount } from "./dataOnlyWorker";
 
 /** Owner-controlled ORIGINAL live-data collection. No Kalshi credentials,
  * signed requests, buy/sell, stakes, positions or cash/intent writes.
@@ -80,7 +80,7 @@ async function cycle(db:Pool){
     }
   }finally{
     busy=false;
-    if(scheduled.size&&!closing)timer=setTimeout(()=>{timer=null;void cycle(db);},2_000);
+    if(scheduled.size&&!closing)timer=setTimeout(()=>{timer=null;void cycle(db);},nextV5ObservationDelay(Date.now()));
   }
 }
 function ensureLoop(db:Pool){

@@ -1,7 +1,7 @@
 import {V13_CHAMPION_PARAMETER_SET} from '@workspace/v13-strategy';
 import {isEntryRefusalAuditCode} from '../v13-production/entryRefusalAudit';
 import {WARREN_BOT} from '../strategies/warrenBotIdentity';
-import {WARREN_V5_BOT_ID,WARREN_V5_DATA_BOT_ID} from '../strike/v5/spec';
+import {V5_TRIAL_ID,WARREN_V5_BOT_ID,WARREN_V5_DATA_BOT_ID} from '../strike/v5/spec';
 import {STRIKE_WARREN_BOT} from '../strategies/warrenStrikeIdentity';
 
 /** Export evidence, never execution authority. Historical attribution is
@@ -14,10 +14,10 @@ type HistoryRow={row_id:string;observed_at:string;account_id:string;record_type:
 type Selection={execution_account_id:string;to_bot_id:string;approved_at:string;release_sha:string};
 type Reader={query(sql:string,args?:unknown[]):Promise<{rows:Record<string,unknown>[]}>};
 const CHAMPION=V13_CHAMPION_PARAMETER_SET.id;
-const isBot=(value:unknown):value is string=>value===CHAMPION||value===WARREN_BOT||value===STRIKE_WARREN_BOT||value===WARREN_V5_BOT_ID||value===WARREN_V5_DATA_BOT_ID;
+const isBot=(value:unknown):value is string=>value===CHAMPION||value===WARREN_BOT||value===STRIKE_WARREN_BOT||value===V5_TRIAL_ID||value===WARREN_V5_BOT_ID||value===WARREN_V5_DATA_BOT_ID;
 const object=(v:unknown):v is Record<string,unknown>=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const clean=(value:unknown)=>isBot(value)?value:null;
-const label=(bot:string|null)=>bot===WARREN_V5_BOT_ID?'STRIKE V5 Reversal':
+const label=(bot:string|null)=>bot===V5_TRIAL_ID?'STRIKE V5 Live Trial':bot===WARREN_V5_BOT_ID?'STRIKE V5 Reversal':
  bot===WARREN_V5_DATA_BOT_ID?'Warren V5 Data Collection (No Orders)':bot===STRIKE_WARREN_BOT?'Warren Buffett — STRIKE V4':bot===WARREN_BOT?'Warren Buffett (legacy delayed-cross)':bot===CHAMPION?'C52/C53':null;
 
 // Report only the recorded check. A later diagnostic sample cannot establish the guard clock.

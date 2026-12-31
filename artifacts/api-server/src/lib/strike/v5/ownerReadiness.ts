@@ -1,7 +1,8 @@
 import type { Pool } from "@workspace/db";
 import { deployedGitSha } from "../../strata/deployedGitSha";
 import { liveV5Enabled, releaseQuery, verifiedRelease } from "./modelRelease";
-import { WARREN_V5_BOT_ID, WARREN_V5_RULES, WARREN_V5_PARAMETER_HASH } from "./spec";
+import {trialRisk} from "./trialRisk";
+import { V5_TRIAL_ID,V5_TRIAL_HASH,WARREN_V5_BOT_ID, WARREN_V5_RULES, WARREN_V5_PARAMETER_HASH } from "./spec";
 import { STRIKE_WARREN_BOT } from "../../strategies/warrenStrikeIdentity";
 import { CHAMPION_RUNTIME_BOT } from "../../strata/ownedRuntimeScope";
 
@@ -29,6 +30,8 @@ export type V5OwnerReadiness = Readonly<{
   hasV5Schema: boolean;
   hasOwnerModelRelease: boolean;
   modelReleaseAdmitted: boolean;
+  trialReleaseVerified: boolean;
+  trialRisk: Awaited<ReturnType<typeof trialRisk>> | null;
   v5LiveOrdersEnabled: boolean;
   v5ArmReady: boolean;
   v5StartReady: boolean;
@@ -50,7 +53,7 @@ export async function readV5OwnerReadiness(
   if (!UUID.test(owner) || !Number.isSafeInteger(nowMs) || nowMs <= 0)
     throw Error("v5_readiness_owner_invalid");
   const selected = await db.query(
-    "SELECT a.id,s.bot_id AS selected_bot,s.policy_hash,s.bot_fingerprint,s.release_sha,a.execution_enabled,a.kill_switch,a.blocked_reason, "+
+    "SELECT a.id,s.bot_id AS selected_bot,s.policy_hash,s.bot_fingerprint,s.release_sha,a.fee_artifact_digest,a.execution_enabled,a.kill_switch,a.blocked_reason, "+
     "EXISTS(SELECT 1 FROM private.kalshi_account_worker_lease w WHERE w.execution_account_id=a.id "+
     "AND w.owner_user_id=a.owner_user_id AND w.state='owned' AND w.arm_requested AND NOT w.account_kill "+
     "AND w.heartbeat_at>clock_timestamp()-interval '15 seconds') AS lease_active FROM public.v13_production_account a "+
@@ -89,26 +92,32 @@ export async function readV5OwnerReadiness(
     schema.rows[0]?.source_ready === true &&
     schema.rows[0]?.model_ready === true &&
     schema.rows[0]?.intent_ready === true;
+  const trial=bot===V5_TRIAL_ID;
+  const hash=trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH;
+  const budget=ready&&trial?await trialRisk(db,account,owner).catch(()=>null):null;
   let hasRelease = false;
   let admitted = false;
   if (ready) {
     const releaseSha=deployedGitSha();
-    const releases=await db.query(releaseQuery,[account,owner,WARREN_V5_PARAMETER_HASH,releaseSha]);
+    const releases=await db.query(releaseQuery,[account,owner,hash,releaseSha]);
     hasRelease=releases.rows.length===1;
-    admitted=!!verifiedRelease(releases.rows[0],{releaseSha,accountId:account,ownerId:owner,
-      policyHash:String(selected.rows[0].policy_hash)},nowMs);
+    const receipt=verifiedRelease(releases.rows[0],{releaseSha,accountId:account,ownerId:owner,
+      policyHash:String(selected.rows[0].policy_hash)},nowMs,trial);
+    admitted=!!receipt&&(!trial||receipt.manifest.feeScheduleDigest===selected.rows[0].fee_artifact_digest);
   }
   const reasons: string[] = [];
   if (!ready) reasons.push("V5_PRODUCTION_SCHEMA_NOT_APPLIED");
   if (originalMarkets < WARREN_V5_RULES.minIndependentSettledMarkets)
     reasons.push("V5_ORIGINAL_MARKET_SAMPLE_INSUFFICIENT");
-  if (!admitted) reasons.push("V5_SIGNED_MODEL_RELEASE_NOT_QUALIFIED");
+  if (!admitted) reasons.push(trial?"V5_SIGNED_TRIAL_RELEASE_REQUIRED":"V5_SIGNED_MODEL_RELEASE_NOT_QUALIFIED");
+  const canEnter=!trial||!!budget&&budget.remainingMicros!=="0";
+  if(!canEnter) reasons.push("V5_TRIAL_BUDGET_UNAVAILABLE");
   const a=selected.rows[0];
-  const exact=bot===WARREN_V5_BOT_ID && a.bot_fingerprint===WARREN_V5_PARAMETER_HASH &&
+  const exact=(trial||bot===WARREN_V5_BOT_ID) && a.bot_fingerprint===hash &&
     a.release_sha===deployedGitSha();
   if(!exact)reasons.push("V5_EXACT_OWNER_SELECTION_REQUIRED");
   if(!liveV5Enabled())reasons.push("V5_FUNDED_TRANSPORT_DISABLED");
-  const qualified=exact && admitted && liveV5Enabled() && !a.blocked_reason;
+  const qualified=exact && canEnter && admitted && liveV5Enabled() && !a.blocked_reason;
   return {
     version: V5_READINESS_VERSION,
     accountId: account, activeSelection: bot,
@@ -121,7 +130,9 @@ export async function readV5OwnerReadiness(
       lastMs <= nowMs && nowMs-lastMs < 30*60_000,
     hasV5Schema: ready,
     hasOwnerModelRelease: hasRelease,
-    modelReleaseAdmitted: admitted,
+    modelReleaseAdmitted: !trial && admitted,
+    trialReleaseVerified: trial && admitted,
+    trialRisk: budget,
     v5LiveOrdersEnabled: qualified && a.execution_enabled===true && a.kill_switch===false && a.lease_active===true,
     v5ArmReady: qualified,
     v5StartReady: qualified && a.execution_enabled===true && a.kill_switch===false,

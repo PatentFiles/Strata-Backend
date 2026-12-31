@@ -45,3 +45,13 @@ export const WARREN_V5_DATA_RULES = Object.freeze({
   noFinancialWrites: true as const,
 });
 export const WARREN_V5_DATA_PARAMETER_HASH = digest(WARREN_V5_DATA_RULES);
+
+// A separate selection, review signature and parameter digest. These ceilings
+// constrain the trial even if the owner later approves a larger account policy.
+export const V5_TRIAL_ID = "strike-quantitative-v5-trial" as const;
+export const TRIAL_LIMITS = Object.freeze({
+  perOrderMicros:"15000000", totalLossMicros:"15000000", completedMarkets:100,
+  profitReplenishesLossBudget:false,
+});
+export const V5_TRIAL_HASH=digest({bot:V5_TRIAL_ID,base:WARREN_V5_PARAMETER_HASH,limits:TRIAL_LIMITS});
+export const TRIAL_CONSENT="I_ACCEPT_V5_REAL_MONEY_TRIAL_15_USD_CAP_AND_CUMULATIVE_LOSS_LIMIT_V1";

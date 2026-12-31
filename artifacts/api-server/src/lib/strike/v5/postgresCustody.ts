@@ -14,7 +14,8 @@ import type { Request, Snapshot as AccountSnapshot } from "../../v13-production/
 import { approvedStrikeStakeMicros } from "../v4/stakeBudget";
 import { buildV5WireCandidate } from "./requestBridge";
 import { planV5, type V5Input } from "./opportunity";
-import { WARREN_V5_BOT_ID, WARREN_V5_PARAMETER_HASH, WARREN_V5_VERSION } from "./spec";
+import {trialRisk,trialBudget} from "./trialRisk";
+import { TRIAL_LIMITS,V5_TRIAL_ID,V5_TRIAL_HASH,WARREN_V5_BOT_ID, WARREN_V5_PARAMETER_HASH, WARREN_V5_VERSION } from "./spec";
 import type { CalibrationArtifact } from "./probability";
 import type { V5QualificationResult } from "./qualification";
 
@@ -31,9 +32,18 @@ export type V5PrepareResult = Readonly<{
 
 export class PostgresV5Custody {
   readonly ledger: ProductionLedger;
+  private get id(){return this.trial?V5_TRIAL_ID:WARREN_V5_BOT_ID;}
+  private get fingerprint(){return this.trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH;}
+  // On claim/send the exact order is already reserved. Count it once,
+  // with every prior realized loss and any remaining position basis.
+  private async checkReserved(tx:PoolClient) {
+    if (!this.trial) return;
+    const risk=await trialRisk(tx,this.accountId,this.ownerId);
+    if(risk.overLimit||risk.completed>=TRIAL_LIMITS.completedMarkets)throw Error("v5_trial_budget_exceeded");
+  }
   constructor(private readonly pool:Pool,readonly ownerId:string,
     readonly accountId:string,readonly policyHash:string,readonly releaseSha:string,
-    private readonly now:()=>number=Date.now) {
+    private readonly now:()=>number=Date.now,private readonly trial=false) {
     if(!UUID.test(ownerId)||!HASH.test(policyHash)||!SHA.test(releaseSha)||
       !/^[A-Za-z0-9:_-]{1,128}$/.test(accountId))throw Error("v5_custody_scope_invalid");
     this.ledger=new ProductionLedger(pool,accountId);
@@ -47,8 +57,8 @@ export class PostgresV5Custody {
       throw Error("v5_account_stopped");
     const s=(await tx.query("SELECT bot_id,bot_fingerprint,policy_hash,release_sha FROM private.strata_owner_bot_selection WHERE execution_account_id=$1 AND owner_user_id=$2::uuid FOR SHARE",
       [this.accountId,this.ownerId])).rows;
-    if(s.length!==1||s[0].bot_id!==WARREN_V5_BOT_ID||
-      s[0].bot_fingerprint!==WARREN_V5_PARAMETER_HASH||
+    if(s.length!==1||s[0].bot_id!==this.id||
+      s[0].bot_fingerprint!==this.fingerprint||
       s[0].policy_hash!==this.policyHash||s[0].release_sha!==this.releaseSha)
       throw Error("v5_owner_selection_changed");
     const p=(await tx.query("SELECT state,policy_hash,max_entry_stake_cents,max_entry_all_in_cents FROM v13_live_money_policy WHERE id=$1 AND execution_account_id=$2 AND created_by=$3 AND approved_by=$3 FOR SHARE",
@@ -67,11 +77,11 @@ export class PostgresV5Custody {
     // A model release can only be written by an independent privileged
     // reviewer, NEVER by the ordinary restricted API runtime role.
     const release=(await tx.query(releaseQuery,
-      [this.accountId,this.ownerId,WARREN_V5_PARAMETER_HASH,this.releaseSha])).rows;
-    const receipt=verifiedRelease(release[0] as ReleaseRow,this,this.now());
-    if(process.env.NODE_ENV==="production" && !receipt)throw Error("v5_signed_release_required");
+      [this.accountId,this.ownerId,this.fingerprint,this.releaseSha])).rows;
+    const receipt=verifiedRelease(release[0] as ReleaseRow,this,this.now(),this.trial);
+    if((this.trial||process.env.NODE_ENV==="production") && !receipt)throw Error("v5_signed_release_required");
     if(release.length!==1||release[0].admitted!==true||
-      release[0].bot_parameter_hash!==WARREN_V5_PARAMETER_HASH||
+      release[0].bot_parameter_hash!==this.fingerprint||
       !HASH.test(String(release[0].qualification_digest))||
       new Date(release[0].expires_at).getTime()<=this.now())
       throw Error("v5_model_release_missing_or_expired");
@@ -81,10 +91,11 @@ export class PostgresV5Custody {
       model.admittedForOpportunityScreening!==true||
       model.inputDigest!==release[0].calibration_input_digest||
       !report||report.version!=="WARREN_V5_RELEASE_QUALIFICATION_1"||
-      report.admitted!==true||report.reconciledCompletedMarkets<100||
       report.independentMarketCount<400||
-      !/^[1-9]\d*$/.test(String(report.realizedNetMicros))||
-      typeof report.lower95WinRate!=="number"||report.lower95WinRate<=0.5||
+      (this.trial ? !receipt?.trial :
+        (report.admitted!==true||report.reconciledCompletedMarkets<100||
+         !/^[1-9]\d*$/.test(String(report.realizedNetMicros))||
+         typeof report.lower95WinRate!=="number"||report.lower95WinRate<=0.5))||
       report.evidenceDigest!==release[0].qualification_digest||
       new Date(release[0].model_evidence_observed_at).getTime()>this.now())
       throw Error("v5_model_and_realized_evidence_not_qualified");
@@ -128,7 +139,12 @@ export class PostgresV5Custody {
     return this.ledger.transaction(async(tx,a)=>{
       const {stake,model,workerFence,receipt}=await this.fencedOwner(tx,a,
         {mustArm:true,modelDigest:snapshot.calibration.inputDigest});
-      if (snapshot.reversal || process.env.NODE_ENV==="production") {
+      if (this.trial) {
+        const available=trialBudget(stake,await trialRisk(tx,a.id,this.ownerId));
+        if (available!==snapshot.allocationRemainingMicros || reserved>BigInt(available))
+          throw Error("v5_trial_budget_exceeded");
+      }
+      if (this.trial || snapshot.reversal || process.env.NODE_ENV==="production") {
         if (!receipt || receipt.manifest.feeScheduleDigest!==a.fee_artifact_digest || !snapshot.reversal || !liveV5Enabled() || this.releaseSha!==deployedGitSha() ||
             digest(snapshot.taker)!==digest(receipt.manifest.taker) ||
             snapshot.cashMicros!==String(a.cash_micros) || BigInt(a.reserved_micros)!==0n ||
@@ -155,7 +171,7 @@ export class PostgresV5Custody {
       const sourceId=randomUUID();
       const horizon=Math.round((snapshot.closeMs-snapshot.nowMs)/1000);
       if(horizon<5||horizon>850)throw Error("v5_source_horizon_invalid");
-      const original={...(snapshot.reversal?{reversal:snapshot.reversal}:{}),strategy:WARREN_V5_BOT_ID,version:WARREN_V5_VERSION,
+      const original={...(snapshot.reversal?{reversal:snapshot.reversal}:{}),strategy:this.id,version:WARREN_V5_VERSION,
         market:snapshot.market,observedAtMs:snapshot.nowMs,closeMs:snapshot.closeMs,
         yes:snapshot.yes,no:snapshot.no,modelProbability:snapshot.rawYesProbability,
         uncertainty:snapshot.modelUncertainty,bookObservedAtMs:snapshot.bookObservedAtMs,
@@ -177,8 +193,8 @@ export class PostgresV5Custody {
         reduceOnly:false,clientOrderId:candidate.request.clientOrderId,
         contracts:qty/100,
       };
-      const evidence={strategyId:WARREN_V5_BOT_ID,version:WARREN_V5_VERSION,
-        parameterHash:WARREN_V5_PARAMETER_HASH,workerFence,
+      const evidence={strategyId:this.id,version:WARREN_V5_VERSION,
+        parameterHash:this.fingerprint,workerFence,
         ...(snapshot.reversal?{fundedRule:REBOUND.id,releaseDigest:receipt!.releaseDigest}:{}),
         implementationDigest:candidate.implementationDigest,
         sourceId,sourceDigest,modelInputDigest:snapshot.calibration.inputDigest,
@@ -186,7 +202,7 @@ export class PostgresV5Custody {
         risk:{allInMicros:required.allInMicros,exitFeeMicros:required.exitCashMicros,
           quantityHundredths:String(qty),priceMicros:price,
           mode,expectedNetMicros:decision.expectedNetMicros,savedStakeMicros:stake},
-        source:{evaluated_at:new Date(snapshot.nowMs).toISOString(),bot_strategy_id:WARREN_V5_BOT_ID},
+        source:{evaluated_at:new Date(snapshot.nowMs).toISOString(),bot_strategy_id:this.id},
         policy:{maxQuoteAgeMs:snapshot.reversal?REBOUND.maxBookAgeMs:3000}};
       const crossing=snapshot.market+":v5:"+candidate.implementationDigest.slice(0,24);
       const capability=digest({id,request,decision:evidence,policyHash:this.policyHash,
@@ -217,13 +233,14 @@ export class PostgresV5Custody {
     if(!UUID.test(intentId))throw Error("v5_intent_id_invalid");
     return this.ledger.transaction(async(tx,a)=>{
       const {workerFence}=await this.fencedOwner(tx,a,{mustArm:true});
+      await this.checkReserved(tx);
       const rows=(await tx.query("SELECT * FROM v13_production_intent WHERE id=$1 AND account_id=$2 FOR UPDATE",
         [intentId,this.accountId])).rows;
       const i=rows[0];
       if(rows.length!==1||i.state!=="PREPARED"||i.terminal||
         i.cancel_attempted||i.exchange_order_id!==null||
-        i.decision?.strategyId!==WARREN_V5_BOT_ID||
-        i.decision?.parameterHash!==WARREN_V5_PARAMETER_HASH||
+        i.decision?.strategyId!==this.id||
+        i.decision?.parameterHash!==this.fingerprint||
         i.decision?.workerFence!==workerFence||!i.v5_source_id||
         i.capability_digest!==digest({id:i.id,request:i.request,decision:i.decision,
           policyHash:i.policy_hash,fee:i.fee_fingerprint})||
@@ -269,6 +286,7 @@ export class PostgresV5Custody {
             i.capability_digest!==digest({id:i.id,request:i.request,decision:i.decision,
               policyHash:i.policy_hash,fee:i.fee_fingerprint})) throw Error("v5_claim_changed");
         const release=await this.fencedOwner(tx,a,{mustArm:true,modelDigest:snapshot.calibration.inputDigest});
+        await this.checkReserved(tx);
         const finalCheck=async()=>{
           if(admitted || stopped() || !liveV5Enabled() || deployedGitSha()!==this.releaseSha ||
              !this.reconciled(a) || !release.receipt || release.receipt.releaseDigest!==i.decision.releaseDigest ||
@@ -337,7 +355,7 @@ export class PostgresV5Custody {
       const rows=(await tx.query("SELECT id,state,decision,exchange_order_id FROM v13_production_intent WHERE id=$1 AND account_id=$2 FOR UPDATE",
         [intentId,this.accountId])).rows;
       const i=rows[0];
-      if(rows.length!==1||i.decision?.strategyId!==WARREN_V5_BOT_ID||
+      if(rows.length!==1||i.decision?.strategyId!==this.id||
         !["DISPATCHED","UNKNOWN"].includes(i.state)||
         (i.exchange_order_id&&i.exchange_order_id!==outcome.acknowledgedOrderId))
         throw Error("v5_post_outcome_not_owned");
@@ -360,8 +378,8 @@ export class PostgresV5Custody {
       const rows=(await tx.query("SELECT id,request,decision,exchange_order_id,terminal,cancel_attempted,state,policy_hash,fee_fingerprint,capability_digest,v5_source_id,client_order_id FROM v13_production_intent WHERE id=$1 AND account_id=$2 FOR UPDATE",
         [intentId,this.accountId])).rows;
       const i=rows[0];
-      if(rows.length!==1||i.decision?.strategyId!==WARREN_V5_BOT_ID||
-        i.decision?.parameterHash!==WARREN_V5_PARAMETER_HASH||
+      if(rows.length!==1||i.decision?.strategyId!==this.id||
+        i.decision?.parameterHash!==this.fingerprint||
         i.policy_hash!==this.policyHash||!i.v5_source_id||
         i.request?.timeInForce!=="GTC"||i.request?.reduceOnly!==false||
         i.request?.action!=="BUY"||i.client_order_id!=="v13p-"+i.id||

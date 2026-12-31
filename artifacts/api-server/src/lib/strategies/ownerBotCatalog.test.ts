@@ -203,3 +203,18 @@ test('owner bot catalog keeps the economic discharge projection gated and fail c
   else process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED=previous;
  }
 });
+
+test('V5 trial selection requires trial consent and exact trial status and fingerprint at ARM',async()=>{
+ const {V5_TRIAL_ID:id,V5_TRIAL_HASH:parameterHash}=await import('../strike/v5/spec');
+ assert.equal(parameterHash,'9199d721e03c557e5c9ab9876b27113a1945e23f8e310e029a8745ffd760bf8a');
+ const request={botId:id,confirmation:'I_SELECT_THIS_EXACT_BOT_FOR_MY_OWN_STOPPED_ACCOUNT_V1',
+   requestId:'10000000-0000-4000-8000-000000000099',expectedPolicyHash:policyHash,expectedRevision:0,expectedSha:sha};
+ const denied=await selectOwnedBot(owner,request,{} as never);
+ assert.equal(denied.ok,false);
+ const spec={id,parameterHash,status:'LIVE_TRIAL'};
+ const catalog={ok:true,currentBotId:id,currentPolicyVerified:true,selectionRevision:3,bots:[spec]};
+ assert.equal(ownerArmBotBinding(catalog).botId,id);
+ assert.throws(()=>ownerArmBotBinding({...catalog,currentPolicyVerified:false,releaseOnlyReauthorization:true}));
+ for(const bad of [{...spec,status:'LIVE_QUALIFIED'},{...spec,parameterHash:policyHash}])
+   assert.throws(()=>ownerArmBotBinding({...catalog,bots:[bad]}));
+});

@@ -31,6 +31,15 @@ export type V5OriginalDataRecord = Readonly<{
   strategy_parameter_hash: string;
   facts: Record<string,number|string|boolean|null>;
 }>;
+// Align the next public read to the first second after minute 14. A fixed
+// two-second delay can miss this entire window. Never move or backdate the
+// observation timestamp if a response arrives late.
+export function nextV5ObservationDelay(nowMs:number) {
+  const untilWindow=841_000-nowMs%900_000;
+  // Avoid starting another slow read just ahead of the target.
+  if(untilWindow>0&&untilWindow<4_000)return untilWindow;
+  return 2_000;
+}
 export type DataCycleResult = { recorded: boolean; reason: string; market: string | null };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const HASH = /^[a-f0-9]{64}$/;

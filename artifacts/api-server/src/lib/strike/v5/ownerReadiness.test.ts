@@ -94,3 +94,12 @@ test("readiness never allows an attacker supplied foreign user/account reference
   const {db}=fake();
   await assert.rejects(readV5OwnerReadiness(db,foreign,NOW));
 });
+
+test("saved trial never implies full admission and missing accounting fails closed",async()=>{
+ const {db}=fake({hasSchema:true,selection:"strike-quantitative-v5-trial",markets:400});
+ const info=await readV5OwnerReadiness(db,owner,NOW);
+ assert.equal(info.trialReleaseVerified,false);
+ assert.equal(info.modelReleaseAdmitted,false);
+ assert.equal(info.v5ArmReady,false);
+ assert.ok(info.reasons.includes("V5_TRIAL_BUDGET_UNAVAILABLE"));
+});
