@@ -1,5 +1,6 @@
 import {trialRisk} from "../strike/v5/trialRisk";
-import {V5_TRIAL_ID,V5_TRIAL_HASH,TRIAL_CONSENT,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH} from '../strike/v5/spec';
+import {fixedReceipt} from "../strike/v5/fixedRelease";
+import {FIXED_ID,FIXED_HASH,FIXED_CONSENT,V5_TRIAL_ID,V5_TRIAL_HASH,TRIAL_CONSENT,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH} from '../strike/v5/spec';
 import {liveV5Enabled,verifiedRelease,releaseQuery,type ReleaseRow} from '../strike/v5/modelRelease';
 import {hasRecordedOwnerPolicyApproval} from './ownerApprovedPolicyRenewal';
 import {randomUUID} from 'node:crypto';
@@ -26,12 +27,12 @@ export function qualifiedWarrenRelease(sha=deployedGitSha(),env=process.env):boo
  return env.NODE_ENV==='production'&&env.STRATA_WARREN_BUFFETT_LIVE_ENABLED==='true'&&
   SHA.test(sha)&&env.STRATA_WARREN_BUFFETT_LIVE_SHA===sha&&env.RAILWAY_GIT_COMMIT_SHA===sha;
 }
-export async function readRuntimeBotChoice(db:Q,owner:string,account:string,policyHash:string,sha:string):Promise<typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID>{
+export async function readRuntimeBotChoice(db:Q,owner:string,account:string,policyHash:string,sha:string):Promise<typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof FIXED_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID>{
  if(!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
  const r=await db.query(`SELECT bot_id,bot_fingerprint,policy_hash,release_sha FROM private.strata_owner_bot_selection WHERE owner_user_id=$1::uuid AND execution_account_id=$2 LIMIT 2`,[owner,account]);
  return verifiedBotChoice(r.rows,owner,policyHash,sha);
 }
-export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,policyHash:string,sha:string):typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID{
+export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,policyHash:string,sha:string):typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof FIXED_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID{
  if(!Array.isArray(rows)||!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
  if(!rows.length)return CHAMPION_BOT; // Historical owners remain on the immutable original champion.
  if(rows.length!==1)throw Error('bot_runtime_selection_ambiguous');
@@ -39,21 +40,23 @@ export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,pol
  if(!hash||s.bot_fingerprint!==hash||s.policy_hash!==policyHash||s.release_sha!==sha)throw Error('bot_runtime_selection_stale');
  // Saved legacy identity stays readable for attribution, frozen-engine tests and
  // rollback. Owner ARM/START still refuse it and never fall back to STRIKE.
- if(s.bot_id!==CHAMPION_BOT&&s.bot_id!==STRIKE_WARREN_BOT&&s.bot_id!==LEGACY_WARREN_BOT&&s.bot_id!==WARREN_V5_DATA_BOT_ID&&s.bot_id!==WARREN_V5_BOT_ID&&s.bot_id!==V5_TRIAL_ID)throw Error('bot_runtime_selection_unrecognized');
- return s.bot_id as typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID;
+ if(s.bot_id!==CHAMPION_BOT&&s.bot_id!==STRIKE_WARREN_BOT&&s.bot_id!==LEGACY_WARREN_BOT&&s.bot_id!==WARREN_V5_DATA_BOT_ID&&s.bot_id!==WARREN_V5_BOT_ID&&s.bot_id!==V5_TRIAL_ID&&s.bot_id!==FIXED_ID)throw Error('bot_runtime_selection_unrecognized');
+ return s.bot_id as typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof FIXED_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID;
 }
 export async function assertOwnedBotAtOrder(db:Q,owner:string,account:string,policyHash:string,sha:string,bot:string):Promise<void>{
  const live=await readRuntimeBotChoice(db,owner,account,policyHash,sha);
  if(live!==bot)throw Error('bot_selection_changed_before_order');
 }
-async function fundedV5Available(db:Q,ownerId:string,accountId:string,policyHash:string,releaseSha:string,trial=false,feeHash?:unknown){
+async function fundedV5Available(db:Q,ownerId:string,accountId:string,policyHash:string,releaseSha:string,trial:boolean|"fixed"=false,feeHash?:unknown){
  if(!liveV5Enabled()||releaseSha!==deployedGitSha())return false;
  try{
-  const result=await db.query(releaseQuery,[accountId,ownerId,trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH,releaseSha]);
-  const receipt=verifiedRelease(result.rows[0] as ReleaseRow,{ownerId,accountId,policyHash,releaseSha},Date.now(),trial);
+  const result=await db.query(releaseQuery,[accountId,ownerId,trial==="fixed"?FIXED_HASH:trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH,releaseSha]);
+  const receipt=trial==="fixed"
+    ?fixedReceipt(result.rows[0],{ownerId,accountId,policyHash,releaseSha},Date.now())
+    :verifiedRelease(result.rows[0] as ReleaseRow,{ownerId,accountId,policyHash,releaseSha},Date.now(),trial);
   if(!receipt)return false;
   if(!trial)return true;
-  return receipt.manifest.feeScheduleDigest===feeHash&&(await trialRisk(db,accountId,ownerId)).remainingMicros!=="0";
+  return receipt.manifest.feeScheduleDigest===feeHash&&(await trialRisk(db,accountId,ownerId,trial==="fixed")).remainingMicros!=="0";
  }catch{return false;}
 }
 export async function readOwnerBotCatalog(owner:string,db:Q){
@@ -95,15 +98,17 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
  const warrenLive=true;
  const legacyUpgrade=selected===LEGACY_WARREN_BOT;
  const funded=policyOk&&await fundedV5Available(db,owner,String(a.id),String(a.policy_hash),sha);
+ const fixed=policyOk&&await fundedV5Available(db,owner,String(a.id),String(a.policy_hash),sha,"fixed",a.fee_artifact_digest);
+ const fixedRisk=selected===FIXED_ID?await trialRisk(db,String(a.id),owner,true).catch(()=>null):null;
  const trial=policyOk&&await fundedV5Available(db,owner,String(a.id),String(a.policy_hash),sha,true,a.fee_artifact_digest);
  const savedTrial=selected===V5_TRIAL_ID?await trialRisk(db,String(a.id),owner).catch(()=>null):null;
- const unavailable=(selected===WARREN_V5_BOT_ID&&!funded)||(selected===V5_TRIAL_ID&&!trial);
+ const unavailable=(selected===FIXED_ID&&!fixed)||(selected===WARREN_V5_BOT_ID&&!funded)||(selected===V5_TRIAL_ID&&!trial);
  const selectionPolicyChanged=Boolean(a.selected_bot&&selectionValid&&a.selected_policy_hash!==a.policy_hash);
  // Explicit proof for mixed-version frontend/backend rollout: older backends
  // do not expose this flag and therefore cannot authorize automatic renewal.
- const releaseOnlyReauthorization=Boolean(selected!==V5_TRIAL_ID&&!legacyUpgrade&&!unavailable&&policyOk&&a.selected_bot&&selectionValid&&!selectionPolicyChanged&&a.selection_sha!==sha);
+ const releaseOnlyReauthorization=Boolean(selected!==FIXED_ID&&selected!==V5_TRIAL_ID&&!legacyUpgrade&&!unavailable&&policyOk&&a.selected_bot&&selectionValid&&!selectionPolicyChanged&&a.selection_sha!==sha);
  // A prior explicit owner risk SAVE is distinct from unchanged-term release renewal.
- const savedPolicyReauthorization=Boolean(selected!==V5_TRIAL_ID&&!legacyUpgrade&&!unavailable&&policyOk&&selectionPolicyChanged&&
+ const savedPolicyReauthorization=Boolean(selected!==FIXED_ID&&selected!==V5_TRIAL_ID&&!legacyUpgrade&&!unavailable&&policyOk&&selectionPolicyChanged&&
   await hasRecordedOwnerPolicyApproval(db,{owner,account:String(a.id),policyId:String(a.policy_id),
    policyHash:String(a.policy_hash),selectedPolicyHash:String(a.selected_policy_hash)}));
  const requiresReauthorization=Boolean(policyOk&&a.selected_bot&&selectionValid&&
@@ -140,6 +145,9 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
   selectionRevision:Number(a.selection_revision??0),currentBotId:botId,
   currentPolicyVerified:policyOk&&selectionValid&&!requiresReauthorization,requiresReauthorization,
   releaseOnlyReauthorization,savedPolicyReauthorization,workerMayBeActive:!stopped,
+  fixedReversalStatus:fixed?'AVAILABLE':!liveV5Enabled()?'DISABLED':
+    fixedRisk?.remainingMicros==='0'?'LOSS_LIMIT':'RELEASE_OR_ACCOUNT_REQUIRED',
+  ...(fixedRisk?{reversalRisk:fixedRisk}:{}),
   ...(savedTrial?{trialRisk:savedTrial}:{}),
   openPositions:Number(a.open_positions),unresolvedIntents:Number(a.unresolved_intents),
   pendingProtectiveExits:Number(a.pending_exits),
@@ -161,6 +169,8 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
    !fresh?'owner_bot_cash_reconciliation_stale':'owner_bot_change_not_ready',
   bots:[{id:CHAMPION_BOT,name:'C52/C53',parameterHash:V13_CHAMPION_PARAMETER_HASH,status:'LIVE_QUALIFIED',description:'Brady original: immutable C52/C53.'},
   {id:STRIKE_WARREN_BOT,name:'Warren Buffett',parameterHash:STRIKE_WARREN_BOT_HASH,status:'LIVE_QUALIFIED',description:'STRIKE V4 quantitative algorithm. Independent of C52/C53 crossing, delayed confirmation and 52/53-cent ceilings.'},
+  ...(fixed?[{id:FIXED_ID,name:'STRIKE One-Second Reversal',parameterHash:FIXED_HASH,status:'LIVE_FIXED',
+    description:'Live YES orders only. Up to 10 contracts at 10 cents or less, held to settlement. Cumulative loss stop of $15 including open risk.'}]:[]),
   ...(trial?[{id:V5_TRIAL_ID,name:'STRIKE V5 Live Trial',parameterHash:V5_TRIAL_HASH,status:'LIVE_TRIAL',
    description:'Real orders. Up to $15 all-in per order, with a $15 cumulative loss stop including open exposure. No automatic promotion.'}]:[]),
   ...(funded?[{id:WARREN_V5_BOT_ID,name:'STRIKE V5 Reversal',parameterHash:WARREN_V5_PARAMETER_HASH,
@@ -173,11 +183,11 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
  const sha=deployedGitSha(),bot=String(b.botId??''),hash=digest(bot);
  if(!UUID.test(owner)||!hash||!UUID.test(String(b.requestId??''))||!HEX.test(String(b.expectedPolicyHash??''))||
   !SHA.test(String(b.expectedSha??''))||b.expectedSha!==sha||!Number.isSafeInteger(b.expectedRevision)||
-  Number(b.expectedRevision)<0||b.confirmation!==(bot===V5_TRIAL_ID?TRIAL_CONSENT:BOT_SELECT_CONFIRM)||
+  Number(b.expectedRevision)<0||b.confirmation!==(bot===FIXED_ID?FIXED_CONSENT:bot===V5_TRIAL_ID?TRIAL_CONSENT:BOT_SELECT_CONFIRM)||
   Object.keys(b).sort().join(',')!=='botId,confirmation,expectedPolicyHash,expectedRevision,expectedSha,requestId')
   return error('bot_exact_owner_selection_consent_required');
  if(bot===LEGACY_WARREN_BOT||bot===WARREN_BOT)return error('warren_legacy_not_selectable');
- if(bot!==CHAMPION_BOT&&bot!==STRIKE_WARREN_BOT&&bot!==WARREN_V5_DATA_BOT_ID&&bot!==WARREN_V5_BOT_ID&&bot!==V5_TRIAL_ID)return error('bot_exact_owner_selection_consent_required');
+ if(bot!==CHAMPION_BOT&&bot!==STRIKE_WARREN_BOT&&bot!==WARREN_V5_DATA_BOT_ID&&bot!==WARREN_V5_BOT_ID&&bot!==V5_TRIAL_ID&&bot!==FIXED_ID)return error('bot_exact_owner_selection_consent_required');
  let tx:Awaited<ReturnType<Db['connect']>>|null=null,committed=false,commitAttempted=false;
  try{
   tx=await db.connect();await tx.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
@@ -195,6 +205,8 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
  AND a.subaccount=1 AND a.exchange_index=2 FOR UPDATE OF a,p`,[owner])).rows;
   if(a.length!==1)return error('bot_account_scope_unverified');
   const row=a[0]!;
+  if(bot===FIXED_ID&&(!await fundedV5Available(tx,owner,String(row.id),String(row.policy_hash),sha,"fixed",row.fee_artifact_digest)
+    ||row.blocked_reason!==null))return error('fixed_reversal_release_or_budget_unavailable');
   if(bot===V5_TRIAL_ID&&(!await fundedV5Available(tx,owner,String(row.id),String(row.policy_hash),sha,true,row.fee_artifact_digest)
     ||row.blocked_reason!==null))return error('v5_trial_review_or_budget_unavailable');
   if(bot===WARREN_V5_BOT_ID&&!await fundedV5Available(tx,owner,String(row.id),String(row.policy_hash),sha))

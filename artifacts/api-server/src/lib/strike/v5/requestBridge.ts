@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { planV5, type V5Input, type V5Plan } from "./opportunity";
+import { planV5, type OrderSnapshot, type V5Plan } from "./opportunity";
 import { encodeV5Order, type V5OrderRequest } from "./venueOrders";
 
 /**
@@ -13,12 +13,12 @@ import { encodeV5Order, type V5OrderRequest } from "./venueOrders";
 export type V5WireCandidate = {
   version: "WARREN_V5_WIRE_CANDIDATE_1";
   implementationDigest: string;
-  expectedNetMicros: number;
+  expectedNetMicros: number|null;
   request: V5OrderRequest;
   orderBody: ReturnType<typeof encodeV5Order>;
   executionAuthority: "NONE";
 };
-export function buildV5WireCandidate(snapshot: V5Input, decision: V5Plan): V5WireCandidate {
+export function buildV5WireCandidate(snapshot: OrderSnapshot, decision: V5Plan): V5WireCandidate {
   if (!["BUY_IOC","QUOTE_MAKER","SELL_IOC"].includes(decision.action))
     throw new Error("v5_no_orderable_decision");
   const fresh = planV5(snapshot);

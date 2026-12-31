@@ -2,7 +2,8 @@ import type { Pool } from "@workspace/db";
 import { deployedGitSha } from "../../strata/deployedGitSha";
 import { liveV5Enabled, releaseQuery, verifiedRelease } from "./modelRelease";
 import {trialRisk} from "./trialRisk";
-import { V5_TRIAL_ID,V5_TRIAL_HASH,WARREN_V5_BOT_ID, WARREN_V5_RULES, WARREN_V5_PARAMETER_HASH } from "./spec";
+import {fixedReceipt} from "./fixedRelease";
+import { FIXED_ID,FIXED_HASH,V5_TRIAL_ID,V5_TRIAL_HASH,WARREN_V5_BOT_ID, WARREN_V5_RULES, WARREN_V5_PARAMETER_HASH } from "./spec";
 import { STRIKE_WARREN_BOT } from "../../strategies/warrenStrikeIdentity";
 import { CHAMPION_RUNTIME_BOT } from "../../strata/ownedRuntimeScope";
 
@@ -30,6 +31,8 @@ export type V5OwnerReadiness = Readonly<{
   hasV5Schema: boolean;
   hasOwnerModelRelease: boolean;
   modelReleaseAdmitted: boolean;
+  fixedReleaseVerified: boolean;
+  reversalRisk: Awaited<ReturnType<typeof trialRisk>> | null;
   trialReleaseVerified: boolean;
   trialRisk: Awaited<ReturnType<typeof trialRisk>> | null;
   v5LiveOrdersEnabled: boolean;
@@ -93,27 +96,29 @@ export async function readV5OwnerReadiness(
     schema.rows[0]?.model_ready === true &&
     schema.rows[0]?.intent_ready === true;
   const trial=bot===V5_TRIAL_ID;
-  const hash=trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH;
-  const budget=ready&&trial?await trialRisk(db,account,owner).catch(()=>null):null;
+  const fixed=bot===FIXED_ID;
+  const hash=fixed?FIXED_HASH:trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH;
+  const budget=ready&&(fixed||trial)?await trialRisk(db,account,owner,fixed).catch(()=>null):null;
   let hasRelease = false;
   let admitted = false;
   if (ready) {
     const releaseSha=deployedGitSha();
     const releases=await db.query(releaseQuery,[account,owner,hash,releaseSha]);
     hasRelease=releases.rows.length===1;
-    const receipt=verifiedRelease(releases.rows[0],{releaseSha,accountId:account,ownerId:owner,
-      policyHash:String(selected.rows[0].policy_hash)},nowMs,trial);
-    admitted=!!receipt&&(!trial||receipt.manifest.feeScheduleDigest===selected.rows[0].fee_artifact_digest);
+    const scope={releaseSha,accountId:account,ownerId:owner,
+      policyHash:String(selected.rows[0].policy_hash)};
+    const receipt=fixed?fixedReceipt(releases.rows[0],scope,nowMs):verifiedRelease(releases.rows[0],scope,nowMs,trial);
+    admitted=!!receipt&&(!(fixed||trial)||receipt.manifest.feeScheduleDigest===selected.rows[0].fee_artifact_digest);
   }
   const reasons: string[] = [];
   if (!ready) reasons.push("V5_PRODUCTION_SCHEMA_NOT_APPLIED");
-  if (originalMarkets < WARREN_V5_RULES.minIndependentSettledMarkets)
+  if (!fixed && originalMarkets < WARREN_V5_RULES.minIndependentSettledMarkets)
     reasons.push("V5_ORIGINAL_MARKET_SAMPLE_INSUFFICIENT");
-  if (!admitted) reasons.push(trial?"V5_SIGNED_TRIAL_RELEASE_REQUIRED":"V5_SIGNED_MODEL_RELEASE_NOT_QUALIFIED");
-  const canEnter=!trial||!!budget&&budget.remainingMicros!=="0";
-  if(!canEnter) reasons.push("V5_TRIAL_BUDGET_UNAVAILABLE");
+  if (!admitted) reasons.push(fixed?"FIXED_REVERSAL_SIGNED_RELEASE_REQUIRED":trial?"V5_SIGNED_TRIAL_RELEASE_REQUIRED":"V5_SIGNED_MODEL_RELEASE_NOT_QUALIFIED");
+  const canEnter=!(fixed||trial)||!!budget&&budget.remainingMicros!=="0";
+  if(!canEnter) reasons.push(fixed?"FIXED_REVERSAL_BUDGET_UNAVAILABLE":"V5_TRIAL_BUDGET_UNAVAILABLE");
   const a=selected.rows[0];
-  const exact=(trial||bot===WARREN_V5_BOT_ID) && a.bot_fingerprint===hash &&
+  const exact=(fixed||trial||bot===WARREN_V5_BOT_ID) && a.bot_fingerprint===hash &&
     a.release_sha===deployedGitSha();
   if(!exact)reasons.push("V5_EXACT_OWNER_SELECTION_REQUIRED");
   if(!liveV5Enabled())reasons.push("V5_FUNDED_TRANSPORT_DISABLED");
@@ -122,17 +127,19 @@ export async function readV5OwnerReadiness(
     version: V5_READINESS_VERSION,
     accountId: account, activeSelection: bot,
     originalIndependentMarkets: originalMarkets,
-    targetIndependentMarkets: WARREN_V5_RULES.minIndependentSettledMarkets,
-    independentMarketsRemaining: Math.max(0,
+    targetIndependentMarkets: fixed?0:WARREN_V5_RULES.minIndependentSettledMarkets,
+    independentMarketsRemaining: fixed?0:Math.max(0,
       WARREN_V5_RULES.minIndependentSettledMarkets - originalMarkets),
     lastOriginalAt,
     originalObservationRecentlyRecorded: lastOriginalAt !== null &&
       lastMs <= nowMs && nowMs-lastMs < 30*60_000,
     hasV5Schema: ready,
-    hasOwnerModelRelease: hasRelease,
-    modelReleaseAdmitted: !trial && admitted,
+    hasOwnerModelRelease: !fixed && hasRelease,
+    fixedReleaseVerified: fixed && admitted,
+    reversalRisk: fixed?budget:null,
+    modelReleaseAdmitted: !fixed && !trial && admitted,
     trialReleaseVerified: trial && admitted,
-    trialRisk: budget,
+    trialRisk: trial?budget:null,
     v5LiveOrdersEnabled: qualified && a.execution_enabled===true && a.kill_switch===false && a.lease_active===true,
     v5ArmReady: qualified,
     v5StartReady: qualified && a.execution_enabled===true && a.kill_switch===false,

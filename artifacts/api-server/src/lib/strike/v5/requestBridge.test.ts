@@ -45,7 +45,7 @@ test("V5 IOC opportunity maps to canonical Kalshi V2 request without live author
   assert.equal(candidate.request.mode,"IOC");
   assert.equal(candidate.orderBody.time_in_force,"immediate_or_cancel");
   assert.equal(candidate.orderBody.post_only,false);
-  assert.ok(candidate.expectedNetMicros>0);
+  assert.ok(candidate.expectedNetMicros!==null && candidate.expectedNetMicros>0);
   assert.match(candidate.implementationDigest,/^[a-f0-9]{64}$/);
   assert.deepEqual(buildV5WireCandidate(x,plan),candidate);
 });

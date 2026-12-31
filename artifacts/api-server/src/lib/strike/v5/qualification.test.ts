@@ -166,4 +166,9 @@ test("trial stops at either 100 settled entries or the last microdollar, indepen
  assert.equal((await read(99,"9000000","6000000")).remainingMicros,"0");
  assert.equal((await read(100,"0","0")).remainingMicros,"0");
  await assert.rejects(read(1,"-100","0"));
+ const fixed=(losses:string,exposure:string)=>trialRisk({query:async()=>({
+   rows:[{completed:101,losses,exposure,missing:0}]
+ })},"account","owner",true);
+ assert.equal((await fixed("0","0")).remainingMicros,"15000000");
+ assert.equal((await fixed("9000000","6000000")).remainingMicros,"0");
 });

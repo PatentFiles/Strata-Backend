@@ -55,3 +55,24 @@ export const TRIAL_LIMITS = Object.freeze({
 });
 export const V5_TRIAL_HASH=digest({bot:V5_TRIAL_ID,base:WARREN_V5_PARAMETER_HASH,limits:TRIAL_LIMITS});
 export const TRIAL_CONSENT="I_ACCEPT_V5_REAL_MONEY_TRIAL_15_USD_CAP_AND_CUMULATIVE_LOSS_LIMIT_V1";
+
+/** Deterministic order-book strategy. Its release does not assert model accuracy. */
+export const FIXED_ID="strike-fixed-reversal-ten" as const;
+export const FIXED_CONSENT="I_ACCEPT_LIVE_ONE_SECOND_YES_IOC_10_CONTRACTS_15_USD_TOTAL_LOSSES_V1";
+export const FIXED_RULE=Object.freeze({
+  id:FIXED_ID,version:"1.0.0",signal:REBOUND.id,delayMs:1000,deadlineMs:2000,
+  maximumContracts:10,maxPriceMicros:100000,maxSlippageMicros:5000,
+  orderLimitMicros:"15000000",lossLimitMicros:"15000000",replenishOnWin:false,
+  side:"YES",timeInForce:"IOC",holdToSettlement:true,
+});
+export const FIXED_HISTORY=Object.freeze({
+  kind:"KALSHI_PUBLIC_PRINT_PROXY_V1",executionVerified:false,
+  tapeSha256:"1f0dd36b4634c3b7f221974a2bec825cf093c2698b0ddf4bae51435665b73401",
+  pathSha256:"3011ec1dd930868afaea70a3752405c872f9f3449dff3b64fc37d1818a3df70a",
+  first:1773720900,last:1798724700,settled:36125,usable:22291,signals:65,
+  modeledEntries:25,modeledWins:4,modeledLossMicros:14920000,modeledFeesMicros:1060500,
+  modeledNetMicros:14531500,twoSecondNetMicros:-5623100,
+});
+export const FIXED_HASH=digest({rule:FIXED_RULE,history:FIXED_HISTORY});
+// false and true are the pre-existing model and limited model paths respectively.
+export type V5Mode=false|true|"fixed";

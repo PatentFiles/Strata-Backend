@@ -70,7 +70,7 @@ test("identifies positive fee-adjusted expected value below the old 67% threshol
   assert.equal(plan.action, "BUY_IOC");
   if (plan.action !== "BUY_IOC") throw new Error("not_ioc");
   assert.equal(plan.side, "YES");
-  assert.ok(plan.expectedNetMicros > 0);
+  assert.ok(plan.expectedNetMicros!==null && plan.expectedNetMicros > 0);
   assert.equal(plan.target85Met, false);
   assert.ok(plan.quantityContracts <= 5);
   assert.equal(plan.clientOrderId, planV5(x).action === "BUY_IOC" ? (planV5(x) as typeof plan).clientOrderId : "");

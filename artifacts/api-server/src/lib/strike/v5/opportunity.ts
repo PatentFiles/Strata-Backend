@@ -1,3 +1,4 @@
+import {FIXED_HASH,FIXED_RULE} from "./spec";
 import { inspectRebound, REBOUND, type ReboundMarket, type ReboundQuote } from "./confirmedRebound";
 import { createHash } from "node:crypto";
 import { cashReservation } from "../v4/cashReservation";
@@ -54,13 +55,15 @@ export type V5Input = {
   taker: ExecutionEstimate;
   maker: ExecutionEstimate;
 };
+export type FixedInput=Omit<V5Input,"calibration"|"taker"|"maker"> & {fixedHash:string};
+export type OrderSnapshot=V5Input|FixedInput;
 export type V5Plan =
   | { action: "ABSTAIN"; reason: string; pYes: number | null; candidates: number; target85Met: boolean }
   | { action: "CANCEL_MAKER"; reason: string; orderId: string; pYes: number | null; candidates: number; target85Met: boolean }
   | { action: "BUY_IOC" | "QUOTE_MAKER" | "SELL_IOC"; reason?: never;
       side: Side; market: string; quantityContracts: number; priceMicros: number;
-      clientOrderId: string; expectedNetMicros: number; conservativeWinProbability: number;
-      pYes: number; candidates: number; target85Met: boolean };
+      clientOrderId: string; expectedNetMicros: number|null; conservativeWinProbability: number|null;
+      pYes: number|null; candidates: number; target85Met: boolean };
 
 const MICRO = 1_000_000n;
 const isMoney = (v: string) => /^(0|[1-9]\d{0,17})$/.test(v);
@@ -77,7 +80,7 @@ function validEstimate(e: ExecutionEstimate, now: number) {
 function refuse(reason: string, pYes: number | null = null, candidates = 0): V5Plan {
   return { action: "ABSTAIN", reason, pYes, candidates, target85Met: false };
 }
-function checkBook(x: V5Input) {
+function checkBook(x: OrderSnapshot) {
   if (!Number.isSafeInteger(x.tickMicros) || x.tickMicros < 100 ||
     x.tickMicros > 100_000 || !numeric(x.quoteSequence) ||
     [x.yes,x.no].some(q => !numeric(q.bidMicros) || !numeric(q.askMicros) ||
@@ -89,7 +92,28 @@ function checkBook(x: V5Input) {
     throw new Error("v5_invalid_or_inconsistent_book");
   }
 }
-export function planV5(input: V5Input): V5Plan {
+// Direct price rule with no inferred probability, modeled profit or manufactured
+// execution estimate. Every price, depth, freshness and fee check still applies.
+function fixedEntry(x:FixedInput):V5Plan {
+  const q=x.yes, r=x.reversal;
+  if(x.fixedHash!==FIXED_HASH||!r||x.unresolvedOrder||x.held||x.activeMaker||
+     x.tradesInMarket!==0||x.lastSubmittedAtMs!==null||x.tickMicros!==1000||
+     r.book.yesAskMicros>FIXED_RULE.maxPriceMicros||x.nowMs>=x.closeMs-58_000||
+     x.sourceObservedAtMs<=0||x.fees.precision!=="DIRECT_0_0001"||
+     x.fees.takerRatePpm!==70000||x.fees.settlementFeeMicrosPerHundredth!=="0"||
+     "calibration" in x || "maker" in x || "taker" in x)return refuse("FIXED_RULE_SCOPE_INVALID");
+  verifyFees(x.fees,x.market,x.accountBinding,x.nowMs);
+  const available=[BigInt(x.cashMicros)-BigInt(x.reservedMicros),BigInt(x.stakeLimitMicros),
+    BigInt(x.allocationRemainingMicros),BigInt(FIXED_RULE.orderLimitMicros)].reduce((a,b)=>a<b?a:b);
+  const unit=BigInt(cashReservation(x.fees,"IOC",q.askMicros,100).allInMicros);
+  if(available<unit||unit<=0n)return refuse("FIXED_FUNDS_INSUFFICIENT");
+  const n=Math.min(FIXED_RULE.maximumContracts,x.exchangeRemainingContracts,q.askDepthContracts,Number(available/unit));
+  if(!Number.isSafeInteger(n)||n<1)return refuse("FIXED_DEPTH_INSUFFICIENT");
+  return {action:"BUY_IOC",side:"YES",market:x.market,priceMicros:q.askMicros,quantityContracts:n,
+    clientOrderId:id([FIXED_HASH,x.accountBinding,x.market]),expectedNetMicros:null,
+    conservativeWinProbability:null,pYes:null,target85Met:false,candidates:1};
+}
+export function planV5(input: OrderSnapshot): V5Plan {
   const x = input;
   if (!/^KXBTC15M-/.test(x.market) || !numeric(x.nowMs) || !numeric(x.closeMs) ||
     !numeric(x.sourceObservedAtMs) || !numeric(x.bookObservedAtMs) ||
@@ -121,6 +145,7 @@ export function planV5(input: V5Input): V5Plan {
     return refuse("STALE_OR_CLOSING_MARKET");
   }
   if (x.kill || x.stop) return refuse("ACCOUNT_STOPPED");
+  if ("fixedHash" in x) return fixedEntry(x);
   if (x.calibration.version !== "WARREN_V5_CALIBRATION_1" ||
     !x.calibration.admittedForOpportunityScreening ||
     x.calibration.evaluatedThroughMs >= x.nowMs ||
