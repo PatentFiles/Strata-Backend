@@ -33,6 +33,7 @@ export function verifyRenewalCase(
   current: string,
   source: string,
   custody: string,
+  stored: {policy:V13ApprovedLiveMoneyPolicy;row:Record<string, unknown>},
 ) {
   assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED, "true");
   const r = proof.input.request;
@@ -103,15 +104,10 @@ export function verifyRenewalCase(
   const run = "00000000-1111-4222-b333-444444444444",
     epoch = (BigInt(r.epoch) + 1n).toString();
   const ownerDecision = "c".repeat(64);
-  const p: V13ApprovedLiveMoneyPolicy = {
-    ...predecessor,
-    version: predecessor.version + 1,
-    id: "class-v2-" + current + "-" + "6".repeat(64),
-    supersedesPolicyId: predecessor.id,
-    championDirectionMode: r.mode,
-    championDirectionRevision: r.directionRevision,
-  };
-  p.policyHash = computeV13LiveMoneyPolicyHash(p);
+  const p = stored.policy;
+  assert.equal(p.policyHash, computeV13LiveMoneyPolicyHash(p));
+  assert.equal(typeof p.policyHash, "string");
+  assert.ok(p.policyHash);
   const pin: DirectionPin = {
     mode: r.mode,
     accountId: r.account,
@@ -218,6 +214,8 @@ export function verifyRenewalCase(
     ...scope,
     stopComparison: compared,
     stoppedProof: proof.input,
+    priorPolicy: structuredClone(predecessor),
+    storedPolicy: stored.row,
     start: {
       phase: "STARTING",
       ownerId: r.owner,
@@ -245,6 +243,27 @@ export function verifyRenewalCase(
   };
   const check = (x: CheckedRunInputs, t = now) =>
     inspectDirectionRun(pin, structuredClone(view), x, observed, t);
+  for (const edit of [
+    { feeSourceUrl: "stale" },
+    { maxQuoteAgeMs: predecessor.maxQuoteAgeMs - 1 },
+    { version: predecessor.version + 1 },
+    { id: p.id },
+  ]) {
+    const priorPolicy = { ...predecessor, ...edit };
+    priorPolicy.policyHash = computeV13LiveMoneyPolicyHash(priorPolicy);
+    assert.throws(() => check({ ...checked, priorPolicy }), /champion_direction_policy_mismatch/);
+  }
+  console.log("PASS $5 held policy: four independently rehashed predecessor substitutions refused");
+  for (const edit of [
+    {champion_direction_mode: null}, {champion_direction_mode: "CHAMPION_ORIGINAL_OWNER_V1"},
+    {champion_direction_revision: String(r.directionRevision)}, {champion_direction_revision: r.directionRevision+1},
+    {max_entry_all_in_cents: 2000}, {execution_account_id: "unrelated"}, {fee_source_url: "unrelated"},
+    {state: "REVOKED"}, {approved_by: "unrelated"}, {supersedes_policy_id: "unrelated"},
+  ]) {
+    assert.throws(()=>check({...checked, storedPolicy:{...stored.row,...edit}}),/champion_direction_storage_mismatch/);
+  }
+  assert.throws(()=>check({...checked,storedPolicy:undefined as never}),/champion_direction_storage_mismatch/);
+  console.log("PASS $5 PostgreSQL fixture: restricted readback, foreign owner excluded, ten substitutions and absent row refused");
   const { stopComparison: _, ...noLink } = checked;
   assert.throws(() => check(noLink));
   assert.throws(() =>

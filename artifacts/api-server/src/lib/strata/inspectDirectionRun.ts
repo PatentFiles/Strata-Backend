@@ -1,3 +1,5 @@
+import { approvedDirectionFromRow } from "./approvedPolicyRow";
+import { computeV13LiveMoneyPolicyHash } from "../v13MoneyPolicyCodec";
 import type { DirectionComparison } from "./ownerChampionDirection";
 import { inspectHandoff } from "../../direct-review/verifiedDirectionHandoff";
 import type { readConfirmedDirectionInput } from "./championDirectionIssuerInput";
@@ -44,6 +46,10 @@ export type CheckedRunInputs = Readonly<{
   selectedRevision: number;
   currentClass: string;
   predecessor: string;
+  /** Independently read, unchanged predecessor matched by ID and canonical hash. */
+  priorPolicy: Readonly<LockedView["policy"]>;
+  /** Independently loaded database row, never a client-supplied policy object. */
+  storedPolicy: Readonly<Record<string,unknown>>;
 }>;
 const code = "champion_direction_run_binding_unverified";
 // Validate AAL2 only in the open owner request. Never pass a bearer to a background worker.
@@ -78,6 +84,47 @@ function positive(n: number) {
   return Number.isSafeInteger(n) && n > 0;
 }
 
+// Match the direction-only successor against the independently loaded financial
+// policy. A self-consistent replacement digest proves nothing about its parent.
+// The policy codec covers the fee schedule, ages, limits, strategy and selection.
+// No historical approval is converted into a new direction or run decision.
+function assertDirectionPolicyContinuity(
+  pin: DirectionPin,
+  next: LockedView["policy"],
+  checked: CheckedRunInputs,
+) {
+  const prior = checked.priorPolicy;
+  const choice = checked.stoppedProof.request;
+  const mismatch = "champion_direction_policy_mismatch";
+  requireProof(
+    prior && prior !== next &&
+      prior.id === choice.policyId &&
+      prior.policyHash === choice.predecessor &&
+      prior.policyHash === checked.predecessor &&
+      computeV13LiveMoneyPolicyHash(prior) === prior.policyHash &&
+      prior.state === "APPROVED" &&
+      Number.isSafeInteger(prior.version) && prior.version >= 2 &&
+      Number.isSafeInteger(next.version) && next.version === prior.version + 1 &&
+      next.supersedesPolicyId === prior.id && next.id !== prior.id &&
+      next.id.startsWith("class-v2-" + pin.releaseSha + "-") &&
+      !next.id.endsWith("-" + choice.classDecision) &&
+      prior.approvedAt instanceof Date && next.approvedAt instanceof Date &&
+      prior.approvedAt.getTime() <= next.approvedAt.getTime() &&
+      next.approvedAt.getTime() <= checked.issuedAt,
+    mismatch,
+  );
+  const expected = computeV13LiveMoneyPolicyHash({
+    ...prior,
+    id: next.id,
+    version: prior.version + 1,
+    supersedesPolicyId: prior.id,
+    approvedAt: next.approvedAt,
+    championDirectionMode: pin.mode,
+    championDirectionRevision: pin.directionRevision,
+  });
+  requireProof(expected === pin.policyHash && expected === next.policyHash, mismatch);
+}
+
 // No new authority, network access, database writes or fallback on a mismatch.
 // This is an input integrity check, never an authentication or signature check.
 export function inspectDirectionRun(
@@ -88,6 +135,11 @@ export function inspectDirectionRun(
   now: number,
 ) {
   assertScoped(pin, view);
+  assertDirectionPolicyContinuity(pin, view.policy, checked);
+  const persisted = checked.storedPolicy && approvedDirectionFromRow(checked.storedPolicy, pin);
+  requireProof(persisted && persisted.policyHash === view.policy.policyHash &&
+    persisted.supersedesPolicyId === checked.priorPolicy.id &&
+    persisted.version === view.policy.version, "champion_direction_storage_mismatch");
   const { start, stoppedProof, current, decision } = checked;
   const choice = stoppedProof.request;
   // The deployed build identifies the current issuer. A renewed service

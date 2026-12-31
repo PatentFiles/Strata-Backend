@@ -1,3 +1,4 @@
+import {readDirectionLink,type DirectionLink,type DirectionContinuation} from './ownerDirectionScope';
 import {STRIKE_WARREN_BOT} from '../strategies/warrenStrikeIdentity';
 import {STRIKE_EXIT_FEE_HOLD} from './ownerStrikeFeeRecovery';
 import {economicExitNotDischarged} from './economicExitDischargeScope';
@@ -24,6 +25,7 @@ export type OwnerArmScope = {
   controlEpoch:string;initialLeaseRequired:boolean;stakeCents:number;feeDigest:string;feeSource:string;feeVersion:string;fingerprint:string;minimumExitMicros:number;
   recoveryReason?:typeof STRIKE_EXIT_FEE_HOLD;
   recoveryBotRevision?:number;
+  directionLink?:DirectionLink;
   limits:Record<typeof riskNames[number],number>;scopeDigest:string;
 };
 export function armScopeDigest(scope: Omit<OwnerArmScope,'scopeDigest'>): string {
@@ -33,7 +35,7 @@ export function armScopeDigest(scope: Omit<OwnerArmScope,'scopeDigest'>): string
 /** This is an owner-scope review, not a fee verification, an exchange proof or
  * a trading permit. Fresh evidence is deliberately collected by the explicit
  * ARM action, rather than requiring the user to refresh it in another page. */
-export async function readOwnerArmScope(owner:string,options:{allowRecoverableHold?:boolean}={}):Promise<OwnerArmScope> {
+export async function readOwnerArmScope(owner:string,options:{allowRecoverableHold?:boolean; priorDirectionScope?:string;recheck?:DirectionContinuation}={}):Promise<OwnerArmScope> {
   requireArm(UUID.test(owner),'owner_arm_owner_unverified');
   requireArm(await ownerArmSchemaReady(),'owner_arm_platform_upgrade_required');
   const sha=deployedGitSha();
@@ -78,7 +80,10 @@ export async function readOwnerArmScope(owner:string,options:{allowRecoverableHo
     feeDigest:String(p.fee_artifact_digest),feeSource:String(p.fee_source_url),
     feeVersion:String(p.fee_policy_version),fingerprint:a.keyFingerprint,minimumExitMicros:10000,limits,
     ...(recoveryReason?{recoveryReason,recoveryBotRevision:bot.ok?bot.selectionRevision:undefined}: {})};
-  return {...core,scopeDigest:armScopeDigest(core)};
+  const link=process.env.STRATA_CHAMPION_DIRECTION_REVIEW_ENABLED==='true'
+    ? await readDirectionLink(pool,core,options.priorDirectionScope,options.recheck) : undefined;
+  const bound=link?{...core,directionLink:link}:core;
+  return {...bound,scopeDigest:armScopeDigest(bound)};
 }
 
 export async function reviewOwnerArm(owner:string) {
@@ -93,13 +98,18 @@ export async function reviewOwnerArm(owner:string) {
         maxOpenPositions:scope.limits.max_open_positions,feeDigest:scope.feeDigest,
         historicalFeeTerms:scope.feeVersion==='owner_attested_historical_terms_v1'||
           (platformFeeUploadEnabled()&&!isDurableFeeVersion(scope.feeVersion)&&!parseV3FeeSource(scope.feeSource)),
+        ...(scope.directionLink?{direction:{mode:scope.directionLink.mode,revision:scope.directionLink.revision,
+          stakeRevision:scope.directionLink.stakeRevision,executionAuthority:scope.directionLink.executionAuthority}}:{}),
         confirmation:OWNER_ARM_CONFIRM},
       ordersSubmitted:false as const,workerStarted:false as const,transferAttempted:false as const};
   } catch(error) {return armNo(safeArmReason(error));}
 }
 
 export function unchangedArmMoney(a:OwnerArmScope,b:OwnerArmScope):boolean {
-  return a.ownerId===b.ownerId&&a.accountId===b.accountId&&a.releaseSha===b.releaseSha&&
+  return a.directionLink?.commitment===b.directionLink?.commitment&&
+    a.directionLink?.mode===b.directionLink?.mode&&a.directionLink?.revision===b.directionLink?.revision&&
+    a.directionLink?.stakeRevision===b.directionLink?.stakeRevision&&
+    a.ownerId===b.ownerId&&a.accountId===b.accountId&&a.releaseSha===b.releaseSha&&
     a.fingerprint===b.fingerprint&&a.botId===b.botId&&a.botRevision===b.botRevision&&a.botSpecHash===b.botSpecHash&&
     a.stakeCents===b.stakeCents&&a.feeDigest===b.feeDigest&&
     a.minimumExitMicros===b.minimumExitMicros&&riskNames.every(k=>a.limits[k]===b.limits[k]);

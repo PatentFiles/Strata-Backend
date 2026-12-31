@@ -327,6 +327,7 @@ async function main() {
         // The issuer must be able to read the committed row on another session.
         assert.ok(Object.isFrozen(bound) && Object.isFrozen(bound.input) && Object.isFrozen(bound.input.request));
         captured.push(bound);
+        if (captured.length === 1) stored = await prepareStorage(bound);
         return runPrivate({ bound, signal, session:sid });
       },
       scheduled: () => false,
@@ -647,6 +648,77 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   assert.equal(oldPrivileges.rows[0].ok,true);
   console.log("PASS legacy role separation, no V1 call permission, excluded credential column denied");
 
+  // Exercise an actual PG policy round trip without changing any account or
+  // granting the reader a writer role. Only the disposable fixture owns this
+  // shadow relation. No GRANT on the policy table or authority is added.
+  assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED, "true");
+  assert.equal((await root.query("SELECT inet_server_addr() IS NULL AS offline")).rows[0].offline,true);
+  await root.query(`
+    CREATE TABLE private.fixture_direction_policy (
+      LIKE public.v13_live_money_policy,
+      champion_direction_mode text NOT NULL CHECK (champion_direction_mode IN
+        ('CHAMPION_ORIGINAL_OWNER_V1','CHAMPION_REVERSED_OWNER_V1')),
+      champion_direction_revision integer NOT NULL CHECK (champion_direction_revision>0),
+      PRIMARY KEY(execution_account_id,champion_direction_revision)
+    );
+    ALTER TABLE private.fixture_direction_policy ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON private.fixture_direction_policy FROM PUBLIC;
+    GRANT SELECT ON private.fixture_direction_policy TO strata_api_runtime;
+    CREATE POLICY read_self ON private.fixture_direction_policy FOR SELECT TO strata_api_runtime
+      USING (created_by=current_setting('strata.direction_owner',true)
+        AND approved_by=current_setting('strata.direction_owner',true));
+  `);
+  type FixtureStored = { policy: V13ApprovedLiveMoneyPolicy; row: Record<string, unknown> };
+  let stored: FixtureStored | undefined;
+  const prepareStorage = async (choice: ConfirmedDirection) => {
+    const r = choice.input.request;
+    assert.equal(r.account,account);
+    assert.equal(r.owner,first);
+    assert.equal(r.predecessor,p.policyHash);
+    assert.equal(r.allInCents,stake);
+    const policy: V13ApprovedLiveMoneyPolicy = {
+      ...p, id: "class-v2-" + release + "-" + "6".repeat(64),
+      version: p.version+1, supersedesPolicyId: p.id, approvedAt: new Date(),
+      championDirectionMode: r.mode, championDirectionRevision: r.directionRevision,
+    };
+    policy.policyHash = computeV13LiveMoneyPolicyHash(policy);
+    const names = Object.entries(policy).map(([k,v]) => [k.replace(/[A-Z]/g, c=>"_"+c.toLowerCase()),v]);
+    assert.ok(names.every(([k]) => typeof k === "string" && /^[a-z_]+$/.test(k)));
+    const result = await root.query(
+      "INSERT INTO private.fixture_direction_policy (" + names.map(x=>x[0]).join(",") + ") VALUES (" +
+      names.map((_,i)=>"$"+(i+1)).join(",") + ")", names.map(x=>x[1]));
+    assert.equal(result.rowCount,1);
+    const reader = await runtime.connect();
+    try {
+      await reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const acl = await reader.query(`SELECT NOT has_table_privilege(current_user,
+        'private.fixture_direction_policy','INSERT,UPDATE,DELETE,TRUNCATE') AND
+        current_setting('transaction_read_only')='on' AS safe`);
+      assert.equal(acl.rows[0].safe,true);
+      await reader.query("SELECT set_config('strata.direction_owner',$1,true)",[second]);
+      assert.equal((await reader.query("SELECT * FROM private.fixture_direction_policy")).rowCount,0);
+      await reader.query("SELECT set_config('strata.direction_owner',$1,true)",[first]);
+      const rows = await reader.query(`SELECT fp.* FROM private.fixture_direction_policy fp
+        JOIN private.strata_champion_direction_choice c
+          ON c.execution_account_id=fp.execution_account_id AND c.owner_user_id::text=fp.created_by
+          AND c.direction_revision=fp.champion_direction_revision
+          AND 'CHAMPION_'||c.mode||'_OWNER_V1'=fp.champion_direction_mode
+        JOIN public.v13_live_money_policy base ON base.id=fp.supersedes_policy_id
+          AND base.execution_account_id=fp.execution_account_id AND base.policy_hash=$1
+        JOIN public.strata_configured_stake st ON st.execution_account_id=fp.execution_account_id
+          AND st.configured_stake_cents=fp.max_entry_all_in_cents AND st.revision=$2
+        WHERE c.review_id=$3 AND c.evidence_digest=$4 AND c.execution_authority IS FALSE
+          AND NOT EXISTS (SELECT FROM private.strata_champion_direction_choice newer
+            WHERE newer.execution_account_id=c.execution_account_id AND newer.direction_revision>c.direction_revision)`,
+        [r.predecessor,r.stakeRevision,r.reviewId,r.confirmation]);
+      assert.equal(rows.rowCount,1);
+      return { policy, row:rows.rows[0] };
+    } finally {
+      await reader.query("ROLLBACK");
+      reader.release(true);
+    }
+  };
+
   // Verify a second synthetic private request. No bearer is relayed by the API.
   let comparedOnce = false;
   const runPrivate = async (override: any = {}) => {
@@ -686,7 +758,8 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
       result = verifiedStoppedHandoff((match) => {
         if (override.exercise) override.exercise(match, () => response.emit("close"));
         if (override.bound === captured[0] && !comparedOnce) {
-          verifyRenewalCase(data,match,p,heldRelease,release,b.issuerSourceDigest,custody);
+          assert.ok(stored);
+          verifyRenewalCase(data,match,p,heldRelease,release,b.issuerSourceDigest,custody,stored);
           comparedOnce = true;
         }
       },override.pool ?? observer, override.scope ?? scope, data,
@@ -777,7 +850,7 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   const bound = captured[0]!;
   assert.ok(comparedOnce);
   const exercise = (match:Awaited<ReturnType<typeof verifiedStoppedHandoff>>) =>
-    verifyRenewalCase(bound,match,p,heldRelease,release,b.issuerSourceDigest,custody);
+    verifyRenewalCase(bound,match,p,heldRelease,release,b.issuerSourceDigest,custody,stored!);
   const escaped = await runPrivate({ bound });
   assert.throws(() => exercise(escaped), /direction_renewal_unverified/);
   const closed = (match:typeof escaped, close:()=>void) => { close(); exercise(match); };
@@ -920,6 +993,59 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
   await refusal("ALTER ROLE strata_direction_probe CONNECTION LIMIT 3",
     "ALTER ROLE strata_direction_probe CONNECTION LIMIT 2","snapshot_profile_refused");
   console.log("PASS changed reader connection budget refused and restored");
+  // Re-read the same stored terms through an authenticated restricted request.
+  // This checks consistency only. It never requests or mints a run permission.
+  assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED, "true");
+  assert.equal((await root.query("SELECT inet_server_addr() IS NULL AS offline")).rows[0].offline,true);
+  await root.query("ALTER TABLE private.strata_owner_arm_attempt ADD COLUMN request_id uuid");
+  const { readDirectionLink } = await import("../../src/lib/strata/ownerDirectionScope");
+  const reread = async () => {
+    const token = await new SignJWT({ aal: "aal2", session_id: session1, role: "authenticated" })
+      .setProtectedHeader({ alg: "ES256" }).setSubject(first).setAudience("authenticated")
+      .setIssuer(host + "/auth/v1").setExpirationTime(expiration).sign(pair.privateKey);
+    const request = { socket: { destroyed: false }, header: () => "Bearer " + token, headers: {} };
+    const response = Object.assign(new EventEmitter(), { locals: {}, status() { return this; },
+      json() { throw Error("authentication refused"); } });
+    let result: ReturnType<typeof readDirectionLink> | undefined;
+    try {
+      await access.requireUser(request as never, response as never, () => {
+        result = readDirectionLink(runtime, {
+          ownerId: first, accountId: account, releaseSha: release,
+          policyId: initialInput.policyId, policyHash: initialInput.predecessor,
+          botId: V13_CHAMPION_PARAMETER_SET.id, botSpecHash: V13_CHAMPION_PARAMETER_HASH,
+          botRevision: initialInput.selectionRevision, controlEpoch: initialInput.epoch,
+          stakeCents: initialInput.allInCents, fingerprint: initialInput.credential,
+        });
+      });
+      assert.ok(result);
+      return await result;
+    } finally {
+      response.emit("close");
+    }
+  };
+  const linked = await reread();
+  assert.equal(linked?.commitment, input.commitment);
+  assert.equal(linked?.executionAuthority, "NONE");
+  for (const [column, original, changed] of [
+    ["max_quote_age_ms", p.maxQuoteAgeMs, p.maxQuoteAgeMs - 1],
+    ["max_fee_evidence_age_ms", p.maxFeeEvidenceAgeMs, p.maxFeeEvidenceAgeMs - 1],
+    ["fee_formula_version", p.feeFormulaVersion, "fixture-altered"],
+  ] as const) {
+    const write = async (value: string | number) => {
+      const q = await root.query(`UPDATE public.v13_live_money_policy SET ${column}=$1 WHERE id=$2 AND policy_hash=$3`,
+        [value, p.id, p.policyHash]);
+      assert.equal(q.rowCount, 1);
+    };
+    assert.ok(original != null && original !== changed);
+    await write(changed);
+    try {
+      await assert.rejects(reread(), /owner_arm_direction_scope_changed/);
+    } finally {
+      await write(original);
+    }
+    assert.deepEqual(await reread(), linked);
+  }
+  console.log("PASS authenticated owner recheck: three altered financial terms with unchanged stored hash refused, original readback restored");
   const req=await run(first,"/review",{mode:"ORIGINAL"},session2);
   assert.equal(req.status,200);
   const restored=await run(first,"/confirm",{mode:"ORIGINAL",reviewId:req.body.reviewId,acknowledged:true},session2);

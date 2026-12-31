@@ -19,6 +19,8 @@ async function isolated(){
   export const pool={query:(...args)=>io.query(...args)};
   export const deployedGitSha=()=>io.scope.releaseSha;
   export const readOwnerArmScope=async()=>io.scope;
+  // The legacy fee path must never acquire a direction continuation.
+  export const bindDirectionRecheck=()=>{throw Error('unexpected_direction_recheck')};
   export const beginOwnerArm=async input=>({ownerId:input.owner,requestId:input.requestId,
    accountId:input.account,phase:'PREPARING',epoch:'5',sha:input.sha});
   export const holdForOwnerArm=async()=>{},renewWarrenReleaseOnArm=async()=>{};

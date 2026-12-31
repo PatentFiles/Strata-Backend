@@ -8,8 +8,12 @@ export async function assertChampionDirectionDormant(
   owner: string,
   account: string,
   installed = true,
+  reviewedDirection?: "REVERSED",
 ) {
-  if (!installed && process.env.STRATA_CHAMPION_DIRECTION_REVIEW_ENABLED !== "true") return;
+  if (!installed && process.env.STRATA_CHAMPION_DIRECTION_REVIEW_ENABLED !== "true") {
+    if (reviewedDirection !== undefined) throw Error("owner_arm_direction_scope_changed");
+    return;
+  }
   await tx.query("SELECT set_config('strata.direction_owner',$1,true)", [owner]);
   const { rows } = await tx.query(
     `SELECT c.mode FROM private.strata_champion_direction_choice c
@@ -20,6 +24,12 @@ export async function assertChampionDirectionDormant(
     ORDER BY direction_revision DESC LIMIT 1`,
     [account, owner, V13_CHAMPION_PARAMETER_SET.id],
   );
+  // Review ran before the account lock. The latest row can now be Original,
+  // absent or hidden by a different bot selection. None can stand in for
+  // the reviewed reversal. A match still needs its own run authorization.
+  if (reviewedDirection !== undefined &&
+      (reviewedDirection !== "REVERSED" || rows.length !== 1 || rows[0]?.mode !== reviewedDirection))
+    throw Error("owner_arm_direction_scope_changed");
   if (rows.length > 0 && rows[0]?.mode !== "ORIGINAL")
     throw Error("champion_direction_separate_authority_required");
 }

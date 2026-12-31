@@ -180,9 +180,9 @@ const proposed = (
     account = evidence().accountId;
   Object.assign(p, {
     createdBy: party, approvedBy: party, championSelectedBy: party,
-    id: "class-v2-" + release + "-" + "2".repeat(64),
+    id: "class-v2-" + release + "-" + "6".repeat(64),
     version: 3,
-    supersedesPolicyId: "prior",
+    supersedesPolicyId: "class-v2-" + release + "-" + "2".repeat(64),
     entryLimitSource: CLASS_IOC_V2,
     entryPolicyVersion: V13_ENTRY_POLICY_VERSION,
     capitalLimitCents: amount,
@@ -195,6 +195,8 @@ const proposed = (
     feeFormulaVersion: "test",
     maxFeeEvidenceAgeMs: 5000,
     maxQuoteAgeMs: 5000,
+    championSelectedAt: new Date(800),
+    approvedAt: new Date(1200),
     championDirectionMode: mode,
     championDirectionRevision: 7,
   });
@@ -1398,12 +1400,32 @@ test("standalone direction binding requires physical isolation and rejects a pri
 
 // No issuer credentials or owner signatures. These are synthetic records, never
 // written or treated as live evidence. Use the same 500-cent planner fixture.
+function priorClass(ownerId: string, amount: number) {
+  const p: V13ApprovedLiveMoneyPolicy = {
+    ...policy(),
+    version: 2,
+    supersedesPolicyId: "prior",
+    id: "class-v2-" + release + "-" + "2".repeat(64),
+    createdBy: ownerId, approvedBy: ownerId, championSelectedBy: ownerId,
+    championSelectedAt: new Date(800), approvedAt: new Date(1000),
+    entryLimitSource: CLASS_IOC_V2,
+    entryPolicyVersion: V13_ENTRY_POLICY_VERSION,
+    maxEntryStakeCents: amount, maxEntryAllInCents: amount, capitalLimitCents: amount,
+    maxDailyLossCents: amount, maxTotalLossCents: amount,
+    feePolicyVersion: "test", feeSourceUrl: "test", feeFormulaVersion: "test",
+    maxQuoteAgeMs: 5000, maxFeeEvidenceAgeMs: 5000,
+  };
+  const policyHash = computeV13LiveMoneyPolicyHash(p);
+  return { ...p, policyHash };
+}
+
 function directionCase(
   a: ReturnType<typeof inspect>,
   current: DirectAccountRoundingIdentity,
   source?: CheckedRunInputs["stoppedProof"],
 ): CheckedRunInputs {
   const owner = a.pin.ownerId;
+  const priorPolicy = priorClass(owner, a.pin.stakeCents);
   const choice = source?.request ?? {
     kind: "STOPPED_CHAMPION_DIRECTION_INPUT_V1" as const,
     release,
@@ -1418,9 +1440,9 @@ function directionCase(
     reviewId: "5".repeat(64),
     confirmation: "6".repeat(64),
     stakeRevision: 3,
-    allInCents: 500,
+    allInCents: a.pin.stakeCents,
     selectionRevision: 4,
-    predecessor: "7".repeat(64),
+    predecessor: priorPolicy.policyHash,
     classDecision: "2".repeat(64),
   };
   const stoppedProof = source ?? { request: choice, commitment: digest(choice) };
@@ -1449,10 +1471,10 @@ function directionCase(
     revision: 7,
     selectionRevision: 4,
     stakeRevision: 3,
-    allInCents: 500,
+    allInCents: a.pin.stakeCents,
     preset,
     currentClass: "2".repeat(64),
-    predecessor: "7".repeat(64),
+    predecessor: priorPolicy.policyHash,
     policy: a.p.id,
     policyHash: a.p.policyHash,
     hold: "HOLD_TO_SETTLEMENT_V1",
@@ -1467,6 +1489,11 @@ function directionCase(
       sha: release,
     },
     current,
+    priorPolicy,
+    storedPolicy: {
+      ...Object.fromEntries(Object.entries(a.p).map(([k,v])=>[k.replace(/[A-Z]/g,c=>"_"+c.toLowerCase()),v])),
+      execution_account_id: a.pin.accountId,
+    },
     stoppedProof,
     decision: { record, recordDigest: digest(record), revoked: false, superseded: false },
     sessionDigest: "c".repeat(64),
@@ -1542,6 +1569,7 @@ test("standalone direction binding checks the open AAL2 request and detects a cl
     completed = (async () => {
       const current = authenticatedArmSession(subject);
       const a = inspect(REVERSED, "UP", "CONFIRM", 5300, 500, subject);
+      const priorPolicy = priorClass(subject, 500);
       const when = Date.now();
       const before = {
         ...stopped,
@@ -1552,7 +1580,7 @@ test("standalone direction binding checks the open AAL2 request and detects a cl
         sessionExpires: current.expires,
         controlEpoch: "6",
         policyId: "class-v2-" + release + "-" + "2".repeat(64),
-        policyHash: "7".repeat(64),
+        policyHash: priorPolicy.policyHash,
         signedFlatAt: when - 105,
       };
       const review = stageStoppedChoice(before, REVERSED, when - 100);
@@ -1608,7 +1636,7 @@ test("standalone direction binding checks the open AAL2 request and detects a cl
         credential: registryFixture().executionCredentialFingerprint,
         selectionRevision: 4,
         policyId: "class-v2-" + release + "-" + "2".repeat(64),
-        predecessor: "7".repeat(64),
+        predecessor: priorPolicy.policyHash,
         classDecision: "2".repeat(64),
         stakeRevision: 3,
         allInCents: 500,
@@ -1717,4 +1745,91 @@ test("standalone direction binding checks the open AAL2 request and detects a cl
   });
   await completed;
   assert.equal(count, 1);
+});
+
+test("locked policy continuity preserves owner-approved terms for adjustable direction", () => {
+  assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED, "true");
+  assert.ok(process.permission && !process.permission.has("net") && !process.permission.has("child") && !process.permission.has("addons"));
+  for (const cents of [500, 1500, 2000, 2001]) {
+    const a=inspect(REVERSED,"UP","SCOUT",5200,cents);
+    const c=directionCase(a,registryFixture());
+    const prior=c.priorPolicy;
+    const obs=a.book.fee.cashRisk!.roundingEvidence!;
+    const consistent = (edit:Partial<V13ApprovedLiveMoneyPolicy>, fields:CheckedRunInputs=c) => {
+      const p={...a.p,...edit};
+      const policyHash=p.policyHash=computeV13LiveMoneyPolicyHash(p);
+      const pin={...a.pin,policyId:p.id,policyHash};
+      const view={...a.locked,policy:p,pin,holdPolicyHash:policyHash,terms:{...a.locked.terms,policyId:p.id,policyHash}};
+      const record={...(fields.decision.record as object),policy:p.id,policyHash};
+      const checked={...fields,decision:{...fields.decision,record,recordDigest:digest(record)}};
+      return inspectDirectionRun(pin,view,checked,obs,tick+80);
+    };
+    assert.deepEqual(consistent({}),{scopeConsistent:true,executionAuthority:"NONE",tradingAuthorized:false,releaseAuthorized:false});
+    for(const [term,edit] of Object.entries({
+      reusedPolicyId:{id:prior.id,supersedesPolicyId:"another"},
+      unrelatedPolicy:{supersedesPolicyId:"another"},
+      oldRelease:{id:"class-v2-"+"9".repeat(40)+"-"+"6".repeat(64)},
+      skippedRevision:{version:a.p.version+1},
+      beforeApproval:{approvedAt:new Date(900)}, afterIssue:{approvedAt:new Date(c.issuedAt+1)},
+      feeSource:{feeSourceUrl:"different"}, feeFormula:{feeFormulaVersion:"different"},
+      feePolicy:{feePolicyVersion:"different"}, feeFreshness:{maxFeeEvidenceAgeMs:4900},
+      quoteFreshness:{maxQuoteAgeMs:4900}, selection:{championSelectionEvidenceHash:"c".repeat(64)},
+      selectionReview:{championSelectionReviewId:"different"},
+    })){
+      assert.throws(()=>consistent(edit),/champion_direction_policy_mismatch/,term);
+    }
+    const altered={...prior,feeSourceUrl:"wrong"};
+    assert.throws(()=>consistent({}, {...c,priorPolicy:altered}),/champion_direction_policy_mismatch/);
+    altered.policyHash=computeV13LiveMoneyPolicyHash(altered);
+    assert.throws(()=>consistent({}, {...c,priorPolicy:altered}),/champion_direction_policy_mismatch/);
+    assert.throws(()=>consistent({}, {...c,priorPolicy:undefined as never}),/champion_direction_policy_mismatch/);
+  }
+});
+
+import { approvedDirectionFromRow, approvedFromRow } from "../strata/approvedPolicyRow";
+
+test("database policy keeps the approved side, stake and revision only in its own direction scope", () => {
+  assert.equal(process.env.STRATA_OFFLINE_ORDERS_DISABLED, "true");
+  assert.ok(process.permission && !process.permission.has("net") && !process.permission.has("child"));
+  const fields = (p: V13ApprovedLiveMoneyPolicy) => Object.fromEntries(
+    Object.entries(p).map(([k, v]) => [k.replace(/[A-Z]/g, l => "_" + l.toLowerCase()), v]),
+  );
+  const prior = priorClass(owner, 500);
+  for (const additions of [{}, {champion_direction_mode:null, champion_direction_revision:null}]) {
+    const row = {...fields(prior), ...additions};
+    const old = approvedFromRow(row);
+    assert.ok(old);
+    assert.equal(computeV13LiveMoneyPolicyHash(old), prior.policyHash);
+    assert.equal(Object.hasOwn(old, "championDirectionMode"), false);
+  }
+  for (const mode of [ORIGINAL, REVERSED] as const) {
+    for (const cents of [500,1500,2000,2001]) {
+      const { p, pin } = proposed(mode, "UP", "SCOUT", 5100, 5000, cents);
+      const row = { ...fields(p), execution_account_id: pin.accountId };
+      assert.equal(approvedFromRow(row), null);
+      const decoded = approvedDirectionFromRow(row, pin);
+      assert.ok(decoded);
+      assert.equal(decoded.championDirectionMode, mode);
+      assert.equal(decoded.championDirectionRevision, pin.directionRevision);
+      assert.equal(decoded.maxEntryAllInCents, cents);
+      assert.equal(computeV13LiveMoneyPolicyHash(decoded), p.policyHash);
+      const other = mode === REVERSED ? ORIGINAL : REVERSED;
+      for (const edit of [
+        {champion_direction_mode:null}, {champion_direction_mode:other}, {champion_direction_mode:"REVERSED"},
+        {champion_direction_revision:null}, {champion_direction_revision:"7"}, {champion_direction_revision:7.1},
+        {champion_direction_revision:0}, {champion_direction_revision:2147483648}, {championDirectionMode:other},
+        {state:"REVOKED"}, {execution_account_id:"other"}, {approved_by:"other"},
+        {max_entry_all_in_cents:cents+1}, {max_daily_loss_cents:cents+1}, {fee_source_url:"changed"},
+        {max_quote_age_ms:4999}, {policy_hash:"8".repeat(64)}, {entry_time_in_force:"GTC"},
+      ]) {
+        assert.equal(approvedDirectionFromRow({...row, ...edit},pin),null);
+        assert.equal(approvedFromRow({...row,...edit}),null);
+      }
+      for (const edit of [
+        {mode:other}, {directionRevision:pin.directionRevision+1}, {stakeCents:cents+1},
+        {ownerId:"different"}, {accountId:"different"}, {policyHash:"f".repeat(64)},
+        {releaseSha:"d".repeat(40)}, {policyId:prior.id},
+      ]) assert.equal(approvedDirectionFromRow(row, {...pin,...edit}),null);
+    }
+  }
 });
