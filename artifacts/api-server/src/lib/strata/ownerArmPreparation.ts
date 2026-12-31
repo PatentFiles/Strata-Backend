@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {pool} from '@workspace/db';
 import type {UserScopePort} from '../../routes/userExecutionRouter';
 import {deployedGitSha} from './deployedGitSha';
+import {withStrikeStartAllocation} from '../strike/v4/startAllocation';
 import {withOwnerArmFence,type OwnerArmFence} from './ownerArmContext';
 import {withStrikeArmMarketReads} from '../strike/v4/armMarketReads';
 import {type ArmDatabase,armNo,UUID,HASH,requireArm,safeArmReason,beginOwnerArm,readOwnerArmOutcome,
@@ -225,8 +226,20 @@ export async function prepareOwnerArm(owner:string,body:unknown,port:UserScopePo
   }
 }
 
+// Only the explicit prepared START accepts this confirmation. The client
+// echoes an existing approved ceiling, never a requested policy amendment.
+export function parseStrikeStartAllocation(value:unknown){
+ if(!isRecord(value)||Object.keys(value).sort().join(',')!=='ceilingCents,confirmation,policyHash'||
+   value.confirmation!=='USE_SAVED_STRIKE_ALLOCATION_V1'||typeof value.policyHash!=='string'||
+   !HASH.test(value.policyHash)||!Number.isSafeInteger(value.ceilingCents)||Number(value.ceilingCents)<1)return null;
+ return Object.freeze({policyHash:value.policyHash,ceilingCents:Number(value.ceilingCents)});
+}
+
 export async function startPreparedOwner(owner:string,body:unknown,port:UserScopePort,db:ArmDatabase=pool) {
-  if(!UUID.test(owner)||!isRecord(body)||Object.keys(body).sort().join(',')!=='confirmation,requestId'||
+  const extra=isRecord(body)&&Object.hasOwn(body,'strikeAllocation');
+  const allocation=extra?parseStrikeStartAllocation(body.strikeAllocation):null;
+  if(!UUID.test(owner)||!isRecord(body)||(extra&&!allocation)||
+    Object.keys(body).sort().join(',')!==(extra?'confirmation,requestId,strikeAllocation':'confirmation,requestId')||
     body.confirmation!==OWNER_START_CONFIRM||!UUID.test(String(body.requestId)))return armNo('owner_start_explicit_prepared_consent_required');
   let fence:OwnerArmFence|undefined;
   try {
@@ -238,7 +251,8 @@ export async function startPreparedOwner(owner:string,body:unknown,port:UserScop
       // risk, current market, release and atomic worker-lease checks.
       const cash=await port.reconcileCash(owner,{confirmation:'RECORD_OWNED_SUBACCOUNT_CASH'});
       requireArm(cash.ok,cash.reason);
-      const result=await port.control(owner,'START');
+      const run=()=>port.control(owner,'START');
+      const result=allocation?await withStrikeStartAllocation(allocation,run):await run();
       requireArm(result.ok,result.reason??'owner_start_not_confirmed');
       await finishPreparedStart(activeFence,db);
       return {...result,version:'OWNER_START_V1' as const,requestId:activeFence.requestId};

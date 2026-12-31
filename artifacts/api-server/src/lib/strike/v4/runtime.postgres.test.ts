@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { StrikeHistoryReadError } from "./ownedExchange";
+import { personalAccountSnapshot } from "../../strata/personalExchangeRead";
 import { randomUUID } from "node:crypto";
 import test, { after, type TestContext } from "node:test";
 import { pool } from "@workspace/db";
@@ -12,7 +14,10 @@ import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgre
 import { applyAckAbsentRecovery, previewAckAbsentRecovery } from "./historicalRecovery";
 import { digest, PARAMETER_HASH } from "./spec";
 import { runStrikeWorkerCycle, startStrikeWorker, stopStrikeWorker, type StrikeWorkerHost } from "./worker";
-import { createStrikeOwnerSession,stopStrikeWhenStakeExhausted,finalizeStoppedStrikeSession,recoverStartedStrikeSessions,strikeEntriesBlocked } from "./ownerSession";
+import { withStrikeStartAllocation } from "./startAllocation";
+import { withOwnerArmFence } from "../../strata/ownerArmContext";
+import { parseStrikeStartAllocation } from "../../strata/ownerArmPreparation";
+import { strikeScheduledAccounts,createStrikeOwnerSession,stopStrikeWhenStakeExhausted,finalizeStoppedStrikeSession,recoverStartedStrikeSessions,strikeEntriesBlocked } from "./ownerSession";
 import { settledTradingBalanceJoinSql, settledTradingBalanceProjection } from "../../strata/settledTradingBalance";
 import { createProductionStrikeHost } from "./productionHost";
 import { ingestStrikeLiveBrti, resetStrikeLiveBrtiBuffer } from "./liveBrtiBuffer";
@@ -421,6 +426,14 @@ test("authorized worker ingests, cycles, recovers and settles without a second s
   await runStrikeWorkerCycle(host);
   phase = "settle";
   exchange.now += 1;
+  const failedRead=await runStrikeWorkerCycle({...host,settle:async()=>{
+    throw new StrikeHistoryReadError("personal_exchange_history_unreconciled",{
+      version:1,stage:"settlement_both_sides_open",orderRows:3,fillRows:3,positionRows:0,settlementRows:1});
+  }});
+  assert.equal(failedRead.reason,"SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE");
+  assert.equal(failedRead.ordersSubmitted,0);
+  assert.equal(exchange.posts.length,1);
+  exchange.now+=1;
   const settled = await runStrikeWorkerCycle(host);
   assert.equal(settled.reason, "SETTLED");
   assert.equal((await pool.query("SELECT coalesce(sum(quantity_hundredths),0)::text AS quantity FROM v13_production_position WHERE account_id='strike-account'")).rows[0].quantity, "0");
@@ -611,7 +624,7 @@ test("running STRIKE worker persists PASS and BLOCKED history even with zero ord
   const rows = (await pool.query(`SELECT outcome, reason_code, strategy_version, facts->>'botId' AS bot_id, facts->>'previousBuffer' AS previous_buffer
     FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
   assert.ok(rows.length >= 5);
-  assert.ok(rows.every(row => row.strategy_version === "4.5.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
+  assert.ok(rows.every(row => row.strategy_version === "4.6.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
   assert.ok(rows.some(row => row.reason_code !== "no_intent"));
   assert.ok(rows.some(row => row.reason_code === "brti_unavailable" && row.outcome === "BLOCKED"));
   assert.ok(rows.some(row => row.reason_code === "book_unavailable"));
@@ -2149,4 +2162,87 @@ test("a larger qualifying size retains its full exit reserve through native reco
   assert.equal(result.reconciled, true);
   assert.equal(exchange.posts.length, 1);
   assert.equal((await custody.ledger.readAccount()).reserved_micros, "274000");
+});
+test("signed gross settlement after a round trip releases only residual custody once",async()=>{
+ await seed();
+ const x=fixture(),fees=x.costs.fees,venue=new FixtureExchange(fees);
+ const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+ const template=evaluate(x,implementation).intent!;
+ let parent:string|null=null;
+ for(const [action,contracts,priceMicros] of [["BUY",2,640000],["SELL",2,690000],["BUY",11,460000]] as const){
+  venue.now+=100;
+  const intent={...template,action,side:"NO" as const,priceMicros,centicontracts:100*contracts,
+   decisionDigest:digest([action,contracts]),decisionAtMs:venue.now,expiresAtMs:venue.now+1};
+  const prepared=await custody.prepare(scope,intent,fees,action==="SELL"?parent:null,venue.now);
+  parent=prepared.id;
+  await custody.markDispatched(prepared.id,venue.now);
+  await venue.submit(prepared.request,async()=>{});
+  await custody.reconcile(await venue.snapshot(),venue.now);
+  assert.equal((await custody.ledger.readAccount()).blocked_reason,null);
+ }
+ const before=await custody.ledger.readAccount();
+ const basis=(await custody.held())!.basis_micros;
+ assert.ok(BigInt(before.reserved_micros)>0n);
+ const money=(n:number)=>(n/1e6).toFixed(6);
+ const history=personalAccountSnapshot(identity,{
+  ok:true,historicalCoverageComplete:true,cashMicros:String(venue.cash),observedAtMs:closeMs+10000,positions:[],
+  orders:venue.orders.map(({request:r,orderId,filledHundredths})=>({
+   order_id:orderId,client_order_id:r.clientOrderId,ticker:r.market,status:"executed",
+   book_side:r.action==="BUY"?"ask":"bid",reduce_only:r.reduceOnly,
+   initial_count_fp:(Number(filledHundredths)/100).toFixed(2),fill_count_fp:(Number(filledHundredths)/100).toFixed(2),
+   yes_price_dollars:money(1000000-r.limitMicros)})),
+  fills:venue.fills.map(r=>({order_id:r.orderId,trade_id:r.id,ticker:r.market,
+   count_fp:(Number(r.quantityHundredths)/100).toFixed(2),fee_cost:money(Number(r.feeMicros)),
+   yes_price_dollars:money(1000000-r.priceMicros),no_price_dollars:money(r.priceMicros),
+   created_time:new Date(r.occurredAtMs).toISOString()})),
+  settlements:[{ticker,market_result:"yes",settled_time:new Date(closeMs+7000).toISOString(),
+   yes_count_fp:"2.00",no_count_fp:"13.00",revenue:0,
+   fee_cost:money(venue.fills.reduce((a,r)=>a+Number(r.feeMicros),0))}],
+ },venue.posts);
+ assert.ok("identity" in history);
+ assert.equal(history.settlements[0]!.quantityHundredths,"1100");
+ for(let i=0;i<2;i++){
+  await custody.reconcile(history,history.observedAtMs);
+  const account=await custody.ledger.readAccount();
+  assert.equal(account.blocked_reason,null);
+  assert.equal(account.cash_micros,before.cash_micros);
+  assert.equal(account.reserved_micros,"0");
+  assert.equal(await custody.held(),undefined);
+  const events=await pool.query("SELECT pnl_micros FROM v13_production_event WHERE account_id='strike-account' AND pnl_micros=$1",[String(-BigInt(basis))]);
+  assert.equal(events.rowCount,1);
+ }
+});
+test("saved allocation requires a matching one-use START and never persists on a restored lease",async()=>{
+ await seed(725);
+ await seedOwnerLease(false);
+ const session=createStrikeOwnerSession(pool);
+ const userId="11111111-1111-4111-8111-111111111111",accountId="strike-account";
+ const confirmation="USE_SAVED_STRIKE_ALLOCATION_V1",policyHash=scope.policyHash;
+ const chosen={confirmation,policyHash,ceilingCents:725};
+ for(const bad of [null,{},false,{...chosen,ceilingCents:0},{...chosen,ceilingCents:72.5},
+   {...chosen,ceilingCents:"725"},{...chosen,confirmed:true},{...chosen,confirmation:"use"},{...chosen,policyHash:"a"}]){
+  assert.equal(parseStrikeStartAllocation(bad),null);
+ }
+ const optIn=parseStrikeStartAllocation(chosen)!;
+ const fence={ownerId:userId,accountId,epoch:"1",phase:"STARTING" as const,requestId:randomUUID(),sha:"d".repeat(40),
+   strikeAllocation:optIn};
+ const start=()=>session.start({userId,accountId,action:"START"});
+ const attempt=({strikeAllocation,...active}:Omit<typeof fence,"phase">&{phase:"PREPARING"|"STARTING"})=>
+   withOwnerArmFence(active,()=>withStrikeStartAllocation(strikeAllocation,start));
+ const scheduled=()=>strikeScheduledAccounts().find(t=>t.accountId===accountId);
+ try{
+  assert.equal((await withStrikeStartAllocation(optIn,start)).ok,false);
+  for(const changed of [{...fence,ownerId:randomUUID()},{...fence,accountId:"other"},{...fence,phase:"PREPARING" as const},
+    {...fence,strikeAllocation:{...optIn,ceilingCents:726}},{...fence,strikeAllocation:{...optIn,policyHash:digest("other")}}]){
+    assert.equal((await attempt(changed)).ok,false);
+    assert.equal(scheduled(),undefined);
+  }
+  assert.equal((await attempt(fence)).ok,true);
+  assert.deepEqual(scheduled()?.strikeAllocation,optIn);
+  assert.equal((await attempt(fence)).ok,false);
+  await session.quiesce?.();
+  await recoverStartedStrikeSessions(pool);
+  assert.equal(scheduled()?.strikeAllocation,undefined);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM v13_production_intent")).rows[0].n,0);
+ }finally{await session.quiesce?.();}
 });

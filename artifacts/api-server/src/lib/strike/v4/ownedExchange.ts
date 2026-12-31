@@ -1,7 +1,9 @@
 import { constants, createPrivateKey, createSign } from "node:crypto";
 import type { Pool } from "@workspace/db";
 import { dedicatedSignerFingerprint } from "../../strata/commissioning";
-import {historyMappingDiagnostic,type HistoryMappingDiagnostic} from "../../strata/personalHistoryMappingDiagnostic";
+import { StrikeHistoryReadError } from "./historyReadError";
+export { StrikeHistoryReadError, strikeHistoryFailureFacts } from "./historyReadError";
+import {historyMappingDiagnostic} from "../../strata/personalHistoryMappingDiagnostic";
 import { personalAccountSnapshot, readOwnedKalshiFeeds } from "../../strata/personalExchangeRead";
 import { encodeProductionOrder } from "../../v13-production/transport";
 import { readKalshiV2OrderAcknowledgment } from "../../v13-production/postAcknowledgment";
@@ -13,16 +15,6 @@ const ORDER_PATH = "/trade-api/v2/portfolio/events/orders";
 const HOST = "https://external-api.kalshi.com";
 
 type Credentials = { keyId: string; privateKey: string };
-/** Fixed categories only: never include provider bodies or signing material. */
-export class StrikeHistoryReadError extends Error {
-  constructor(reason:string,readonly diagnostic:HistoryMappingDiagnostic|null){super(reason);}
-}
-export function strikeHistoryFailureFacts(error:unknown):Record<string,number|string|boolean|null>{
- const d=error instanceof StrikeHistoryReadError?error.diagnostic:null;
- return d?{historyMappingStage:d.stage,historyOrderRows:d.orderRows,historyFillRows:d.fillRows,
-  historyPositionRows:d.positionRows,historySettlementRows:d.settlementRows}:{};
-}
-
 function parseSecret(secret: unknown): Credentials | null {
   if (typeof secret !== "string" || !secret) return null;
   try {

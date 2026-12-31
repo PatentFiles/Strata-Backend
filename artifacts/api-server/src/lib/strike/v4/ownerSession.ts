@@ -6,9 +6,12 @@ import {approvedStrikeStakeMicros,stakeFloorReached} from "./stakeBudget";
 import { unresolvedEconomicExposureSQL } from "../../strata/economicExitDischargeScope";
 import { lockStopAccount, readStopExposure } from "../../strata/stopExposure";
 import { RELEASE_LEASE_SQL } from "../../strata/accountScopedExecution";
+import { strikeStartAllocation, type StartAllocation } from "./startAllocation";
+import { ownerArmFence } from "../../strata/ownerArmContext";
 import { STRIKE_FILL_HISTORY_HOLD } from "./fillHistoryRecovery";
 
-type Started = { ownerId: string; accountId: string; stoppingEntries: boolean };
+type Started = { ownerId: string; accountId: string; stoppingEntries: boolean;
+  strikeAllocation?: StartAllocation };
 
 const started = new Map<string, Started>();
 let loop: Promise<void> | null = null;
@@ -29,7 +32,7 @@ function key(owner: string, account: string) {
 async function selectedStrike(pool: Pool, owner: string, account: string) {
   const rows = (await pool.query(`SELECT s.bot_id, a.execution_enabled, a.kill_switch, a.blocked_reason,
       a.cash_micros::text, a.reserved_micros::text,
-      p.max_entry_stake_cents, p.max_entry_all_in_cents
+      p.policy_hash,p.max_entry_stake_cents, p.max_entry_all_in_cents
     FROM public.v13_production_account a
     JOIN public.v13_live_money_policy p ON p.id=a.policy_id
       AND p.state='APPROVED'
@@ -112,12 +115,18 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
       if (input.action !== "START") return { ok: false, reason: "bot_runtime_action_invalid", workerStarted: false };
       if (started.get(key(input.userId, input.accountId))?.stoppingEntries)
         return { ok: false, reason: "strike_stop_reconciliation_pending", workerStarted: false };
+      const fence=ownerArmFence(), optIn=strikeStartAllocation();
+      if(optIn&&(!fence||fence.phase!=="STARTING"||fence.ownerId!==input.userId||
+          fence.accountId!==input.accountId||started.has(key(input.userId,input.accountId))))
+        return {ok:false,reason:"strike_allocation_changed",workerStarted:false};
       const row = await selectedStrike(pool, input.userId, input.accountId);
       if (!row) return { ok: false, reason: "strike_account_scope_unverified", workerStarted: false };
       if (row.bot_id !== STRIKE_WARREN_BOT) return { ok: false, reason: "strike_selection_required", workerStarted: false };
       if (!strikeExecutionAuthorized(env)) return { ok: false, reason: "STRIKE_LIVE_DISABLED", workerStarted: false };
       try {
         const stake = approvedStrikeStakeMicros(row.max_entry_stake_cents,row.max_entry_all_in_cents);
+        if(optIn&&(row.policy_hash!==optIn.policyHash||BigInt(stake)!==BigInt(optIn.ceilingCents)*10000n))
+          return {ok:false,reason:"strike_allocation_changed",workerStarted:false};
         if (BigInt(String(row.cash_micros))-BigInt(String(row.reserved_micros))<BigInt(stake))
           return {ok:false,reason:"STRIKE_STAKE_EXHAUSTED_CHANGE_STAKE_OR_FUND",workerStarted:false};
       } catch {
@@ -130,7 +139,8 @@ export function createStrikeOwnerSession(pool: Pool, env: NodeJS.ProcessEnv = pr
         SET state='owned', arm_requested=true, account_kill=false, released_at=NULL, heartbeat_at=clock_timestamp()
         WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND account_kill=false`, [input.accountId, input.userId]);
       if (leased.rowCount !== 1) return { ok: false, reason: "strike_lease_unavailable", workerStarted: false };
-      started.set(key(input.userId, input.accountId), { ownerId: input.userId, accountId: input.accountId, stoppingEntries: false });
+      started.set(key(input.userId, input.accountId), { ownerId: input.userId, accountId: input.accountId, stoppingEntries: false,
+        ...(optIn?{strikeAllocation:optIn}:{}) });
       // START schedules evaluation only. The independent BRTI buffer is retained.
       await ensureLoop(pool, env);
       const worker = await loadWorker();

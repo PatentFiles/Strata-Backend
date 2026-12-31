@@ -5,6 +5,7 @@ import { evaluate, type Snapshot } from "./engine";
 import { PostgresStrikeCustody, type StrikeEconomicEvidence } from "./postgresCustody";
 import { recoverStrikePostgresDispatch, runStrikePostgresCycle } from "./postgresRuntime";
 import { intelligence } from "./market";
+import { StrikeHistoryReadError, strikeHistoryFailureFacts } from "./historyReadError";
 import { strikeRiskClockRefusalFacts } from "./riskClock";
 import {stakeFloorReached} from "./stakeBudget";
 import {
@@ -252,12 +253,21 @@ export async function runStrikeWorkerCycle(host: StrikeWorkerHost, env: NodeJS.P
       continue;
     }
     if (observation.marketFinal) {
-      reason = await host.settle(account, custody, observation);
+      let facts: Record<string, number|string|boolean|null> | undefined;
+      try {
+        reason = await host.settle(account, custody, observation);
+      } catch (error) {
+        // Route a refused signed snapshot through the same bounded recovery
+        // path as the next account read. Keep real ledger errors visible.
+        if (!(error instanceof StrikeHistoryReadError)) throw error;
+        reason = "SIGNED_ACCOUNT_EVIDENCE_UNAVAILABLE";
+        facts = {...strikeHistoryFailureFacts(error), refusalStage:"SETTLEMENT"};
+      }
       await record(account, {
         nowMs: host.now(), reason, market: observation.settlementTarget?.market ?? observation.snapshot?.market.settlement.market ?? null,
         intentId: observation.settlementTarget?.intentId,
         snapshot: observation.snapshot, phase: reason === "SETTLED" ? "EVALUATING" : "RECOVERING",
-        evaluated: reason === "SETTLED", env, settlementStatus: reason,
+        evaluated: reason === "SETTLED", env, settlementStatus: reason, facts,
       });
       continue;
     }
