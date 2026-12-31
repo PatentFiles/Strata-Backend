@@ -75,3 +75,56 @@ test("underfilled sample or poor calibration cannot be substituted by 85% raw ac
  const m=model();m.holdout.calibrated.expectedCalibrationError=0.4;
  assert.equal(assessV5ReleaseQualification({calibration:m,completedTrades:finished(),evidenceObservedAtMs:at}).admitted,false);
 });
+
+import {generateKeyPairSync,sign,createHash} from "node:crypto";
+import {buildRelease,publishReviewedRelease,type Review} from "./releasePublisher";
+import {verifiedRelease,manifestBytes,type ReleaseRow} from "./modelRelease";
+import {REBOUND} from "./confirmedRebound";
+
+function reviewFixture():Review {
+ const h=(i:number)=>createHash("sha256").update(String(i)).digest("hex");
+ const scope={ownerId:"11223344-1122-4111-8111-111111111111",accountId:"fixture",
+   policyHash:h(-5),releaseSha:"a".repeat(40)};
+ const window=(i:number)=>({ticker:"KXBTC15M-EXAMPLE-"+i,closeMs:at-(500-i)*900000,
+   observedAtMs:at-(500-i)*900000-58_900});
+ return {...scope,feeScheduleDigest:digest,issuedMs:at,evidenceMs:at-1000,expiresMs:at+3600000,
+   samples:Array.from({length:400},(_,i)=>({...window(i),actualYes:i%2===0,
+     rawYesProbability:0.5,observationDigest:h(4*i),outcomeReceiptDigest:h(4*i+1)})),
+   trades:finished(100,.7).map((r,i)=>({...r,...window(400+i),accountId:scope.accountId,
+     ownerId:scope.ownerId,rule:REBOUND.id,cashLedgerDigest:h(4*i+2),settlementReceiptDigest:h(4*i+3)})),
+   taker:{verified:true,observedAtMs:at-1500,fillProbabilityPpm:850000,
+     adverseMicrosPerContract:5000,latencyMicrosPerContract:1000,nonFillCostMicrosPerOrder:0}};
+}
+test("independent signed review binds policy, deployment, weights, fees, expiry and account",async()=>{
+ const input=reviewFixture();
+ const {manifest:m,calibration:c,report:r}=buildRelease(input);
+ const pair=generateKeyPairSync("ed25519");
+ const prior=process.env.STRATA_V5_REVIEW_PUBLIC_KEY;
+ try {
+  process.env.STRATA_V5_REVIEW_PUBLIC_KEY=pair.publicKey.export({type:"spki",format:"der"}).toString("base64");
+  const row:ReleaseRow={execution_account_id:m.accountId,owner_user_id:m.ownerId,release_sha:m.releaseSha,
+    bot_parameter_hash:m.parameterHash,calibration_artifact:c,calibration_input_digest:c.inputDigest,
+    qualification_report:r,qualification_digest:r.evidenceDigest,signed_manifest:m,
+    reviewer_signature:sign(null,manifestBytes(m),pair.privateKey).toString("base64"),admitted:true,
+    authorized_at:new Date(m.issuedMs),expires_at:new Date(m.expiresMs),model_evidence_observed_at:new Date(m.evidenceMs)};
+  assert.ok(verifiedRelease(row,input,at));
+  for(const patch of [{accountId:"other"},{ownerId:"other"},{policyHash:"b".repeat(64)},{releaseSha:"c".repeat(40)}])
+    assert.equal(verifiedRelease(row,{...input,...patch},at),null);
+  assert.equal(verifiedRelease(row,input,m.expiresMs),null);
+  assert.equal(verifiedRelease(row,input,at-1),null);
+  assert.equal(verifiedRelease({...row,calibration_artifact:{...c,slope:c.slope+1}},input,at),null);
+  assert.equal(verifiedRelease({...row,qualification_report:{...r,actualTotalFeesMicros:"0"}},input,at),null);
+  assert.equal(verifiedRelease({...row,reviewer_signature:""},input,at),null);
+  await assert.rejects(publishReviewedRelease({query:()=>assert.fail("must not write")} as never,input,"invalid"),/signature/);
+ }finally{
+  if(prior===undefined)delete process.env.STRATA_V5_REVIEW_PUBLIC_KEY;else process.env.STRATA_V5_REVIEW_PUBLIC_KEY=prior;
+ }
+});
+test("training rejects duplicate sources, overlap, missing fills and historical substitutes",()=>{
+ const x=reviewFixture();
+ assert.throws(()=>buildRelease({...x,trades:[]}),/INSUFFICIENT/);
+ assert.throws(()=>buildRelease({...x,samples:[...x.samples,x.samples[0]!]}),/duplicate/);
+ for(const patch of [{accountId:"elsewhere"},{rule:"other"},{closedWin:false},
+   {observedAtMs:x.trades[0]!.closeMs-57000},{ticker:x.samples[0]!.ticker}])
+   assert.throws(()=>buildRelease({...x,trades:[{...x.trades[0]!,...patch},...x.trades.slice(1)]}),/v5_release/);
+});

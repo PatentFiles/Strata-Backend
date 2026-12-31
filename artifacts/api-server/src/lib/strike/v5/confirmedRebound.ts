@@ -4,9 +4,10 @@
  * One evaluation per ticker. Prices in integer microdollars.
  */
 export const REBOUND = Object.freeze({
-  id: "strike-v5-confirmed-up-rebound-1",
+  id: "strike-v5-confirmed-up-rebound-2",
   executionAuthority: "NONE",
-  entryDelayMs: 3_000,
+  entryDelayMs: 1_000,
+  maxContracts: 50,
   maxBookAgeMs: 1_000,
   maxSlippageMicros: 5_000,
   maxAskMicros: 100_000,

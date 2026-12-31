@@ -1,6 +1,13 @@
+import type { Exchange, Identity } from "../../v13-production/types";
+type ReversalExchange = Pick<Exchange, "submit"> & { readonly mode:"LIVE"; readonly identity:Identity };
+import { REBOUND } from "./confirmedRebound";
+import { deployedGitSha } from "../../strata/deployedGitSha";
+import { unresolvedEconomicExposureSQL } from "../../strata/economicExitDischargeScope";
+import { releaseQuery, verifiedRelease, liveV5Enabled, type ReleaseRow } from "./modelRelease";
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "@workspace/db";
-import { cashReservation, verifyFees } from "../../warren-value/v3/fees";
+import { cashReservation } from "../v4/cashReservation";
+import { verifyFees } from "../../warren-value/v3/fees";
 import { digest } from "../../warren-value/v3/spec";
 import { ProductionLedger, type Account } from "../../v13-production/ledger";
 import type { Request, Snapshot as AccountSnapshot } from "../../v13-production/types";
@@ -52,13 +59,17 @@ export class PostgresV5Custody {
       [this.accountId,this.ownerId])).rows;
     if(opts.mustArm&&(w.length!==1||w[0].state!=="owned"||
       w[0].arm_requested!==true||w[0].account_kill!==false||
-      !Number.isSafeInteger(Number(w[0].fencing_token))||
+      !Number.isSafeInteger(Number(w[0].fencing_token))||Number(w[0].fencing_token)<1||
+      !Number.isFinite(new Date(w[0].heartbeat_at).getTime())||
+      new Date(w[0].heartbeat_at).getTime()>this.now()+1000||
       this.now()-new Date(w[0].heartbeat_at).getTime()>15_000))
       throw Error("v5_owner_lease_unverified");
     // A model release can only be written by an independent privileged
     // reviewer, NEVER by the ordinary restricted API runtime role.
-    const release=(await tx.query("SELECT calibration_artifact,calibration_input_digest,qualification_report,qualification_digest,admitted,bot_parameter_hash,model_evidence_observed_at,expires_at FROM private.strata_warren_v5_model_release WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND release_sha=$3 FOR SHARE",
-      [this.accountId,this.ownerId,this.releaseSha])).rows;
+    const release=(await tx.query(releaseQuery,
+      [this.accountId,this.ownerId,WARREN_V5_PARAMETER_HASH,this.releaseSha])).rows;
+    const receipt=verifiedRelease(release[0] as ReleaseRow,this,this.now());
+    if(process.env.NODE_ENV==="production" && !receipt)throw Error("v5_signed_release_required");
     if(release.length!==1||release[0].admitted!==true||
       release[0].bot_parameter_hash!==WARREN_V5_PARAMETER_HASH||
       !HASH.test(String(release[0].qualification_digest))||
@@ -80,7 +91,7 @@ export class PostgresV5Custody {
     if(opts.modelDigest&&model.inputDigest!==opts.modelDigest)
       throw Error("v5_calibration_digest_mismatch");
     return {stake:approvedStrikeStakeMicros(p[0].max_entry_stake_cents,p[0].max_entry_all_in_cents),
-      model,workerFence:Number(w[0]?.fencing_token??0)};
+      model,receipt,workerFence:Number(w[0]?.fencing_token??0)};
   }
   /** STOP/KILL cancels must remain possible even if the original model or
    * execution lease expires. An account BLOCK does not authorize new buys,
@@ -90,6 +101,10 @@ export class PostgresV5Custody {
       String(a.subaccount)!=="1"||String(a.exchange_index)!=="2"||
       !/^[a-f0-9]{64}$/.test(a.key_fingerprint))
       throw Error("v5_cancel_account_scope_invalid");
+  }
+  private reconciled(a:Account) {
+    const age=this.now()-(a.reconciled_at?.getTime()??0);
+    return age>=0 && age<=15_000 && HASH.test(String(a.evidence_digest));
   }
   async prepare(snapshot:V5Input):Promise<V5PrepareResult> {
     const decision=planV5(snapshot);
@@ -111,8 +126,17 @@ export class PostgresV5Custody {
     const id=candidate.request.clientOrderId.slice(5);
     if(!UUID.test(id))throw Error("v5_original_wire_id_invalid");
     return this.ledger.transaction(async(tx,a)=>{
-      const {stake,model,workerFence}=await this.fencedOwner(tx,a,
+      const {stake,model,workerFence,receipt}=await this.fencedOwner(tx,a,
         {mustArm:true,modelDigest:snapshot.calibration.inputDigest});
+      if (snapshot.reversal || process.env.NODE_ENV==="production") {
+        if (!receipt || receipt.manifest.feeScheduleDigest!==a.fee_artifact_digest || !snapshot.reversal || !liveV5Enabled() || this.releaseSha!==deployedGitSha() ||
+            digest(snapshot.taker)!==digest(receipt.manifest.taker) ||
+            snapshot.cashMicros!==String(a.cash_micros) || BigInt(a.reserved_micros)!==0n ||
+            BigInt(a.cash_micros)<BigInt(stake) || snapshot.stakeLimitMicros!==stake ||
+            !this.reconciled(a) || decision.action!=="BUY_IOC" || decision.side!=="YES" ||
+            planV5({...snapshot,nowMs:this.now()}).action!=="BUY_IOC")
+          throw Error("v5_reversal_authority_changed");
+      }
       if(digest(snapshot.calibration)!==digest(model)||workerFence<1)
         throw Error("v5_calibration_not_original");
       if(a.fee_artifact_digest!==snapshot.fees.scheduleDigest)
@@ -121,7 +145,7 @@ export class PostgresV5Custody {
         reserved>BigInt(snapshot.allocationRemainingMicros)||
         reserved>BigInt(a.cash_micros)-BigInt(a.reserved_micros))
         throw Error("v5_stake_or_cash_insufficient");
-      const prior=(await tx.query("SELECT id FROM v13_production_intent WHERE account_id=$1 AND (terminal IS NOT TRUE OR reserved_micros<>0) LIMIT 1",
+      const prior=(await tx.query("SELECT id FROM v13_production_intent i WHERE i.account_id=$1 AND (i.terminal IS NOT TRUE OR i.reserved_micros<>0) "+unresolvedEconomicExposureSQL("i.account_id","i.client_order_id","i.kind")+" LIMIT 1",
         [this.accountId])).rows;
       const held=(await tx.query("SELECT id FROM v13_production_position WHERE account_id=$1 AND quantity_hundredths>0 LIMIT 1",
         [this.accountId])).rows;
@@ -131,7 +155,7 @@ export class PostgresV5Custody {
       const sourceId=randomUUID();
       const horizon=Math.round((snapshot.closeMs-snapshot.nowMs)/1000);
       if(horizon<5||horizon>850)throw Error("v5_source_horizon_invalid");
-      const original={strategy:WARREN_V5_BOT_ID,version:WARREN_V5_VERSION,
+      const original={...(snapshot.reversal?{reversal:snapshot.reversal}:{}),strategy:WARREN_V5_BOT_ID,version:WARREN_V5_VERSION,
         market:snapshot.market,observedAtMs:snapshot.nowMs,closeMs:snapshot.closeMs,
         yes:snapshot.yes,no:snapshot.no,modelProbability:snapshot.rawYesProbability,
         uncertainty:snapshot.modelUncertainty,bookObservedAtMs:snapshot.bookObservedAtMs,
@@ -155,6 +179,7 @@ export class PostgresV5Custody {
       };
       const evidence={strategyId:WARREN_V5_BOT_ID,version:WARREN_V5_VERSION,
         parameterHash:WARREN_V5_PARAMETER_HASH,workerFence,
+        ...(snapshot.reversal?{fundedRule:REBOUND.id,releaseDigest:receipt!.releaseDigest}:{}),
         implementationDigest:candidate.implementationDigest,
         sourceId,sourceDigest,modelInputDigest:snapshot.calibration.inputDigest,
         feeTermsDigest:snapshot.fees.termsDigest,
@@ -162,7 +187,7 @@ export class PostgresV5Custody {
           quantityHundredths:String(qty),priceMicros:price,
           mode,expectedNetMicros:decision.expectedNetMicros,savedStakeMicros:stake},
         source:{evaluated_at:new Date(snapshot.nowMs).toISOString(),bot_strategy_id:WARREN_V5_BOT_ID},
-        policy:{maxQuoteAgeMs:3000}};
+        policy:{maxQuoteAgeMs:snapshot.reversal?REBOUND.maxBookAgeMs:3000}};
       const crossing=snapshot.market+":v5:"+candidate.implementationDigest.slice(0,24);
       const capability=digest({id,request,decision:evidence,policyHash:this.policyHash,
         fee:snapshot.fees.termsDigest});
@@ -213,6 +238,91 @@ export class PostgresV5Custody {
       return {intentId,clientOrderId:String(i.client_order_id),
         request:i.request as Request,claimed:true as const};
     });
+  }
+
+  /** ONLY production entry point. Persist a one-shot claim before networking.
+   * A caller cannot submit a stored ID or supply a replacement order body. */
+  async executeReversal(input:V5Input,exchange:ReversalExchange,fence:number,stopped:()=>boolean) {
+    const snapshot=structuredClone(input);
+    if (!liveV5Enabled() || deployedGitSha()!==this.releaseSha || !snapshot.reversal ||
+        exchange.mode!=="LIVE" || exchange.identity.subaccount!==1 || exchange.identity.exchangeIndex!==2 ||
+        stopped()) throw Error("v5_live_reversal_disabled");
+    const prepared=await this.prepare(snapshot);
+    if (stopped()) throw Error("v5_stopped_before_claim");
+    const claim=await this.claimSubmit(prepared.id);
+    let admitted=false;
+    try {
+      return await this.ledger.transaction(async(tx,a)=>{
+        const i=(await tx.query(`SELECT i.*,s.original_evidence,s.evidence_digest AS source_digest
+          FROM v13_production_intent i JOIN private.strata_warren_v5_live_source s
+            ON s.id=i.v5_source_id AND s.execution_account_id=i.account_id AND s.market_ticker=i.market
+          WHERE i.id=$1 AND i.account_id=$2 AND s.owner_user_id=$3 FOR UPDATE OF i`,
+          [prepared.id,a.id,this.ownerId])).rows[0];
+        if (!i || i.state!=="DISPATCHED" || i.terminal || i.exchange_order_id || i.cancel_attempted ||
+            BigInt(i.filled_hundredths)!==0n || i.v5_source_id!==prepared.sourceId ||
+            i.source_digest!==digest(i.original_evidence) || i.source_digest!==i.decision.sourceDigest ||
+            i.decision.fundedRule!==REBOUND.id || i.decision.workerFence!==fence ||
+            i.decision.implementationDigest!==prepared.v5DecisionDigest ||
+            i.client_order_id!==claim.clientOrderId || digest(i.request)!==digest(prepared.request) ||
+            i.request.action!=="BUY" || i.request.side!=="YES" || i.request.timeInForce!=="IOC" ||
+            i.fee_fingerprint!==snapshot.fees.termsDigest || i.policy_hash!==this.policyHash ||
+            i.capability_digest!==digest({id:i.id,request:i.request,decision:i.decision,
+              policyHash:i.policy_hash,fee:i.fee_fingerprint})) throw Error("v5_claim_changed");
+        const release=await this.fencedOwner(tx,a,{mustArm:true,modelDigest:snapshot.calibration.inputDigest});
+        const finalCheck=async()=>{
+          if(admitted || stopped() || !liveV5Enabled() || deployedGitSha()!==this.releaseSha ||
+             !this.reconciled(a) || !release.receipt || release.receipt.releaseDigest!==i.decision.releaseDigest ||
+             release.receipt.manifest.expiresMs<=this.now() || release.workerFence!==fence ||
+             a.key_fingerprint!==exchange.identity.keyFingerprint || a.fee_artifact_digest!==snapshot.fees.scheduleDigest ||
+             String(a.reserved_micros)!==prepared.reservedMicros || String(i.reserved_micros)!==prepared.reservedMicros ||
+             BigInt(a.cash_micros)<BigInt(release.stake) || release.stake!==snapshot.stakeLimitMicros ||
+             BigInt(prepared.reservedMicros)>BigInt(release.stake)) throw Error("v5_wire_proof_changed");
+          const next=planV5({...snapshot,nowMs:this.now()});
+          if (next.action!=="BUY_IOC" || next.side!=="YES" || next.priceMicros!==prepared.request.limitMicros ||
+              next.quantityContracts!==prepared.request.contracts) throw Error("v5_reversal_expired");
+          admitted=true;
+        };
+        const ack=await exchange.submit(prepared.request,finalCheck);
+        if(!admitted) throw Error("v5_final_check_not_run");
+        await tx.query("UPDATE v13_production_intent SET state='UNKNOWN',exchange_order_id=$3 WHERE id=$1 AND account_id=$2",
+          [i.id,a.id,ack.orderId??null]);
+        await this.ledger.observe(tx,"POST_ATTEMPT",{id:i.id,clientOrderId:claim.clientOrderId,
+          outcome:"GET_RECONCILIATION_REQUIRED"});
+        await this.ledger.persist(tx,a);
+        return {submitted:true,needsReconciliation:true};
+      });
+    } catch {
+      if (admitted) {
+        // A network error or ambiguous commit can never authorize a retry.
+        await this.recordSubmitOutcome(prepared.id,{acknowledgedOrderId:null,reason:"UNKNOWN"});
+        return {submitted:true,needsReconciliation:true};
+      }
+      // Only this invocation owns the unique claim, and the real transport
+      // cannot write before its callback returns. Never use this for a restart.
+      return this.ledger.transaction(async(tx,a)=>{
+        this.verifyCancelOwner(a);
+        const row=(await tx.query(`SELECT * FROM v13_production_intent i
+          WHERE i.id=$1 AND i.account_id=$2 AND state='DISPATCHED' AND NOT terminal
+          AND exchange_order_id IS NULL AND filled_hundredths=0 AND NOT cancel_attempted
+          AND NOT EXISTS(SELECT 1 FROM v13_production_event WHERE intent_id=i.id)
+          AND NOT EXISTS(SELECT 1 FROM v13_production_observation WHERE account_id=i.account_id
+            AND payload->>'id'=i.id::text AND kind IN ('POST_ATTEMPT','POST_UNCERTAIN','PROVEN_NOT_POSTED'))
+          FOR UPDATE`,[prepared.id,a.id])).rows[0];
+        if(!row || row.client_order_id!==claim.clientOrderId || row.v5_source_id!==prepared.sourceId ||
+           row.decision?.implementationDigest!==prepared.v5DecisionDigest ||
+           row.capability_digest!==digest({id:row.id,request:row.request,decision:row.decision,
+             policyHash:row.policy_hash,fee:row.fee_fingerprint}) ||
+           digest(row.request)!==digest(prepared.request) || String(row.reserved_micros)!==prepared.reservedMicros ||
+           BigInt(a.reserved_micros)<BigInt(prepared.reservedMicros))throw Error("v5_abort_uncertain");
+        a.reserved_micros=String(BigInt(a.reserved_micros)-BigInt(prepared.reservedMicros));
+        await tx.query("UPDATE v13_production_intent SET state='BLOCKED',terminal=true,reserved_micros=0 WHERE id=$1 AND account_id=$2",
+          [row.id,a.id]);
+        await this.ledger.observe(tx,"PROVEN_NOT_POSTED",{id:row.id,reason:"V5_LOCAL_REFUSAL",clientOrderId:claim.clientOrderId});
+        await this.ledger.persist(tx,a);
+        await this.ledger.assertConservation(tx,a);
+        return {submitted:false,needsReconciliation:false};
+      });
+    }
   }
 
   /** The exchange ACK is advisory only. A lost response does not authorize

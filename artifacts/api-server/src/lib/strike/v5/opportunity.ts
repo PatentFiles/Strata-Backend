@@ -1,5 +1,7 @@
+import { inspectRebound, REBOUND, type ReboundMarket, type ReboundQuote } from "./confirmedRebound";
 import { createHash } from "node:crypto";
-import { cashReservation, fillCash, verifyFees, type FeeEvidence } from "../../warren-value/v3/fees";
+import { cashReservation } from "../v4/cashReservation";
+import { fillCash, verifyFees, type FeeEvidence } from "../../warren-value/v3/fees";
 import { calibratedYesProbability, type CalibrationArtifact } from "./probability";
 
 /**
@@ -22,6 +24,7 @@ export type ExecutionEstimate = {
   nonFillCostMicrosPerOrder: number;
 };
 export type V5Input = {
+  reversal?: { bars: ReboundMarket; publishedMs: number; book: ReboundQuote };
   market: string;
   nowMs: number;
   closeMs: number;
@@ -98,6 +101,19 @@ export function planV5(input: V5Input): V5Plan {
     throw new Error("v5_invalid_input");
   }
   checkBook(x);
+  if (x.reversal) {
+    const { bars, publishedMs, book } = x.reversal;
+    const boundary = x.closeMs - 60_000;
+    if (x.activeMaker || x.held || x.tradesInMarket !== 0 || x.lastSubmittedAtMs !== null ||
+        bars.ticker !== x.market || bars.closeMs !== x.closeMs ||
+        !Number.isSafeInteger(publishedMs) || publishedMs < boundary ||
+        publishedMs >= boundary + REBOUND.entryDelayMs ||
+        book.receivedMs !== x.bookObservedAtMs || book.yesAskMicros !== x.yes.askMicros ||
+        book.yesBidMicros !== x.yes.bidMicros ||
+        Math.floor(book.yesAskDepthHundredths / 100) !== x.yes.askDepthContracts ||
+        inspectRebound(bars, book, x.nowMs).status !== "ASK_OBSERVED")
+      return refuse("REVERSAL_EVIDENCE_UNVERIFIED");
+  }
   if (x.nowMs < x.closeMs - 900_000 || x.nowMs >= x.closeMs - 5_000 ||
     x.nowMs - x.sourceObservedAtMs > 3_000 ||
     x.nowMs - x.bookObservedAtMs > 1_000 ||
@@ -153,6 +169,7 @@ export function planV5(input: V5Input): V5Plan {
     const q = x[side.toLowerCase() as "yes" | "no"];
     if (p[side] <= 0.5) continue; // Do not claim a win bias absent evidence.
     for (const mode of ["IOC","POST_ONLY_GTC"] as const) {
+      if (x.reversal && (mode !== "IOC" || side !== "YES")) continue;
       const execution = mode === "IOC" ? x.taker : x.maker;
       if (!validEstimate(execution, x.nowMs)) continue;
       const price = mode === "IOC" ? q.askMicros : Math.min(q.bidMicros + x.tickMicros, q.askMicros - x.tickMicros);
@@ -160,7 +177,7 @@ export function planV5(input: V5Input): V5Plan {
       const worstCash = BigInt(cashReservation(x.fees, mode, price, 100).allInMicros);
       if (worstCash <= 0n || budget <= 0n) continue;
       const quantity = Math.min(Number(budget / worstCash),
-        x.exchangeRemainingContracts, mode === "IOC" ? q.askDepthContracts : 10, 10_000);
+        x.reversal ? REBOUND.maxContracts : 10_000, x.exchangeRemainingContracts, mode === "IOC" ? q.askDepthContracts : 10, 10_000);
       if (!Number.isSafeInteger(quantity) || quantity <= 0) continue;
       const allIn = fillCash(x.fees, mode, "BUY", price, quantity * 100);
       // Worst-case entry debit accounts for per-fill rounding and fragmentation.
