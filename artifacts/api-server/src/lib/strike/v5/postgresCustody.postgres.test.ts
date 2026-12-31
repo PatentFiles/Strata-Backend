@@ -6,7 +6,7 @@ import {pool} from "@workspace/db";
 import {feeTermsDigest} from "../../warren-value/v3/fees";
 import {digest} from "../../warren-value/v3/spec";
 import {FIXED_ID,FIXED_RULE,FIXED_HISTORY,FIXED_HASH} from "./spec";
-import {fixedManifest,fixedInput,fixedBytes,fixedReceipt,publishFixed} from "./fixedRelease";
+import {fixedManifest,fixedInput,fixedBytes,fixedReceipt,verifyFixedApproval,publishFixed} from "./fixedRelease";
 import {trialRisk,trialBudget} from "./trialRisk";
 import {V5_TRIAL_ID,V5_TRIAL_HASH,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH} from "./spec";
 import {PostgresV5Custody} from "./postgresCustody";
@@ -70,9 +70,14 @@ async function setup() {
  await pool.query("CREATE SCHEMA IF NOT EXISTS private; CREATE SCHEMA IF NOT EXISTS auth;");
  await pool.query("DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$; DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$; DO $$ BEGIN CREATE ROLE strata_api_runtime NOLOGIN NOBYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END $$;");
  await pool.query("GRANT USAGE ON SCHEMA private TO strata_api_runtime");
- await pool.query("CREATE TABLE IF NOT EXISTS auth.users(id uuid primary key)");
+ await pool.query("CREATE TABLE IF NOT EXISTS auth.users(id uuid primary key,role text NOT NULL DEFAULT 'STANDARD')");
  await pool.query("CREATE TABLE IF NOT EXISTS private.strata_owner_bot_selection(execution_account_id text primary key,owner_user_id uuid not null,bot_id text not null,bot_fingerprint text not null,policy_hash text not null,release_sha text not null)");
  await pool.query("CREATE TABLE IF NOT EXISTS private.kalshi_account_worker_lease(execution_account_id text primary key,owner_user_id uuid not null,state text not null,arm_requested boolean not null,account_kill boolean not null,fencing_token bigint default 1,heartbeat_at timestamptz not null)");
+ await pool.query(`ALTER TABLE public.v13_production_account ADD COLUMN IF NOT EXISTS owner_control_epoch bigint NOT NULL DEFAULT 0;
+   CREATE TABLE IF NOT EXISTS private.strata_owner_arm_attempt(
+     execution_account_id text,owner_user_id uuid,control_epoch bigint,state text,expires_at timestamptz);
+   CREATE TABLE IF NOT EXISTS private.strata_emergency_exit_reservations(
+     execution_account_id text,client_order_id text,state text);`);
  // Exercise the production-shaped V4 rule even on older disposable schemas.
  await pool.query(`ALTER TABLE public.v13_production_intent ADD COLUMN IF NOT EXISTS strike_source_id uuid;
    ALTER TABLE public.v13_production_intent DROP CONSTRAINT v13_production_entry_source;
@@ -286,13 +291,14 @@ test("native disposable PG: import one ORIGINAL live observation per market with
    /v5_source_account_owner_mismatch/);
 });
 
-for(const trial of [false,true,"fixed"] as const)test("disposable PG: "+(trial==="fixed"?"fixed live rule":trial?"live trial without prior trades":"full release")+" one-second IOC consumes one claim and retains uncertainty",async()=>{
+for(const variant of [false,true,"fixed","fixed-second"] as const)test("disposable PG: "+(typeof variant==="string"?variant+" live rule":variant?"live trial without prior trades":"full release")+" one-second IOC consumes one claim and retains uncertainty",async()=>{
+ const trial=variant==="fixed-second"?"fixed":variant;
  const fixed=trial==="fixed";
  const bot=fixed?FIXED_ID:trial?V5_TRIAL_ID:WARREN_V5_BOT_ID,hash=fixed?FIXED_HASH:trial?V5_TRIAL_HASH:WARREN_V5_PARAMETER_HASH;
  const {generateKeyPairSync,sign}=await import("node:crypto");
  const {manifestBytes}=await import("./modelRelease");
  const {REBOUND}=await import("./confirmedRebound");
- const account=fixed?"fixed-owner":trial?"trial-owner":"v5-wire-account",owner=randomUUID(),foreign=randomUUID(),policyId=fixed?"fixed-policy":trial?"trial-policy":"v5-wire-policy";
+ const account=fixed?variant+"-owner":trial?"trial-owner":"v5-wire-account",owner=randomUUID(),foreign=randomUUID(),policyId=fixed?variant+"-policy":trial?"trial-policy":"v5-wire-policy";
  const policyHash=digest([account,"wirePolicy"]);
  await pool.query("INSERT INTO auth.users(id) VALUES($1),($2)",[owner,foreign]);
  await pool.query("INSERT INTO v13_live_money_policy(id,version,state,champion_selection_review_id,champion_selection_evidence_hash,champion_selected_by,champion_selected_at,capital_limit_cents,max_entry_stake_cents,max_entry_all_in_cents,max_daily_loss_cents,max_total_loss_cents,max_quote_age_ms,max_fee_evidence_age_ms,fee_policy_version,fee_source_url,fee_formula_version,policy_hash,created_by,approved_by,approved_at) VALUES($1,1,'APPROVED','v5-test',$2,$3,now(),10000,500,550,1000,1500,5000,15000,'v5-fee','https://invalid.test','v5',$4,$3,$3,now())",
@@ -358,8 +364,55 @@ for(const trial of [false,true,"fixed"] as const)test("disposable PG: "+(trial==
         const signed=sign(null,fixedBytes(fixedManifest(t)),pair.privateKey).toString("base64");
         await assert.rejects(publishFixed(tx,t,proof),/signature/);
         await assert.rejects(publishFixed(tx,t,signed),/stopped_account/);
-        await tx.query("UPDATE v13_production_account SET execution_enabled=false WHERE id=$1",[account]);
+        const publicKey=process.env.STRATA_V5_REVIEW_PUBLIC_KEY;
+        try{
+          delete process.env.STRATA_V5_REVIEW_PUBLIC_KEY;
+          assert.throws(()=>verifyFixedApproval(t,signed),/reviewer_public_key_required/);
+          process.env.STRATA_V5_REVIEW_PUBLIC_KEY=generateKeyPairSync("ed25519").publicKey
+            .export({type:"spki",format:"der"}).toString("base64");
+          assert.throws(()=>verifyFixedApproval(t,signed),/signature/);
+        }finally{process.env.STRATA_V5_REVIEW_PUBLIC_KEY=publicKey;}
+        assert.equal(verifyFixedApproval(t,signed).m.accountId,account);
+        assert.throws(()=>verifyFixedApproval({...t,ownerId:foreign},signed),/signature/);
+        assert.throws(()=>verifyFixedApproval({...t,releaseSha:"1".repeat(40)},signed),/signature/);
+        // Refuse an owned worker even with a closed execution setting.
+        await tx.query("UPDATE v13_production_account SET execution_enabled=false,kill_switch=true WHERE id=$1",[account]);
+        await assert.rejects(publishFixed(tx,t,signed),/stopped_account/);
+        await tx.query("UPDATE private.kalshi_account_worker_lease SET state='released',arm_requested=false WHERE execution_account_id=$1",[account]);
+        await tx.query("SAVEPOINT disabled");
         assert.ok(await publishFixed(tx,t,signed));
+        await tx.query("ROLLBACK TO disabled");
+        await tx.query("UPDATE v13_production_account SET execution_enabled=true,kill_switch=false WHERE id=$1",[account]);
+        // An enabled, already selected fixed bot cannot inherit this approval.
+        await assert.rejects(publishFixed(tx,t,signed),/stopped_account/);
+        await tx.query("UPDATE private.strata_owner_bot_selection SET bot_id='strike-quantitative-v4' WHERE execution_account_id=$1",[account]);
+        for(const stmt of [
+          "UPDATE private.kalshi_account_worker_lease SET arm_requested=true WHERE execution_account_id=$1",
+          "UPDATE private.kalshi_account_worker_lease SET account_kill=true WHERE execution_account_id=$1",
+          "UPDATE v13_production_account SET reserved_micros=1 WHERE id=$1",
+          "UPDATE v13_production_account SET fee_artifact_digest=repeat('1',64) WHERE id=$1",
+          "INSERT INTO private.strata_owner_arm_attempt(execution_account_id,owner_user_id,control_epoch,state,expires_at) SELECT id,owner_user_id,owner_control_epoch,'READY',now()+interval '1 hour' FROM v13_production_account WHERE id=$1",
+          "INSERT INTO private.strata_emergency_exit_reservations(execution_account_id,client_order_id,state) VALUES($1,'unknown','UNKNOWN')",
+        ]){
+          await tx.query("SAVEPOINT refused_state");
+          await tx.query(stmt,[account]);
+          await assert.rejects(publishFixed(tx,t,signed),/stopped_account/);
+          await tx.query("ROLLBACK TO refused_state");
+        }
+        const snapshot=async()=> (await tx.query(`SELECT to_jsonb(a) account,to_jsonb(w) lease,to_jsonb(s) selection
+          FROM v13_production_account a JOIN private.kalshi_account_worker_lease w ON w.execution_account_id=a.id
+          JOIN private.strata_owner_bot_selection s ON s.execution_account_id=a.id WHERE a.id=$1`,[account])).rows[0];
+        const before=await snapshot();
+        // Even a valid signature must not authorize a changed policy.
+        await tx.query("SAVEPOINT stale_policy");
+        await tx.query("UPDATE private.strata_owner_bot_selection SET policy_hash=repeat('0',64) WHERE execution_account_id=$1",[account]);
+        await assert.rejects(publishFixed(tx,t,signed),/stopped_account/);
+        await tx.query("ROLLBACK TO stale_policy");
+        const published=await publishFixed(tx,t,signed);
+        const confirmed=(await tx.query("SELECT * FROM private.strata_warren_v5_model_release WHERE id=$1",[published])).rows[0];
+        assert.ok(fixedReceipt(confirmed,t,Date.now()));
+        assert.equal(fixedReceipt(confirmed,{...t,ownerId:foreign},Date.now()),null);
+        assert.deepEqual(await snapshot(),before);
       }finally{await tx.query("ROLLBACK");tx.release();}
     }
   }
