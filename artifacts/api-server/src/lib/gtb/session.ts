@@ -12,19 +12,22 @@ import {GTB_ID} from "./identity";
 import {GtbCustody,grant,type Owner} from "./custody";
 import {readTerms} from "./venue";
 import {readMarket} from "./feed";
+import {beginGtb,endGtb} from "./pulse";
+import {createReporter,type DecisionTrace} from "./decisions";
 
 type Task={owner:Owner;stopping:boolean;running?:Promise<void>;timer?:ReturnType<typeof setTimeout>;failures:number};
 const refuse=(reason:string)=>({ok:false,workerStarted:false,reason});
 type Stop=Parameters<PersonalSessionControl["stop"]>[0];
 
 export function createGtbSession(db:Pool):PersonalSessionControl{
+  const report=createReporter();
   const active=new Map<string,Task>();
   const starting=new Set<string>(),canceled=new Set<string>();
   let closing=false,recovering=false;
   const current=(t:Task)=>active.get(t.owner.accountId)===t;
   function forget(t:Task){
     clearTimeout(t.timer);
-    if(current(t))active.delete(t.owner.accountId);
+    if(current(t)){endGtb(t.owner);active.delete(t.owner.accountId);}
   }
   function custody(t:Task){
     return new GtbCustody(db,t.owner,()=>closing||!current(t)||t.stopping||deployedGitSha()!==t.owner.sha);
@@ -45,7 +48,7 @@ export function createGtbSession(db:Pool):PersonalSessionControl{
     return {workerStopped:r.entriesBlocked&&!r.managingExposure,managingExposure:r.managingExposure};
   }
 
-  async function cycle(t:Task){
+  async function cycle(t:Task,trace:DecisionTrace){
     const o=t.owner;
     const w=(await db.query(`UPDATE private.kalshi_account_worker_lease SET heartbeat_at=clock_timestamp()
       WHERE execution_account_id=$1 AND owner_user_id=$2::uuid AND state='owned' AND NOT account_kill
@@ -68,32 +71,43 @@ export function createGtbSession(db:Pool):PersonalSessionControl{
     const open=signed.orders.filter(r=>!r.terminal);
     const unresolved=(await db.query(`SELECT 1 FROM public.v13_production_intent
       WHERE account_id=$1 AND gtb_source_id IS NOT NULL AND NOT terminal LIMIT 1`,[o.accountId])).rows.length;
-    if(unresolved&&!open.length)return; // Never infer nonacceptance from an empty read.
+    if(unresolved&&!open.length){trace.reason="gtb_pending";return;} // Never infer nonacceptance from an empty read.
     const market=await readMarket();
+    if(typeof market!=="string")trace.observation=market;
     if(open.length){
       const unsafe=typeof market==="string"||Math.abs(market.tape.moveBps)>=6||
         market.tape.closeMs-Date.now()<=20000||open.some(x=>x.request.market!==market.tape.market||
         Number(x.filledHundredths)>0||x.request.limitMicros>(x.request.side==="YES"
           ? market.tape.fairYes : 1000000-market.tape.fairYes)-market.tape.uncertainty-12500);
-      if(unsafe||signed.positions.some(x=>BigInt(x.quantityHundredths)!==0n))await c.cancel(port);
+      if(unsafe||signed.positions.some(x=>BigInt(x.quantityHundredths)!==0n)){
+        trace.reason="gtb_cancel_review";
+        await c.cancel(port);
+      }else trace.reason="gtb_resting";
       return;
     }
+    trace.reason="gtb_market_data";
     if(typeof market==="string"||t.stopping||closing||!current(t))return;
     const fees=await readTerms(market.tape.market,market.tape.closeMs);
     // Refresh the book after the metadata round trip so a slow public fetch
     // can never turn an old quote into an executable price.
     const fresh=await readMarket();
     if(typeof fresh==="string"||fresh.tape.market!==fees.market||!current(t)||t.stopping||closing)return;
-    await c.submit(fresh,fees,port);
+    trace.reason="gtb_no_size";
+    await c.submit(fresh,fees,port,trace);
   }
 
   function schedule(t:Task,delay:number){
     if(!current(t)||closing)return;
     t.timer=setTimeout(()=>{
       if(!current(t)||closing)return;
-      t.running=cycle(t).then(()=>{t.failures=0;}).catch((e:unknown)=>{
+      const trace:DecisionTrace={};
+      t.running=cycle(t,trace).then(()=>{
+        t.failures=0;
+        if(current(t)&&!closing&&!t.stopping)report(t.owner,trace);
+      }).catch((e:unknown)=>{
         t.failures=Math.min(5,t.failures+1);
         const reason=e instanceof Error&&/^gtb_[a-z_]{2,72}$/.test(e.message)?e.message:"gtb_signed_review_pending";
+        if(current(t)&&!closing&&!t.stopping)report(t.owner,{...trace,reason},true);
         if(["gtb_global_stop","gtb_account_or_release_changed","gtb_owner_selection_or_budget_changed"].includes(reason))t.stopping=true;
         if(t.failures===1||t.failures===5)console.warn("GTB_CYCLE",reason);
       }).finally(()=>schedule(t,Math.min(12000,3000*2**t.failures)));
@@ -121,7 +135,7 @@ export function createGtbSession(db:Pool):PersonalSessionControl{
         const task:Task={owner:{accountId:r.id,ownerId:r.owner_user_id,holder,fence:String(r.fencing_token),
           policy:r.policy_hash,selection:r.request_id,sha:r.release_sha,fingerprint:r.key_fingerprint,stake:0n,feeDigest:""},
           stopping:true,failures:0};
-        active.set(r.id,task);schedule(task,0);
+        active.set(r.id,task);beginGtb(task.owner);schedule(task,0);
       }
     }catch{console.warn("GTB_RECOVERY_READ_UNAVAILABLE");}
     finally{recovering=false;}
@@ -152,7 +166,7 @@ export function createGtbSession(db:Pool):PersonalSessionControl{
             policy:p.policy_hash,selection:p.selection,fingerprint:a.key_fingerprint,stake,feeDigest:a.fee_artifact_digest!},
             stopping:false,failures:0};
         });
-        active.set(id,task);
+        active.set(id,task);beginGtb(task.owner);
         if(closing||canceled.has(id)){
           await stop({userId:input.userId,accountId:id});return refuse("gtb_start_cancelled");
         }

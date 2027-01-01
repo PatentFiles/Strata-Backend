@@ -11,6 +11,7 @@ import {encodeV5Order, type V5OrderRequest} from "../strike/v5/venueOrders";
 import {GTB_ID,GTB_HASH,GTB_CONSENT} from "./identity";
 import {automatic,minBig,quoteLifeMs} from "./automatic";
 import {risk, type Inventory} from "./engine";
+import type {DecisionTrace} from "./decisions";
 import type {Observation} from "./feed";
 
 export type Owner={accountId:string;ownerId:string;sha:string;policy:string;selection:string;
@@ -126,19 +127,21 @@ export class GtbCustody {
 
   // Reserve both legs in one account transaction. A PREPARED row cannot
   // reach the wire. The production reconciler expires abandoned preparations.
-  private async reserve(observation:Observation,fees:Terms){
+  private async reserve(observation:Observation,fees:Terms,trace:DecisionTrace){
+    trace.observation=observation;
+    const wait=(reason:string):Claim[]=>{trace.reason=reason;return [];};
     const t=observation.tape,s=this.owner;
     return this.ledger.transaction(async(tx,a):Promise<Claim[]>=>{
       const p=await this.authorize(tx,a,fees);
       if(a.owner_held_policy!=null)await this.ledger.verifyOwnerHeldPolicy(a,tx);
       check(t.market===fees.market&&Date.now()-t.bookMs<=p.max_quote_age_ms,"gtb_book_mismatch");
-      if(BigInt(a.reserved_micros)!==0n)return [];
+      if(BigInt(a.reserved_micros)!==0n)return wait("gtb_pending");
       const active=await readStopExposure(tx,a.id);
       const positions=(await tx.query(`SELECT q.market,q.side,q.quantity_hundredths,i.gtb_source_id
         FROM public.v13_production_position q JOIN public.v13_production_intent i ON i.id=q.id AND i.account_id=q.account_id
         WHERE q.account_id=$1 AND q.quantity_hundredths>0`,[a.id])).rows;
-      if(positions.length>1||positions.some(v=>v.market!==t.market||!v.gtb_source_id))return [];
-      if(active&&(!positions.length||(await tx.query(unresolvedGtbOrdersSql(),[a.id])).rows.length))return [];
+      if(positions.length>1||positions.some(v=>v.market!==t.market||!v.gtb_source_id))return wait("gtb_position");
+      if(active&&(!positions.length||(await tx.query(unresolvedGtbOrdersSql(),[a.id])).rows.length))return wait("gtb_pending");
       const stats=(await tx.query(`SELECT coalesce(sum(i.filled_hundredths) FILTER (WHERE side='YES'),0) y,
         coalesce(sum(i.filled_hundredths) FILTER (WHERE side='NO'),0) n,
         coalesce(sum((SELECT sum((e.payload->>'grossMicros')::bigint+(e.payload->>'feeMicros')::bigint)
@@ -147,7 +150,7 @@ export class GtbCustody {
         FROM public.v13_production_intent i WHERE i.account_id=$1 AND market=$2 AND kind='ENTRY'`,[a.id,t.market])).rows[0];
       const inv:Inventory={market:t.market,yes100:Number(stats.y),no100:Number(stats.n),netCost:BigInt(stats.paid),pending:[]};
       const held=positions[0];
-      if(stats.mixed||inv.yes100-inv.no100!==(held?Number(held.quantity_hundredths)*(held.side==="YES"?1:-1):0))return [];
+      if(stats.mixed||inv.yes100-inv.no100!==(held?Number(held.quantity_hundredths)*(held.side==="YES"?1:-1):0))return wait("gtb_position");
       let room=s.stake;
       if(!isNoHistoricalLossLimitPresetId(p.risk_preset_id)){
         const loss=(await tx.query(`SELECT coalesce(sum(least(pnl_micros,0)),0) total,
@@ -156,14 +159,17 @@ export class GtbCustody {
         room=minBig(room,minBig(money(p.max_total_loss_cents)+BigInt(loss.total),money(p.max_daily_loss_cents)+BigInt(loss.daily)));
       }
       const cash=BigInt(a.cash_micros);
-      if(room<=0n||cash<=0n)return [];
+      trace.committedMicros=String(inv.netCost);
+      if(room<=0n||cash<=0n)return wait("gtb_risk");
       const budget={stake:s.stake,cash,portfolioRoom:room,spent:inv.netCost};
-      const now=Date.now(),orders=automatic(t,inv,budget,now);
+      const now=Date.now(),orders=automatic(t,inv,budget,now,trace);
       if(!orders.length)return [];
       const bound=risk({...inv,pending:orders},budget);
       check(bound.within&&bound.reserve+inv.netCost<=s.stake,"gtb_risk_changed");
       const batch=randomUUID(),expiresMs=Math.floor(Math.min(now+quoteLifeMs,t.closeMs-20000)/1000)*1000;
-      if(expiresMs-now<2000)return [];
+      if(expiresMs-now<2000)return wait("gtb_closing");
+      trace.proposedMicros=String(bound.reserve);
+      trace.contracts=orders[0]!.count;
       const data={observation,budget,orders,expiresMs,fees,inventory:inv,fence:s.fence};
       const claims:Claim[]=[];
       for(const q of orders){
@@ -197,9 +203,9 @@ export class GtbCustody {
     },{lockTimeoutMs:600});
   }
 
-  async submit(observation:Observation,fees:Terms,port:Port){
+  async submit(observation:Observation,fees:Terms,port:Port,trace:DecisionTrace={}){
     check(port.fingerprint===this.owner.fingerprint,"gtb_signer_changed");
-    const claims=await this.reserve(observation,fees);
+    const claims=await this.reserve(observation,fees,trace);
     if(!claims.length)return 0;
     // Commit one irreversible claim for the exact batch before calling fetch.
     await this.ledger.transaction(async(tx,a)=>{
@@ -238,9 +244,11 @@ export class GtbCustody {
           try{return await port.post(c.wire,c.expiry);}
           finally{sendPermits.delete(c.wire);}
         }));
+        trace.replies=[];
         for(const [i,result] of results.entries()){
           const c=claims[i]!;
           const r=result.status==="fulfilled"?result.value:{kind:"UNKNOWN" as const};
+          trace.replies.push(r.kind);
           if(r.kind==="REJECTED")await this.releaseUnsent(tx,a,c,"VENUE_REJECTED");
           else await tx.query(`UPDATE public.v13_production_intent SET state='UNKNOWN',exchange_order_id=$3
             WHERE id=$1 AND account_id=$2`,[c.id,a.id,r.kind==="ACK"?r.id:null]);
