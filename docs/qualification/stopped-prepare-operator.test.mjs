@@ -36,7 +36,15 @@ test('preparation copies the pinned operator header, live inventory and plan cal
  assert.deepEqual(prepared.match(writes),['INSERT']);
  assert.match(prepared,/INSERT INTO private\.stopped_prepare_v1\s+\(deployment,revision,spki,plan,scope,account,owner_id,epoch,policy,stake_revision,stake_cents\)/);
  // The original inventory must still inspect the historical policy's nonce.
- assert.doesNotMatch(prepared.replace("cr.evidence->>'nonce'",''),/\bnonce\b|gen_random_uuid|RETURNING/);
+ // Only equality joins for the three immutable, historical receipt rows may
+ // also mention the key. Preparation must never issue or return a challenge.
+ let remaining=prepared.replace("cr.evidence->>'nonce'",'');
+ for(const [table,alias] of [['observation','o'],['claim','k'],['consumed','z']]){
+  const read='LEFT JOIN private.stopped_signer_'+table+'_v1 '+alias+' ON '+alias+'.nonce=q.nonce';
+  assert.equal(remaining.split(read).length,2);
+  remaining=remaining.replace(read,'');
+ }
+ assert.doesNotMatch(remaining,/\bnonce\b|gen_random_uuid|RETURNING/);
  assert.match(prepared,/IF NOT FOUND THEN RAISE EXCEPTION 'stopped_prepare_refused'/);
  assert.match(prepared,/AND NOT EXISTS\(SELECT FROM private\.stopped_signer_request_v1/);
 });
@@ -44,7 +52,12 @@ test('preparation copies the pinned operator header, live inventory and plan cal
 test('commit precedes the bounded read-only acknowledgement wait, with no fallback or challenge',()=>{
  const parts=prepared.split('COMMIT;');
  assert.equal(parts.length,2);
- assert.doesNotMatch(parts[0],/pg_sleep|stopped_prepare_ready_v1/);
+ // Only already consumed, historical deployments are inspected. The current
+ // deployment is excluded at the request join, before any receipt is read.
+ const prior="LEFT JOIN private.stopped_prepare_ready_v1 rd ON rd.deployment=q.deployment AND rd.plan=q.plan AND rd.scope=q.scope";
+ assert.ok(parts[0].includes("ON h.step>1 AND q.next_id=h.id AND q.deployment<>'"+deployment+"'::uuid"));
+ assert.equal(parts[0].split(prior).length,2);
+ assert.doesNotMatch(parts[0].replace(prior,''),/pg_sleep|stopped_prepare_ready_v1/);
  const wait=parts[1];
  assert.match(wait,/^\s*BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY;/);
  assert.doesNotMatch(wait,writes);
