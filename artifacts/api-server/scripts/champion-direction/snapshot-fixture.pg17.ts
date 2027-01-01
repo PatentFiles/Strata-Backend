@@ -1,3 +1,5 @@
+import { committedComparison, type PrivateChannel } from "../../src/lib/strata/committedDirectionLink";
+import { privateDirectionLink } from "../../src/direct-review/privateDirectionLink";
 import { attestStoppedDirection } from "../../src/direct-review/attestStoppedDirection";
 import { compareRecordedDirection } from "../../src/lib/strata/ownerDirectionScope";
 import { directionPins } from "../../src/direct-review/directionProbeProfile";
@@ -307,6 +309,7 @@ async function main() {
   const expiration = Math.floor(Date.now() / 1000) + 600;
   const captured: ConfirmedDirection[] = [];
   let postCommitCalls = 0;
+  let selectedChannel: PrivateChannel | undefined;
   const run = async (
     who: string,
     path: string,
@@ -329,6 +332,7 @@ async function main() {
       db: runtime,
       compareCommitted: async (bound, signal) => {
         postCommitCalls++;
+        if (selectedChannel) return committedComparison(selectedChannel)(bound,signal);
         // The issuer must be able to read the committed row on another session.
         assert.ok(Object.isFrozen(bound) && Object.isFrozen(bound.input) && Object.isFrozen(bound.input.request));
         captured.push(bound);
@@ -836,6 +840,174 @@ CREATE POLICY api_fixture_scope ON private.strata_owner_bot_selection FOR ALL TO
     ) AND NOT has_column_privilege('strata_direction_snapshot','private.kalshi_connection_credentials','fixture_excluded','SELECT') AS ok`);
   assert.equal(oldPrivileges.rows[0].ok,true);
   console.log("PASS legacy role separation, no V1 call permission, excluded credential column denied");
+
+  // Only the disposable no-network PG17 fixture may stage two test sessions.
+  if (process.argv[4] === "paired-read") {
+    let hold: undefined | (()=>Promise<void>);
+    let discarded=0;
+    let onDiscard: undefined | (() => void);
+    const wrapped=new Proxy(observer,{get(target,field){
+      if(field!=="connect")throw Error("unexpected_pool_call");
+      return async()=>{
+        const c=await target.connect();
+        return new Proxy(c,{get(client,method){
+          if(method==="then")return undefined; // awaited PG clients are not thenables
+          if(method==="query")return async (...args: any[])=>{
+            const value=await (client.query as any)(...args);
+            if(hold && typeof args[0]==="string" && args[0].startsWith("BEGIN ISOLATION")){
+              const hook=hold;hold=undefined;await hook();
+            }
+            return value;
+          };
+          if(method==="release")return (destroy?:boolean)=>{client.release(destroy);if(destroy){discarded++;onDiscard?.()}};
+          throw Error("unexpected_private_method");
+        }});
+      };
+    }});
+    const link = privateDirectionLink(wrapped,scope);
+    const park = async (reviewId:string,sid:string,who=first,expires=expiration,aal="aal2")=>{
+      const token = await new SignJWT({aal,session_id:sid,role:"authenticated"})
+        .setProtectedHeader({alg:"ES256"}).setSubject(who).setAudience("authenticated")
+        .setIssuer(host+"/auth/v1").setExpirationTime(expires).sign(pair.privateKey);
+      const req={socket:{destroyed:false},headers:{},header:()=>"Bearer "+token};
+      const reply=Object.assign(new EventEmitter(),{
+        locals:{} as any, status(){return this}, json(){throw Error("private_auth_refused")}
+      });
+      const abort=new AbortController();
+      let seen: Promise<boolean> | undefined;
+      await access.requireUser(req as never,reply as never,()=>{
+        seen=link.subscribe(reply.locals.strata.subject,reviewId,abort.signal);
+      });
+      if(!seen) throw Error("private_auth_missing");
+      return {req,reply,seen,stop(){abort.abort();reply.emit("close")}};
+    };
+    let frames=0,refused=0;
+    const transmit:PrivateChannel=async(frame,signal)=>{
+      frames++;
+      const item=JSON.parse(frame);
+      const reject=async(x:unknown,control=signal)=>{
+        await assert.rejects(link.deliver(JSON.stringify(x),control));refused++;
+      };
+      assert.equal(item.input.request.allInCents,stake);
+      assert.equal(item.input.request.stakeRevision,5);
+      assert.ok(!frame.includes("Bearer ")&&!frame.includes(session1)&&!frame.includes(session2));
+      await reject({...item,extra:"unexpected"});
+      const late=structuredClone(item);
+      late.observedAt=Date.now()-5001;
+      late.input.request.confirmation=digest(["STOPPED_DIRECTION_CONFIRMATION_V2",late.decisionDigest,
+        late.sessionDigest,late.sessionExpires,late.observedAt,late.reviewedAt,late.reviewExpires,late.input.request.reviewId]);
+      late.input.commitment=digest(late.input.request);
+      await reject(late);
+      await reject(item,AbortSignal.abort());
+      const wrong=structuredClone(item);
+      wrong.input.request.allInCents=stake+1;
+      await reject(wrong);
+      const changed=structuredClone(item);
+      changed.input.request.release="4".repeat(40);
+      changed.input.commitment=digest(changed.input.request);
+      await reject(changed);
+      const good=link.deliver(frame,signal);
+      await reject(item);
+      const matched=await good;
+      await reject(item);
+      return matched;
+    };
+    selectedChannel=transmit;
+    const accepted=async(mode:"ORIGINAL"|"REVERSED",sid:string,reviewId:string)=>{
+      await assert.rejects(park(reviewId,sid,first,expiration,"aal1"),/private_auth_refused/);
+      const parked=await park(reviewId,sid);
+      try {
+        await assert.rejects(park(reviewId,sid));
+        const got=await run(first,"/confirm",{mode,reviewId,acknowledged:true},sid);
+        assert.equal(got.status,200);
+        assert.equal(got.body.directionComparison,"MATCHED_REVIEW_ONLY");
+        assert.equal(got.body.liveReady,false); assert.equal(got.body.executionEnabled,false);
+        assert.equal(got.body.mode,mode); assert.equal(got.body.stakeCents,stake);
+        assert.ok(await parked.seen);
+        await assert.rejects(park(reviewId,sid));
+        for(const k of ["owner","authorization","input","sessionDigest","decisionDigest","request"])
+          assert.equal(Object.hasOwn(got.body,k),false);
+        console.log("PASS authenticated paired read",mode,stake,"cents, duplicate and resubscribed replay, AAL1, extra fields, late, cancelled, amount, release, concurrent and replay refused");
+      } finally {parked.stop()}
+    };
+    assert.equal(postCommitCalls,0);
+    await accepted("REVERSED",session1,t.reviewId as string);
+    const back=await run(first,"/review",{mode:"ORIGINAL"},session2);
+    assert.equal(back.status,200);
+    await accepted("ORIGINAL",session2,back.body.reviewId as string);
+    assert.equal(frames,2);assert.equal(refused,14);
+    // Wrong-context evidence can never become a match. Inert prior choices
+    // survive independent channel failure and can still be changed back.
+    for(const why of ["session","owner","expiry","closed","absent","substitution"]){
+      const mode=why==="session"||why==="expiry"||why==="absent"?"REVERSED":"ORIGINAL";
+      const review=await run(first,"/review",{mode},session1);
+      assert.equal(review.status,200);
+      const reviewId=String(review.body.reviewId);
+      const viewer=why==="absent"?undefined:await park(reviewId,why==="session"?session2:session1,
+        why==="owner"?second:first,why==="expiry"?expiration-1:expiration);
+      if(why==="closed")viewer!.reply.emit("close");
+      selectedChannel=async(frame,signal)=>{
+        if(why==="substitution"){
+          const data=JSON.parse(frame);
+          data.input.request.allInCents+=1;
+          data.input.commitment=digest(data.input.request);
+          frame=JSON.stringify(data);
+        }
+        return link.deliver(frame,signal);
+      };
+      const got=await run(first,"/confirm",{mode,reviewId,acknowledged:true},session1);
+      assert.equal(got.status,200);
+      assert.equal(got.body.directionComparison,"UNAVAILABLE");
+      assert.equal(got.body.liveReady,false);
+      if(viewer){viewer.stop();assert.equal(await viewer.seen,false)}
+      console.log("PASS private comparison refused",why);
+    }
+    for(const side of ["api","issuer"]){
+      const mode=side==="api"?"REVERSED":"ORIGINAL";
+      const opened=await run(first,"/review",{mode},session1);
+      assert.equal(opened.status,200);
+      const reviewId=String(opened.body.reviewId);
+      const other=await park(reviewId,session1);
+      const controller=new AbortController();
+      const before=discarded;
+      const released=new Promise<void>(complete=>{onDiscard=complete});
+      let resume!: ()=>void;
+      const stalled=new Promise<void>(resolve=>{resume=resolve});
+      let interrupted=false;
+      hold=async()=>{
+        interrupted=true;
+        if(side==="api")controller.abort();else other.stop();
+        await stalled;
+      };
+      selectedChannel=(frame,signal)=>link.deliver(frame,AbortSignal.any([signal,controller.signal]));
+      try{
+        const got=await run(first,"/confirm",{mode,reviewId,acknowledged:true},session1);
+        assert.equal(got.status,200);
+        assert.equal(got.body.directionComparison,"UNAVAILABLE");
+        assert.equal(got.body.liveReady,false);
+        assert.ok(interrupted);assert.equal(await other.seen,false);
+        assert.equal(discarded,before);
+      } finally {resume();other.stop()}
+      const limit=AbortSignal.timeout(1000);
+      await Promise.race([released,new Promise<never>((_,reject)=>limit.addEventListener("abort",()=>reject(Error("discard_missing")),{once:true}))]);
+      onDiscard=undefined;
+      assert.equal(discarded,before+1);
+      console.log("PASS disconnect mid-query",side,"refused immediately, late transaction discarded");
+    }
+    const safe=await root.query(`SELECT NOT a.execution_enabled AND a.kill_switch
+      AND st.configured_stake_cents=$1 AND st.revision=5
+      AND (SELECT mode FROM private.strata_champion_direction_choice ORDER BY direction_revision DESC LIMIT 1)='ORIGINAL'
+      AND NOT EXISTS(SELECT FROM private.strata_champion_direction_choice WHERE execution_authority)
+      AND NOT EXISTS(SELECT FROM private.strata_direction_receipt_v1)
+      AND NOT EXISTS(SELECT FROM private.strata_direction_run_check_v1)
+      AND NOT EXISTS(SELECT FROM public.v13_production_intent) AS stopped
+      FROM public.v13_production_account a JOIN public.strata_configured_stake st ON st.execution_account_id=a.id`,[stake]);
+    assert.deepEqual(safe.rows,[{stopped:true}]);
+    console.log("PASS Original restored, stake revision unchanged, zero authorized choices, issuer receipts, run checks and order intents");
+    await recorder.end();await observer.end();await priorService.end();root.release();
+    await runtime.end();await admin.end();return;
+  }
+
 
   // Exercise an actual PG policy round trip without changing any account or
   // granting the reader a writer role. Only the disposable fixture owns this

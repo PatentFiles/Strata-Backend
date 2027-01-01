@@ -130,7 +130,7 @@ function reader(fault,changes={}){
  };
  db.connect=async()=>c;
  db.end=async()=>{};
- return {claims,answers,db,releases:()=>releases,open:()=>db,
+ return {client:c,claims,answers,db,releases:()=>releases,open:()=>db,
   signal:(payload='')=>c.emit('notification',{channel:'strata_held_cash_v1',payload}),
   next:()=>{row={nonce:randomUUID(),custody:scope.custodyId,subject:id,account,issuer_sha:sha,
     issuer_source:scope.binding.issuerSourceDigest,fingerprint:fp,phase:'confirm',prior_revision:db.a.revision,
@@ -295,4 +295,85 @@ test('single pinned queue gate, no session, custody, policy or order rights for 
  assert.equal(grants.length,3);
  for(const grant of grants)assert.doesNotMatch(grant,/session_digest|EXECUTE|UPDATE|DELETE|WITH GRANT OPTION|public\./);
  assert.doesNotMatch(load('heldCashQueueHost.ts'),/ownerSignedExchangeReleaseProof|heldCashQueueReader|DATABASE_URL|privateKey/);
+});
+test('durable preview without a notification is claimed once and never replayed',async t=>{
+ const advance=queueClock(t),r=reader('archive',{phase:'preview',prior_revision:null,prior_digest:null});
+ const {close}=await startHeldCashQueue(r.open);
+ t.after(close);
+ await advance(3000);
+ assert.equal(r.claims.length,1);
+ assert.equal(r.answers.length,1);
+ assert.equal(r.db.reads,1);
+ assert.equal(r.db.commits,1);
+ r.signal();await advance(3000);
+ assert.equal(r.db.reads,1);
+ assert.equal(r.answers.length,1);
+ r.next();await advance(3000);
+ assert.equal(r.claims.length,2);
+ assert.equal(r.answers.length,2);
+ assert.equal(new Set(r.claims).size,2);
+ await close();
+ r.next();await advance(6000);
+ assert.equal(r.claims.length,2);assert.equal(r.releases(),1);
+});
+test('notification loss never authorizes an expired or foreign request or retries uncertain evidence',async t=>{
+ const advance=queueClock(t);
+ for(const [fault,changes] of [['expired',{deadline_ms:String(Date.now()+1000)}],
+   ['wrong release',{issuer_sha:'f'.repeat(40)}],['uncertain',{}]]){
+  const r=reader(fault,changes),{close}=await startHeldCashQueue(r.open);
+  try{
+   await advance(3000);await advance(3000);
+   assert.equal(r.claims.length,1,fault);
+   assert.equal(r.answers.length,0,fault);
+   assert.equal(r.db.reads,fault==='uncertain'?1:0,fault);
+   assert.equal(r.db.commits,fault==='uncertain'?1:0,fault);
+  }finally{await close()}
+ }
+});
+test('closing before the scheduled catch-up cannot claim a request',async t=>{
+ const advance=queueClock(t),r=reader(),{close}=await startHeldCashQueue(r.open);
+ await close();await advance(15000);assert.equal(r.claims.length,0);
+ assert.equal(r.releases(),1);assert.equal(r.db.reads,0);
+});
+test('a lost subscriber is discarded and a new subscriber must pass readiness again',async t=>{
+ const advance=queueClock(t),r=reader(),second=reader();
+ const db=r.db;
+ let connections=0;
+ db.connect=async()=>++connections===1?r.client:second.client;
+ const {close}=await startHeldCashQueue(r.open);
+ try{
+  r.client.emit('error',Error('socket lost'));
+  r.signal();await advance(2000);await advance(3000);
+  assert.equal(connections,2);assert.equal(r.releases(),1);
+  assert.equal(r.claims.length,0);assert.equal(second.claims.length,1);
+  assert.equal(second.answers.length,1);assert.equal(db.reads,1);
+ }finally{await close()}
+ assert.equal(second.releases(),1);
+});
+test('replacement login refusal and shutdown during reconnect both stop collection',async t=>{
+ const advance=queueClock(t);
+ for(const stop of [false,true]){
+  const r=reader(),second=reader('role');
+  let connections=0;
+  r.db.connect=async()=>++connections===1?r.client:second.client;
+  const {close}=await startHeldCashQueue(r.open);
+  r.client.emit('end');
+  if(stop)await close();
+  await advance(2000);await advance(15000);
+  r.signal();second.signal();await turn();await close();
+  assert.equal(connections,stop?1:2);
+  assert.equal(r.db.reads,0);assert.equal(second.claims.length,0);
+  assert.equal(r.releases(),1);assert.equal(second.releases(),stop?0:1);
+ }
+});
+test('dropping a notification during an in-flight signed read cannot duplicate it',async t=>{
+ const advance=queueClock(t),r=reader();
+ const inspect=r.db.inspect.bind(r.db);
+ let resume;
+ const block=new Promise(ok=>{resume=ok});
+ r.db.inspect=async(...args)=>{await block;return inspect(...args)};
+ const {close}=await startHeldCashQueue(r.open);
+ r.signal();await advance(3000);r.signal();resume();await turn();await close();
+ assert.equal(r.claims.length,1);assert.equal(r.db.reads,1);
+ assert.equal(r.db.commits,1);assert.equal(r.answers.length,1);
 });

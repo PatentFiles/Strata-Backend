@@ -46,6 +46,7 @@ export async function inspectStoppedPreference(
   try {
     verify();
     await connection.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+    verify();
     await connection.query("SET LOCAL search_path=pg_catalog; SET LOCAL lock_timeout='1500ms'; SET LOCAL statement_timeout='5s'");
     verify();
     await verifyDirectionCatalog(connection);
@@ -53,6 +54,7 @@ export async function inspectStoppedPreference(
     // Keep the explicit join order of the single-owner comparison and its
     // bounded flatness proof. This setting ends with this read-only transaction.
     await connection.query("SET LOCAL join_collapse_limit=1");
+    verify();
     verify();
     const matched=await connection.query(readSQL,[
       issuer.custodyId,JSON.stringify(issuer.binding),request.owner,request.account,
