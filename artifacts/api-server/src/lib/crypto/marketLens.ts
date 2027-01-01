@@ -1,4 +1,4 @@
-import {discover,security,type PoolObservation} from './catalog';
+import {discover,watchPools,security,type PoolObservation} from './catalog';
 import {type Mandate,type Method,networks,check,usdc,display,micros} from './mandate';
 import {quoteExact} from './quotes';
 import {currentIntelligence} from './intelligence';
@@ -42,8 +42,7 @@ export function inspectSeries(series:number[],method:Method){
 export async function lens(chainId:number,plan:Mandate){
   const network=Object.keys(networks).find(n=>networks[n]===chainId);
   check(network,'chain_required');
-  const targets=plan.selection==='manual'?plan.tokens.slice(0,5):[''];
-  const sources=await Promise.allSettled(targets.map(t=>discover(network,t,t?'all':plan.sector)));
+  const sources=await Promise.allSettled([plan.selection==='manual'?watchPools(network,plan.tokens):discover(network,'',plan.sector)]);
   const rows=sources.flatMap(s=>s.status==='fulfilled'?s.value.rows:[]).filter(r=>!plan.excluded.includes(r.address)&&r.address!==usdc[chainId]);
   const snap=currentIntelligence();
   const seen=new Set<string>();
@@ -53,9 +52,9 @@ export async function lens(chainId:number,plan:Mandate){
     if(seen.has(k))return false;seen.add(k);return true;
   }).map(w=>({from:w.from,to:w.to,token:w.token,hash:w.txHash,amount:w.amount.toString(),block:w.blockNumber}));
   return {
-    partial:sources.some(s=>s.status==='rejected'||s.value.issues.length>0)||plan.selection==='manual'&&plan.tokens.length>5,
+    partial:sources.some(s=>s.status==='rejected'||s.value.issues.length>0),
     whales,whaleFeedAvailable:[1,8453].includes(chainId)&&Date.now()-snap.observedAt<=30000&&!snap.missing.some(v=>v.startsWith('whales:'+chainId)),
-    observations:rows.slice(0,12).map(row=>{
+    observations:rows.slice(0,plan.selection==='manual'?100:12).map(row=>{
       const series=observePool(row,Date.now());
       return {symbol:row.symbol,address:row.address,samples:series.length,
         patterns:plan.rules.filter(r=>r.enabled).map(r=>({id:r.id,result:r.id==='whales'?'transfers only':r.id==='arbitrage'?'requires two executable legs':inspectSeries(series,r.id)}))};

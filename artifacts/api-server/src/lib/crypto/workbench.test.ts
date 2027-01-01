@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {validatePlan,allocate,methods,micros,confirmedUSDC,usdc} from './mandate';
-import {tokenKey,pools,inspectSecurity,discover} from './catalog';
+import {watchPools,readFeed,tokenKey,pools,inspectSecurity,discover} from './catalog';
 import {compareDepth,parseBook,pairFor} from './venues';
 import {inspectSeries,observePool} from './marketLens';
 import {parseReview,reviewMarket} from './advisory';
@@ -101,4 +101,37 @@ test('a direct wallet read cannot reuse a prior RPC observation',async()=>{
  const a=await jsonRpc<number>(137,'eth_chainId',[],{fetchImpl,now:100});
  const b=await jsonRpc<number>(137,'eth_chainId',[],{fetchImpl,now:101,maxAgeMs:0});
  assert.equal(a.value,1);assert.equal(b.value,2);resetRpcCache();
+});
+
+test('all 100 saved contracts are checked in bounded batches and missing pools are explicit',async()=>{
+ const tokens=Array.from({length:100},(_,i)=>'0x'+(i+1).toString(16).padStart(40,'0'));
+ let reads=0;
+ const results=await watchPools('base',tokens,async url=>{
+   reads++;
+   const addresses=url.split('/').at(-1)!.split(',');
+   assert.ok(addresses.length<=20);
+   return [...addresses.map(address=>({...pool,baseToken:{symbol:'ALT',address}})),pool];
+ });
+ assert.equal(reads,5);assert.equal(results.rows.length,100);assert.deepEqual(results.issues,[]);
+ assert.deepEqual(results.rows.map(x=>x.address).sort(),[...tokens].sort());
+ assert.ok((await watchPools('base',tokens,async()=>[pool])).issues.length);
+});
+test('category lookup joins by ID with one address directory and fails closed on symbol clones',async()=>{
+ let calls=0;
+ const result=await discover('base','','gaming',async url=>{
+   calls++;
+   if(url.includes('/coins/list?'))return [{id:'game',platforms:{base:token}},{id:'other',platforms:{base:pair}}];
+   if(url.includes('/coins/markets?'))return [{id:'game'}];
+   return [pool,{...pool,baseToken:{address:pair,symbol:'GAME'}}];
+ });
+ assert.equal(calls,3);assert.equal(result.rows.length,1);assert.equal(result.rows[0]?.address,token);
+});
+test('one public provider refusal cannot poison the hour-long cache',async()=>{
+ const send=globalThis.fetch;let calls=0;
+ try{
+   globalThis.fetch=async()=>++calls===1?new Response(null,{status:429}):Response.json({ok:true});
+   const get=()=>readFeed('https://test.invalid/public-cache',3600000);
+   await assert.rejects(get,/unavailable/);assert.deepEqual(await get(),{ok:true});
+   assert.deepEqual(await get(),{ok:true});assert.equal(calls,2);
+ }finally{globalThis.fetch=send;}
 });

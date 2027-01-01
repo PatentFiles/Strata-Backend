@@ -13,6 +13,7 @@ export function tokenKey(chain:string,token:unknown){
   check(n>0n&&Math.ceil(n.toString(2).length/8)+(token.match(/^1*/)?.[0].length??0)===32,'invalid_mint');
   return token;
 }
+const coinList='https://api.coingecko.com/api/v3/coins/list?include_platform=true';
 const cache=new Map<string,{until:number;value:Promise<unknown>}>();
 let windowStart=0,calls=0;
 export async function readFeed(url:string,ttl=30000,headers:Record<string,string>={}):Promise<unknown>{
@@ -30,14 +31,19 @@ export async function readFeed(url:string,ttl=30000,headers:Record<string,string
     try{
       for(;;){
         const chunk=await reader.read();if(chunk.done)break;
-        size+=chunk.value.byteLength;check(size<=2500000,'large_response');
+        size+=chunk.value.byteLength;check(size<=(url===coinList?8000000:2500000),'large_response');
         body+=decoder.decode(chunk.value,{stream:true});
       }
       return JSON.parse(body+decoder.decode()) as unknown;
     }finally{await reader.cancel().catch(()=>{});}
   })();
-  cache.set(url,{until:now+ttl,value});
-  return value;
+  if(ttl>0)cache.set(url,{until:now+ttl,value});
+  try{return await value;}
+  catch(error){
+    // Coalesce concurrent requests, but never replay a failed fetch as a long-lived snapshot.
+    if(cache.get(url)?.value===value)cache.delete(url);
+    throw error;
+  }
 }
 
 export type PoolObservation={
@@ -79,16 +85,38 @@ export function pools(input:unknown,network:string,now=Date.now()):PoolObservati
 const dex='https://api.dexscreener.com';
 const cgCategories:Record<string,string>={gaming:'gaming',ai:'artificial-intelligence',meme:'meme-token',defi:'decentralized-finance-defi'};
 const platforms:Record<string,string>={ethereum:'ethereum',base:'base',avalanche:'avalanche',arbitrum:'arbitrum-one',optimism:'optimistic-ethereum',polygon:'polygon-pos',bsc:'binance-smart-chain',solana:'solana'};
-async function categoryCoins(sector:string){
+async function categoryCoins(sector:string,get:typeof readFeed){
   const key=process.env.STRATA_CRYPTO_COINGECKO_DEMO_KEY;
   const h:Record<string,string>=key?{'x-cg-demo-api-key':key}:{};
-  const result=await readFeed('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&category='+cgCategories[sector]+'&per_page=10&order=volume_desc',300000,h);
-  check(Array.isArray(result),'categories_unavailable');
-  return Promise.all(result.slice(0,3).map(async item=>{
-    const id=String(record(item).id);
-    check(/^[a-z0-9-]{1,90}$/.test(id),'bad_category');
-    return record(record(await readFeed('https://api.coingecko.com/api/v3/coins/'+id+'?localization=false&tickers=false&market_data=false&community_data=false&developer_data=false',3600000,h)).platforms);
+  // One shared contract directory and one ranking request per category.
+  // Join on the provider's canonical ID. Never infer an address from a ticker.
+  const [ranking,directory]=await Promise.all([
+    get('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&category='+cgCategories[sector]+'&per_page=10&order=volume_desc',300000,h),
+    get(coinList,3600000,h),
+  ]);
+  check(Array.isArray(ranking)&&Array.isArray(directory),'categories_unavailable');
+  const ids=ranking.slice(0,10).map(r=>record(r).id).filter((id):id is string=>typeof id==='string'&&/^[a-z0-9-]{1,90}$/.test(id));
+  const found=new Map<string,Row>();
+  for(const entry of directory){
+    const {id,platforms:addresses}=record(entry);
+    if(typeof id==='string'&&ids.includes(id))found.set(id,record(addresses));
+  }
+  return ids.flatMap(id=>found.has(id)?[found.get(id)!]:[]);
+}
+
+// Exact contracts only. Bound each URL, omit unrelated pools and report gaps
+// rather than letting a partial response silently shrink a saved watchlist.
+export async function watchPools(network:string,contracts:string[],get=readFeed){
+  check(Object.hasOwn(networks,network)&&network!=='solana'&&contracts.length>0&&contracts.length<=100,'invalid_list');
+  const addresses=[...new Set(contracts.map(addressOf))];
+  const batches:string[][]=[];
+  for(let i=0;i<addresses.length;i+=20)batches.push(addresses.slice(i,i+20));
+  const replies=await Promise.allSettled(batches.map(async batch=>{
+    const url=dex+'/tokens/v1/'+network+'/'+batch.join(',');
+    return pools(await get(url),network).filter(row=>batch.includes(row.address));
   }));
+  const rows=replies.flatMap(r=>r.status==='fulfilled'?r.value:[]);
+  return {rows,issues:rows.length===addresses.length?[]:['missing contracts'],executionEnabled:false};
 }
 export async function discover(network:string,q:string,sector:string,get=readFeed){
   check(network==='all'||Object.hasOwn(networks,network),'invalid_network');
@@ -96,7 +124,7 @@ export async function discover(network:string,q:string,sector:string,get=readFee
   let rows:PoolObservation[]=[];
   const issues:string[]=[];
   if(Object.hasOwn(cgCategories,sector)){
-    const coins=await categoryCoins(sector);
+    const coins=await categoryCoins(sector,get);
     const links=coins.flatMap(c=>Object.entries(platforms).flatMap(([chain,id])=>{
       if(network!=='all'&&network!==chain)return [];
       try{return [{chain,token:tokenKey(chain,c[id])}]}catch{return []}
