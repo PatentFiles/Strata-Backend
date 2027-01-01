@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg";
 // Independently approved digests come from the trusted build, never the peer or a
 // database self-report. This entry point is intentionally absent from live startup.
-const body = "1fbcd2f327fd09707345e8d1e056d249ad927390a8c414db96b587b2ed089a73";
+const body = "9ddd2489614b49ca993c23abfd50f89cb177caf39ef8fa8b57b82ff946a82f91";
 const catalogSQL = `WITH principals AS (
   SELECT r.oid,r.rolname FROM pg_catalog.pg_roles r
   WHERE r.rolname IN ('strata_direction_probe','strata_direction_snapshot')
@@ -52,9 +52,18 @@ SELECT session_user='strata_direction_probe' AND current_user=session_user
       OR has_table_privilege(p.oid,c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
       OR (p.rolname='strata_direction_probe' AND has_any_column_privilege(p.oid,c.oid,'SELECT'))))
  AND NOT EXISTS(SELECT FROM pg_proc f JOIN pg_namespace n ON n.oid=f.pronamespace CROSS JOIN principals p
-    WHERE n.nspname IN ('private','public','auth') AND f.oid<>'private.strata_direction_probe_v2(uuid,jsonb,uuid,text,text,text,jsonb,text,bigint,bigint,bigint,bigint)'::regprocedure
+    WHERE n.nspname IN ('private','public','auth') AND f.oid NOT IN ('private.strata_direction_probe_v2(uuid,jsonb,uuid,text,text,text,jsonb,text,bigint,bigint,bigint,bigint)'::regprocedure,'private.strata_direction_probe_v3(uuid,jsonb,uuid,text,text,text,jsonb,text,bigint,bigint,bigint,bigint)'::regprocedure)
       AND (f.proowner=p.oid OR (f.prosecdef AND has_function_privilege(p.oid,f.oid,'EXECUTE'))))
  AND EXISTS(SELECT FROM pg_proc f WHERE f.oid='private.strata_direction_probe_v2(uuid,jsonb,uuid,text,text,text,jsonb,text,bigint,bigint,bigint,bigint)'::regprocedure
+    AND f.prosecdef AND f.prokind='f' AND NOT f.proretset AND NOT f.proleakproof AND f.provolatile='s' AND f.prorettype='boolean'::regtype AND f.proisstrict
+    AND f.proconfig=ARRAY['search_path=pg_catalog','row_security=on']
+    AND f.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
+    AND f.proowner='strata_direction_snapshot'::regrole
+    AND encode(sha256(convert_to(f.prosrc,'UTF8')),'hex')='1fbcd2f327fd09707345e8d1e056d249ad927390a8c414db96b587b2ed089a73'
+    AND has_function_privilege(session_user,f.oid,'EXECUTE')
+    AND NOT EXISTS(SELECT FROM aclexplode(coalesce(f.proacl,acldefault('f',f.proowner))) a
+        WHERE a.grantee<>f.proowner AND (a.grantee<>session_user::regrole OR a.is_grantable)))
+ AND EXISTS(SELECT FROM pg_proc f WHERE f.oid='private.strata_direction_probe_v3(uuid,jsonb,uuid,text,text,text,jsonb,text,bigint,bigint,bigint,bigint)'::regprocedure
     AND f.prosecdef AND f.prokind='f' AND NOT f.proretset AND NOT f.proleakproof AND f.provolatile='s' AND f.prorettype='boolean'::regtype AND f.proisstrict
     AND f.proconfig=ARRAY['search_path=pg_catalog','row_security=on']
     AND f.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')

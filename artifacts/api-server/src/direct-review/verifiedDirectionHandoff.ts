@@ -38,9 +38,9 @@ export async function verifiedStoppedHandoff(
   // credential commitment. Keep that exact immutable value for the later check.
   if (!Object.isFrozen(issuer.binding.diagnostic) || !issuer.binding.diagnostic)
     throw denied();
-  // The pinned v2 SQL compares the class receipt to its original custody,
-  // both credential identities, and exactly one contiguous replacement.
-  // The v1 check is deliberately not a fallback.
+  // The pinned v3 SQL compares the class receipt to its original custody,
+  // both credential identities and every technical cutover since approval.
+  // The same release requires the exact same source. No older reader fallback.
   const check = await inspectStoppedPreference(...args);
   const r = proof.input.request;
   const id = /^class-v2-([a-f0-9]{40})-([a-f0-9]{64})$/.exec(r.policyId);
@@ -52,7 +52,6 @@ export async function verifiedStoppedHandoff(
   );
   if (
     !id ||
-    id[1] === r.release ||
     id[2] !== r.classDecision ||
     signal.aborted ||
     checkedAt < proof.observedAt ||

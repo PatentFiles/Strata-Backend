@@ -12,6 +12,7 @@ import {
 import { controlledRunRules, policyDigest, isDigest } from "./directRoundingReviewEvidence";
 import {
   assertScoped,
+  assertComparedScope,
   type DirectionPin,
   type LockedView,
 } from "../v13-production/championDirection";
@@ -134,8 +135,9 @@ export function inspectDirectionRun(
   observation: unknown,
   now: number,
 ) {
-  assertScoped(pin, view);
   assertDirectionPolicyContinuity(pin, view.policy, checked);
+  if (checked.stopComparison !== undefined) assertComparedScope(pin,view,checked.priorPolicy);
+  else assertScoped(pin,view);
   const persisted = checked.storedPolicy && approvedDirectionFromRow(checked.storedPolicy, pin);
   requireProof(persisted && persisted.policyHash === view.policy.policyHash &&
     persisted.supersedesPolicyId === checked.priorPolicy.id &&
