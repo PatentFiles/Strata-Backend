@@ -47,6 +47,7 @@ function binder(p){
 const clients='client_order_id IN (SELECT i.client_order_id FROM public.v13_production_intent i WHERE i.account_id=a.id)';
 const archives="kind IN ('TERMINAL_ZERO_FILL_ARCHIVE_V1','TERMINAL_ZERO_FILL_EXIT_ARCHIVE_V1')";
 const history=[
+ ['private.strata_direct_review_custody_v1','account_id=a.id'],
  ...['intent','event','position'].map(n=>['public.v13_production_'+n,'account_id=a.id']),
  // Mirror readNeverPostedReleaseHistory and readRetainedZeroFillOrders.
  // Avoid aggregating every periodic reconciliation or market sample.
@@ -68,12 +69,85 @@ const history=[
 ].map(([table,where])=>`(SELECT ${sqlHash("coalesce(string_agg(tableoid::text||'/'||xmin::text||'/'||ctid::text,',' ORDER BY tableoid,ctid),'')")}
  FROM ${table} WHERE ${where})`).join(',\n');
 
+// Validate the complete, pinned consent expression exactly once against its
+// original slot. The outer inventory still requires the exact expired target.
+// A distinct origin is eligible only through completed, immutable handoffs.
+// The consumed rows record prior operator decisions. They cannot authorize
+// the new handoff, which still requires fresh proof and explicit confirmation.
+function linkedTerms(p){
+ const terms=fragment('renewalTerms');
+ return `/* begin stopped consent */
+EXISTS (
+ WITH target AS (SELECT c.*),
+ chain AS (
+   SELECT h.*, lag(h.id) OVER seq AS prev_id, lag(h.revoked_at) OVER seq AS prev_end,
+     lag(h.valid_until) OVER seq AS prev_deadline,
+     lag(h.service_binding) OVER seq AS prev_binding,
+     row_number() OVER seq AS step, count(*) OVER () AS total,
+     count(*) OVER (PARTITION BY h.configured_at) AS ties
+   FROM target t JOIN private.strata_direct_review_custody_v1 h ON h.account_id=t.account_id
+   WHERE h.configured_at >= (SELECT first_slot.configured_at
+     FROM private.strata_direct_review_custody_v1 first_slot
+     WHERE first_slot.id::text=cr.evidence->>'custody' AND first_slot.account_id=t.account_id)
+   WINDOW seq AS (ORDER BY h.configured_at,h.id)
+ ), proven AS (
+   SELECT h.*, q.epoch AS link_epoch, lag(q.epoch) OVER (ORDER BY h.step) AS prev_epoch,
+     (q.account=h.account_id AND q.owner_id=h.owner_user_id AND q.old_id=h.prev_id
+       AND q.next_id=h.id AND q.valid_until=h.valid_until
+       AND q.revision=h.service_binding->>'issuerRevision' AND q.policy=p.policy_hash
+       AND q.stake_revision=st.revision AND q.stake_cents=st.configured_stake_cents
+       AND q.epoch>0 AND q.epoch<a.owner_control_epoch
+       AND floor(extract(epoch FROM b.created_at)*1000)<=pr.created_ms
+       AND pr.account=q.account AND pr.owner_id=q.owner_id AND pr.epoch=q.epoch
+       AND pr.policy=q.policy AND pr.stake_revision=q.stake_revision AND pr.stake_cents=q.stake_cents
+       AND pr.plan=q.plan AND pr.scope=q.scope
+       AND rd.ready_ms BETWEEN pr.created_ms AND q.created_ms
+       AND q.created_ms-pr.created_ms BETWEEN 0 AND 20000
+       AND q.created_ms>=floor(extract(epoch FROM h.prev_deadline)*1000)
+       AND o.observed_ms BETWEEN q.created_ms AND k.claimed_ms
+       AND o.signature ~ '^[a-f0-9]{128}$'
+       AND z.decided_ms BETWEEN k.claimed_ms AND q.created_ms+5000
+       AND floor(extract(epoch FROM h.configured_at)*1000) BETWEEN z.decided_ms AND q.created_ms+5000
+       AND (h.prev_binding->>'issuerRevision'<>q.revision OR
+            h.prev_binding->>'issuerSourceDigest'=h.service_binding->>'issuerSourceDigest')) IS TRUE AS linked
+   FROM chain h
+   LEFT JOIN private.stopped_signer_request_v1 q ON h.step>1 AND q.next_id=h.id AND q.deployment<>'${p.deployment}'::uuid
+   LEFT JOIN private.stopped_signer_boot_v1 b USING(deployment,revision,spki)
+   LEFT JOIN private.stopped_prepare_v1 pr USING(deployment,revision,spki)
+   LEFT JOIN private.stopped_prepare_ready_v1 rd ON rd.deployment=q.deployment AND rd.plan=q.plan AND rd.scope=q.scope
+   LEFT JOIN private.stopped_signer_observation_v1 o ON o.nonce=q.nonce
+   LEFT JOIN private.stopped_signer_claim_v1 k ON k.nonce=q.nonce
+   LEFT JOIN private.stopped_signer_consumed_v1 z ON z.nonce=q.nonce
+ )
+ SELECT 1 FROM target t JOIN private.strata_direct_review_custody_v1 c ON c.account_id=t.account_id
+ WHERE t.revoked_at IS NULL AND t.valid_until<=clock_timestamp()
+   AND (c.id=t.id OR (cr.evidence?'stakeRevision' AND c.id::text=cr.evidence->>'custody'
+   AND EXISTS(SELECT FROM proven start_slot WHERE start_slot.step=1 AND start_slot.id=c.id)
+   AND NOT EXISTS(SELECT FROM proven h WHERE (
+     h.ties=1 AND h.owner_user_id=t.owner_user_id
+     AND h.financial_account_id=t.financial_account_id AND h.provider_connection_id=t.provider_connection_id
+     AND h.execution_fingerprint=t.execution_fingerprint AND h.verification_fingerprint=t.verification_fingerprint
+     AND h.service_binding-ARRAY['issuerRevision','issuerSourceDigest']=
+          t.service_binding-ARRAY['issuerRevision','issuerSourceDigest']
+     AND h.service_binding->>'issuerRevision' ~ '^[0-9a-f]{40}$'
+     AND h.service_binding->>'issuerSourceDigest' ~ '^[0-9a-f]{64}$'
+     AND h.valid_until>h.configured_at
+     AND ((h.step=h.total AND h.id=t.id AND h.revoked_at IS NULL)
+       OR (h.step<h.total AND h.revoked_at>=h.valid_until))
+     AND (h.step=1 OR (h.linked AND h.prev_end=h.configured_at
+       AND (h.step=2 OR h.link_epoch>h.prev_epoch)))
+   ) IS NOT TRUE)))
+   AND (${terms})
+)
+/* end stopped consent */`;
+}
+
 function inventory(p){
  const raw=fragment('inventory');
  // Retain the original credential, policy, flatness, role and expiry checks.
  const parts=raw.split('${relations}');
  check(parts.length===2);
- const predicates=parts[1].replace('${renewalTerms}',()=>fragment('renewalTerms'))
+ const predicates=parts[1].replace('${renewalTerms}',()=>linkedTerms(p))
    .replace(/\$\{digestSql\('([^']+)'\)\}/g,(_,s)=>sqlHash(s))
    .replace('$1::uuid',"'"+p.old+"'::uuid").replace('$2::timestamptz',"'"+p.expired+"'::timestamptz")
    .replace('$3',"'"+p.previous+"'");
@@ -169,7 +243,8 @@ export function planSql(input){
  ROLLBACK;`;
  return `${header}
  ${fragment('locks')};
- LOCK TABLE private.stopped_signer_boot_v1,private.stopped_signer_request_v1,private.stopped_signer_observation_v1,
+ LOCK TABLE private.stopped_prepare_v1,private.stopped_prepare_ready_v1,
+   private.stopped_signer_boot_v1,private.stopped_signer_request_v1,private.stopped_signer_observation_v1,
    private.stopped_signer_claim_v1,private.stopped_signer_consumed_v1 IN SHARE ROW EXCLUSIVE MODE NOWAIT;
  DO $apply$ DECLARE candidate record; BEGIN
    PERFORM 1 FROM private.strata_runtime_auth_user_v1 u JOIN private.stopped_signer_request_v1 q ON u.id=q.owner_id
