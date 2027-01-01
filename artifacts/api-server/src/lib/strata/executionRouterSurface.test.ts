@@ -1,3 +1,7 @@
+// Static imports let the isolated CommonJS test bundle use its own NODE_PATH.
+import express from 'express';
+import kalshi from '../../routes/kalshi';
+import {once} from 'node:events';
 import test from 'node:test';import assert from 'node:assert/strict';
 import {executionRouterSurface} from './executionRouterSurface';import {forwardedIntentHeaders} from './warrenRuntimeBoundary';
 const owner='11111111-1111-4111-8111-111111111111',W='warren-buffett-delayed-cross-v1';
@@ -102,9 +106,6 @@ test('display routing does not broaden access to writes, nested paths or unrelat
 });
 
 test('public BTC display survives a Champion outage without relaying owner credentials',async()=>{
- const {default:express}=await import('express');
- const {default:kalshi}=await import('../../routes/kalshi');
- const {once}=await import('node:events');
  const app=express();
  const unavailable=()=>{throw Error('Execution upstream unavailable');};
  app.use(executionRouterSurface({db:{query:unavailable},requireOwner:unavailable,
