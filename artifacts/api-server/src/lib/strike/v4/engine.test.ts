@@ -695,3 +695,88 @@ test("confirmed allocation expands only at the qualifying price, with live stake
  x.risk.kill=true;
  assert.throws(()=>run(x),/risk_unverified/);
 });
+
+function rangedBook(side: "YES" | "NO", price: number) {
+  const x = fixture(100000);
+  const msg = x.market.frames[0]!.frame.msg;
+  const bid = [[((price - 100) / 1e6).toFixed(4), "1000"]];
+  const offers = [[((1e6 - price) / 1e6).toFixed(4), "1000"]];
+  msg.yes_dollars_fp = side === "YES" ? bid : offers;
+  msg.no_dollars_fp = side === "NO" ? bid : offers;
+  x.risk.entryRange = "ONE_TO_FIFTEEN";
+  x.risk.stakeLimit = x.risk.allocationRemaining = x.risk.cash = x.risk.equity = "15000000";
+  x.risk.exchangeRemaining = 1500;
+  return x;
+}
+
+test("1–15 cent profile prices YES and NO independently below the standard probability threshold", () => {
+  for (const side of ["YES","NO"] as const) {
+    for (const price of [10000, 13700, 99900, 100000, 150000]) {
+      const x = rangedBook(side, price);
+      const d = run(x);
+      assert.equal(d.intent?.side, side);
+      assert.equal(d.intent?.priceMicros, price);
+      assert.ok(d.estimate.yesProbability < 0.67 && d.estimate.noProbability < 0.67);
+      const entry = d.decisionEconomics.entry!;
+      assert.ok(entry.stressedNetMicros > 0);
+      assert.equal(entry.priceBand, price < 100000 ? "EXTREME" : "HIGH_REWARD");
+      assert.equal(entry.sizing, "FRACTIONAL_KELLY");
+      const facts = strikeObservationFacts({ accountId:"a",ownerId:"o",stage:"OBSERVATION",
+        observedAtMs:x.risk.observedMs,outcome:"QUALIFIED",reason:d.observation.reason,snapshot:x,evaluation:d });
+      assert.equal(facts.targetWinProbability, null);
+      assert.equal(facts.strikePriceBand,entry.priceBand);
+      assert.equal(facts.strikeEntryRange,"ONE_TO_FIFTEEN");
+      x.risk.sizing = "SAVED_ALLOCATION";
+      const larger = run(x).decisionEconomics.entry!;
+      assert.equal(larger.sizing, "SAVED_ALLOCATION");
+      assert.ok(larger.quantity > entry.quantity);
+      assert.ok(BigInt(larger.reserveMicros) <= 15000000n);
+      assert.ok(BigInt(larger.maximumLossMicros) <= BigInt(larger.reserveMicros));
+      assert.equal(larger.priceMicros,price);
+      delete x.risk.entryRange;
+      assert.equal(run(x).intent,null);
+    }
+    for (const price of [9900,150100,400000]) {
+      const x=rangedBook(side,price);
+      const decision=run(x);
+      assert.equal(decision.intent,null);
+      assert.equal(decision.observation.reason,"OUTSIDE_ENTRY_RANGE");
+      assert.equal(decision.nearEdge,false);
+    }
+  }
+});
+
+test("a cheap ask requires net edge and cannot authorize a sweep outside the range", () => {
+  const x = rangedBook("YES", 149000);
+  const msg = x.market.frames[0]!.frame.msg;
+  x.risk.sizing = "SAVED_ALLOCATION";
+  msg.no_dollars_fp = [["0.8510","2"],["0.8499","2000"]];
+  assert.equal(run(x).intent?.centicontracts,200);
+  msg.no_dollars_fp = [["0.8510","0.99"],["0.8499","2000"]];
+  assert.equal(run(x).intent,null);
+  msg.yes_dollars_fp = [["0.0090","100"]];
+  msg.no_dollars_fp = [["0.9901","0.01"],["0.90","100"]];
+  assert.equal(run(x).intent,null);
+  const m={...intelligence(rangedBook("YES",150000).market),yesProbability:0.16,noProbability:0.84,uncertainty:0.03};
+  const select=()=>entries(m,x.costs,x.risk,capital(scope,x.risk,x.costs,m,x.risk.observedMs),"YES");
+  assert.equal(select().best,null);
+  m.yesProbability=0.26; m.noProbability=0.74;
+  assert.ok(select().best);
+  m.lastTickYesDelta=0.20;
+  assert.equal(select().best,null);
+  m.lastTickYesDelta=0; m.continuationYesDelta=-0.20;
+  assert.equal(select().best,null);
+});
+
+test("the price range never limits protective sales or overrides STOP or KILL",()=>{
+  const x=fixture(99900);
+  x.risk.entryRange="ONE_TO_FIFTEEN";
+  x.risk.held={...scope,strategyId:STRIKE.id,parameterHash:PARAMETER_HASH,market:ticker,side:"YES",centicontracts:200};
+  assert.equal(run(x).intent?.action,"SELL");
+  assert.ok(run(x).intent!.priceMicros>150000);
+  const buy=rangedBook("NO",100000);
+  buy.risk.stop=true;
+  assert.equal(run(buy).intent,null);
+  buy.risk.kill=true;
+  assert.throws(()=>run(buy),/risk_unverified/);
+});

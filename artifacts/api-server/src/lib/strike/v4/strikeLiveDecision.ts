@@ -234,7 +234,10 @@ export function strikeObservationFacts(input: StrikeLiveDecisionInput): Record<s
     savedStakeLimitMicros: snapshot?.risk.stakeLimit ?? null,
     remainingStakeBudgetMicros: reportedEntryBudget(snapshot),
     proposedOrderReserveMicros: evaluation?.reserveMicros ?? null,
-    targetWinProbability: STRIKE.targetWinProbabilityPpm / 1_000_000,
+    strikeEntryRange: snapshot ? snapshot.risk.entryRange ?? "STANDARD" : null,
+    strikeSizing: snapshot ? snapshot.risk.sizing ?? "FRACTIONAL_KELLY" : null,
+    strikePriceBand: entry?.priceBand ?? null,
+    targetWinProbability: snapshot?.risk.entryRange ? null : STRIKE.targetWinProbabilityPpm / 1_000_000,
     yesEntryRejection: evaluation?.sides?.[0]?.rejection ?? null,
     noEntryRejection: evaluation?.sides?.[1]?.rejection ?? null,
     modeledYesWinProbability: numberOrNull(evaluation?.sides?.[0]?.modeledWinProbability),
@@ -296,6 +299,7 @@ export function normalizeStrikeLiveDecision(input: StrikeLiveDecisionInput, env:
     outcome: input.outcome,
     reason_code: reason,
     reason_detail: typeof input.reasonDetail === "string" ? input.reasonDetail.slice(0, 512)
+      : reason === "outside_entry_range" ? "Waiting for a YES or NO offer between 1¢ and 15¢."
       : input.stage === "OBSERVATION" && input.outcome === "PASS" && reason === "win_probability_below_target"
         ? `Waiting for a signal: modeled win probability is below the ${STRIKE.targetWinProbabilityPpm / 10_000}% entry target.`
         : input.stage === "OBSERVATION" && input.outcome === "PASS" && reason === "close_guard"
