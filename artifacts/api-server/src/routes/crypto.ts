@@ -16,6 +16,31 @@ import { cryptoWorkerStatus, startCryptoIntelligenceWorker } from '../lib/crypto
 import { walkForwardMomentum } from '../lib/crypto/validation';
 import { quantSwarmReport } from '../lib/crypto/swarm';
 
+import {discover,security} from '../lib/crypto/catalog';
+import {advisoryStatus} from '../lib/crypto/advisory';
+import {spreads} from '../lib/crypto/venues';
+import {addressOf,check} from '../lib/crypto/mandate';
+import {planFor,walletScope} from '../lib/crypto/planStore';
+import {lens,roundTrip} from '../lib/crypto/marketLens';
+
+const attempts = new Map<string,{start:number;calls:number}>();
+const feature = (work:(request:import('express').Request,owner:string)=>Promise<unknown>):RequestHandler=>async(req,res)=>{
+  res.setHeader('Cache-Control','private, no-store');
+  try{
+    const owner=ownerOf(res),now=Date.now();
+    const count=attempts.get(owner)??{start:now,calls:0};
+    if(now-count.start>=60000){count.start=now;count.calls=0;}
+    if(attempts.size>=5000&&!attempts.has(owner))attempts.delete(attempts.keys().next().value!);
+    attempts.set(owner,count);
+    if(++count.calls>36){res.status(429).json({reason:'rate_limited'});return;}
+    res.json(jsonSafe(await work(req,owner)));
+  }catch(e){
+    const allowed=['verify_wallet','revision_conflict','over_budget','unsettled_activity','balance_unavailable','invalid_rule','invalid_budget','invalid_percent','invalid_usdc','invalid_address','missing_contract','excluded_contract','quotes_unsupported','no_buy_quote','no_verified_pool','no_fresh_sell_quote','stale_books','insufficient_ask_depth','insufficient_bid_depth','invalid_filter','costs_required','bad_amount','bad_route','chain_not_supported_for_usdc','save_first','invalid_size','book_cooldown','bad_cost'];
+    const reason=e instanceof Error&&allowed.includes(e.message)?e.message:'crypto_data_unavailable';
+    res.status(reason==='crypto_data_unavailable'?503:reason==='revision_conflict'?409:400).json({reason,executionEnabled:false});
+  }
+};
+
 async function modeledArb(): Promise<ArbQuote | null> {
   const snapshot = currentIntelligence();
   for (const chainId of [8453, 1]) {
@@ -23,14 +48,17 @@ async function modeledArb(): Promise<ArbQuote | null> {
     const usdc = findVerifiedAsset(chainId, VERIFIED_ASSETS.find((asset) => asset.chainId === chainId && asset.symbol === 'USDC')?.address ?? null)?.address;
     if (!weth || !usdc) continue;
     const buy = bestQuote(snapshot.quotes, chainId, usdc, weth);
-    if (!buy?.amountOut) continue;
+    if (!buy?.amountOut || buy.stale || !buy.executable) continue;
     const sell = await quoteExact(chainId, weth, usdc, BigInt(buy.amountOut));
-    if (!sell?.amountOut) continue;
-    const gas = snapshot.gas.find((row) => row.chainId === chainId && row.baseFeeWei !== null);
-    const gasUnits = BigInt(buy.gasEstimate ?? '180000') + BigInt(sell.gasEstimate ?? '180000');
-    const gasCost = gas?.baseFeeWei !== null && gas?.baseFeeWei !== undefined ? gasUnits * (gas.baseFeeWei + (gas.priorityFeeWei ?? 0n)) : 0n;
-    const eth = snapshot.prices.find((row) => row.asset === 'ETH-USD' && row.priceUsdMicros)?.priceUsdMicros ?? null;
-    const gasUsdc = eth ? (gasCost * eth) / 10n ** 18n : 0n;
+    if (!sell?.amountOut || sell.stale || !sell.executable || !buy.gasEstimate || !sell.gasEstimate || Date.now()-snapshot.observedAt>30000) continue;
+    const gas = snapshot.gas.find(row=>row.chainId===chainId&&!row.stale);
+    const eth=snapshot.prices.find(p=>p.asset==='ETH-USD'&&!p.stale)?.priceUsdMicros;
+    const stable=snapshot.prices.find(p=>p.asset==='USDC-USD'&&!p.stale)?.priceUsdMicros;
+    if(!gas?.baseFeeWei||gas.priorityFeeWei===null||!eth||!stable)continue;
+    const units=BigInt(buy.gasEstimate)+BigInt(sell.gasEstimate);
+    if(units<=0n)continue;
+    const denominator=10n**18n*stable;
+    const gasUsdc=(units*(gas.baseFeeWei+gas.priorityFeeWei)*eth*1000000n+denominator-1n)/denominator;
     return {
       chainId,
       buyCost: BigInt(buy.amountIn),
@@ -45,13 +73,16 @@ async function modeledArb(): Promise<ArbQuote | null> {
 }
 
 async function currentSignals() {
-  const snapshot = currentIntelligence().observedAt === 0 ? await collectIntelligence() : currentIntelligence();
+  if(!currentIntelligence().observedAt)await collectIntelligence();
+  const before=currentIntelligence();
+  const arb=await modeledArb();
+  const snapshot=currentIntelligence();
   const social = snapshot.social ?? { mentions: 0, priorMentions: 0, uniqueAuthors: 0, promotionalRepeats: 0, liquidityUsdMicros: null, verifiedContract: true, source: null, available: false };
   return evaluateAllStrategies({
     history: ethPriceHistory(),
     whales: snapshot.whales,
     social,
-    arb: await modeledArb(),
+    arb:snapshot.observedAt===before.observedAt?arb:null,
     snapshot,
   });
 }
@@ -88,14 +119,14 @@ export function createCryptoPublicRouter(): IRouter {
   });
   router.get('/markets', async (_req, res) => {
     const snapshot = currentIntelligence().observedAt === 0 ? await collectIntelligence() : currentIntelligence();
-    void persistEvidence(pool, 'intelligence', snapshot);
+    // Evidence persistence belongs to the collector, never to a browser refresh.
     res.setHeader('Cache-Control', 'no-store');
-    res.json(jsonSafe({ snapshot, networks: activatedChains(), assets: VERIFIED_ASSETS, execution: 'disabled' }));
+    res.json(jsonSafe({ snapshot:currentIntelligence(), networks: activatedChains().map(({chainId,name,nativeSymbol})=>({chainId,name,nativeSymbol})), assets: VERIFIED_ASSETS, execution: 'disabled' }));
   });
   router.get('/strategies', async (_req, res) => {
     const signals = await currentSignals();
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ modeled: true, executed: false, labels: CRYPTO_STRATEGY_LABELS, signals, swarm: quantSwarmReport(currentIntelligence(), signals), profitabilityClaimed: false });
+    res.json({ modeled: true, executed: false, labels: CRYPTO_STRATEGY_LABELS, signals, swarm: quantSwarmReport(currentIntelligence(), signals), advisory: advisoryStatus(), profitabilityClaimed: false });
   });
   return router;
 }
@@ -103,6 +134,18 @@ export function createCryptoPublicRouter(): IRouter {
 export function createCryptoOwnerRouter(requireUser: RequestHandler): IRouter {
   const router = Router();
   router.use(requireUser);
+  router.get('/discover',feature(async req=>discover(String(req.query.network??'all'),String(req.query.q??'').trim(),String(req.query.sector??'all'))));
+  router.get('/screen',feature(async req=>security(String(req.query.network),String(req.query.token))));
+  router.get('/depth',feature(async req=>spreads(req.query)));
+  router.get('/round-trip',feature(async req=>roundTrip(String(req.query.network),addressOf(req.query.token),String(req.query.amount))));
+  router.get('/plan',feature(async (req,owner)=>planFor(pool,walletScope(owner,req.query))));
+  router.post('/plan',feature(async (req,owner)=>planFor(pool,walletScope(owner,req.body),{plan:req.body.plan,revision:req.body.revision})));
+  router.get('/lens',feature(async(req,owner)=>{
+    const scope=walletScope(owner,req.query);
+    const saved=await planFor(pool,scope);
+    check(saved.plan,'save_first');
+    return {...await lens(scope.chainId,saved.plan),revision:saved.revision};
+  }));
   router.get('/status', async (_req, res) => {
     const owner = ownerOf(res);
     res.json({ ...(await loadPersistedOwner(pool, owner)), liveExecutionEnabled: liveCryptoExecutionEnabled(), note: 'Wallet connection is not autonomous execution authority.' });
@@ -135,7 +178,7 @@ export function createCryptoOwnerRouter(requireUser: RequestHandler): IRouter {
     try {
       const owner = ownerOf(res);
       const snapshot = await loadPersistedOwner(pool, owner);
-      const wallet = snapshot.wallets[0];
+      const wallet = req.query.address ? snapshot.wallets.find(w=>w.address===addressOf(req.query.address)&&w.chainId===Number(req.query.chainId)) : snapshot.wallets[0];
       if (!wallet) return void res.json({ ok: true, lines: [], status: 'unavailable', reason: 'verified_wallet_required' });
       const chainId = Number(req.query.chainId ?? wallet.chainId);
       const lines = await readPortfolio(chainId, wallet.address);

@@ -29,9 +29,9 @@ async function jsonRpcOnce<T>(url: string, method: string, params: unknown[], op
     if (!response.ok) throw new Error(`rpc_http_${response.status}`);
     const body = await response.json() as { result?: T; error?: { message?: string } };
     if (body.error || body.result === undefined) throw new Error(body.error?.message ?? 'rpc_empty');
-    return { ok: true, value: body.result, source: url, observedAt: now, stale: false };
+    return { ok: true, value: body.result, source: new URL(url).origin, observedAt: now, stale: false };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : 'rpc_failed', source: url, observedAt: now, stale: true };
+    return { ok: false, error: error instanceof Error ? error.message : 'rpc_failed', source: new URL(url).origin, observedAt: now, stale: true };
   } finally {
     clearTimeout(timer);
   }
@@ -51,12 +51,13 @@ export async function jsonRpc<T>(chainId: number, method: string, params: unknow
   for (const url of rpcUrlsFor(chainId)) {
     const result = await jsonRpcOnce<T>(url, method, params, opts);
     if (result.ok) {
-      cache.set(key, { expires: now + (opts?.maxAgeMs ?? 4000), result });
+      if(cache.size>=1024)cache.delete(cache.keys().next().value!);
+      if((opts?.maxAgeMs??4000)>0)cache.set(key, { expires: now + (opts?.maxAgeMs ?? 4000), result });
       return result;
     }
     last = result;
   }
-  return last ?? { ok: false, error: 'rpc_unavailable', source: rpcUrlsFor(chainId)[0] ?? '', observedAt: now, stale: true };
+  return last ?? { ok: false, error: 'rpc_unavailable', source: 'unavailable', observedAt: now, stale: true };
 }
 
 export function resetRpcCache(): void {

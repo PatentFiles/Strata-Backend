@@ -14,7 +14,7 @@ export interface CryptoChain {
   publicRpc: string;
   publicRpcFallbacks: readonly string[];
   explorer: string;
-  finality: 'ethereum-pos' | 'op-stack';
+  finality: 'ethereum-pos' | 'op-stack' | 'avalanche';
 }
 
 /** Initially activated read/intelligence networks. Other EVM chains remain
@@ -23,6 +23,7 @@ export interface CryptoChain {
 export const CRYPTO_CHAINS: readonly CryptoChain[] = Object.freeze([
   { chainId: 1, name: 'Ethereum', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: true, executionCandidate: true, publicRpc: 'https://ethereum.publicnode.com', publicRpcFallbacks: ['https://ethereum-rpc.publicnode.com', 'https://1rpc.io/eth'], explorer: 'https://etherscan.io', finality: 'ethereum-pos' },
   { chainId: 8453, name: 'Base', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: true, executionCandidate: true, publicRpc: 'https://mainnet.base.org', publicRpcFallbacks: ['https://base-rpc.publicnode.com', 'https://base.publicnode.com', 'https://1rpc.io/base'], explorer: 'https://basescan.org', finality: 'op-stack' },
+  { chainId: 43114, name: 'Avalanche C-Chain', family: 'evm', nativeSymbol: 'AVAX', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://api.avax.network/ext/bc/C/rpc', publicRpcFallbacks: [], explorer: 'https://snowtrace.io', finality: 'avalanche' },
   { chainId: 42161, name: 'Arbitrum One', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://arb1.arbitrum.io/rpc', publicRpcFallbacks: [], explorer: 'https://arbiscan.io', finality: 'ethereum-pos' },
   { chainId: 10, name: 'Optimism', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://mainnet.optimism.io', publicRpcFallbacks: [], explorer: 'https://optimistic.etherscan.io', finality: 'op-stack' },
   { chainId: 137, name: 'Polygon', family: 'evm', nativeSymbol: 'POL', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://polygon-rpc.com', publicRpcFallbacks: [], explorer: 'https://polygonscan.com', finality: 'ethereum-pos' },
