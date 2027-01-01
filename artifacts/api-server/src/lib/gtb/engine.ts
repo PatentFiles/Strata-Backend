@@ -70,8 +70,9 @@ export function plan(t: Tape, p: Inventory, b: Budget, now: number, feeEach: num
   const gap=p.yes100-p.no100;
   const smaller: Side | null=gap>0?"NO":gap<0?"YES":null;
   const ordered: Side[]=smaller?[smaller]:["YES","NO"];
-  const proposed: Bid[]=[];
-  // Bias toward inventory repair. Never cross the opposite bid or assume an opposite fill.
+  // Match share counts, not dollars. At widely different prices an equal
+  // cash split can create a large directional bet even if both legs fill.
+  const legs: Bid[]=[];
   for (const side of ordered) {
     const yes=side==="YES";
     const fair=yes?t.fairYes:USD-t.fairYes;
@@ -81,17 +82,21 @@ export function plan(t: Tape, p: Inventory, b: Budget, now: number, feeEach: num
     const cap=fair-t.uncertainty-adverse-GTB.minimumEdgeMicros-feeEach;
     const price=Math.floor(Math.min(cap,top)/10000)*10000;
     if (price<=0 || price+(yes?t.noBid:t.yesBid)>=USD || depth<1) continue;
-    const cashForSide=smaller?b.cash:b.cash/2n;
-    const size=Number(min(BigInt(GTB.maxPerSide),cashForSide/BigInt(price+feeEach)));
-    let low=0, high=Math.min(size,depth,smaller?Math.floor(Math.abs(gap)/100):GTB.maxPerSide);
-    // Worst-case loss is monotone in outstanding contracts, including fees.
-    while (low<high) {
-      const mid=Math.ceil((low+high)/2);
-      const current={side,price,count:mid,feeEach};
-      if (risk({...p,pending:[...proposed,current]},b).within) low=mid; else high=mid-1;
-    }
-    if (low) proposed.push({side,price,count:low,feeEach});
+    legs.push({side,price,count:depth,feeEach});
   }
+  // An initial pair requires two valid levels. A confirmed inventory gap
+  // permits only the missing leg and never rounds a partial share up.
+  if (legs.length!==ordered.length) return wait(p,"NO_SIZE");
+  const bidsFor=(count:number)=>legs.map(leg=>({...leg,count}));
+  let low=0,high=Math.min(GTB.maxPerSide,...legs.map(leg=>leg.count),
+    smaller?Math.floor(Math.abs(gap)/100):GTB.maxPerSide);
+  while (low<high) {
+    const mid=Math.ceil((low+high)/2);
+    const test=risk({...p,pending:bidsFor(mid)},b);
+    if (test.within && test.reserve<=b.stake) low=mid;
+    else high=mid-1;
+  }
+  const proposed=low?bidsFor(low):[];
   if (!proposed.length) return wait(p,"NO_SIZE");
   if (p.pending.length) {
     const unchanged=p.pending.length===proposed.length && proposed.every(q=>p.pending.some(r=>

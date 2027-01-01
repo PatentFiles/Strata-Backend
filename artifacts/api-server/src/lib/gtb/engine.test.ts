@@ -139,3 +139,19 @@ test("entry timeout never retries and cancellation never declares finality",asyn
  assert.equal(submissions,1);assert.equal(checked,1);
  assert.equal((await orders.cancel(d,id)).next,"RECONCILE");assert.equal(stops,1);
 });
+
+test("unequal prices match shares and preserve the cash cap even with excess account cash",()=>{
+ const marketState={...tape,yesBid:140000,noBid:850000,fairYes:205739,uncertainty:103477,
+    adverseYes:0,yesDepth:1200,noDepth:1200};
+ const cap={stake:50_000_000n,cash:200_000_000n,portfolioRoom:120_000_000n};
+ const out=plan(marketState,p,cap,now,10000);
+ assert.equal(out.bids.length,2);
+ assert.equal(out.bids[0]!.count,out.bids[1]!.count);
+ // 8¢ + 67¢ plus two 1¢ cost allowances = 77¢ per pair.
+ assert.deepEqual(out.bids.map(q=>q.price),[80000,670000]);
+ assert.equal(out.bids[0]!.count,64);
+ const r=risk({...p,pending:out.bids},cap);
+ assert.equal(r.reserve,49_280_000n);
+ assert.ok(r.worst<=cap.stake);
+ assert.equal(plan({...marketState,noDepth:0},p,cap,now,10000).action,"WAIT");
+});
