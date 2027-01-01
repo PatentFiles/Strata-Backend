@@ -650,7 +650,7 @@ test("a low-price START belongs to one owner epoch and uses existing IOC custody
   assert.equal(await read(),null);
   await assert.rejects(()=>recordStrikeEntryRange(pool,{...fence,ownerId:randomUUID()},"ONE_TO_FIFTEEN"),/selection_changed/);
   await assert.rejects(()=>recordStrikeEntryRange(pool,{...fence,epoch:"10"},"ONE_TO_FIFTEEN"),/selection_changed/);
-  await pool.query("UPDATE private.strata_owner_bot_selection SET bot_id='other' WHERE execution_account_id='strike-account'");
+  await pool.query("UPDATE private.strata_owner_bot_selection SET bot_id='v13-champion-2-c52-confirm53' WHERE execution_account_id='strike-account'");
   await assert.rejects(()=>recordStrikeEntryRange(pool,fence,"ONE_TO_FIFTEEN"),/selection_changed/);
   await seedOwnerLease();
   await recordStrikeEntryRange(pool,fence,"ONE_TO_FIFTEEN");
