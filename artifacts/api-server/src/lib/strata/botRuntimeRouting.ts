@@ -1,3 +1,4 @@
+import {GTB_ID} from '../gtb/identity';
 import {strikeStartAllocation} from '../strike/v4/startAllocation';
 import type {PersonalSessionControl} from './personalExecutionSupervisor';
 import {ownedRuntimeBot,CHAMPION_RUNTIME_BOT,STRIKE_RUNTIME_BOT,WARREN_RUNTIME_BOT,V5_DATA_RUNTIME_BOT,V5_RUNTIME_BOT,TRIAL_RUNTIME_BOT,FIXED_RUNTIME_BOT,type RuntimeBotId,type RuntimeScopeDb} from './ownedRuntimeScope';
@@ -10,11 +11,12 @@ const unavailableStrike:PersonalSessionControl={isScheduled:()=>false,start:asyn
  stop:async()=>({workerStopped:true,managingExposure:false}),stopOwner:async()=>({workerStopped:true,managingExposure:false}),
  quiesce:async()=>({stopped:true,managingExposure:false})};
 export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessionControl,warren:PersonalSessionControl,
- strike:PersonalSessionControl=unavailableStrike,v5Data:PersonalSessionControl=unavailableStrike,v5:PersonalSessionControl=unavailableStrike):PersonalSessionControl{
- const engines=[champion,warren,strike,v5Data,v5] as const,pending=new Map<string,Pending>();
+ strike:PersonalSessionControl=unavailableStrike,v5Data:PersonalSessionControl=unavailableStrike,v5:PersonalSessionControl=unavailableStrike,
+ gtb:PersonalSessionControl=unavailableStrike):PersonalSessionControl{
+ const engines=[champion,warren,strike,v5Data,v5,gtb] as const,pending=new Map<string,Pending>();
  let closing=false;const ownerStops=new Map<string,number>();
  const active=(owner:string,account:string)=>engines.filter(e=>e.isScheduled(owner,account));
- const select=(bot:RuntimeBotId)=>bot===STRIKE_RUNTIME_BOT?strike:bot===V5_DATA_RUNTIME_BOT?v5Data:(bot===V5_RUNTIME_BOT||bot===TRIAL_RUNTIME_BOT||bot===FIXED_RUNTIME_BOT)?v5:bot===CHAMPION_RUNTIME_BOT?champion:null;
+ const select=(bot:RuntimeBotId)=>bot===GTB_ID?gtb:bot===STRIKE_RUNTIME_BOT?strike:bot===V5_DATA_RUNTIME_BOT?v5Data:(bot===V5_RUNTIME_BOT||bot===TRIAL_RUNTIME_BOT||bot===FIXED_RUNTIME_BOT)?v5:bot===CHAMPION_RUNTIME_BOT?champion:null;
  return {
   isScheduled:(owner,account)=>active(owner,account).length>0,
   async start(input:Start){
@@ -25,6 +27,7 @@ export function createBotRuntimeRouter(db:RuntimeScopeDb,champion:PersonalSessio
    const pin:Pending={owner:input.userId,cancelled:false};pending.set(input.accountId,pin);
    try{
     const bot=await ownedRuntimeBot(db,input.userId,input.accountId);
+    if(bot===GTB_ID&&gtb===unavailableStrike)return refused('gtb_engine_unavailable');
     if(bot===WARREN_RUNTIME_BOT)return refused('warren_strike_upgrade_required');
     if(strikeStartAllocation()&&bot!==STRIKE_RUNTIME_BOT&&bot!==V5_RUNTIME_BOT&&bot!==TRIAL_RUNTIME_BOT&&bot!==FIXED_RUNTIME_BOT)return refused('strike_selection_required');
     const chosen=select(bot);

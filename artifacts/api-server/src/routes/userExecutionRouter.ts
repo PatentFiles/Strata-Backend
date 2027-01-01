@@ -452,7 +452,7 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
     const owner=subject(res);
     if(!owner)return void res.status(401).json({ok:false,reason:'unauthorized'});
     res.setHeader('Cache-Control','private, no-store');
-    try{const result=await readOwnerBotCatalog(owner,pool);res.status(result.ok?200:409).json(result);}
+    try{const result=await readOwnerBotCatalog(owner,pool,_req.query?.gtb==='1');res.status(result.ok?200:409).json(result);}
     catch{res.status(503).json({ok:false,reason:'owner_bot_catalog_unavailable'});}
   });
   router.get("/release/protective-history-preview",protectiveHistoryPreviewHandler());

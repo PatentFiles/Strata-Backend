@@ -1,29 +1,28 @@
 # GTB · Get the Bag
 
-The initial release provides an authenticated GET /api/strata/me/gtb?budgetCents=... for KXBTC15M. It runs on the existing benchmark host. It only reads public market data and the verified in-process BRTI buffer. No owner portfolio, new worker, token, signer, account policy or credential is needed by this read. The entered budget is an analysis input and never establishes account authority. No simulated orders, trades, positions or P&L are produced.
+GTB is an independent owner selection for Kalshi KXBTC15M. The dashboard opts into the extended catalogue with `gtb=1`. Select GTB, save the maximum stake including fees, then save the bot. Review the owner account and use ARM and START separately. Changing the release or policy requires saving GTB again. Nothing about merging, deployment, the comparison budget or viewing the page starts trading.
 
-The wallet's BTC 15-minute behavior motivates passive two-sided quotes and reducing imbalances. Quote levels, timing, shock response, liquidity assumptions and price cushions are hypotheses. The model reuses the existing price and settlement calculation. The 1 cent cost allowance in the dashboard is a sensitivity assumption. It is not a verified fee or positive return. A resting order can fill on the wrong side of a move or have no fill at all.
+## Execution and evidence
 
-## Scope and rollout
+The authenticated GET /api/strata/me/gtb?budgetCents=... describes a flat-inventory quote using the live benchmark and public book. Only the selected worker has access to account inventory, balances and maker order submission. The original standalone journal and order examples are outside this path.
 
-Baseline components are the authenticated owner router, common Kalshi public reader and benchmark valuation. GTB never changes the saved bot, release settings, account funds, Warren, Champion or crypto scheduling. The only routing change sends an exact GTB GET to the BRTI host, with owner verification on both sides of the proxy. Other paths keep their prior routing. The paired UI ignores stale, invalid or account-switched responses.
+- The owner review explicitly covers short-lived post-only orders and automatic sizing. Server checks bind it to the policy, release, selection revision, account and strategy fingerprint. There is no fallback to another bot.
+- The planner combines BRTI, strike, remaining time, book depth and uncertainty. For balanced inventory, size down to the smaller quarter-Kelly estimate for an isolated fill on either side. For an imbalance only bid for the missing side, rounded down. Skip if the bound, age, fee terms or whole-contract check fails.
+- The cumulative gross purchases plus fees in one market, including pending orders, must fit the stake and risk limits. Returning matched collateral does not refill this budget. It resets in another market. Losses across markets can exceed a single stake.
+- Reserve both sides in one production ledger transaction. Each dispatch is claimed before sending. Check the fence, account, evidence and one-use permit at submission. Orders expire at the venue within eight seconds. An uncertain acknowledgment stays unresolved until signed records reconcile. A new worker may only recover, cancel and settle stale work.
+- Opposite fills release collateral at one dollar per matched contract. Signed cash and net positions must agree. A remaining leg can lose its cost and fees.
 
-The journal and order adapters are staged separately. Nothing in the serving route constructs a trading client. journal.sql is outside automatic migrations. Its local integration test uses an empty disposable PostgreSQL 17 instance on loopback. The test role owns that database. No production schema or data is written.
+The model, timing, allowance and sizing are hypotheses. On-chain fills do not disclose private quoting logic or cancellations. No profitability or exact replication claim follows from the tests.
 
-A funded implementation still needs owner-scoped ledger and policy bindings, strategy-specific order evidence, current maker fee and tick verification, global STOP and lease integration, a recovery worker for unresolved claims and settlement, and real venue qualification. Do not reuse another strategy ID, consent, or account grant. The order adapter leaves unknown results pending reconciliation and never treats acknowledgement as a fill. The journal must never be used as a separate source of funds. A portfolio cap must include all other positions and orders. No trading can be activated by the analysis HTTP contract.
+## Verification and rollback
 
-## Tests and rollback
+Baseline at implementation was Strata-Backend a82ebed8 and TradingApp d638b0a. Reject a rollout that changes existing bot identities, permits an unowned order, duplicates a claim, exceeds the saved budget or loses ledger conservation. Confirm both Railway roles report the same commit and the benchmark buffer is current.
 
-Run in artifacts/api-server with workspace dependencies installed and Node 24.
+For an isolated test, create an empty local PostgreSQL 17 database named gtb_automatic_local on 127.0.0.1 port 55921 with local user gtb_local. Load fixture.local.sql using psql with ON_ERROR_STOP, then supabase/migrations/20270101202042_gtb_owner_selection_and_quotes.sql. The fixture has no user records or production credentials. From artifacts/api-server with Node 24 and dependencies installed, run the following only with DATABASE_URL pointed to this disposable database and NODE_ENV set to test.
 
-    pnpm exec esbuild src/lib/gtb/engine.test.ts --bundle --platform=node --format=cjs --external:express --external:pg --outfile=dist/gtb-engine.test.cjs
-    node --test dist/gtb-engine.test.cjs
-    pnpm exec tsc --noEmit
-    pnpm run build
+```sh
+pnpm exec esbuild src/lib/gtb/live.postgres.test.ts --bundle --platform=node --format=cjs --external:pino --external:pino-pretty --external:pg --external:express --outfile=dist/gtb-auto-test.cjs
+GTB_LOCAL_POSTGRES_TEST=1 node --test dist/gtb-auto-test.cjs
+```
 
-For the native test use only a disposable loopback database named strata_gtb_isolated on port 55921 owned by gtb_local. It resets only its three local tables. Set GTB_LOCAL_POSTGRES_TEST to 1 for this invocation.
-
-    pnpm exec esbuild src/lib/gtb/journal.postgres.test.ts --bundle --platform=node --format=cjs --external:pg --outfile=dist/gtb-pg.test.cjs
-    node --test dist/gtb-pg.test.cjs
-
-Require the tests, protected CI and release health to pass. Revert the frontend panel first, then the server change. No rollback of financial data is necessary for the read-only release. Never represent these tests as evidence of a funded trading edge.
+For rollback, stop and reconcile any selected GTB accounts first. Preserve all evidence and financial rows. Revert the paired changes, keeping a compatible reader for recorded activity. Use rollback-unused.sql only if no GTB data exists. With any GTB activity, retain the additive schema and roll forward.

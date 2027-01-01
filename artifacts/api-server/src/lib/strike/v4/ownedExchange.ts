@@ -1,3 +1,4 @@
+import {gtbPort} from "../../gtb/venue";
 import { constants, createPrivateKey, createSign } from "node:crypto";
 import type { Pool } from "@workspace/db";
 import { dedicatedSignerFingerprint } from "../../strata/commissioning";
@@ -127,4 +128,12 @@ export async function openStrikeOwnedExchange(pool: Pool, accountId: string, own
   const loaded = await loadOwnerCredentials(pool, accountId, ownerId);
   if (!loaded) return null;
   return new StrikeOwnedExchange(pool, accountId, ownerId, loaded.creds, loaded.identity, fetchImpl);
+}
+/** Same owner/vault verification as the independent account reader. Only the
+ * GTB worker imports this factory. No signer or secret leaves the backend. */
+export async function openGtbVenue(pool:Pool,accountId:string,ownerId:string){
+  const loaded=await loadOwnerCredentials(pool,accountId,ownerId);
+  if(!loaded)throw Error("gtb_owner_credential_unverified");
+  const reader=new StrikeOwnedExchange(pool,accountId,ownerId,loaded.creds,loaded.identity);
+  return gtbPort(loaded.creds,loaded.identity.keyFingerprint,()=>reader.snapshot(reader.identity,0));
 }

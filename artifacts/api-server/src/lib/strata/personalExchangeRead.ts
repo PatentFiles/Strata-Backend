@@ -725,7 +725,12 @@ function grossSettlement(
  // A market may contain many completed entries and split exits. Prove each
  // order's fill total, then replay inventory; an aggregate venue count alone
  // cannot prove either the cash movement or a closed position.
- if(!buy.length||!sell.length||linked.length!==buy.length+sell.length)return false;
+ // GTB's two authenticated passive buys are offsetting trades on the same
+ // binary. No legacy trade can enter this branch, including a mixed history.
+ const gtb=buy.length>=2&&buy.length===linked.length&&buy.every(o=>
+   /^gtb-[0-9a-f-]{36}$/.test(o.request.clientOrderId)&&o.request.postOnly===true&&
+   o.request.timeInForce==="GTC"&&o.request.action==="BUY"&&!o.request.reduceOnly);
+ if(!buy.length||(!sell.length&&!gtb)||linked.length!==buy.length+sell.length)return false;
  // Buying YES and reducing NO both contribute to gross YES. Require
  // signed quantities on BOTH legs, even when their difference matches.
  const gross={YES:0n,NO:0n};
@@ -754,6 +759,10 @@ function grossSettlement(
  for(const f of [...marketFills].sort((a,b)=>a.occurredAtMs-b.occurredAtMs||
    (a.action===b.action?0:a.action==="SELL"?-1:1))){
   inventory[f.side]+=(f.action==="BUY"?1n:-1n)*BigInt(f.quantityHundredths);
+  if(gtb){
+   const offset=inventory.YES<inventory.NO?inventory.YES:inventory.NO;
+   inventory.YES-=offset;inventory.NO-=offset;
+  }
   // Reject naked sales and simultaneous opposite-side inventory.
   if(inventory[f.side]<0n||(inventory.YES>0n&&inventory.NO>0n))return false;
  }

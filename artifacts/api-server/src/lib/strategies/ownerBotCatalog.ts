@@ -1,3 +1,4 @@
+import {GTB_ID,GTB_HASH,GTB_CONSENT} from '../gtb/identity';
 import {trialRisk} from "../strike/v5/trialRisk";
 import {fixedReceipt} from "../strike/v5/fixedRelease";
 import {FIXED_ID,FIXED_HASH,FIXED_CONSENT,V5_TRIAL_ID,V5_TRIAL_HASH,TRIAL_CONSENT,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH} from '../strike/v5/spec';
@@ -27,12 +28,12 @@ export function qualifiedWarrenRelease(sha=deployedGitSha(),env=process.env):boo
  return env.NODE_ENV==='production'&&env.STRATA_WARREN_BUFFETT_LIVE_ENABLED==='true'&&
   SHA.test(sha)&&env.STRATA_WARREN_BUFFETT_LIVE_SHA===sha&&env.RAILWAY_GIT_COMMIT_SHA===sha;
 }
-export async function readRuntimeBotChoice(db:Q,owner:string,account:string,policyHash:string,sha:string):Promise<typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof FIXED_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID>{
+export async function readRuntimeBotChoice(db:Q,owner:string,account:string,policyHash:string,sha:string):Promise<typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof FIXED_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID|typeof GTB_ID>{
  if(!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
  const r=await db.query(`SELECT bot_id,bot_fingerprint,policy_hash,release_sha FROM private.strata_owner_bot_selection WHERE owner_user_id=$1::uuid AND execution_account_id=$2 LIMIT 2`,[owner,account]);
  return verifiedBotChoice(r.rows,owner,policyHash,sha);
 }
-export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,policyHash:string,sha:string):typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof FIXED_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID{
+export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,policyHash:string,sha:string):typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof FIXED_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID|typeof GTB_ID{
  if(!Array.isArray(rows)||!UUID.test(owner)||!HEX.test(policyHash)||!SHA.test(sha))throw Error('bot_runtime_scope_invalid');
  if(!rows.length)return CHAMPION_BOT; // Historical owners remain on the immutable original champion.
  if(rows.length!==1)throw Error('bot_runtime_selection_ambiguous');
@@ -40,8 +41,8 @@ export function verifiedBotChoice(rows:Record<string,unknown>[],owner:string,pol
  if(!hash||s.bot_fingerprint!==hash||s.policy_hash!==policyHash||s.release_sha!==sha)throw Error('bot_runtime_selection_stale');
  // Saved legacy identity stays readable for attribution, frozen-engine tests and
  // rollback. Owner ARM/START still refuse it and never fall back to STRIKE.
- if(s.bot_id!==CHAMPION_BOT&&s.bot_id!==STRIKE_WARREN_BOT&&s.bot_id!==LEGACY_WARREN_BOT&&s.bot_id!==WARREN_V5_DATA_BOT_ID&&s.bot_id!==WARREN_V5_BOT_ID&&s.bot_id!==V5_TRIAL_ID&&s.bot_id!==FIXED_ID)throw Error('bot_runtime_selection_unrecognized');
- return s.bot_id as typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof FIXED_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID;
+ if(s.bot_id!==CHAMPION_BOT&&s.bot_id!==STRIKE_WARREN_BOT&&s.bot_id!==LEGACY_WARREN_BOT&&s.bot_id!==WARREN_V5_DATA_BOT_ID&&s.bot_id!==WARREN_V5_BOT_ID&&s.bot_id!==V5_TRIAL_ID&&s.bot_id!==FIXED_ID&&s.bot_id!==GTB_ID)throw Error('bot_runtime_selection_unrecognized');
+ return s.bot_id as typeof CHAMPION_BOT|typeof STRIKE_WARREN_BOT|typeof LEGACY_WARREN_BOT|typeof WARREN_V5_DATA_BOT_ID|typeof FIXED_ID|typeof V5_TRIAL_ID|typeof WARREN_V5_BOT_ID|typeof GTB_ID;
 }
 export async function assertOwnedBotAtOrder(db:Q,owner:string,account:string,policyHash:string,sha:string,bot:string):Promise<void>{
  const live=await readRuntimeBotChoice(db,owner,account,policyHash,sha);
@@ -59,7 +60,7 @@ async function fundedV5Available(db:Q,ownerId:string,accountId:string,policyHash
   return receipt.manifest.feeScheduleDigest===feeHash&&(await trialRisk(db,accountId,ownerId,trial==="fixed")).remainingMicros!=="0";
  }catch{return false;}
 }
-export async function readOwnerBotCatalog(owner:string,db:Q){
+export async function readOwnerBotCatalog(owner:string,db:Q,includeGtb=false){
  if(!UUID.test(owner))return error('authenticated_owner_required');
  let rows:Record<string,unknown>[];
  try{rows=(await db.query(`SELECT a.id,a.fee_artifact_digest,a.kill_switch,a.execution_enabled,a.commissioned,a.cash_precision_verified,
@@ -75,7 +76,8 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
   x.state IN ('PREPARED','DISPATCHED','UNKNOWN')${unresolvedEconomicExposureSQL('x.execution_account_id','x.client_order_id')}) pending_exits,
  w.state worker_state,w.arm_requested,w.account_kill,
  s.bot_id selected_bot,s.bot_fingerprint selected_fingerprint,s.policy_hash selected_policy_hash,
- s.release_sha selection_sha,s.revision selection_revision
+ s.release_sha selection_sha,s.revision selection_revision,
+ to_regclass('private.strata_gtb_source') IS NOT NULL gtb_ready
  FROM public.v13_production_account a
  LEFT JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id
  AND p.created_by=a.owner_user_id::text AND p.approved_by=a.owner_user_id::text
@@ -106,9 +108,9 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
  const selectionPolicyChanged=Boolean(a.selected_bot&&selectionValid&&a.selected_policy_hash!==a.policy_hash);
  // Explicit proof for mixed-version frontend/backend rollout: older backends
  // do not expose this flag and therefore cannot authorize automatic renewal.
- const releaseOnlyReauthorization=Boolean(selected!==FIXED_ID&&selected!==V5_TRIAL_ID&&!legacyUpgrade&&!unavailable&&policyOk&&a.selected_bot&&selectionValid&&!selectionPolicyChanged&&a.selection_sha!==sha);
+ const releaseOnlyReauthorization=Boolean(selected!==GTB_ID&&selected!==FIXED_ID&&selected!==V5_TRIAL_ID&&!legacyUpgrade&&!unavailable&&policyOk&&a.selected_bot&&selectionValid&&!selectionPolicyChanged&&a.selection_sha!==sha);
  // A prior explicit owner risk SAVE is distinct from unchanged-term release renewal.
- const savedPolicyReauthorization=Boolean(selected!==FIXED_ID&&selected!==V5_TRIAL_ID&&!legacyUpgrade&&!unavailable&&policyOk&&selectionPolicyChanged&&
+ const savedPolicyReauthorization=Boolean(selected!==GTB_ID&&selected!==FIXED_ID&&selected!==V5_TRIAL_ID&&!legacyUpgrade&&!unavailable&&policyOk&&selectionPolicyChanged&&
   await hasRecordedOwnerPolicyApproval(db,{owner,account:String(a.id),policyId:String(a.policy_id),
    policyHash:String(a.policy_hash),selectedPolicyHash:String(a.selected_policy_hash)}));
  const requiresReauthorization=Boolean(policyOk&&a.selected_bot&&selectionValid&&
@@ -169,6 +171,7 @@ export async function readOwnerBotCatalog(owner:string,db:Q){
    !fresh?'owner_bot_cash_reconciliation_stale':'owner_bot_change_not_ready',
   bots:[{id:CHAMPION_BOT,name:'C52/C53',parameterHash:V13_CHAMPION_PARAMETER_HASH,status:'LIVE_QUALIFIED',description:'Brady original: immutable C52/C53.'},
   {id:STRIKE_WARREN_BOT,name:'Warren Buffett',parameterHash:STRIKE_WARREN_BOT_HASH,status:'LIVE_QUALIFIED',description:'STRIKE V4 quantitative algorithm. Independent of C52/C53 crossing, delayed confirmation and 52/53-cent ceilings.'},
+  ...((includeGtb||selected===GTB_ID)&&a.gtb_ready===true?[{id:GTB_ID,name:'GTB · Get the Bag',parameterHash:GTB_HASH,status:'LIVE_AUTOMATIC',description:'Kalshi BTC 15-minute passive quotes. The saved stake is the maximum including fees. Automatic allocation may use less or skip a market. One side may fill alone. Live profitability is unverified.'}]:[]),
   ...(fixed?[{id:FIXED_ID,name:'STRIKE One-Second Reversal',parameterHash:FIXED_HASH,status:'LIVE_FIXED',
     description:'Live YES orders only. Up to 10 contracts at 10 cents or less, held to settlement. Cumulative loss stop of $15 including open risk.'}]:[]),
   ...(trial?[{id:V5_TRIAL_ID,name:'STRIKE V5 Live Trial',parameterHash:V5_TRIAL_HASH,status:'LIVE_TRIAL',
@@ -183,11 +186,11 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
  const sha=deployedGitSha(),bot=String(b.botId??''),hash=digest(bot);
  if(!UUID.test(owner)||!hash||!UUID.test(String(b.requestId??''))||!HEX.test(String(b.expectedPolicyHash??''))||
   !SHA.test(String(b.expectedSha??''))||b.expectedSha!==sha||!Number.isSafeInteger(b.expectedRevision)||
-  Number(b.expectedRevision)<0||b.confirmation!==(bot===FIXED_ID?FIXED_CONSENT:bot===V5_TRIAL_ID?TRIAL_CONSENT:BOT_SELECT_CONFIRM)||
+  Number(b.expectedRevision)<0||b.confirmation!==(bot===GTB_ID?GTB_CONSENT:bot===FIXED_ID?FIXED_CONSENT:bot===V5_TRIAL_ID?TRIAL_CONSENT:BOT_SELECT_CONFIRM)||
   Object.keys(b).sort().join(',')!=='botId,confirmation,expectedPolicyHash,expectedRevision,expectedSha,requestId')
   return error('bot_exact_owner_selection_consent_required');
  if(bot===LEGACY_WARREN_BOT||bot===WARREN_BOT)return error('warren_legacy_not_selectable');
- if(bot!==CHAMPION_BOT&&bot!==STRIKE_WARREN_BOT&&bot!==WARREN_V5_DATA_BOT_ID&&bot!==WARREN_V5_BOT_ID&&bot!==V5_TRIAL_ID&&bot!==FIXED_ID)return error('bot_exact_owner_selection_consent_required');
+ if(bot!==CHAMPION_BOT&&bot!==STRIKE_WARREN_BOT&&bot!==WARREN_V5_DATA_BOT_ID&&bot!==WARREN_V5_BOT_ID&&bot!==V5_TRIAL_ID&&bot!==FIXED_ID&&bot!==GTB_ID)return error('bot_exact_owner_selection_consent_required');
  let tx:Awaited<ReturnType<Db['connect']>>|null=null,committed=false,commitAttempted=false;
  try{
   tx=await db.connect();await tx.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
@@ -263,6 +266,12 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
     bot_id=excluded.bot_id,bot_fingerprint=excluded.bot_fingerprint,policy_hash=excluded.policy_hash,
     release_sha=excluded.release_sha,revision=excluded.revision,request_id=excluded.request_id,
     approved_at=clock_timestamp()`,[row.id,owner,bot,hash,row.policy_hash,sha,newRevision,requestId]);
+  // A GTB choice is its own expiring, owner-scoped order-type grant.
+  // Never reinterpret a saved Champion IOC selection as a passive order grant.
+  if(bot===GTB_ID)await tx.query(`INSERT INTO private.strata_gtb_selection
+    (request_id,account_id,owner_id,policy_hash,release_sha,selection_revision,parameter_hash,consent)
+    VALUES($1::uuid,$2,$3::uuid,$4,$5,$6,$7,$8)`,
+    [requestId,row.id,owner,row.policy_hash,sha,newRevision,hash,GTB_CONSENT]);
   if(bot===STRIKE_WARREN_BOT)await tx.query(`INSERT INTO private.strata_owner_strike_selection
    (execution_account_id,owner_user_id,strategy_id,release_sha)
    VALUES($1,$2::uuid,$3,$4)

@@ -76,11 +76,13 @@ const warrenSession=(runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRun
 });
 const strikeSession=(runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStrikeRuntime():createStrikeOwnerSession(pool);
 const v5DataSession=(runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStrikeRuntime():createV5DataOnlyOwnerSession(pool);
+import {createGtbSession} from '../gtb/session';
 export const personalTradingSession = createBotRuntimeRouter(pool,
  (runtimeRole==='WARREN'||runtimeRole==='ROUTER')?closedRuntime():championSession,
  (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRuntime():warrenSession,
  strikeSession,v5DataSession,
- (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStrikeRuntime():createV5FundedSession(pool));
+ (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStrikeRuntime():createV5FundedSession(pool),
+ (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStrikeRuntime():createGtbSession(pool));
 export const personalTradingControls = createDatabaseUserScopePort(pool, {
   session: personalTradingSession,
 });
