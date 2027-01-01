@@ -14,6 +14,8 @@ export type Risk = LifecycleScope & {
   // Missing on older archived inputs. Never use an intent as a fill.
   // Absent for older evidence and every START without express consent.
   sizing?: "SAVED_ALLOCATION";
+  /** Optional, owner-selected range for one run. Absent means standard V4. */
+  entryRange?: "ONE_TO_FIFTEEN";
   previousSale?: { market: string; side: Side; filledAtMs: number } | null;
   held: null | (LifecycleScope & {
     strategyId: string; parameterHash: string; market: string; side: Side; centicontracts: number;
@@ -38,6 +40,7 @@ export function capital(scope: LifecycleScope, risk: Risk, costs: Costs, m: Inte
     int(risk.receivedMs, risk.observedMs, now) &&
     int(risk.exchangeRemaining, 0, 1_000_000), "risk_unverified");
   check(risk.sizing===undefined || risk.sizing==="SAVED_ALLOCATION","risk_sizing");
+  check(risk.entryRange === undefined || risk.entryRange === "ONE_TO_FIFTEEN", "entry_range");
   const h = risk.held;
   check(h === null || (h.strategyId === S.id && h.parameterHash === PARAMETER_HASH &&
     h.accountBinding === scope.accountBinding && h.policyHash === scope.policyHash && h.market === market &&
@@ -112,7 +115,13 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
   const winProbability = side === "YES" ? m.yesProbability : m.noProbability;
   const confidenceFair = BigInt(Math.floor(Math.max(0, winProbability -
     m.uncertainty * S.uncertaintyHaircutPpm / 1_000_000) * 1_000_000));
-  const targetMet = winProbability * 1_000_000 >= S.targetWinProbabilityPpm;
+  // In the low-price profile, qualification is relative to the executable
+  // price. The same net edge, uncertainty, trend and liquidity math applies
+  // on each side. A quote alone never implies a profitable opportunity.
+  const ranged = risk.entryRange === "ONE_TO_FIFTEEN";
+  const top = asks[0]!;
+  const outside = ranged && (top.priceMicros < S.lowPrice.minMicros || top.priceMicros > S.lowPrice.maxMicros);
+  const targetMet = ranged || winProbability * 1_000_000 >= S.targetWinProbabilityPpm;
   const f = costs.fees;
   const ioc = friction(costs.friction[side].IOC);
   const passive = friction(costs.friction[side].POST_ONLY_GTC);
@@ -139,6 +148,9 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
   let edgeQualified=false;
   let quantityAffordable=false;
   const levels = asks.map(({ priceMicros: px, quantityHundredths: q }) => {
+    // A marketable IOC consumes the cheapest offers first. Never skip a
+    // sub-cent best ask to justify a deeper level, or sweep above 15 cents.
+    if (outside || (ranged && px > S.lowPrice.maxMicros)) return null;
     const prior = depth;
     depth += q;
     // Minimum IOC edge from the model after uncertainty and costs. For a
@@ -202,7 +214,9 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
       // sweep EV and the fragmented custody ceiling as separate evidence.
       const limitExpected = ((confidenceFair - ioc.cost - extra) * n - limitCost) * ioc.fill / unit - ioc.risk * n;
       const stressed = limitExpected < expected ? limitExpected : expected;
-      return { ...sweep, limitLossMicros: String(limitCost), stressedNetMicros: Number(stressed),
+      return { ...sweep,
+        ...(ranged ? { priceBand: px < S.lowPrice.splitMicros ? "EXTREME" : "HIGH_REWARD" } : {}),
+        limitLossMicros: String(limitCost), stressedNetMicros: Number(stressed),
         maximumLossMicros: String(BigInt(reservation.entryCashMicros) * n),
         riskBudgetMicros: String(allocated ? funds.limit : minMoney(funds.limit, budget)), repeat,
         sizing: allocated ? "SAVED_ALLOCATION" : "FRACTIONAL_KELLY",
@@ -221,7 +235,7 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     return { base, expand() {
       // No incremental size if the original uncertainty haircut already
       // puts this side below its probability target.
-      if (S.expansionRequiresHaircutTarget && confidenceFair < BigInt(S.targetWinProbabilityPpm)) return base;
+      if (!ranged && S.expansionRequiresHaircutTarget && confidenceFair < BigInt(S.targetWinProbabilityPpm)) return base;
       if (f.precision !== "DIRECT_0_0001" || reservation.settlementCashMicros !== "0") return base;
       // A fragmented BUY at the limit bounds the possible loss. Any SELL
       // returns nonnegative cash after fees on this grid. Still lock the
@@ -254,8 +268,7 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
   // Only adjust the sleep following a clean, flat check. At lower asks
   // retain the original probability OR economic gate before watching a
   // narrow miss on the other gate. Never carry a quote into the next cycle.
-  const top = asks[0]!;
-  const lowerPrice = top.priceMicros <= S.payoutWatchAskMicros;
+  const lowerPrice = !outside && top.priceMicros <= S.payoutWatchAskMicros;
   const gap = lowerPrice ? S.payoutWatchEdgeGapMicros : S.nearEdgeBandMicros;
   const priceMiss = targetMet && !edgeQualified && topShortfallMicros !== null &&
     topShortfallMicros > 0 && topShortfallMicros <= gap;
@@ -266,7 +279,7 @@ export function entries(m: Intelligence, costs: Costs, risk: Risk, funds: Return
     risk.exchangeRemaining > 0 && top.quantityHundredths >= 100 &&
     funds.limit >= BigInt(cashReservation(f, "IOC", top.priceMicros, 100).allInMicros);
   return { side, levelsEvaluated: levels.length, best, topShortfallMicros, nearEdge,
-    rejection: best ? null : !targetMet ? "WIN_PROBABILITY_BELOW_TARGET" : !funds.limit ? "NO_STAKE_BUDGET" :
+    rejection: best ? null : outside ? "OUTSIDE_ENTRY_RANGE" : !targetMet ? "WIN_PROBABILITY_BELOW_TARGET" : !funds.limit ? "NO_STAKE_BUDGET" :
       !ioc.fill ? "NO_FILL_PROBABILITY" : asks.length===0 ? "NO_EXECUTABLE_DEPTH" :
       !edgeQualified && tickRejected ? "LATEST_TICK_DEPENDENT" :
       !edgeQualified && continuationRejected ? "ADVERSE_CONTINUATION" :
