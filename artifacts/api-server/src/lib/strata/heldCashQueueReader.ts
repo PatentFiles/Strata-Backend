@@ -237,10 +237,11 @@ const claim=`WITH pending AS MATERIALIZED (
 export async function startHeldCashQueue(open:()=>Pool):Promise<{close:()=>Promise<void>}>{
  const pin=authority(),pool=open();
  let closed=false,closing:Promise<void>|undefined,active:Promise<void>|undefined,pending=false;
- let subscriber:PoolClient|undefined;
+ let subscriber:PoolClient|undefined,connecting:Promise<void>|undefined;
+ let timer:ReturnType<typeof setTimeout>|undefined,ready=false,lost=false;
  const checkPin=()=>{
   const p=authority();
-  check(!closed&&p.revision===pin.revision&&p.deployment===pin.deployment);
+  check(!closed&&!lost&&p.revision===pin.revision&&p.deployment===pin.deployment);
  };
  const serve=async(c:PoolClient,step:Step)=>{
   checkPin();
@@ -272,13 +273,15 @@ export async function startHeldCashQueue(open:()=>Pool):Promise<{close:()=>Promi
   check(out.rowCount===1&&c.getTransactionStatus()==='I');
   console.info(JSON.stringify({event:'held_cash_answered',phase:row.phase,execution:'NONE'}));
  };
- const wake=(m:{channel:string;payload?:string})=>{
-  if(closed||!subscriber||m.channel!=='strata_held_cash_v1'||m.payload)return;
+ // NOTIFY is only a latency hint. Check the same committed queue after
+ // LISTEN and while idle. No account selector or provider retry lives here.
+ const scan=()=>{
+  if(closed||lost||!ready||!subscriber)return;
   pending=true;
   if(active)return;
   const c=subscriber;
   active=(async()=>{
-   while(pending&&!closed){
+   while(pending&&!closed&&!lost){
     pending=false;
     let stage='claim';
     const start=performance.now();
@@ -286,33 +289,86 @@ export async function startHeldCashQueue(open:()=>Pool):Promise<{close:()=>Promi
     catch{console.warn(JSON.stringify({event:'held_cash_request_unavailable',stage,
       elapsedMs:Math.round(performance.now()-start),execution:'NONE'}))}
    }
-  })().finally(()=>{active=undefined});
+  })().finally(()=>{
+   active=undefined;
+   if(pending)scan();
+  });
+ };
+ const wake=(m:{channel:string;payload?:string})=>{
+  if(m.channel==='strata_held_cash_v1'&&!m.payload)scan();
+ };
+ const schedule=()=>{
+  if(closed||lost||!ready)return;
+  timer=setTimeout(()=>{
+   if(!active)scan();
+   schedule();
+  },3000);
+  timer.unref();
+ };
+ const discard=()=>{
+  ready=false;
+  const c=subscriber;
+  subscriber=undefined;
+  if(!c)return;
+  c.off('notification',wake);
+  c.off('error',failed);
+  c.off('end',failed);
+  c.release(true);
  };
  const close=()=>{
   closed=true;
+  clearTimeout(timer);
   return closing??=(async()=>{
-   subscriber?.off('notification',wake);
+   await connecting?.catch(()=>{});
    await active;
-   subscriber?.off('error',failed);
-   subscriber?.release(true);
+   discard();
    await pool.end();
   })();
  };
  const failed=()=>{
+  if(closed||lost)return;
+  lost=true;
+  pending=false;
+  clearTimeout(timer);
   console.warn(JSON.stringify({event:'held_cash_disconnected',execution:'NONE'}));
-  void close().catch(()=>{});
+  // A previously verified connection may be replaced. Never retry a
+  // failed login or readiness check, or recycle a committed claim.
+  if(!ready)return;
+  ready=false;
+  timer=setTimeout(()=>{
+   connecting=(async()=>{
+    await active;
+    if(closed)return;
+    discard();
+    await subscribe();
+   })();
+   void connecting.catch(()=>{
+    console.error(JSON.stringify({event:'held_cash_reconnect_refused',execution:'NONE'}));
+    void close().catch(()=>{});
+   });
+  },2000);
+  timer.unref();
+ };
+ const subscribe=async()=>{
+  lost=false;
+  checkPin();
+  const c=subscriber=await pool.connect();
+  c.on('error',failed);
+  c.on('end',failed);
+  checkPin();
+  const verified=await c.query(readiness);
+  check(verified.rowCount===1&&verified.rows[0]?.ready===true);
+  await c.query("SELECT set_config('application_name',$1,false)",['strata-cash:'+pin.deployment]);
+  checkPin();
+  c.on('notification',wake);
+  await c.query('LISTEN strata_held_cash_v1');
+  checkPin();
+  ready=true;
+  schedule();
+  console.info(JSON.stringify({event:'held_cash_ready',...pin,execution:'NONE'}));
  };
  try{
-  subscriber=await pool.connect();
-  subscriber.on('error',failed);
-  const ready=await subscriber.query(readiness);
-  check(ready.rowCount===1&&ready.rows[0]?.ready===true);
-  await subscriber.query("SELECT set_config('application_name',$1,false)",['strata-cash:'+pin.deployment]);
-  checkPin();
-  subscriber.on('notification',wake);
-  await subscriber.query('LISTEN strata_held_cash_v1');
-  checkPin();
-  console.info(JSON.stringify({event:'held_cash_ready',...pin,execution:'NONE'}));
+  await subscribe();
   return Object.freeze({close});
  }catch{
   await close().catch(()=>{});

@@ -1,3 +1,4 @@
+import {committedComparison, type PrivateChannel} from '../lib/strata/committedDirectionLink';
 import {championDirectionRouter} from '../lib/strata/ownerChampionDirection';
 import type {MaintenanceFlatEvidence} from '../lib/strata/ownerSignedExchangeReleaseProof';
 import {prepareOwnerCashTransferLock} from '../lib/strata/ownerCashTransferLock';
@@ -356,7 +357,7 @@ function qualificationRequest(body: unknown): Record<string, unknown> {
   return copy;
 }
 
-export function createUserExecutionRouter(requireUser: RequestHandler, port: UserScopePort): IRouter {
+export function createUserExecutionRouter(requireUser: RequestHandler, port: UserScopePort, privateComparison?: PrivateChannel): IRouter {
   const router: IRouter = Router();
   router.use(["/fees/runtime-db-session-attestation", "/rounding/direct/review"], (_req, res, next) => {
     res.setHeader("Cache-Control", "private, no-store");
@@ -364,6 +365,7 @@ export function createUserExecutionRouter(requireUser: RequestHandler, port: Use
   });
   router.use(requireUser);
   router.use('/champion-direction',championDirectionRouter({
+    ...(privateComparison ? {compareCommitted:committedComparison(privateComparison)} : {}),
     db:pool,scheduled:(owner,account)=>personalTradingSession.isScheduled(owner,account),
     signedFlat:async(owner)=>{
       const captured:MaintenanceFlatEvidence[]=[];

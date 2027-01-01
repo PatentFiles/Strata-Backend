@@ -40,6 +40,8 @@ export interface StrataHttpDeps extends ProductionHttpDeps, StrataAccessDeps {
   emergencyStop: () => Promise<unknown>;
   commissioning?: CommissioningPort;
   userScope?: UserScopePort;
+  /** Optional server-only, read-only comparison. Never accept this port from a request. */
+  privateDirectionComparison?: import("../lib/strata/committedDirectionLink").PrivateChannel;
   unknownAccountingRecovery?: OwnerUnknownRecoveryPort;
   warrenKnownSettlement?:ReturnType<typeof createKnownFilledSettlementService>;
   warrenExperiments?:WarrenExperimentService;
@@ -207,7 +209,7 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
   router.use("/me/unknown-accounting", createOwnerUnknownRecoveryRouter(access.requireUser, deps.unknownAccountingRecovery));
   router.use("/me/profit-withdrawals", createManualProfitWithdrawalRouter(access.requireUser));
   router.use("/me/release", createStoppedCashDiagnosticRouter(access.requireUser));
-  router.use("/me", createUserExecutionRouter(access.requireUser, userScope));
+  router.use("/me", createUserExecutionRouter(access.requireUser, userScope, deps.privateDirectionComparison));
   router.use("/production/protective-release", createProtectiveReleaseRouter(access.requireUser));
   router.post("/production/owned-execution/enable", access.requireDeveloper, async (req, res) => {
     const result = await userScope.enableOwnedExecution(req.body ?? {});
