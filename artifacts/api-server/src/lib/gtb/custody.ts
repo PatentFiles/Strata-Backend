@@ -3,6 +3,7 @@ import {randomUUID} from "node:crypto";
 import {ProductionLedger,type Account} from "./ledger";
 import {digest,requireProof as check,type Request,type Snapshot} from "../v13-production/types";
 import {deployedGitSha} from "../strata/deployedGitSha";
+import {unresolvedEconomicExposureSQL} from "../strata/economicExitDischargeScope";
 import {readStopExposure} from "../strata/stopExposure";
 import {isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
 import {approvedStrikeStakeMicros} from "../strike/v4/stakeBudget";
@@ -81,6 +82,19 @@ class GtbLedger extends ProductionLedger {
     if(policy.policyHash!==expected)throw new OwnerHeldPolicyScopeChanged();
   }
 }
+// A known GTB residual position is allowed only to buy its missing side.
+// Reuse the owner's canonical EXIT discharge proof. An ENTRY, a live order,
+// reserved cash or an exit with no verified receipt always remains blocking.
+export function unresolvedGtbOrdersSql(){
+  return `SELECT 1 FROM public.v13_production_intent i WHERE i.account_id=$1 AND
+    (i.reserved_micros<>0 OR (i.exchange_order_id IS NOT NULL AND NOT i.terminal)
+    OR ((NOT i.terminal OR i.state IN ('PREPARED','DISPATCHED','UNKNOWN'))
+      ${unresolvedEconomicExposureSQL('i.account_id','i.client_order_id','i.kind')}))
+    UNION ALL SELECT 1 FROM private.strata_emergency_exit_reservations x
+    WHERE x.execution_account_id=$1 AND x.state IN ('PREPARED','DISPATCHED','UNKNOWN')
+      ${unresolvedEconomicExposureSQL('x.execution_account_id','x.client_order_id')} LIMIT 1`;
+}
+
 export class GtbCustody {
   readonly ledger:ProductionLedger;
   constructor(readonly db:Pool, readonly owner:Owner,private readonly stopped:()=>boolean){
@@ -124,9 +138,7 @@ export class GtbCustody {
         FROM public.v13_production_position q JOIN public.v13_production_intent i ON i.id=q.id AND i.account_id=q.account_id
         WHERE q.account_id=$1 AND q.quantity_hundredths>0`,[a.id])).rows;
       if(positions.length>1||positions.some(v=>v.market!==t.market||!v.gtb_source_id))return [];
-      if(active && (!positions.length||(await tx.query(`SELECT 1 FROM public.v13_production_intent WHERE account_id=$1
-         AND (NOT terminal OR state IN ('DISPATCHED','UNKNOWN')) UNION ALL SELECT 1 FROM private.strata_emergency_exit_reservations
-         WHERE execution_account_id=$1 AND state IN ('PREPARED','DISPATCHED','UNKNOWN') LIMIT 1`,[a.id])).rows.length))return [];
+      if(active&&(!positions.length||(await tx.query(unresolvedGtbOrdersSql(),[a.id])).rows.length))return [];
       const stats=(await tx.query(`SELECT coalesce(sum(i.filled_hundredths) FILTER (WHERE side='YES'),0) y,
         coalesce(sum(i.filled_hundredths) FILTER (WHERE side='NO'),0) n,
         coalesce(sum((SELECT sum((e.payload->>'grossMicros')::bigint+(e.payload->>'feeMicros')::bigint)

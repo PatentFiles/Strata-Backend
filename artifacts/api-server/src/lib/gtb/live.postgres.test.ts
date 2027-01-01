@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {Pool} from "pg";
 import {GTB_ID,GTB_HASH,GTB_CONSENT} from "./identity";
-import {consumeGtbPermit,GtbCustody,type Port,type Owner} from "./custody";
+import {unresolvedGtbOrdersSql,consumeGtbPermit,GtbCustody,type Port,type Owner} from "./custody";
 import type {Snapshot,Request} from "../v13-production/types";
 import {automatic} from "./automatic";
 import {flat,risk} from "./engine";
@@ -21,6 +21,24 @@ const tape=(now:number)=>({market,closeMs:Math.floor(now/900000)*900000+900000,
   bookMs:now,sourceMs:now,yesBid:405000,noBid:405000,yesDepth:1000,noDepth:1000,
   fairYes:500000,uncertainty:10000,adverseYes:0,moveBps:0});
 const sha="e".repeat(40),policy="a".repeat(64),feeDigest="d".repeat(64),fingerprint="b".repeat(64);
+
+test("a residual GTB position never bypasses pending entries, open orders or undocumented exits",()=>{
+ const old=process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+ try{
+   delete process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+   assert(!unresolvedGtbOrdersSql().includes("strata_has_economic_exit_discharge"));
+   process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED="true";
+   const sql=unresolvedGtbOrdersSql();
+   assert(sql.includes("i.kind IS DISTINCT FROM 'EXIT'"));
+   assert(sql.includes("i.exchange_order_id IS NOT NULL AND NOT i.terminal"));
+   assert(sql.includes("i.reserved_micros<>0"));
+   assert(sql.includes("private.strata_has_economic_exit_discharge(i.account_id,i.client_order_id)"));
+   assert(sql.includes("private.strata_has_economic_exit_discharge(x.execution_account_id,x.client_order_id)"));
+ }finally{
+   if(old===undefined)delete process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED;
+   else process.env.STRATA_ECONOMIC_EXIT_FINALITY_ENABLED=old;
+ }
+});
 
 test("only the documented post-only refusal releases a claim without signed history",async()=>{
  const crossed={error:{code:"invalid_order",message:"invalid order",details:"post only cross"}};
@@ -141,6 +159,7 @@ test("atomic pair, racing starts, lost acknowledgement, netting, settlement and 
   assert.equal(sends,0);
   const races=await Promise.all(Array.from({length:5},()=>c.submit(obs,meta,port)));
   assert.equal(races.reduce((a,b)=>a+b,0),2);assert.equal(sends,2);
+  assert.equal((await q(unresolvedGtbOrdersSql(),[accountId])).rowCount,1);
   const restarted=new GtbCustody(db,ctx,()=>false);
   assert.equal(await restarted.submit(obs,meta,port),0);assert.equal(sends,2);
   const stored=(await q("SELECT request FROM public.v13_production_intent WHERE account_id=$1 ORDER BY side DESC",[accountId])).rows;
@@ -157,6 +176,7 @@ test("atomic pair, racing starts, lost acknowledgement, netting, settlement and 
    cashMicros:"49799800"};
   await restarted.reconcile(snapshot);
   await restarted.reconcile(snapshot);
+  assert.equal((await q(unresolvedGtbOrdersSql(),[accountId])).rowCount,0);
   const settled={...snapshot,positions:[],cashMicros:"50799800",settlements:[{market,id:"event-"+market,
     side:"YES" as const,result:"YES" as const,feeMicros:"0",occurredAtMs:now,payoutMicros:"1000000",quantityHundredths:"100"}]};
   await restarted.reconcile(settled);await restarted.reconcile(settled);
