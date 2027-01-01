@@ -77,3 +77,26 @@ test('non-owner production enable stays on Champion and does not consult bot rou
 test('only allowlisted short single-value intent headers are forwarded',()=>{
  assert.deepEqual(forwardedIntentHeaders({'x-strata-read-intent':'read','x-strata-action-intent':['a','b'],'x-strata-confirmation':'x\r\ny','x-strata-fee-digest':'x'.repeat(257),authorization:'secret',host:'evil'}),{'x-strata-read-intent':'read'});
 });
+
+test('BTC discovery and detail reach the local display proxy even when Champion is unavailable',async()=>{
+ for(const path of ['/api/kalshi/markets/open','/api/kalshi/markets/KXBTC15M-27JAN011745-45']){
+  const f=fixture(W,false,true);
+  f.req.path=path; f.req.originalUrl=path+'?ignored=1'; f.req.method='GET';
+  await f.run();
+  assert.equal(f.next(),1);
+  assert.equal(f.sent.length,0);
+  assert.equal(f.queried(),0);
+ }
+});
+test('display routing does not broaden access to writes, nested paths or unrelated series',async()=>{
+ for(const [method,path] of [['POST','/api/kalshi/markets/open'],['GET','/api/kalshi/markets/open/extra'],
+   ['GET','/api/kalshi/markets/KXBTC15M-ABC%2Fprivate'],['GET','/api/kalshi/markets/OTHER-01'],
+   ['GET','/api/kalshi/markets/KXBTC15M-'],['GET','/api/kalshi/markets/KXBTC15M-'+'A'.repeat(120)]]){
+  const f=fixture(W,false);
+  f.req.method=method; f.req.path=f.req.originalUrl=path;
+  await f.run();
+  assert.equal(f.next(),0);
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0].url,'https://existing-champion.example'+path);
+ }
+});
