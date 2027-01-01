@@ -161,18 +161,36 @@ export async function once(writer,reader,path,input,review,confirmation) {
  &&Number(ready.readyMs)>=Number(ready.createdMs)&&Number(ready.readyMs)-Number(ready.createdMs)<20000,'preparation_unconfirmed');
  keep(d,p.plan,'issued',{ready,phase:'before_issue'});
  const tick=performance.now();
- const observed=await one(writer,challenge);
- must(stamp(observed.createdMs)&&Number(observed.createdMs)>=Number(ready.readyMs)&&Number(observed.createdMs)-Number(ready.createdMs)<=20000,'observation_outside_preparation');
- const {write,claimant,inspect:query}=redemption(p,observed);
- keep(d,p.plan,'claim',{observed,claimant,inspect:query,writerPid:a});
- stopped();must(writer.getTransactionStatus()==='I'&&performance.now()-tick<5000,'late_refused_before_write');
- // Unchanged reviewed batch commits the claim before the locked operation.
- // Never resubmit after an exception. Only independent inspection is safe.
- const results=await writer.query(write);
- must(Array.isArray(results)&&results.filter(q=>q.command==='COMMIT').length===2&&
- results.at(-1).command==='COMMIT'&&writer.getTransactionStatus()==='I','inspect_only');
- const elapsed=performance.now()-tick;
- must(elapsed<5000,'late_reply_inspect_only');
+ let received,rendered,journaled,submitted,replied,elapsed;
+ try{
+  const observed=await one(writer,challenge);
+  must(stamp(observed.createdMs)&&Number(observed.createdMs)>=Number(ready.readyMs)&&Number(observed.createdMs)-Number(ready.createdMs)<=20000,'observation_outside_preparation');
+  received=performance.now();
+  const {write,claimant,inspect:query}=redemption(p,observed);
+  rendered=performance.now();
+  keep(d,p.plan,'claim',{observed,claimant,inspect:query,writerPid:a});
+  journaled=performance.now();
+  stopped();must(writer.getTransactionStatus()==='I'&&performance.now()-tick<5000,'late_refused_before_write');
+  // Unchanged reviewed batch commits the claim before the locked operation.
+  // Never resubmit after an exception. Only independent inspection is safe.
+  submitted=performance.now();
+  const results=await writer.query(write);
+  replied=performance.now();
+  must(Array.isArray(results)&&results.filter(q=>q.command==='COMMIT').length===2&&
+  results.at(-1).command==='COMMIT'&&writer.getTransactionStatus()==='I','inspect_only');
+  elapsed=performance.now()-tick;
+  must(elapsed<5000,'late_reply_inspect_only');
+ }catch(error){
+  // Fixed stage names and monotonic milliseconds only. A failed call may
+  // already have committed. Never infer a retry or log the exception, SQL,
+  // plan, journal, identity, amounts or receipt. Keep the original refusal.
+  const ms=(to,from)=>to===undefined?null:Math.max(0,Math.round(to-from));
+  const stage=submitted===undefined?'pre_submission':replied===undefined?'ack_unknown':'reply_received';
+  try{console.error('stopped_operator_timing',JSON.stringify({stage,
+   challengeMs:ms(received,tick),renderMs:ms(rendered,received),journalMs:ms(journaled,rendered),
+   replyMs:ms(replied,submitted),totalMs:ms(performance.now(),tick)}))}catch{}
+  throw error;
+ }
  checkDir(d);
  const result=await inspect(reader,d.path,p);
  must(result.status==='CONFIRMED_STOPPED'&&result.execution==='NONE'&&!result.ownerApprovalIssued&&!result.ordersSubmitted);

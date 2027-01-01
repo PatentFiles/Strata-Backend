@@ -69,6 +69,8 @@ const resultFor=async (mode:string,args:any,key:any,row:any)=>{
   assert.equal(rows.length,1);
   const q=rows[0],history=h('synthetic-only-history'),snap=h('synthetic-only-snapshot');
   assert.equal(q.plan,row.plan);assert.equal(q.scope,row.scope);assert.equal(q.deployment,deployment);
+  // Delay synthetic evidence only. No changes to the operator or DB clock.
+  if(mode==='slowProof')await new Promise(r=>setTimeout(r,4472));
   const signed=sign(null,Buffer.from(JSON.stringify(['STRATA_OWNER_FLAT_V1',q.nonce,q.plan,q.revision,q.deployment,q.scope,q.seen,history,snap])),key.privateKey);
   if(mode==='signature')signed[0]^=1;
   await restricted.query('INSERT INTO private.stopped_signer_observation_v1(nonce,observed_ms,history,snapshot,signature) VALUES($1,$2,$3,$4,$5)',[q.nonce,q.seen,history,snap,signed.toString('hex')]);
@@ -82,6 +84,8 @@ const resultFor=async (mode:string,args:any,key:any,row:any)=>{
     if(mode==='expired')await new Promise(r=>setTimeout(r,5010));
   }
   const x=await t.query(...v);
+  if(mode==='preWriteLate'&&v[0].includes('INSERT INTO private.stopped_signer_request_v1'))
+   await new Promise(r=>setTimeout(r,5010));
   if((mode==='prepLost'&&v[0].includes('INSERT INTO private.stopped_prepare_v1'))||
     (mode==='issueLost'&&v[0].includes('INSERT INTO private.stopped_signer_request_v1')))throw Error('early_reply_lost');
   if(final&&mode==='delay')await new Promise(r=>setTimeout(r,5010));
@@ -90,7 +94,7 @@ const resultFor=async (mode:string,args:any,key:any,row:any)=>{
  }:typeof t[k]==='function'?t[k].bind(t):t[k]});
  const start=performance.now();
  const [s,r]=await Promise.allSettled([receive(),op.once(writer,race,journal,args,row,demo)]);
- if(r.status==='rejected'&&!['signature','expired','lost','delay','prepLost','issueLost'].includes(mode))throw r.reason;
+ if(r.status==='rejected'&&!['preWriteLate','signature','expired','lost','delay','prepLost','issueLost'].includes(mode))throw r.reason;
  if(s.status==='rejected')throw s.reason;
  const total=Math.round(performance.now()-start);
  if(mode==='prepLost'||mode==='issueLost'){
@@ -109,6 +113,15 @@ const resultFor=async (mode:string,args:any,key:any,row:any)=>{
     assert.equal((await after.query('SELECT count(*)::int n FROM private.stopped_signer_request_v1')).rows[0].n,mode==='prepLost'?0:1);
    }finally{await after.end()}
    passed('early lost reply uses only independent read-only inspection and stops');
+   return;
+ }
+ if(mode==='preWriteLate'){
+   if(r.status!=='rejected')throw Error('late challenge accepted');
+   assert.equal(r.reason.message,'late_refused_before_write');
+   assert.equal(submitted,0);
+   assert.equal(statSync(join(journal,row.plan+'.claim')).mode&0o777,0o600);
+   assert.equal((await c.query('SELECT count(*)::int n FROM private.stopped_signer_observation_v1')).rows[0].n,1);
+   passed('signed evidence and local claim journal do not imply submission or renewal');
    return;
  }
  if(mode==='signature'){
@@ -140,8 +153,8 @@ const resultFor=async (mode:string,args:any,key:any,row:any)=>{
 };
 await restricted.query('LISTEN strata_stopped_prepare_v1; LISTEN strata_stopped_signer_v1');
 const mode=process.argv[2];
-assert.ok(['ok','lost','negative','late','delay','prepLost','issueLost'].includes(mode));
-if(['negative','late','prepLost','issueLost'].includes(mode)){
+assert.ok(['ok','slowProof','preWriteLate','lost','negative','late','delay','prepLost','issueLost'].includes(mode));
+if(['preWriteLate','negative','late','prepLost','issueLost'].includes(mode)){
  await resultFor(mode==='negative'?'signature':mode==='late'?'expired':mode,args,key,row);
  assert.equal((await c.query('SELECT count(*)::int AS n FROM private.stopped_signer_claim_v1')).rows[0].n,0);
  assert.equal((await c.query('SELECT count(*)::int AS n FROM private.strata_direct_review_custody_v1 WHERE revoked_at IS NULL AND id=$1',[old])).rows[0].n,1);

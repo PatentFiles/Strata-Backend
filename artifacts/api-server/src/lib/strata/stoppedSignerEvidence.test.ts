@@ -16,7 +16,7 @@ const challenge=(amount='2000'):SignerChallenge=>({
 
 // Bundle only the collector and build metadata. Substitute the exchange and
 // lock-reader imports at build time. No production hook accepts a test result.
-async function isolated(overrides:Record<string,string>={},prepare=false){
+async function isolated(overrides:Record<string,string>={},prepare=false,probe:'ok'|'failed'|'bad'='ok'){
   const path='src/lib/strata/stoppedSignerEvidence.ts';
   const root=[process.cwd(),join(process.cwd(),'artifacts/api-server')].find(p=>existsSync(join(p,path)));
   assert.ok(root);
@@ -33,6 +33,11 @@ async function isolated(overrides:Record<string,string>={},prepare=false){
     define:{'process.env':JSON.stringify(env),__STRATA_BUILD__:JSON.stringify({version:'STRATA_BUILD_V1',
       revision,tree:'4'.repeat(40),dirty:false,provenance:'git-at-build',sourceSha256:'5'.repeat(64),executionAuthority:'NONE'})},
     plugins:[{name:'isolated-exchange',setup(b){
+      b.onResolve({filter:/^@workspace\/db$/},()=>({path:'probe',namespace:'probe'}));
+      b.onLoad({filter:/.*/,namespace:'probe'},()=>({contents:
+        "export const pool={query:async sql=>{if(sql!=='SELECT 1 AS ready')throw Error('unexpected SQL');"+
+        (probe==='failed'?"throw Error('pool unavailable')":probe==='bad'?'return {rows:[{ready:0}]}':'return {rows:[{ready:1}]}')+
+        "}}"}));
       b.onResolve({filter:/^\.\/(ownerSignedExchangeReleaseProof|neverPostedReleaseHistory)$/},
         a=>({path:a.path,namespace:'offline'}));
       b.onLoad({filter:/.*/,namespace:'offline'},a=>({contents:a.path.includes('neverPosted')
@@ -170,6 +175,17 @@ test('only history is prepared, each challenge requires a new exchange read and 
     assert.equal(db.getTransactionStatus(),'I');
     await assert.rejects(attempt());
     assert.equal(queries.filter(x=>x==='signed-read').length,fault==='aba'?0:1);
+  }
+});
+
+test('failed or malformed pool readiness cannot mint a handle or start a signed read',async()=>{
+  for(const probe of ['failed','bad'] as const){
+    const prepare=await isolated({},true,probe),{db,queries}=fixture();
+    const {nonce,...p}=challenge();
+    await assert.rejects(prepare(p,db),probe==='failed'?/pool unavailable/:/stopped_signer_evidence_unavailable/);
+    assert.equal(queries.filter(q=>q==='owner-check').length,1);
+    assert.equal(queries.includes('signed-read'),false);
+    assert.equal(db.getTransactionStatus(),'I');
   }
 });
 

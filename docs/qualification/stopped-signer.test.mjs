@@ -44,3 +44,60 @@ test('claim precedes stopped binder, readback matches original signed observatio
  for(const patch of [{claimant:'0'.repeat(64)},{kind:'PENDING'},{signature:'a'.repeat(128)}])
    assert.throws(()=>confirmReadback(p,{...result,...patch},claimant));
 });
+
+// Observe generator calls only. No synthetic approval or SQL is sent anywhere.
+import child from 'node:child_process';
+import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+function withCounters(run){
+ const original=child.execFileSync,read=fs.readFileSync;
+ let calls=0,drift=false;
+ try{
+  child.execFileSync=function(...input){calls++;return original.apply(this,input)};
+  fs.readFileSync=function(file,...rest){
+   const bytes=read.call(this,file,...rest);
+   return drift&&String(file).endsWith('/direct-review-bind.sql')?bytes+'\n':bytes;
+  };
+  syncBuiltinESMExports();
+  run({calls:()=>calls,changeSource:()=>{drift=true}});
+ }finally{
+  child.execFileSync=original;
+  fs.readFileSync=read;
+  syncBuiltinESMExports();
+ }
+}
+test('only deterministic generation leaves the five-second path, while all evidence remains fresh',()=>{
+ withCounters(({calls})=>{
+  const baseline=redemption(p,signed);
+  assert.equal(calls(),2);
+  issueSql(p);
+  assert.equal(calls(),3);
+  assert.throws(()=>redemption(p,{...signed,signature:'0'.repeat(128)}));
+  const hot=redemption(p,signed);
+  assert.equal(calls(),3);
+  assert.notEqual(baseline.claimant,hot.claimant);
+  for(const key of ['write','inspect'])
+   assert.ok(hot[key].replaceAll(hot.claimant,'CLAIMANT')===baseline[key].replaceAll(baseline.claimant,'CLAIMANT'));
+  redemption(p,signed);
+  assert.equal(calls(),5);
+ });
+});
+test('any change to binder inputs or ownership precludes reuse of the prepared template',()=>{
+ withCounters(({calls})=>{
+  for(const different of [{account:'strata-account-'+'2'.repeat(24)},{next:randomUUID()},
+    {until:'2026-01-03T00:00:00.000Z'},{issuerDeployment:randomUUID()},{previous:'1'.repeat(64)}]){
+   issueSql({...p,...different});
+   const before=calls();
+   redemption(p,signed);
+   assert.equal(calls()-before,2);
+  }
+ });
+});
+test('an edited template is refused even when the exact scoped generator result is ready',()=>{
+ withCounters(({calls,changeSource})=>{
+  issueSql(p);
+  changeSource();
+  assert.throws(()=>redemption(p,signed),/stopped_signer_plan_refused/);
+  assert.equal(calls(),1);
+ });
+});
