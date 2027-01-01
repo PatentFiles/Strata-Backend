@@ -1,3 +1,4 @@
+import {automatic} from "./automatic";
 import { GTB, USD, flat, plan, risk, type Tape } from "./engine";
 import { fetchPublicMarket, buildMarketInput, type BrtiTick } from "../strike/v4/marketFeed";
 import { intelligence } from "../strike/v4/market";
@@ -67,12 +68,14 @@ export function assessMarket(observation: Observation|string, budgetCents: numbe
   const result=plan(tape,inventory,budget,now,GTB.costAllowanceMicros);
   if (result.reason==="STALE"||result.reason==="INVALID_BOOK")
     return {...base,state:"WAIT",reason:result.reason,market:null} as const;
-  const bound=risk({...inventory,pending:result.bids},budget);
+  const bids=automatic(tape,inventory,{...budget,spent:0n},now);
+  const bound=risk({...inventory,pending:bids},budget);
+  if(result.action==="QUOTE"&&!bids.length){result.action="WAIT";result.reason="NO_SIZE";}
   return {...base,state:result.action,reason:result.reason,market:tape.market,
     closeMs:tape.closeMs,bookMs:tape.bookMs,sourceMs:tape.sourceMs,
     observedSamples:observation.observedSamples,brti:observation.brti,strike:observation.strike,
     fairYes:tape.fairYes,uncertainty:tape.uncertainty,moveBps:tape.moveBps,
-    yesBid:tape.yesBid,noBid:tape.noBid,bids:result.bids,
+    yesBid:tape.yesBid,noBid:tape.noBid,bids,
     reserveMicros:Number(bound.reserve),lossMicros:Number(bound.worst),
     costAllowanceMicros:GTB.costAllowanceMicros} as const;
 }

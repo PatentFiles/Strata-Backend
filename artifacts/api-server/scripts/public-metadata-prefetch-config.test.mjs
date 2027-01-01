@@ -25,11 +25,13 @@ const bundled=await build({entryPoints:[entry],bundle:true,write:false,platform:
     // DATA collector is an independently tested, NO-ORDER owner session.
     // This configuration test stubs the owner session factories, not the
     // policy/parser that it is testing; no worker source is imported here.
+    b.onResolve({filter:/gtb\/session$/},()=>({path:'gtb-session',namespace:'offline'}));
     b.onResolve({filter:/strike\/v5\/fundedSession$/},()=>({path:'v5-funded-session',namespace:'offline'}));
     b.onResolve({filter:/strike\/v5\/dataOnlyOwnerSession$/},()=>({path:'v5-data-session',namespace:'offline'}));
     b.onResolve({filter:/^(?:@workspace\/db|\.\/personalExecutionSupervisor|\.\/userScopeDatabase)$/},args=>({path:args.path,namespace:"offline"}));
     b.onLoad({filter:/.*/,namespace:"offline"},args=>({loader:"js",contents:
       args.path==="@workspace/db" ? `export const pool=Object.freeze({offlinePool:true});` :
+      args.path==="gtb-session" ? `export function createGtbSession(){return Object.freeze({session:true,gtb:true});}` :
       args.path==="strike-session" ? `export function createStrikeOwnerSession(){return Object.freeze({session:true,strike:true});}` :
       args.path==="v5-funded-session" ? `export function createV5FundedSession(){return Object.freeze({session:true,v5Funded:true});}` :
       args.path==="v5-data-session" ? `export function createV5DataOnlyOwnerSession(){return Object.freeze({session:true,noOrders:true,v5DataOnly:true});}` :
