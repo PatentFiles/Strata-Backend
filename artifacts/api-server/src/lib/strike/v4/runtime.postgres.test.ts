@@ -624,7 +624,7 @@ test("running STRIKE worker persists PASS and BLOCKED history even with zero ord
   const rows = (await pool.query(`SELECT outcome, reason_code, strategy_version, facts->>'botId' AS bot_id, facts->>'previousBuffer' AS previous_buffer
     FROM private.strata_live_decision_log_v1 WHERE execution_account_id='strike-account' ORDER BY observed_at, id`)).rows;
   assert.ok(rows.length >= 5);
-  assert.ok(rows.every(row => row.strategy_version === "4.6.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
+  assert.ok(rows.every(row => row.strategy_version === "4.7.0" && row.bot_id === "strike-quantitative-v4" && row.previous_buffer === null));
   assert.ok(rows.some(row => row.reason_code !== "no_intent"));
   assert.ok(rows.some(row => row.reason_code === "brti_unavailable" && row.outcome === "BLOCKED"));
   assert.ok(rows.some(row => row.reason_code === "book_unavailable"));
@@ -636,6 +636,40 @@ test("running STRIKE worker persists PASS and BLOCKED history even with zero ord
   const cashAfter = (await pool.query("SELECT cash_micros::text, reserved_micros::text FROM v13_production_account WHERE id='strike-account'")).rows[0];
   assert.deepEqual(cashAfter, cashBefore);
   stopStrikeWorker();
+});
+
+test("a low-price START belongs to one owner epoch and uses existing IOC custody",async()=>{
+  await seed(1500);
+  const {recordStrikeEntryRange,strikeRangeJoin}=await import("./entryRange");
+  const fence={ownerId:"11111111-1111-4111-8111-111111111111",accountId:"strike-account",
+    epoch:"9",requestId:randomUUID(),sha:"b".repeat(40),phase:"STARTING" as const};
+  await pool.query("ALTER TABLE public.v13_production_account ADD COLUMN IF NOT EXISTS owner_control_epoch bigint NOT NULL DEFAULT 0");
+  await pool.query("UPDATE public.v13_production_account SET owner_control_epoch=9 WHERE id='strike-account'");
+  const read=async()=> (await pool.query(`SELECT sr.payload->>'range' AS choice FROM public.v13_production_account a
+    ${strikeRangeJoin} WHERE a.id='strike-account'`)).rows[0].choice;
+  assert.equal(await read(),null);
+  await assert.rejects(()=>recordStrikeEntryRange(pool,{...fence,ownerId:randomUUID()},"ONE_TO_FIFTEEN"),/selection_changed/);
+  await assert.rejects(()=>recordStrikeEntryRange(pool,{...fence,epoch:"10"},"ONE_TO_FIFTEEN"),/selection_changed/);
+  await pool.query("UPDATE private.strata_owner_bot_selection SET bot_id='v13-champion-2-c52-confirm53' WHERE execution_account_id='strike-account'");
+  await assert.rejects(()=>recordStrikeEntryRange(pool,fence,"ONE_TO_FIFTEEN"),/selection_changed/);
+  await seedOwnerLease();
+  await recordStrikeEntryRange(pool,fence,"ONE_TO_FIFTEEN");
+  assert.equal(await read(),"ONE_TO_FIFTEEN");
+  const x=fixture();
+  x.risk.entryRange=await read();
+  x.risk.stakeLimit=x.risk.allocationRemaining="15000000";
+  x.market.frames[0]!.frame.msg.yes_dollars_fp=[["0.14","20"]];
+  x.market.frames[0]!.frame.msg.no_dollars_fp=[["0.85","10"],["0.84","200"]];
+  const custody=new PostgresStrikeCustody(pool,"strike-account",scope.policyHash);
+  const exchange=new FixtureExchange(x.costs.fees);
+  const entry=await runStrikePostgresCycle({snapshot:x,implementationHash:implementation,custody,exchange,identity,
+    fees:x.costs.fees,nowMs:x.market.settlement.nowMs,now:()=>x.market.settlement.nowMs});
+  assert.equal(entry.reconciled,true);
+  assert.equal(exchange.posts.length,1);
+  assert.equal(exchange.posts[0]!.limitMicros,150000);
+  assert.equal(exchange.posts[0]!.contracts,10);
+  await pool.query("UPDATE public.v13_production_account SET owner_control_epoch=10 WHERE id='strike-account'");
+  assert.equal(await read(),null);
 });
 
 test("qualified STRIKE opportunity records observation and dispatch without manufacturing a fill", async () => {

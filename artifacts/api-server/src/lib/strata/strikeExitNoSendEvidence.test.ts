@@ -246,3 +246,21 @@ test("malformed current STRIKE protocol stays in the strict candidate path", () 
   assert.equal(isStrikeExitNoSendCandidate(f.i), true);
   assert.throws(() => check(f));
 });
+
+test("archived V4.6 exit receipts retain the exact pre-upgrade client ID",()=>{
+  const f=fixture();
+  const version="4.6.0", parameterHash="875ec39e11035ba038adc238cb662b4e19694f287c0aea1d3112827bf61ab4eb";
+  const hex=digest({strategyId:STRIKE.id,version,scope:f.scope,intent:f.intent});
+  const id=[hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20,32)].join("-");
+  f.request.clientOrderId="v13p-"+id;
+  f.i.id=id;
+  f.i.client_order_id=f.request.clientOrderId;
+  Object.assign(f.decision,{version,parameterHash});
+  (f.decision.source as Row).parameterHash=parameterHash;
+  bindReceipt(f);
+  Object.assign(f.payload,{version,parameterHash});
+  f.observation.digest=digest(f.payload);
+  assert.equal(check(f),f.observation);
+  f.decision.parameterHash=PARAMETER_HASH;
+  assert.throws(()=>check(f));
+});

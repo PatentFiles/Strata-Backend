@@ -1,3 +1,4 @@
+import {recordStrikeEntryRange} from '../strike/v4/entryRange';
 import {assertChampionDirectionDormant} from './championDirectionFence';
 import {pool} from '@workspace/db';
 import {checkFlexShadowClaim,flexShadowRequested,readFlexShadowStart,rejectUnapprovedFlex} from './flexShadow';
@@ -209,7 +210,8 @@ export async function finishOwnerArm(fence: OwnerArmFence, expected: {policyHash
   });
 }
 
-export async function beginPreparedStart(owner: string, requestId: string, sha: string, db: ArmDatabase = pool): Promise<OwnerArmFence> {
+export async function beginPreparedStart(owner: string, requestId: string, sha: string, db: ArmDatabase = pool,
+  strikeEntryRange?: 'ONE_TO_FIFTEEN'): Promise<OwnerArmFence> {
   requireArm(UUID.test(requestId), 'owner_arm_required');
   return armTransaction(db, async tx => {
     const a = await tx.query(`SELECT id,owner_control_epoch::text AS epoch,
@@ -233,6 +235,7 @@ export async function beginPreparedStart(owner: string, requestId: string, sha: 
     await requireDirectRunForStart(tx,{ownerId:owner,accountId:String(a.rows[0].id),releaseSha:sha},
       requestId,String(r.rows[0].epoch));
     const fence:OwnerArmFence={ownerId:owner,accountId:String(a.rows[0].id),requestId,epoch:String(r.rows[0].epoch),sha,phase:'STARTING'};
+    if(strikeEntryRange)await recordStrikeEntryRange(tx,fence,strikeEntryRange);
     return flexShadowRequested()?{...fence,flexShadow:await readFlexShadowStart(tx,fence)}:fence;
   });
 }
