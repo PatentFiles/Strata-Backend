@@ -40,6 +40,7 @@ import { accountCredentialControls } from "./accountCredentialControls";
 import type { PersonalSessionControl } from "./personalExecutionSupervisor";
 import { verifyPersonalStartupAuthority } from "./personalStartupAuthority";
 import { executionRuntimeRole } from "./warrenRuntimeBoundary";
+import { projectGtb } from "../gtb/pulse";
 import { ownedRuntimeBot, warrenServiceRuntime } from "./ownedRuntimeScope";
 import { strikeAccountMonitor, strikeWorkerPhase } from "../strike/v4/strikeWorkerMonitor";
 import { LATEST_OWNER_STRIKE_DECISION_SQL } from "./ownerStrikeDecisionReadback";
@@ -105,7 +106,11 @@ const ACCOUNT_SQL = `
          s.configured_stake_cents, s.revision AS stake_revision,
          s.risk_preset_id, s.risk_preset_revision, s.risk_capital_cents,
          wl.state AS worker_lease_state, wl.arm_requested AS worker_arm_requested,
-         wl.account_kill AS worker_account_kill, wl.heartbeat_at AS worker_heartbeat_at
+         wl.account_kill AS worker_account_kill, wl.heartbeat_at AS worker_heartbeat_at,
+         -- Older lease projections may omit these fields. Only a full match
+         -- can establish GTB health. Do not require them to read stopped accounts.
+         CASE WHEN wl.state='owned' THEN to_jsonb(wl)->>'holder_id' END AS worker_holder,
+         CASE WHEN wl.state='owned' THEN to_jsonb(wl)->>'fencing_token' END AS worker_fence
   FROM v13_production_account a
   ${settledTradingBalanceJoinSql()}
   LEFT JOIN v13_live_money_policy p ON p.id = a.policy_id
@@ -307,6 +312,8 @@ function accountFrom(userId: string, row: Record<string, unknown>): ScopedAccoun
       ?null:flag(row.worker_arm_requested),
     workerLeaseState: text(row.worker_lease_state),
     workerHeartbeatAt: text(row.worker_heartbeat_at),
+    workerHolder: text(row.worker_holder),
+    workerFence: text(row.worker_fence),
     killSwitch: row.kill_switch === null || row.kill_switch === undefined ? true : flag(row.kill_switch),
     ...cash,
     ...settledTradingBalanceProjection(row.cash_micros, row.pending_trade_cash_delta_micros, row.pending_trade_count),
@@ -547,7 +554,13 @@ export function createDatabaseUserScopePort(
       const account = await ownedAccount(userId);
       if (account && options.session?.isScheduled(userId, account.id) === true) account.workerRunning = true;
       const view = viewFrom(userId, account);
-      if (account && await showStrikeDiagnostics(db, userId, account.id)) {
+      // A GTB lease shares the Warren service, but has its own clock. Never
+      // infer GTB progress from an unrelated STRIKE session or decision.
+      const gtb = account && account.workerRunning === true &&
+        projectGtb(view, account.id, userId, account.workerHolder ?? null, account.workerFence ?? null, Date.now());
+      if (account && !gtb && account.workerLeaseState === "owned" && account.workerHolder?.startsWith("gtb-")) {
+        view.workerPhase = "STALE";
+      } else if (account && !gtb && await showStrikeDiagnostics(db, userId, account.id)) {
         const scheduled = options.session?.isScheduled(userId, account.id) === true;
         const monitor = strikeAccountMonitor(userId, account.id);
         view.workerPhase = strikeWorkerPhase({ scheduled, monitor, nowMs: Date.now() });

@@ -4,6 +4,8 @@ import { BOT_EXCHANGE_INDEX, BOT_SUBACCOUNT } from "./kalshiUserRead";
 import { applyPresetToDraft, type PolicyDraft, type SharedPreset } from "./sharedPresets";
 
 export interface ScopedAccount {
+  workerHolder?: string | null;
+  workerFence?: string | null;
   id: string;
   ownerUserId: string | null;
   connectionId: string | null;
@@ -73,6 +75,7 @@ export interface UserExecutionView {
   workerPhase?: "SCHEDULED" | "EVALUATING" | "AWAITING_MARKET_DATA" | "RECOVERING" | "STALE" | "STOPPED" | "ERROR" | null;
   workerCycleCount?: number | null;
   workerHeartbeatAt?: string | null;
+  gtbActivity?: {at:string|null;detail:string|null;historyDelayed:boolean};
   lastStrikeEvaluationAt?: string | null;
   lastStrikeDecisionReason?: string | null;
   strikeMarketData?: Record<string, unknown> | null;

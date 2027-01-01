@@ -6,6 +6,11 @@ import {GTB_ID,GTB_HASH,GTB_CONSENT} from "./identity";
 import {unresolvedGtbOrdersSql,consumeGtbPermit,GtbCustody,type Port,type Owner} from "./custody";
 import type {Snapshot,Request} from "../v13-production/types";
 import {automatic} from "./automatic";
+import {createDatabaseUserScopePort} from "../strata/userScopeDatabase";
+import {emptyUserExecutionView} from "../strata/userExecutionScope";
+import {beginGtb,endGtb,projectGtb,gtbPulse} from "./pulse";
+import {createReporter,decision,historyRow,type DecisionTrace} from "./decisions";
+import {writeLiveDecisionBatch} from "../v13-production/liveDecisionAnalytics";
 import {flat,risk} from "./engine";
 import {ownerArmBotBinding} from "../strata/ownerArmBotBinding";
 import {verifiedBotChoice} from "../strategies/ownerBotCatalog";
@@ -85,6 +90,59 @@ test("auto sizes down for thinner edges, never rounds a fractional gap up or rec
  assert.equal(automatic({...t,bookMs:now-1001},p,b,now).length,0);
 });
 
+test("GTB applies the actual cent stake as a ceiling and explains zero size",()=>{
+ const now=Date.UTC(2027,0,1,20,4);
+ for(const cents of [500,517,743,1000,1500,3466]){
+   const stake=BigInt(cents)*10000n;
+   const b={stake,cash:34660000n,spent:0n,portfolioRoom:stake};
+   const p=flat(market),trace:DecisionTrace={};
+   const bids=automatic(tape(now),p,b,now,trace);
+   if(cents===500){assert.equal(bids.length,0);assert.equal(trace.reason,"gtb_size_below_one");}
+   if(cents===1500)assert(bids.length>0);
+   assert(risk({...p,pending:bids},b).reserve<=stake);
+   assert.deepEqual(bids,automatic(tape(now),p,b,now));
+ }
+});
+
+test("GTB status ignores STRIKE, isolates leases, expires stalled cycles and retries only History",async()=>{
+ const ownerId=randomUUID(),accountId=randomUUID(),holder="gtb-local",fence="12";
+ const o:Owner={accountId,ownerId,holder,fence,selection:randomUUID(),policy,fingerprint,feeDigest,sha,stake:5000000n};
+ const v={...emptyUserExecutionView(ownerId),workerRunning:true,workerArmRequested:true,
+   workerHeartbeatAt:new Date(50000).toISOString(),lastStrikeEvaluationAt:new Date(0).toISOString()};
+ const batches:string[][]=[];
+ const report=createReporter(async rows=>{
+   batches.push(rows.map(r=>r.id));
+   if(batches.length===1)throw Error("offline");
+   return rows.length;
+ });
+ const read=(now:number,token=fence)=>projectGtb(v,accountId,ownerId,holder,token,now);
+ beginGtb(o);
+ try{
+   assert.equal(projectGtb(v,accountId,randomUUID(),holder,fence,50000),false);
+   assert(read(50000));assert.equal(v.workerPhase,"SCHEDULED");assert.equal(v.lastStrikeEvaluationAt,null);
+   report(o,{reason:"gtb_size_below_one"},false,50001);
+   await new Promise<void>(done=>setImmediate(done));
+   assert(read(50002));assert.equal(v.workerPhase,"EVALUATING");assert.equal(v.workerCycleCount,1);
+   assert.match(v.gtbActivity!.detail!,/whole contract/);assert.equal(v.gtbActivity?.historyDelayed,true);
+   report(o,{reason:"gtb_market_data"},false,51000);
+   await new Promise<void>(done=>setImmediate(done));
+   assert(read(51001));assert.equal(v.workerPhase,"AWAITING_MARKET_DATA");
+   assert.equal(v.gtbActivity?.historyDelayed,false);
+   assert.equal(batches[0]![0],batches[1]![0]);assert.equal(batches[1]!.length,2);
+   assert(read(51002,"13"));assert.equal(v.workerPhase,"STALE");assert.equal(v.gtbActivity?.detail,null);
+   assert(read(75000));assert.equal(v.workerPhase,"STALE");
+   v.workerHeartbeatAt=new Date(77000).toISOString();
+   assert(read(77000));assert.equal(v.workerPhase,"STALE");
+   report(o,{reason:"gtb_signed_review_pending"},true,78000);
+   assert(read(78001));assert.equal(v.workerPhase,"ERROR");
+   assert.equal(decision({replies:["UNKNOWN","ACK"]}).reason,"gtb_uncertain");
+   assert.equal(decision({replies:["ACK","ACK"]}).outcome,"QUALIFIED");
+   assert.equal(decision({replies:["REJECTED"]}).outcome,"BLOCKED");
+   endGtb({...o,fence:"11"});assert(gtbPulse(o));
+ }finally{endGtb(o);}
+ assert.equal(read(78002),false);
+});
+
 // Disposable loopback database only. The test never constructs a live signer.
 test("atomic pair, racing starts, lost acknowledgement, netting, settlement and replay",
  {skip:process.env.GTB_LOCAL_POSTGRES_TEST!=="1"},async()=>{
@@ -113,6 +171,21 @@ test("atomic pair, racing starts, lost acknowledgement, netting, settlement and 
   await q(`INSERT INTO private.kalshi_account_worker_lease(execution_account_id,owner_user_id,financial_account_id,provider_connection_id,
     holder_id,fencing_token,state,heartbeat_at,arm_requested,credential_fingerprint,vault_secret_id)
     VALUES($1,$2,$2,$2,'gtb-local',11,'owned',clock_timestamp(),true,$3,$2)`,[accountId,ownerId,fingerprint]);
+  await q(`CREATE TABLE IF NOT EXISTS private.strata_live_decision_log_v1(
+    id uuid PRIMARY KEY,execution_account_id text not null,owner_user_id uuid not null,observed_at timestamptz not null,
+    release_commit_sha text not null,stage text not null,outcome text not null,reason_code text not null,
+    reason_detail text,market_ticker text,direction text,signal text,direct_source_id text,policy_hash text,
+    policy_revision integer,configured_stake_cents integer,allocation_preset text,strategy_version text,
+    strategy_parameter_hash text,facts jsonb not null,recorded_at timestamptz default clock_timestamp())`);
+  const note={reason:"gtb_size_below_one",observation:{tape:tape(now),brti:49999,strike:50000,observedSamples:121}};
+  const row=historyRow({...ctx,stake:5000000n},note,decision(note),now);
+  assert.equal(await writeLiveDecisionBatch(db,[row]),1);
+  assert.equal(await writeLiveDecisionBatch(db,[row]),0);
+  assert.equal(await writeLiveDecisionBatch(db,[{...row,id:randomUUID(),owner_user_id:randomUUID()}]),0);
+  const observations=(await q("SELECT * FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1",[accountId])).rows;
+  assert.equal(observations.length,1);assert.equal(observations[0].facts.botId,GTB_ID);
+  assert.equal(observations[0].market_ticker,market);assert.equal(observations[0].configured_stake_cents,500);
+  assert.equal(observations[0].outcome,"PASS");assert.equal(observations[0].stage,"OBSERVATION");
   const requestId=randomUUID();
   await q(`INSERT INTO private.strata_owner_arm_attempt VALUES($1,$2,$3,0,$4,'STARTING',
     clock_timestamp()+interval '1 minute',$5,$6,$7,5000)`,[requestId,ownerId,accountId,sha,fingerprint,feeDigest,policy]);
@@ -127,6 +200,20 @@ test("atomic pair, racing starts, lost acknowledgement, netting, settlement and 
     const started=await withOwnerArmFence(fence,()=>session.start(start));
     assert.equal(started.workerStarted,true,started.reason);
     assert.equal(session.isScheduled?.(ownerId,accountId),true);
+    // Exercise the same settings projection as the dashboard. Only the
+    // unneeded joins to the display schema are left out of this fixture.
+    const port=createDatabaseUserScopePort({async query(sql,params){
+      if(sql.includes("information_schema.columns"))return {rows:[{ready:true}]};
+      assert(sql.includes("AS worker_holder")&&sql.includes("AS worker_fence"));
+      return q(`SELECT execution_account_id id,owner_user_id,to_jsonb(w)->>'holder_id' worker_holder,to_jsonb(w)->>'fencing_token' worker_fence,
+        arm_requested worker_arm_requested,state worker_lease_state,NULL blocked_reason,500 configured_stake_cents,
+        $2::timestamptz worker_heartbeat_at FROM private.kalshi_account_worker_lease w
+        WHERE owner_user_id=$1 AND execution_account_id=$3`,[params?.[0],new Date(now),accountId]);
+    }},{session});
+    const settings=await port.settings(ownerId);
+    assert.equal(settings.workerPhase,"SCHEDULED");assert.equal(settings.workerCycleCount,0);
+    assert.equal(settings.configuredStakeCents,500);assert.equal(settings.lastStrikeEvaluationAt,null);
+    assert(settings.gtbActivity);assert(!("workerHolder" in settings));assert(!("workerFence" in settings));
     const stopped=await session.stop({accountId,userId:ownerId,action:"STOP"});
     assert.equal(stopped.workerStopped,true);
     assert.equal(session.isScheduled?.(ownerId,accountId),false);
