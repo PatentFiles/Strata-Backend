@@ -1,6 +1,7 @@
 import {readChampionLossPairs,championAccountingLosses} from './championArchivedLoss';
 import {ownerArmFence} from './ownerArmContext';
 import {performance} from 'node:perf_hooks';
+import {withStoppedHistoryBinding} from './kalshiMemberReadBudget';
 import {isDeepStrictEqual} from 'node:util';
 import {createDecisionBrtiReader} from './brtiDecisionFeed';
 import {liveBrtiMode} from './liveBrtiRelease';
@@ -259,6 +260,11 @@ export async function inspectOwnerSignedExchangeReleaseProof(
   // cannot consume the dispatch window for the subsequent order reads.
   read=prepared?.heldIntentScope&&deps.captureCommissioningEvidence
    ?await readOwnerDischargeFeeds(ownerId,creds,started,reader,"per_request_recovery_v1")
+   // Only the one-use stopped signer. Do not prepay requests that are
+   // forbidden to start until both fill histories are complete.
+   :prepared&&!prepared.heldIntentScope&&deps.captureMaintenanceFlat&&!deps.captureCommissioningEvidence&&history.economicDischarges?.length
+   ?await withStoppedHistoryBinding(ownerId,account.key_fingerprint,()=>
+      readOwnerDischargeFeeds(ownerId,creds!,started,reader,'per_request_recovery_v1'))
    :collecting&&history.economicDischarges?.length
    ?await readOwnerDischargeFeeds(ownerId,creds,started,reader)
    :audit?await reader(creds,started,async (...args)=>{

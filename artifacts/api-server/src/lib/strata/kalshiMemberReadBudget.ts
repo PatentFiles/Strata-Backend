@@ -117,9 +117,32 @@ export async function withMemberHistoryCredits<T>(fingerprint:string|null,signal
  for(const path of historyPaths)batch.entries.set(path,{query:initialQuery(path),ticket:mint(started,signal,()=>batch.active&&batch.mode===process.env.STRATA_MEMBER_READ_BUDGET&&batch.scope===configuredTuple()),claimed:false});
  try{return await batches.run(batch,run);}finally{batch.active=false;}
 }
+/** Only for a prepared stopped-account renewal. Keep a single verified
+ * binding across independent admissions. This context mints no tickets,
+ * prepays no requests and cannot enlarge the ordinary two-lane limit. */
+type StoppedHistory={owner:string;fingerprint:string;scope:string;binding?:string;active:boolean;seen:Set<string>};
+const stoppedHistory=new AsyncLocalStorage<StoppedHistory>();
+export async function withStoppedHistoryBinding<T>(owner:string,fingerprint:unknown,run:()=>Promise<T>):Promise<T>{
+ if(!memberReadBudgetEnabled())return run();
+ if(!UUID.test(owner)||typeof fingerprint!=='string'||!(/^[a-f0-9]{64}$/).test(fingerprint)||
+   stoppedHistory.getStore()||batches.getStore())throw Error('stopped_history_scope_invalid');
+ const state:StoppedHistory={owner,fingerprint,scope:configuredTuple(),active:true,seen:new Set()};
+ try{return await stoppedHistory.run(state,run);}finally{state.active=false;}
+}
 export async function reserveMemberRead(path:string,fingerprint:string|null,
  query?:MemberBudgetQuery,signal?:AbortSignal,request?:{host:string;query:string;ownerId?:string}):Promise<MemberReadTicket|null>{
- const batch=batches.getStore();
+ const batch=batches.getStore(),stopped=stoppedHistory.getStore();
+ if(stopped){
+  const balance=path==='/trade-api/v2/portfolio/balance';
+  const first=balance?'?subaccount=1&exchange_index=2':initialQuery(path);
+  if(batch||!stopped.active||!memberReadBudgetEnabled()||configuredTuple()!==stopped.scope||
+   !signal||request?.ownerId!==stopped.owner||fingerprint!==stopped.fingerprint||
+   request?.host!=='https://external-api.kalshi.com'||(!balance&&!historyPaths.includes(path))||
+   (!balance&&!stopped.binding)||stopped.seen.has(path+request.query)||
+   (request.query!==first&&(balance||!stopped.seen.has(path+first)||!request.query.startsWith(first+'&cursor=')||request.query.length<=first.length+8)))
+   throw Error('stopped_history_scope_invalid');
+  stopped.seen.add(path+request.query);
+ }
  if(batch&&batch.mode!==process.env.STRATA_MEMBER_READ_BUDGET)throw Error('kalshi_member_budget_configuration_changed');
  if(!memberReadBudgetEnabled())return null;
  const mode=process.env.STRATA_MEMBER_READ_BUDGET,scope=configuredTuple();
@@ -138,9 +161,13 @@ export async function reserveMemberRead(path:string,fingerprint:string|null,
   if(!entry.claimed||!request.query.startsWith(entry.query+'&cursor=')||request.query.length===entry.query.length+8)throw Error('kalshi_member_budget_credit_scope');
  }
  const started=await reserveMemberCost(cost,path==='/trade-api/v2/portfolio/balance',fingerprint,query,signal,
-  batch?token=>{if(token!==batch.binding)throw Error('kalshi_member_budget_scope_unverified');}:undefined,request?.ownerId);
+  batch?token=>{if(token!==batch.binding)throw Error('kalshi_member_budget_scope_unverified');}:stopped?token=>{
+   if(!stopped.active||typeof token!=='string'||!token||(stopped.binding!==undefined&&token!==stopped.binding))
+    throw Error('kalshi_member_budget_scope_unverified');
+   stopped.binding=token;
+  }:undefined,request?.ownerId);
  if(mode!==process.env.STRATA_MEMBER_READ_BUDGET||scope!==configuredTuple())throw Error('kalshi_member_budget_configuration_changed');
- return mint(started,signal,undefined,path==='/trade-api/v2/portfolio/balance'?'balance':'charged');
+ return mint(started,signal,stopped?()=>stopped.active:undefined,path==='/trade-api/v2/portfolio/balance'?'balance':'charged');
 }
 /** Only documented Read-charged mutations, never arbitrary HTTP POSTs. */
 export async function reserveMemberReadMutation(method:'POST'|'DELETE',path:string,fingerprint:string|null,query?:MemberBudgetQuery,signal?:AbortSignal):Promise<MemberReadTicket|null>{
