@@ -1,3 +1,7 @@
+// Static imports let the isolated CommonJS test bundle use its own NODE_PATH.
+import express from 'express';
+import kalshi from '../../routes/kalshi';
+import {once} from 'node:events';
 import test from 'node:test';import assert from 'node:assert/strict';
 import {executionRouterSurface} from './executionRouterSurface';import {forwardedIntentHeaders} from './warrenRuntimeBoundary';
 const owner='11111111-1111-4111-8111-111111111111',W='warren-buffett-delayed-cross-v1';
@@ -76,4 +80,67 @@ test('non-owner production enable stays on Champion and does not consult bot rou
 });
 test('only allowlisted short single-value intent headers are forwarded',()=>{
  assert.deepEqual(forwardedIntentHeaders({'x-strata-read-intent':'read','x-strata-action-intent':['a','b'],'x-strata-confirmation':'x\r\ny','x-strata-fee-digest':'x'.repeat(257),authorization:'secret',host:'evil'}),{'x-strata-read-intent':'read'});
+});
+
+test('BTC discovery and detail reach the local display proxy even when Champion is unavailable',async()=>{
+ for(const path of ['/api/kalshi/markets/open','/api/kalshi/markets/KXBTC15M-27JAN011745-45']){
+  const f=fixture(W,false,true);
+  f.req.path=path; f.req.originalUrl=path+'?ignored=1'; f.req.method='GET';
+  await f.run();
+  assert.equal(f.next(),1);
+  assert.equal(f.sent.length,0);
+  assert.equal(f.queried(),0);
+ }
+});
+test('display routing does not broaden access to writes, nested paths or unrelated series',async()=>{
+ for(const [method,path] of [['POST','/api/kalshi/markets/open'],['GET','/api/kalshi/markets/open/extra'],
+   ['GET','/api/kalshi/markets/KXBTC15M-ABC%2Fprivate'],['GET','/api/kalshi/markets/OTHER-01'],
+   ['GET','/api/kalshi/markets/KXBTC15M-'],['GET','/api/kalshi/markets/KXBTC15M-'+'A'.repeat(120)]]){
+  const f=fixture(W,false);
+  f.req.method=method; f.req.path=f.req.originalUrl=path;
+  await f.run();
+  assert.equal(f.next(),0);
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0].url,'https://existing-champion.example'+path);
+ }
+});
+
+test('public BTC display survives a Champion outage without relaying owner credentials',async()=>{
+ const app=express();
+ const unavailable=()=>{throw Error('Execution upstream unavailable');};
+ app.use(executionRouterSurface({db:{query:unavailable},requireOwner:unavailable,
+   championOrigin:'https://champion.invalid',warrenOrigin:'https://warren.invalid',fetch:unavailable}));
+ app.use('/api',kalshi);
+ const ticker='KXBTC15M-27JAN011745-45';
+ const market={ticker,status:'active',open_time:'2027-01-01T22:30:00Z',close_time:'2027-01-01T22:45:00Z'};
+ const original=globalThis.fetch;
+ const calls:string[]=[];
+ const server=app.listen(0,'127.0.0.1');
+ try{
+  await once(server,'listening');
+  const address=server.address();
+  assert.ok(address&&typeof address==='object');
+  globalThis.fetch=async(url,options)=>{
+   assert.equal(options?.credentials,'omit');
+   assert.equal(new Headers(options?.headers).has('authorization'),false);
+   assert.equal(options?.redirect,'error');
+   const target=new URL(String(url));
+   calls.push(target.pathname);
+   if(target.pathname.endsWith('/markets')){
+    assert.equal(target.searchParams.get('series_ticker'),'KXBTC15M');
+    assert.equal(target.searchParams.get('status'),'open');
+    return Response.json({markets:[market]});
+   }
+   return Response.json({market});
+  };
+  for(const suffix of ['open',ticker]){
+   const res=await original('http://127.0.0.1:'+address.port+'/api/kalshi/markets/'+suffix,
+     {headers:{authorization:'Bearer OFFLINE_FIXTURE'},signal:AbortSignal.timeout(5000)});
+   assert.equal(res.status,200);
+   assert.ok(Date.parse(res.headers.get('X-Strata-Market-Observed-At')??''));
+   assert.equal(res.headers.get('cache-control'),'no-store');
+   assert.deepEqual((await res.json() as {markets:unknown[]}).markets,[market]);
+  }
+  assert.deepEqual(calls,['/trade-api/v2/markets','/trade-api/v2/markets/'+ticker]);
+ }finally{globalThis.fetch=original;server.close();}
 });

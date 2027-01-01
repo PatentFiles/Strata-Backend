@@ -11,6 +11,11 @@ export function executionRouterSurface(deps:{db:Pick<Pool,'query'>;requireOwner:
  return async(req,res,next)=>{
   const path=req.path;
   if(path==='/api/healthz')return next();
+  // A Champion outage previously took the BTC countdown down with it.
+  // Use the Router's existing, rate-limited Kalshi display handler for
+  // discovery and exact BTC detail. No owner headers reach the venue.
+  if(req.method==='GET'&&(path==='/api/kalshi/markets/open'||
+    /^\/api\/kalshi\/markets\/KXBTC15M-[A-Za-z0-9-]{1,119}$/.test(path)))return next();
   // Public reviewed-release identity must report this Router process SHA.
   // Forwarding it to Champion made the dashboard compare Router health with a
   // different Champion SHA and block every owner control after an independent deploy.
