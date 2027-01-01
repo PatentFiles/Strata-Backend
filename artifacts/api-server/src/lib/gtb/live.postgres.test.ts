@@ -10,6 +10,7 @@ import {flat,risk} from "./engine";
 import {ownerArmBotBinding} from "../strata/ownerArmBotBinding";
 import {verifiedBotChoice} from "../strategies/ownerBotCatalog";
 import {createBotRuntimeRouter} from "../strata/botRuntimeRouting";
+import {gtbReply} from "./venue";
 import {createGtbSession} from "./session";
 import {withOwnerArmFence} from "../strata/ownerArmContext";
 import {stopStrikeLiveBrtiSampler} from "../strike/v4/liveBrtiBuffer";
@@ -20,6 +21,17 @@ const tape=(now:number)=>({market,closeMs:Math.floor(now/900000)*900000+900000,
   bookMs:now,sourceMs:now,yesBid:405000,noBid:405000,yesDepth:1000,noDepth:1000,
   fairYes:500000,uncertainty:10000,adverseYes:0,moveBps:0});
 const sha="e".repeat(40),policy="a".repeat(64),feeDigest="d".repeat(64),fingerprint="b".repeat(64);
+
+test("only the documented post-only refusal releases a claim without signed history",async()=>{
+ const crossed={error:{code:"invalid_order",message:"invalid order",details:"post only cross"}};
+ const result=(status:number,body:unknown)=>gtbReply(Response.json(body,{status}),"gtb-1");
+ assert.equal((await result(400,crossed)).kind,"REJECTED");
+ for(const [status,body] of [[500,crossed],[409,crossed],[400,{error:{code:"invalid_order"}}],
+     [400,{...crossed,order_id:"unknown"}],[400,{...crossed,padding:"a".repeat(4097)}],
+     [201,{order_id:"abc",client_order_id:"foreign"}]] as const)
+   assert.equal((await result(status,body)).kind,"UNKNOWN");
+ assert.deepEqual(await result(201,{order_id:"abc",client_order_id:"gtb-1"}),{kind:"ACK",id:"abc"});
+});
 
 test("only an exact GTB selection reaches the independent engine",async()=>{
  const owner=randomUUID();

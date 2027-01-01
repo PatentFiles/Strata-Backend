@@ -1,5 +1,5 @@
 import {constants,createPrivateKey,createSign} from "node:crypto";
-import {consumeGtbPermit,type Port,type Terms} from "./custody";
+import {consumeGtbPermit,type Port,type Terms,type Receipt} from "./custody";
 import {cancelV5OrderPath,encodeV5Order} from "../strike/v5/venueOrders";
 import {readKalshiV2OrderAcknowledgment} from "../v13-production/postAcknowledgment";
 import {requireProof as check} from "../v13-production/types";
@@ -30,6 +30,34 @@ export async function readTerms(market:string,closeMs:number):Promise<Terms>{
   return {at:Date.now(),market,feeType:"quadratic",multiplier:1,priceGrid:String(listing.price_level_structure)};
 }
 
+// A documented post-only cross is a definitive refusal. A timeout, malformed
+// response or duplicate ID never releases collateral or authorizes a retry.
+// https://docs.kalshi.com/getting_started/order_errors
+export async function gtbReply(r:Response,clientOrderId:string):Promise<Receipt>{
+  if(r.status===400&&r.body){
+    const reader=r.body.getReader();
+    try{
+      const decoder=new TextDecoder("utf-8",{fatal:true});
+      let size=0,json="";
+      for(;;){
+        const part=await reader.read();
+        if(part.done)break;
+        size+=part.value.byteLength;
+        if(size>4096)return {kind:"UNKNOWN"};
+        json+=decoder.decode(part.value,{stream:true});
+      }
+      const body=JSON.parse(json+decoder.decode());
+      const error=body?.error??body;
+      if(error?.code==="invalid_order"&&error.details==="post only cross"&&
+        !body.order_id&&!body.client_order_id&&!body.order)return {kind:"REJECTED"};
+    }catch{return {kind:"UNKNOWN"};}
+    finally{void reader.cancel().catch(()=>{});}
+    return {kind:"UNKNOWN"};
+  }
+  const ack=await readKalshiV2OrderAcknowledgment(r,clientOrderId);
+  return ack?.orderId?{kind:"ACK",id:ack.orderId}:{kind:"UNKNOWN"};
+}
+
 /** Internal adapter for the existing restricted account signer. No browser
  * path accepts a trading order, credential, URL, network or subaccount. */
 export function gtbPort(key:{keyId:string;privateKey:string},fingerprint:string,snapshot:Port["snapshot"]):Port{
@@ -50,13 +78,7 @@ export function gtbPort(key:{keyId:string;privateKey:string},fingerprint:string,
         expiry<=q.closeMs-GTB.withdrawBeforeCloseMs&&expiry>now&&expiry<=now+8000&&expiry%1000===0,"gtb_invalid_wire");
       const body={...encodeV5Order(q,now),expiration_time:expiry/1000};
       const r=await send("POST",PATH,JSON.stringify(body));
-      if(r.status===400){
-        const error=await r.json().catch(()=>null) as {error?:{code:string}}|null;
-        if(["post_only_cross","post_only_would_cross","post_only_order_would_cross"].includes(error?.error?.code??""))
-          return {kind:"REJECTED"};
-      }
-      const ack=await readKalshiV2OrderAcknowledgment(r,q.clientOrderId);
-      return ack?.orderId?{kind:"ACK",id:ack.orderId}:{kind:"UNKNOWN"};
+      return gtbReply(r,q.clientOrderId);
     },
     async cancel(market,id){
       const r=await send("DELETE",cancelV5OrderPath({market,orderId:id,subaccount:1,exchangeIndex:2}));
