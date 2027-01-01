@@ -21,7 +21,7 @@ async function jsonRpcOnce<T>(url: string, method: string, params: unknown[], op
   const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 8000);
   try {
     const response = await (opts?.fetchImpl ?? fetch)(url, {
-      method: 'POST',
+      method: 'POST', redirect: 'error',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
       signal: controller.signal,
@@ -46,7 +46,7 @@ export async function jsonRpc<T>(chainId: number, method: string, params: unknow
   const now = opts?.now ?? Date.now();
   const key = `${chainId}:${method}:${JSON.stringify(params)}`;
   const cached = cache.get(key);
-  if (cached && cached.expires > now) return cached.result as RpcResult<T>;
+  if (cached && cached.expires > now && now >= cached.result.observedAt && now - cached.result.observedAt < (opts?.maxAgeMs ?? 4000)) return cached.result as RpcResult<T>;
   let last: RpcResult<T> | undefined;
   for (const url of rpcUrlsFor(chainId)) {
     const result = await jsonRpcOnce<T>(url, method, params, opts);

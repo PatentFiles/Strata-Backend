@@ -103,8 +103,8 @@ export async function discover(network:string,q:string,sector:string,get=readFee
     })).slice(0,8);
     const results=await Promise.allSettled(links.map(async({chain,token})=>pools(await get(dex+'/token-pairs/v1/'+chain+'/'+token),chain).filter(p=>p.address===token)));
     for(const r of results)if(r.status==='fulfilled')rows.push(...r.value);else issues.push('pool feed incomplete');
-    if(q)rows=rows.filter(r=>r.symbol.toLowerCase().includes(q.toLowerCase())||r.address===q);
-  }else if(network==='avalanche'&&/^(w?avax)?$/i.test(q)){
+    if(q)rows=rows.filter(r=>r.symbol.toLowerCase().includes(q.toLowerCase())||r.address===(r.network==='solana'?q:q.toLowerCase()));
+  }else if(network==='avalanche'&&(/^w?avax$/i.test(q)||!q&&sector==='all')){
     // Search by contract to avoid similarly named assets on unrelated chains.
     const wrapped='0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7';
     rows=pools(await get(dex+'/token-pairs/v1/avalanche/'+wrapped),'avalanche').filter(r=>r.address===wrapped);
@@ -142,7 +142,7 @@ export function inspectSecurity(raw:unknown,token:string){
   if(typeof r.owner_percent!=='string'||!/^(0(\.\d+)?|1(\.0+)?)$/.test(r.owner_percent)||Number(r.owner_percent)>0.1)flags.push('owner concentration or unknown');
   if(!Array.isArray(r.holders)||!r.holders.length||r.holders.some(h=>{
     const fraction=record(h).percent;
-    return typeof fraction!=='string'||!Number.isFinite(Number(fraction))||Number(fraction)>0.2;
+    return typeof fraction!=='string'||!/^(0(\.\d+)?|1(\.0+)?)$/.test(fraction)||Number(fraction)>0.2;
   }))flags.push('holder concentration or unknown');
   return {flags,executionEnabled:false};
 }

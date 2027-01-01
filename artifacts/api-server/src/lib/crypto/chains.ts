@@ -26,7 +26,7 @@ export const CRYPTO_CHAINS: readonly CryptoChain[] = Object.freeze([
   { chainId: 43114, name: 'Avalanche C-Chain', family: 'evm', nativeSymbol: 'AVAX', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://api.avax.network/ext/bc/C/rpc', publicRpcFallbacks: [], explorer: 'https://snowtrace.io', finality: 'avalanche' },
   { chainId: 42161, name: 'Arbitrum One', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://arb1.arbitrum.io/rpc', publicRpcFallbacks: [], explorer: 'https://arbiscan.io', finality: 'ethereum-pos' },
   { chainId: 10, name: 'Optimism', family: 'evm', nativeSymbol: 'ETH', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://mainnet.optimism.io', publicRpcFallbacks: [], explorer: 'https://optimistic.etherscan.io', finality: 'op-stack' },
-  { chainId: 137, name: 'Polygon', family: 'evm', nativeSymbol: 'POL', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://polygon-rpc.com', publicRpcFallbacks: [], explorer: 'https://polygonscan.com', finality: 'ethereum-pos' },
+  { chainId: 137, name: 'Polygon', family: 'evm', nativeSymbol: 'POL', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://polygon-bor-rpc.publicnode.com', publicRpcFallbacks: ['https://polygon.drpc.org'], explorer: 'https://polygonscan.com', finality: 'ethereum-pos' },
   { chainId: 56, name: 'BNB Chain', family: 'evm', nativeSymbol: 'BNB', nativeDecimals: 18, activated: false, executionCandidate: false, publicRpc: 'https://bsc-dataseed.binance.org', publicRpcFallbacks: [], explorer: 'https://bscscan.com', finality: 'ethereum-pos' },
 ]);
 

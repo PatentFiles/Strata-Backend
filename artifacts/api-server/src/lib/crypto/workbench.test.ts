@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {validatePlan,allocate,methods,micros,confirmedUSDC,usdc} from './mandate';
 import {tokenKey,pools,inspectSecurity,discover} from './catalog';
-import {compareDepth,parseBook} from './venues';
+import {compareDepth,parseBook,pairFor} from './venues';
 import {inspectSeries,observePool} from './marketLens';
 import {parseReview,reviewMarket} from './advisory';
 import {currentIntelligence} from './intelligence';
+import {jsonRpc,resetRpcCache} from './rpc';
 import {readFileSync} from 'node:fs';
 const token='0x'+'ab'.repeat(20),pair='0x'+'cd'.repeat(20);
 const plan=validatePlan({selection:'manual',sector:'all',tokens:[token],excluded:[],watched:[],rules:methods.map(id=>({id,enabled:id==='swing',percent:80,budget:id==='swing'||id==='whales'?'100':'0',compound:id==='swing',ceiling:'200'}))});
@@ -74,4 +75,30 @@ test('crypto feature modules do not import prediction, stock or signing code',()
  for(const name of ['advisory','planStore','mandate','marketLens','catalog','venues','swarm']){
    assert.doesNotMatch(readFileSync('src/lib/crypto/'+name+'.ts','utf8'),/warren-runtime|v13-production|lib\/strike|lib\/stocks|eth_send|signTransaction|child_process/i);
  }
+});
+
+test('both spot markets must be unique and online with compatible lot rules',()=>{
+ const product={id:'AVAX-USD',base_currency:'AVAX',quote_currency:'USD',base_increment:'0.00000001',min_market_funds:'1',status:'online',cancel_only:false,trading_disabled:false,limit_only:false,post_only:false,auction_mode:false};
+ const pair={wsname:'AVAX/USD',altname:'AVAXUSD',status:'online',lot_decimals:5,ordermin:'0.5',costmin:'0.5'};
+ const markets={error:[],result:{AVAXUSD:pair}};
+ assert.equal(pairFor('AVAX',[product],markets).limits.step,10n**13n);
+ assert.throws(()=>pairFor('AVAX',[{...product,auction_mode:true}],markets),/offline/);
+ assert.throws(()=>pairFor('AVAX',[product,product],markets),/unique/);
+ assert.throws(()=>pairFor('AVAX',[product],{error:[],result:{AVAXUSD:{...pair,wsname:'AVAX/USDT'}}}),/unique/);
+ assert.throws(()=>pairFor('AVAX/../',[product],markets));
+});
+test('sub-cent tokens keep quote precision, round lots down and require minimums',()=>{
+ const data={bids:[['0.00000199','150000000']],asks:[['0.00000201','150000000']]};
+ const a=parseBook('first',data,2000,20),b=parseBook('second',data,2000,20);
+ const limits={step:10n**18n,minimum:10n**24n,minCost:1000000n};
+ const out=compareDepth(a,b,micros('100'),10,10,5,0n,2100,limits);
+ assert.ok(micros(out.spent)<=micros('100'));assert.ok(out.net.startsWith('-'));
+ assert.throws(()=>compareDepth(a,b,micros('1'),10,10,5,0n,2100,limits),/minimum/);
+});
+test('a direct wallet read cannot reuse a prior RPC observation',async()=>{
+ resetRpcCache();let n=0;
+ const fetchImpl=async()=>new Response(JSON.stringify({result:++n}));
+ const a=await jsonRpc<number>(137,'eth_chainId',[],{fetchImpl,now:100});
+ const b=await jsonRpc<number>(137,'eth_chainId',[],{fetchImpl,now:101,maxAgeMs:0});
+ assert.equal(a.value,1);assert.equal(b.value,2);resetRpcCache();
 });

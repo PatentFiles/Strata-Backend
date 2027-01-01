@@ -115,7 +115,8 @@ export async function collectWhaleEvents(now = Date.now()): Promise<{ events: Wh
     const classified = markRoundTrips(pending).map((event) => {
       const contractInvolved = Boolean(flags.get(event.from) || flags.get(event.to));
       return {
-        ...classifyWhaleEvent({ ...event, contractInvolved }),
+        // A transfer between two ordinary wallets is not evidence of a purchase.
+        ...classifyWhaleEvent({ ...event, contractInvolved: contractInvolved || undefined }),
         txHash: event.txHash,
         blockNumber: event.blockNumber,
         observedAt: event.observedAt,
