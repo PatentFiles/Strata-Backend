@@ -17,8 +17,8 @@ const requireDb=createRequire(new URL("../../lib/db/package.json",import.meta.ur
 const [cmd,path,scope,signature,...rest]=process.argv.slice(2);
 const dir=mkdtempSync(join(tmpdir(),"strike-reversal-"));
 try{
-  if(!path||rest.length||!(cmd==="audit"&&!scope||cmd==="review"&&scope&&!signature||cmd==="publish"&&scope&&signature))
-    throw Error("Usage: fixed-review.mjs audit tape.json | review tape.json scope.json | publish tape.json scope.json signature.base64");
+  if(!path||rest.length||!(cmd==="audit"&&!scope||cmd==="review"&&scope&&!signature||(cmd==="verify"||cmd==="publish")&&scope&&signature))
+    throw Error("Usage: fixed-review.mjs audit tape.json | review tape.json scope.json | verify or publish tape.json scope.json signature.base64");
   const tape=JSON.parse(readFileSync(path,"utf8"));
   requireApi("esbuild").buildSync({absWorkingDir:api,entryPoints:{
     fixed:"src/lib/strike/v5/fixedRelease.ts",spec:"src/lib/strike/v5/spec.ts",
@@ -26,7 +26,7 @@ try{
     reserve:"src/lib/strike/v4/cashReservation.ts"
   },platform:"node",bundle:true,format:"cjs",outdir:dir,outExtension:{".js":".cjs"}});
   const take=name=>requireApi(join(dir,name+".cjs"));
-  const {fixedManifest,fixedBytes,publishFixed}=take("fixed");
+  const {fixedManifest,fixedBytes,verifyFixedApproval,publishFixed}=take("fixed");
   const {FIXED_HISTORY:h,FIXED_RULE:rule}=take("spec");
   const {confirmedRebound}=take("rebound");
   const fees={...take("fees"),...take("reserve")};
@@ -63,12 +63,18 @@ try{
     const manifest=fixedManifest(JSON.parse(readFileSync(scope,"utf8")));
     if(cmd==="review"){
       console.log(JSON.stringify({manifest,rule,history:h,bytesToSignBase64:fixedBytes(manifest).toString("base64")},null,2));
+    }else if(cmd==="verify"){
+      verifyFixedApproval(manifest,readFileSync(signature,"utf8").trim());
+      console.log(JSON.stringify({signatureVerified:true,releaseSha:manifest.releaseSha,
+        expiresMs:manifest.expiresMs,published:false,workerStarted:false}));
     }else{
+      const proof=readFileSync(signature,"utf8").trim();
+      verifyFixedApproval(manifest,proof);
       const connectionString=process.env.STRATA_V5_REVIEW_DATABASE_URL;
       if(!connectionString)throw Error("fixed_separate_publisher_database_required");
       const db=new (requireDb("pg").Pool)({connectionString,max:1,connectionTimeoutMillis:5000,statement_timeout:15000});
       try{
-        const id=await publishFixed(db,manifest,readFileSync(signature,"utf8").trim());
+        const id=await publishFixed(db,manifest,proof);
         console.log(JSON.stringify({id,workerStarted:false}));
       }finally{await db.end();}
     }

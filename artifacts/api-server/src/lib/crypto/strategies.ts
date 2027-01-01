@@ -16,7 +16,7 @@ export interface StrategySignal {
 }
 
 function ethPrice(snapshot: IntelligenceSnapshot): bigint | null {
-  return snapshot.prices.find((row) => row.asset === 'ETH-USD' && row.priceUsdMicros !== null && !row.stale)?.priceUsdMicros ?? null;
+  return snapshot.prices.find((row) => row.asset === 'ETH-USD' && row.priceUsdMicros !== null && row.priceUsdMicros > 0n && !row.stale)?.priceUsdMicros ?? null;
 }
 
 function gasOk(snapshot: IntelligenceSnapshot, chainId: number): boolean {
@@ -31,8 +31,9 @@ export function evaluateSmartSwing(history: bigint[], snapshot = currentIntellig
   const blockers: string[] = [];
   const price = ethPrice(snapshot);
   if (price === null) blockers.push('stale_or_missing_eth_price');
-  if (!gasOk(snapshot, 8453) && !gasOk(snapshot, 1)) blockers.push('gas_unavailable');
+  if (!gasOk(snapshot, 8453)) blockers.push('gas_unavailable');
   if (history.length < 8) blockers.push('insufficient_history');
+  if (history.slice(-8).some((value) => value <= 0n)) blockers.push('invalid_price_history');
   let side: StrategySignal['side'] = 'hold';
   let confidence = 0;
   let edge: number | null = null;

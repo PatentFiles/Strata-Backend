@@ -17,7 +17,18 @@ export function isStrikeExitNoSendCandidate(intent: Row): boolean {
   return intent.kind === "EXIT" && object(decision) && decision.strategyId === STRIKE.id;
 }
 
-/** Recognize only the current STRIKE transport's durable pre-HTTP refusal.
+// V4.6 used the current IOC shape, but included its own version in the
+// deterministic client ID. Reconstruct old receipts only in this reader.
+const V46_HASH = "875ec39e11035ba038adc238cb662b4e19694f287c0aea1d3112827bf61ab4eb";
+function recordedRequest(version: unknown, scope: LifecycleScope, intent: OrderIntent) {
+  if (version === V40.version) return historicalProductionRequest(scope, intent);
+  const request = productionRequest(scope, intent);
+  if (version !== "4.6.0") return request;
+  const hex = digest({ strategyId: STRIKE.id, version, scope, intent });
+  return { ...request, clientOrderId: `v13p-${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20,32)}` };
+}
+
+/** Recognize only the known STRIKE transports' durable pre-HTTP refusals.
  * This is historical accounting evidence, never permission to send or replay.
  * The caller separately proves the actual account owner and absence of any
  * financial event. Existing protective-marker and legacy proofs are unchanged. */
@@ -27,6 +38,7 @@ export function validateStrikeExitNoSend(i: Row, rows: Row[], observations: Row[
   requireProof(object(r) && object(d) && object(d.scope) && object(d.intent), fail);
   const scope = d.scope, intent = d.intent;
   const knownVersion = (d.version === STRIKE.version && d.parameterHash === PARAMETER_HASH) ||
+    (d.version === "4.6.0" && d.parameterHash === V46_HASH) ||
     (d.version === V40.version && d.parameterHash === V40_PARAMETER_HASH);
   requireProof(i.account_id === account && i.kind === "EXIT" && i.state === "BLOCKED" &&
     i.terminal === true && i.exchange_order_id === null && i.cancel_attempted === false &&
@@ -51,7 +63,7 @@ export function validateStrikeExitNoSend(i: Row, rows: Row[], observations: Row[
     Number.isSafeInteger(intent.decisionAtMs) && Number.isSafeInteger(intent.expiresAtMs) &&
     Number.isSafeInteger(intent.closeMs) && Number(intent.decisionAtMs) <= at(i.dispatch_at) &&
     Number(intent.expiresAtMs) > Number(intent.decisionAtMs) && Number(intent.closeMs) > Number(intent.decisionAtMs) &&
-    canonical((d.version===V40.version?historicalProductionRequest:productionRequest)(scope as LifecycleScope, intent as OrderIntent)) === canonical(r) &&
+    canonical(recordedRequest(d.version, scope as LifecycleScope, intent as OrderIntent)) === canonical(r) &&
     i.capability_digest === digest({ id: i.id, request: r, decision: d, policyHash: i.policy_hash, fee: i.fee_fingerprint }), fail);
   requireProof(!markers.some(marker => marker.client_order_id === i.client_order_id) &&
     !receipts.some(receipt => receipt.client_order_id === i.client_order_id), fail);

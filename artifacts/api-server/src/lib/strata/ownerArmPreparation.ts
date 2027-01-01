@@ -241,12 +241,16 @@ export function parseStrikeStartAllocation(value:unknown){
 export async function startPreparedOwner(owner:string,body:unknown,port:UserScopePort,db:ArmDatabase=pool) {
   const extra=isRecord(body)&&Object.hasOwn(body,'strikeAllocation');
   const allocation=extra?parseStrikeStartAllocation(body.strikeAllocation):null;
-  if(!UUID.test(owner)||!isRecord(body)||(extra&&!allocation)||
-    Object.keys(body).sort().join(',')!==(extra?'confirmation,requestId,strikeAllocation':'confirmation,requestId')||
+  const hasRange=isRecord(body)&&Object.hasOwn(body,'strikeEntryRange');
+  const range=hasRange?body.strikeEntryRange:undefined;
+  const keys=['confirmation','requestId',...(extra?['strikeAllocation']:[]),...(hasRange?['strikeEntryRange']:[])];
+  if(!UUID.test(owner)||!isRecord(body)||(extra&&!allocation)||(hasRange&&range!=='ONE_TO_FIFTEEN')||
+    Object.keys(body).sort().join(',')!==keys.join(',')||
     body.confirmation!==OWNER_START_CONFIRM||!UUID.test(String(body.requestId)))return armNo('owner_start_explicit_prepared_consent_required');
   let fence:OwnerArmFence|undefined;
   try {
-    fence=await beginPreparedStart(owner,String(body.requestId),deployedGitSha(),db);
+    fence=await beginPreparedStart(owner,String(body.requestId),deployedGitSha(),db,
+      range==='ONE_TO_FIFTEEN'?range:undefined);
     const activeFence=fence;
     return await withOwnerArmFence(activeFence,async()=>{
       // Reconcile immediately before START rather than making stale cash a

@@ -34,7 +34,7 @@ if (authUrl) {
 
 const port = Number(process.env.PORT ?? '8080');
 const server = app.listen(port, '0.0.0.0', () => {
-  startCryptoIntelligenceWorker();
+  startCryptoIntelligenceWorker(20_000,true);
   logger.info({ port, liveExecutionEnabled: false }, 'Independent cryptocurrency service listening');
 });
 

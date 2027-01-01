@@ -42,6 +42,8 @@ export function evaluate(x: Snapshot, implementationHash: string) {
   const reason = risk.held ? exit!.reason : risk.stop ? "STOP" :
     m.remainingMs <= S.minRemainingMs ? "CLOSE_GUARD" : !funds.limit ? "NO_BUDGET" :
     candidate ? `${candidate.side}_IOC` :
+    yes.rejection === "OUTSIDE_ENTRY_RANGE" && no.rejection === "OUTSIDE_ENTRY_RANGE"
+      ? "OUTSIDE_ENTRY_RANGE" :
     yes.rejection === "WIN_PROBABILITY_BELOW_TARGET" && no.rejection === "WIN_PROBABILITY_BELOW_TARGET"
       ? "WIN_PROBABILITY_BELOW_TARGET" : "NO_NET_EDGE_OR_SIZE";
   const buy = !risk.stop && m.remainingMs > S.minRemainingMs ? candidate : null;
