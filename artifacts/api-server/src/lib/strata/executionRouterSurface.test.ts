@@ -100,3 +100,46 @@ test('display routing does not broaden access to writes, nested paths or unrelat
   assert.equal(f.sent[0].url,'https://existing-champion.example'+path);
  }
 });
+
+test('public BTC display survives a Champion outage without relaying owner credentials',async()=>{
+ const {default:express}=await import('express');
+ const {default:kalshi}=await import('../../routes/kalshi');
+ const {once}=await import('node:events');
+ const app=express();
+ const unavailable=()=>{throw Error('Execution upstream unavailable');};
+ app.use(executionRouterSurface({db:{query:unavailable},requireOwner:unavailable,
+   championOrigin:'https://champion.invalid',warrenOrigin:'https://warren.invalid',fetch:unavailable}));
+ app.use('/api',kalshi);
+ const ticker='KXBTC15M-27JAN011745-45';
+ const market={ticker,status:'active',open_time:'2027-01-01T22:30:00Z',close_time:'2027-01-01T22:45:00Z'};
+ const original=globalThis.fetch;
+ const calls:string[]=[];
+ const server=app.listen(0,'127.0.0.1');
+ try{
+  await once(server,'listening');
+  const address=server.address();
+  assert.ok(address&&typeof address==='object');
+  globalThis.fetch=async(url,options)=>{
+   assert.equal(options?.credentials,'omit');
+   assert.equal(new Headers(options?.headers).has('authorization'),false);
+   assert.equal(options?.redirect,'error');
+   const target=new URL(String(url));
+   calls.push(target.pathname);
+   if(target.pathname.endsWith('/markets')){
+    assert.equal(target.searchParams.get('series_ticker'),'KXBTC15M');
+    assert.equal(target.searchParams.get('status'),'open');
+    return Response.json({markets:[market]});
+   }
+   return Response.json({market});
+  };
+  for(const suffix of ['open',ticker]){
+   const res=await original('http://127.0.0.1:'+address.port+'/api/kalshi/markets/'+suffix,
+     {headers:{authorization:'Bearer OFFLINE_FIXTURE'},signal:AbortSignal.timeout(5000)});
+   assert.equal(res.status,200);
+   assert.ok(Date.parse(res.headers.get('X-Strata-Market-Observed-At')??''));
+   assert.equal(res.headers.get('cache-control'),'no-store');
+   assert.deepEqual((await res.json() as {markets:unknown[]}).markets,[market]);
+  }
+  assert.deepEqual(calls,['/trade-api/v2/markets','/trade-api/v2/markets/'+ticker]);
+ }finally{globalThis.fetch=original;server.close();}
+});

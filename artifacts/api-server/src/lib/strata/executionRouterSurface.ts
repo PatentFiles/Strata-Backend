@@ -11,7 +11,7 @@ export function executionRouterSurface(deps:{db:Pick<Pool,'query'>;requireOwner:
  return async(req,res,next)=>{
   const path=req.path;
   if(path==='/api/healthz')return next();
-  // The isolated Champion worker does not serve the public market feed.
+  // A Champion outage previously took the BTC countdown down with it.
   // Use the Router's existing, rate-limited Kalshi display handler for
   // discovery and exact BTC detail. No owner headers reach the venue.
   if(req.method==='GET'&&(path==='/api/kalshi/markets/open'||
