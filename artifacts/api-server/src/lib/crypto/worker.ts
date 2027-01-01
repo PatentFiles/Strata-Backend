@@ -5,12 +5,18 @@ import { persistEvidence } from './persistence';
 
 let timer: NodeJS.Timeout | null = null;
 let running = false;
+let active = false;
 
 export function startCryptoIntelligenceWorker(intervalMs = 20_000): { started: boolean; executionEnabled: boolean } {
   if (running) return { started: true, executionEnabled: liveCryptoExecutionEnabled() };
   running = true;
   const tick = () => {
-    void collectIntelligence().then((snapshot) => persistEvidence(pool, 'intelligence', snapshot)).catch(() => undefined);
+    if (active) return;
+    active = true;
+    void collectIntelligence()
+      .then((snapshot) => persistEvidence(pool, 'intelligence', snapshot))
+      .catch(() => undefined)
+      .finally(() => { active = false; });
   };
   tick();
   timer = setInterval(tick, intervalMs);
