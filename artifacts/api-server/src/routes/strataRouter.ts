@@ -1,3 +1,4 @@
+import {gtbRouter} from './gtb';
 import {warrenIndependentRouter} from './warrenIndependent';
 import type {IndependentWarrenStatusService} from '../lib/warren-value/v3/ownerStatus';
 import {warrenKnownSettlementRouter} from './warrenKnownSettlement';
@@ -195,6 +196,7 @@ export function createStrataRouter(deps: StrataHttpDeps): IRouter {
   // Mount after research/crypto owner routes and before the protective-release handler.
   if(deps.warrenRuntimeBoundary)router.use('/production/protective-release',access.requireUser,deps.warrenRuntimeBoundary);
   router.use('/me/warren-settled-position',warrenKnownSettlementRouter(access.requireUser,deps.warrenKnownSettlement));
+  router.use('/me/gtb',gtbRouter(access.requireUser));
   router.use('/me/warren-independent',warrenIndependentRouter(access.requireUser,deps.warrenIndependent));
   router.use('/me/warren-experiments',warrenExperimentsRouter(access.requireUser,deps.warrenExperiments));
   router.use(createProductionRouter(deps, access.requireDeveloper));

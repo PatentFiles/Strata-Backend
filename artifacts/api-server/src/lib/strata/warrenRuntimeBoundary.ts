@@ -55,7 +55,10 @@ export function warrenOwnerBoundary(deps:{db:Pick<Pool,'query'>;role:ExecutionRu
     WHERE a.owner_user_id=$1::uuid AND a.subaccount=1 AND a.exchange_index=2`,[owner]);
    if(r.rows.length>1)return void res.status(409).json({ok:false,reason:'execution_runtime_account_ambiguous'});
    const selected=r.rows[0]?.bot_id;
-   const isWarren=warrenServiceRuntime(selected);
+   // GTB reads the verified BRTI buffer hosted on the quote source. No saved
+   // strategy, trading operation or account mutation is routed by this exception.
+   const gtbRead=req.method==='GET' && req.originalUrl.split('?')[0]==='/api/strata/me/gtb';
+   const isWarren=gtbRead||warrenServiceRuntime(selected);
    if(deps.role==='WARREN'){
     if(!isWarren)return void res.status(409).json({ok:false,reason:'warren_selected_owned_account_required'});
     res.setHeader('X-Strata-Execution-Runtime','WARREN');return next();
