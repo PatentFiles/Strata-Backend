@@ -58,7 +58,7 @@ async function coinbaseSpot(pair: string, fetchImpl: typeof fetch, now: number):
     if (!response.ok) throw new Error('coinbase_unavailable');
     const body = await response.json() as { data?: { amount?: string } };
     const micros = body.data?.amount ? usdMicros(body.data.amount) : null;
-    return { asset: pair, chainId: null, priceUsdMicros: micros, source: 'coinbase-public-spot', observedAt: now, stale: micros === null, executable: false };
+    return { asset: pair, chainId: null, priceUsdMicros: micros, source: 'coinbase-public-spot', observedAt: now, stale: micros === null || micros <= 0n, executable: false };
   } catch {
     return { asset: pair, chainId: null, priceUsdMicros: null, source: 'coinbase-public-spot', observedAt: now, stale: true, executable: false };
   }
@@ -79,19 +79,26 @@ async function gasFor(chainId: number, now: number): Promise<GasObservation> {
   };
 }
 
-export async function collectIntelligence(opts?: { fetchImpl?: typeof fetch; now?: number }): Promise<IntelligenceSnapshot> {
+let inFlight: Promise<IntelligenceSnapshot> | null = null;
+
+// Share one public data collection across concurrent production callers.
+export function collectIntelligence(opts?: { fetchImpl?: typeof fetch; now?: number }): Promise<IntelligenceSnapshot> {
+  if (opts) return collectIntelligenceOnce(opts);
+  if (inFlight) return inFlight;
+  inFlight = collectIntelligenceOnce().finally(() => { inFlight = null; });
+  return inFlight;
+}
+async function collectIntelligenceOnce(opts?: { fetchImpl?: typeof fetch; now?: number }): Promise<IntelligenceSnapshot> {
   const now = opts?.now ?? Date.now();
   const fetchImpl = opts?.fetchImpl ?? fetch;
-  const prices = await Promise.all([
+  const [prices,gas,quotes,whales,social] = await Promise.all([Promise.all([
     coinbaseSpot('ETH-USD', fetchImpl, now),
     coinbaseSpot('BTC-USD', fetchImpl, now),
     coinbaseSpot('USDC-USD', fetchImpl, now),
-  ]);
-  const gas = await Promise.all(activatedChains().map((chain) => gasFor(chain.chainId, now)));
-  const quotes = await collectExecutableQuotes(now);
-  const whales = await collectWhaleEvents(now);
-  const social = await collectSocialObservation({ fetchImpl, now });
-  const eth = prices.find((row) => row.asset === 'ETH-USD' && row.priceUsdMicros !== null);
+  ]),Promise.all(activatedChains().map(chain=>gasFor(chain.chainId,now))),
+    collectExecutableQuotes(now),collectWhaleEvents(now),collectSocialObservation({fetchImpl,now})]);
+  const eth = prices.find((row) => row.asset === 'ETH-USD' && row.priceUsdMicros !== null && row.priceUsdMicros > 0n && !row.stale);
+  if (!eth?.priceUsdMicros || latest && (now<=latest.observedAt||now-latest.observedAt>60000)) ethHistory.length=0;
   if (eth?.priceUsdMicros) {
     ethHistory.push(eth.priceUsdMicros);
     if (ethHistory.length > HISTORY_LIMIT) ethHistory.shift();
@@ -99,7 +106,7 @@ export async function collectIntelligence(opts?: { fetchImpl?: typeof fetch; now
   const missing = [
     ...prices.filter((row) => row.priceUsdMicros === null).map((row) => row.asset),
     ...gas.filter((row) => row.baseFeeWei === null).map((row) => `gas:${row.chainId}`),
-    ...quotes.filter((row) => !row.executable).length === quotes.length && quotes.length > 0 ? ['dex_quotes'] : [],
+    ...!quotes.some(row=>row.executable&&!row.stale) ? ['dex_quotes'] : [],
     ...whales.missing,
     ...social.missing,
   ];
@@ -121,10 +128,14 @@ export function currentIntelligence(now = Date.now()): IntelligenceSnapshot {
   if (!latest) {
     return { observedAt: 0, prices: [], gas: [], quotes: [], whales: [], social: null, history: ethHistory.map((value) => value.toString()), health: 'unavailable', missing: ['not_collected'] };
   }
-  const stale = now - latest.observedAt > STALE_MS;
+  const stale = now < latest.observedAt || now - latest.observedAt > STALE_MS;
   return stale ? {
     ...latest,
     health: 'degraded',
+    missing: [...new Set([...latest.missing, 'snapshot_stale'])],
+    gas: latest.gas.map((row) => ({ ...row, stale: true })),
+    whales: [],
+    social: null,
     prices: latest.prices.map((row) => ({ ...row, stale: true, executable: false })),
     quotes: latest.quotes.map((row) => ({ ...row, stale: true, executable: false })),
   } : latest;
@@ -137,5 +148,5 @@ export function replaceIntelligence(snapshot: IntelligenceSnapshot): void {
 }
 
 export function executablePrice(observation: PriceObservation, now = Date.now()): boolean {
-  return observation.executable && !observation.stale && observation.priceUsdMicros !== null && now - observation.observedAt <= STALE_MS;
+  return observation.executable && !observation.stale && observation.priceUsdMicros !== null && now >= observation.observedAt && now - observation.observedAt <= STALE_MS;
 }

@@ -42,14 +42,15 @@ export function markRoundTrips<T extends { txHash: string; token: string; from: 
 
 async function contractFlags(chainId: number, addresses: string[], now: number): Promise<Map<string, boolean>> {
   const flags = new Map<string, boolean>();
-  for (const address of addresses) {
+  await Promise.all(addresses.slice(0,16).map(async address=>{
     if (address === ZERO) {
       flags.set(address, true);
-      continue;
+      return;
     }
-    const code = await jsonRpc<string>(chainId, 'eth_getCode', [address, 'latest'], { now, maxAgeMs: 60_000, timeoutMs: 8000 });
+    const code = await jsonRpc<string>(chainId, 'eth_getCode', [address, 'latest'], { now, maxAgeMs: 60_000, timeoutMs: 2000 });
     flags.set(address, !code.ok || isContractCode(code.value));
-  }
+  }));
+  for(const a of addresses)if(!flags.has(a))flags.set(a,true);
   return flags;
 }
 
@@ -87,7 +88,7 @@ export async function collectWhaleEvents(now = Date.now()): Promise<{ events: Wh
       for (const log of logs.value) {
         try {
           const amount = log.data ? parseUint(log.data) : 0n;
-          if (amount < floor) continue;
+          if (amount < floor || pending.length>=100 || !log.transactionHash || !/^0x[0-9a-f]{64}$/i.test(log.transactionHash) || log.address?.toLowerCase()!==token.address || (log as {removed?:boolean}).removed) continue;
           const fromAddr = topicAddress(log.topics?.[1]);
           const toAddr = topicAddress(log.topics?.[2]);
           if (!fromAddr || !toAddr) continue;
@@ -102,7 +103,7 @@ export async function collectWhaleEvents(now = Date.now()): Promise<{ events: Wh
             txHash: typeof log.transactionHash === 'string' ? log.transactionHash : '',
             blockNumber: log.blockNumber ? parseUint(log.blockNumber).toString() : head.toString(),
             observedAt: now,
-            source: logs.source,
+            source: 'public-rpc',
           });
         } catch {
           // Drop malformed logs. Missing evidence is not fabricated.
@@ -114,7 +115,8 @@ export async function collectWhaleEvents(now = Date.now()): Promise<{ events: Wh
     const classified = markRoundTrips(pending).map((event) => {
       const contractInvolved = Boolean(flags.get(event.from) || flags.get(event.to));
       return {
-        ...classifyWhaleEvent({ ...event, contractInvolved }),
+        // A transfer between two ordinary wallets is not evidence of a purchase.
+        ...classifyWhaleEvent({ ...event, contractInvolved: contractInvolved || undefined }),
         txHash: event.txHash,
         blockNumber: event.blockNumber,
         observedAt: event.observedAt,
