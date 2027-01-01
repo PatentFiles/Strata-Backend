@@ -91,6 +91,16 @@ export async function prepareStoppedEvidence(input:SignerPreparation,db:PoolClie
     Number.isSafeInteger(Number(row.db_ms))&&Number(row.db_ms)>=created&&Number(row.db_ms)<created+20000);
   const {fingerprint,cash,fence}=row;
   const inspect=await prepareStoppedSignerProof(p.owner,db,{account:p.account,fingerprint,cash});
+  // The dedicated signer session is distinct from the shared pool used for
+  // balance admission. Establish one connection before READY, without reading
+  // an account, reserving quota, or holding a checkout through the challenge.
+  // A failed probe cannot mark this preparation ready. All admission, binding,
+  // authenticated reads and locks still run after a real challenge.
+  current();
+  const {pool}=await import('@workspace/db');
+  current();
+  const probe=await pool.query('SELECT 1 AS ready');
+  requireTrue(probe.rows.length===1&&probe.rows[0]?.ready===1);
   const prepared=Object.freeze({fingerprint,cash,fence,inspect});
   current();
   requireTrue(db.getTransactionStatus()==='I');

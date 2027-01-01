@@ -26,6 +26,10 @@ function fragment(name){
  return parts[1].slice(0,end);
 }
 const relations=fragment('relations'),protectedRows=fragment('protectedRows');
+// The offline generator is a deterministic function of seven arguments and
+// the six pinned files below. Hold at most one template for the same reviewed
+// request. No observations, credentials, SQL results or decisions are cached.
+let preparedTemplate;
 function binder(p){
  const script='../../artifacts/api-server/scripts/direct-review-plan.mjs';
  pin(script,'00110b222313255e341900ad2bd08af3a904168f488b5b5d8aab450d5c17062c');
@@ -34,11 +38,26 @@ function binder(p){
  pin('direct-review-install.sql','ec0195ebbb1911fd4b67482430c553cc1c6ab0fe969568e553a55895dd09588f');
  pin('direct-rounding-custody.sql','ba264a5cfcca6e18347d033d851350c3f305eee2d9476486f5b9ffeb26a1e078');
  pin('direct-rounding-review-audit.sql','4bd25a82e0ef683e02356d65c117082206726e10e22a539813b8939a7c48529d');
- const sql=execFileSync(process.execPath,[path(script),'renew',p.revision,p.source,p.next,p.until,p.old,p.previous,p.expired],
+ const args=[p.revision,p.source,p.next,p.until,p.old,p.previous,p.expired];
+ const key=hash(JSON.stringify([args,p.account,p.deployment,p.spki,p.plan,p.scope,
+   p.issuerDeployment,p.issuerRevision,p.issuerSource,p.publicDigest]));
+ // Always check every source pin above, even when the template was prepared.
+ // A consume can reuse the preceding request. Only its immediate, matching
+ // readback may reuse the template once more. Never persist it on disk.
+ const prior=preparedTemplate;
+ preparedTemplate=undefined;
+ if(prior&&prior.key===key&&prior.forAction===p.action){
+   check(hash(prior.body)===prior.digest);
+   if(p.action==='consume')preparedTemplate={...prior,forAction:'readback'};
+   return prior.body;
+ }
+ const sql=execFileSync(process.execPath,[path(script),'renew',...args],
    {encoding:'utf8',env:{},timeout:2000,stdio:['ignore','pipe','ignore']});
  check(sql.match(/^BEGIN;$/gm)?.length===1&&sql.match(/^COMMIT;$/gm)?.length===1&&
    sql.includes('custody_renewal_not_stopped')&&sql.includes('custody_replacement_unverified'));
- return sql.replace(/^BEGIN;$/m,'').replace(/^COMMIT;$/m,'');
+ const body=sql.replace(/^BEGIN;$/m,'').replace(/^COMMIT;$/m,'');
+ if(p.action==='request')preparedTemplate={key,body,digest:hash(body),forAction:'consume'};
+ return body;
 }
 
 // Additional ABA guard, not a substitute for signed history. Bind all rows
