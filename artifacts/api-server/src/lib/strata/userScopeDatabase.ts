@@ -107,7 +107,10 @@ const ACCOUNT_SQL = `
          s.risk_preset_id, s.risk_preset_revision, s.risk_capital_cents,
          wl.state AS worker_lease_state, wl.arm_requested AS worker_arm_requested,
          wl.account_kill AS worker_account_kill, wl.heartbeat_at AS worker_heartbeat_at,
-         wl.holder_id AS worker_holder, wl.fencing_token::text AS worker_fence
+         -- Older lease projections may omit these fields. Only a full match
+         -- can establish GTB health. Do not require them to read stopped accounts.
+         CASE WHEN wl.state='owned' THEN to_jsonb(wl)->>'holder_id' END AS worker_holder,
+         CASE WHEN wl.state='owned' THEN to_jsonb(wl)->>'fencing_token' END AS worker_fence
   FROM v13_production_account a
   ${settledTradingBalanceJoinSql()}
   LEFT JOIN v13_live_money_policy p ON p.id = a.policy_id

@@ -204,10 +204,10 @@ test("atomic pair, racing starts, lost acknowledgement, netting, settlement and 
     // unneeded joins to the display schema are left out of this fixture.
     const port=createDatabaseUserScopePort({async query(sql,params){
       if(sql.includes("information_schema.columns"))return {rows:[{ready:true}]};
-      assert(sql.includes("wl.holder_id AS worker_holder")&&sql.includes("worker_fence"));
-      return q(`SELECT execution_account_id id,owner_user_id,holder_id worker_holder,fencing_token::text worker_fence,
+      assert(sql.includes("AS worker_holder")&&sql.includes("AS worker_fence"));
+      return q(`SELECT execution_account_id id,owner_user_id,to_jsonb(w)->>'holder_id' worker_holder,to_jsonb(w)->>'fencing_token' worker_fence,
         arm_requested worker_arm_requested,state worker_lease_state,NULL blocked_reason,500 configured_stake_cents,
-        $2::timestamptz worker_heartbeat_at FROM private.kalshi_account_worker_lease
+        $2::timestamptz worker_heartbeat_at FROM private.kalshi_account_worker_lease w
         WHERE owner_user_id=$1 AND execution_account_id=$3`,[params?.[0],new Date(now),accountId]);
     }},{session});
     const settings=await port.settings(ownerId);
