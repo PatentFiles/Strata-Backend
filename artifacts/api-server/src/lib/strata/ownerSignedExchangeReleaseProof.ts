@@ -1,7 +1,7 @@
 import {readChampionLossPairs,championAccountingLosses} from './championArchivedLoss';
 import {ownerArmFence} from './ownerArmContext';
+import {memberReadBudgetEnabled,MEMBER_READ_BINDING_SQL} from './kalshiMemberReadBudget';
 import {performance} from 'node:perf_hooks';
-import {withStoppedHistoryBinding} from './kalshiMemberReadBudget';
 import {isDeepStrictEqual} from 'node:util';
 import {createDecisionBrtiReader} from './brtiDecisionFeed';
 import {liveBrtiMode} from './liveBrtiRelease';
@@ -31,6 +31,47 @@ import {dedicatedSignerFingerprint} from "./commissioning";
 
 type Row=Record<string,unknown>;
 type Db={query(sql:string,params?:unknown[]):Promise<{rows:Row[]}>};
+/** Prepared stopped signer only. Use the same per-GET admission as held cash
+ * recovery. Keep one owner binding across the scan without changing the
+ * shared quota, minting a replacement ticket, or holding a lock over I/O. */
+async function readStoppedHistory(db:Db, owner:string, account:string,
+ credentials:Parameters<typeof readOwnedKalshiFeeds>[0], observedAt:number) {
+ const fingerprint=dedicatedSignerFingerprint(credentials.keyId,credentials.privateKey);
+ if(!fingerprint)throw Error('stopped_history_binding_required');
+ const charged=memberReadBudgetEnabled();
+ let binding:string|undefined;
+ // The signer holds one PostgreSQL client. Serialize its comparison reads
+ // only. Both transport lanes and the original deadline remain independent.
+ let tail=Promise.resolve();
+ const seen=new Set<string>();
+ const checkPage=async(path:string,query:string,signal:AbortSignal)=>{
+  signal.throwIfAborted();
+  if(memberReadBudgetEnabled()!==charged||seen.has(path+query))
+   throw Error('stopped_history_scope_changed');
+  seen.add(path+query);
+  if(!charged)return;
+  const {rows}=await db.query(MEMBER_READ_BINDING_SQL,[null,owner,null,fingerprint]);
+  const token=rows[0]?.binding_token;
+  if(rows.length!==1||rows[0]?.binding_verified!==true||typeof token!=='string'||
+    (binding!==undefined&&binding!==token))throw Error('stopped_history_binding_changed');
+  const identity:unknown=JSON.parse(token);
+  if(!Array.isArray(identity)||identity.length!==5||identity[1]!=='restricted_execution'||
+     identity[2]!==account||identity[3]!==owner)throw Error('stopped_history_scope_changed');
+  binding=token;
+ };
+ return readOwnerDischargeFeeds(owner,credentials,observedAt,async (creds,at,get,options)=>{
+  if(!get||options?.admission!=='per_request_recovery_v1')throw Error('stopped_history_admission_required');
+  return readOwnedKalshiFeeds(creds,at,async(material,path,query,_,_host,_owner,signal)=>{
+   if(!signal||material!==credentials||!query)throw Error('stopped_history_scope_changed');
+   const checked=tail.then(()=>checkPage(path,query,signal));
+   tail=checked;
+   await checked;
+   signal.throwIfAborted();
+   return get(material,path,query,undefined,undefined,owner,signal);
+  },options);
+ },'per_request_recovery_v1');
+}
+
 export type MatchingCommissioningEvidence={account:Row;snapshot:Snapshot;feeds:OwnedKalshiRead;historyDigest:string;verifiedEconomicHistory?:true;initialFundingCandidate:boolean};
 export type MaintenanceFlatEvidence = {
  accountId:string; ownerId:string; fingerprint:string; observedAtMs:number;
@@ -260,11 +301,8 @@ export async function inspectOwnerSignedExchangeReleaseProof(
   // cannot consume the dispatch window for the subsequent order reads.
   read=prepared?.heldIntentScope&&deps.captureCommissioningEvidence
    ?await readOwnerDischargeFeeds(ownerId,creds,started,reader,"per_request_recovery_v1")
-   // Only the one-use stopped signer. Do not prepay requests that are
-   // forbidden to start until both fill histories are complete.
    :prepared&&!prepared.heldIntentScope&&deps.captureMaintenanceFlat&&!deps.captureCommissioningEvidence&&history.economicDischarges?.length
-   ?await withStoppedHistoryBinding(ownerId,account.key_fingerprint,()=>
-      readOwnerDischargeFeeds(ownerId,creds!,started,reader,'per_request_recovery_v1'))
+   ?await readStoppedHistory(db,ownerId,String(account.id),creds,started)
    :collecting&&history.economicDischarges?.length
    ?await readOwnerDischargeFeeds(ownerId,creds,started,reader)
    :audit?await reader(creds,started,async (...args)=>{

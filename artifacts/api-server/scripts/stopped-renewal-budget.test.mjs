@@ -48,12 +48,20 @@ async function scan(mode){
  const paths=[],costs=[];let filled=0,seen=0,active=0,peak=0,late=0;
  sim.balanceChecks=0;
  sim.history=()=>({requests:[],rows:[],expectedRequests:[],neverPosted:[],economicDischarges:[{}],historyDigest:'a'.repeat(64)});
+ let changedDuringAdmission=false;
  sim.query=async(_sql,args)=>{
   const cost=args[5];if(typeof cost==='number')costs.push(cost);
   if(mode==='dispatch-expiry'&&filled===2&&late++===0)await pause(550);
   if(mode==='phase-latency'&&filled===2)await pause(250);
   const ok=mode!=='revoked'||filled<2;
-  return {rows:[{binding_verified:ok,admitted:ok,binding_token:mode==='substitution'&&filled===2?'changed':'bound'}]};
+  // The last reservation still resolves one authorized credential for this
+  // owner and fingerprint. Its row version changed after the page lookup.
+  if(mode==='last-admission'&&costs.length===7){
+   assert.deepEqual(args.slice(0,4),[null,owner,null,fingerprint]);
+   changedDuringAdmission=true;
+  }
+  const id=changedDuringAdmission||mode==='substitution'&&filled===2?'changed':'bound';
+  return {rows:[{binding_verified:ok,admitted:ok,binding_token:JSON.stringify([id,'restricted_execution',account,owner,'provider'])}]};
  };
  sim.fetch=async(url,init)=>{
   const u=new URL(url),p=u.pathname;
@@ -74,7 +82,17 @@ async function scan(mode){
   commissioned:true,diagnostic_held:true,execution_enabled:false,kill_switch:true,blocked_reason:null,
   cash_precision_verified:true,cash_micros:'25000000',reserved_micros:'0',policy_state:'APPROVED',policy_id:'policy',
   hold_revision:{account:'1',credential:'2',lease:'3',policy:'4',financial:'5',provider:'6',fence:'7',vault:randomUUID(),key:fingerprint}};
- const db={async query(sql){assert.equal(sql,m.OWNER_SIGNED_PROOF_ACCOUNT_SQL);return {rows:[row]}}};
+ const db={async query(sql,args){
+  if(sql===m.OWNER_SIGNED_PROOF_ACCOUNT_SQL){
+   const snapshot=structuredClone(row);
+   if(changedDuringAdmission)snapshot.hold_revision.credential='12';
+   return {rows:[snapshot]};
+  }
+  assert.ok(sql.includes('AS binding_token')&&!sql.includes('strata_reserve_member_read_token'));
+  assert.deepEqual(args,[null,owner,null,fingerprint]);
+  const id=mode==='substitution'&&filled===2?'changed':'bound';
+  return {rows:[{binding_verified:true,binding_token:JSON.stringify([id,'restricted_execution',account,owner,'provider'])}]};
+ }};
  let result,replay;
  if(mode==='prepaid')result=await m.readOwnedKalshiFeeds(sim.material,Date.now(),undefined,{mode:'bounded_history_reads_v1'});
  else{
@@ -86,6 +104,13 @@ async function scan(mode){
  assert.equal(active,0);assert.equal(new Set(paths).size,paths.length);assert.equal(sim.balanceChecks,1);
  return {result,paths,seen,costs,peak};
 }
+test('last admission can complete an authorized GET but a changed credential revision cannot yield evidence',async()=>{
+ assert.match(m.OWNER_SIGNED_PROOF_ACCOUNT_SQL,/['"]credential['"],c\.xmin::text/);
+ const {result,paths,seen}=await scan('last-admission');
+ assert.equal(paths.length,7);
+ assert.equal(result.ok,false);assert.equal(result.reason,'account_changed_during_signed_diagnostic');
+ assert.equal(seen,0);
+});
 test('legacy prepaid batch refuses unsent reads after slow fills',async()=>{
  const {result,paths,costs}=await scan('prepaid');
  assert.equal(result.ok,false);assert.equal(paths.length,3);assert.deepEqual(costs,[10,60]);
