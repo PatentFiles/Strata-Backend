@@ -1,5 +1,6 @@
 /** Trusted database routing only. The browser cannot choose an execution engine. */
-import {GTB_ID} from '../gtb/identity';
+// This zero-dependency scope is also loaded directly by Node for recovery.
+export const GTB_ID='gtb-get-the-bag-v1' as const;
 export const CHAMPION_RUNTIME_BOT='v13-champion-2-c52-confirm53' as const;
 export const WARREN_RUNTIME_BOT='warren-buffett-delayed-cross-v1' as const;
 export const STRIKE_RUNTIME_BOT='strike-quantitative-v4' as const;

@@ -1,6 +1,6 @@
 import type {Pool, PoolClient} from "@workspace/db";
 import {randomUUID} from "node:crypto";
-import {ProductionLedger,type Account} from "../v13-production/ledger";
+import {ProductionLedger,type Account} from "./ledger";
 import {digest,requireProof as check,type Request,type Snapshot} from "../v13-production/types";
 import {deployedGitSha} from "../strata/deployedGitSha";
 import {readStopExposure} from "../strata/stopExposure";

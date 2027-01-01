@@ -3,8 +3,6 @@ import { decodePolicy } from "../v13MoneyPolicyCodec";
 import {observePrepareRead,type PrepareReadCapture} from './prepareReadTiming';
 import {fundedCapitalBasis} from '../strata/cashTransferPolicy';
 import {BOUNDED_ECONOMIC_CTE,ECONOMIC_RECEIPTS_JSON,economicExitFinalityEnabled,verifiedReceiptArray,readEconomicExitDischarges,assertNoEconomicExitContradiction,assertEconomicDischargeSettlements} from '../strata/economicExitDischargeScope';
-import {GTB_ID} from "../gtb/identity";
-import {netGtbFill} from "../gtb/netting";
 import {ReconciliationEventDigests} from "./reconciliationEventDigests";
 import {transactionConnectionFence} from "./transactionConnectionFence";
 import {reconciledIntentState,reconciliationIntentChanged} from "./reconciliationIntentPersistence";
@@ -693,11 +691,6 @@ export class ProductionLedger {
             a.reserved_micros = String(money(a.reserved_micros) - release);
             await tx.query("UPDATE v13_production_position SET quantity_hundredths=quantity_hundredths+$2,basis_micros=basis_micros+$3 WHERE id=$1",
               [i.id, String(qty), String(gross + fee)]);
-            if(i.decision?.strategyId===GTB_ID){
-              const paired=await netGtbFill(tx,a.id,i.market,i.id,i.side);
-              delta+=paired.payout;
-              pnl=paired.profit;
-            }
           } else {
             const parent = intents.find(p => p.id === i.parent_id);
             requireProof(parent, "production_exit_parent_missing");

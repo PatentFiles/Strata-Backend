@@ -4,7 +4,7 @@ import {assertOwnerArmFence,ownerArmFence,withoutOwnerArmFence} from "../strata/
 import {readStopExposure} from "../strata/stopExposure";
 import {disarmWorkerLease,type PersonalSessionControl} from "../strata/personalExecutionSupervisor";
 import {deployedGitSha} from "../strata/deployedGitSha";
-import {ProductionLedger} from "../v13-production/ledger";
+import {ProductionLedger} from "./ledger";
 import {requireProof as check} from "../v13-production/types";
 import {startStrikeLiveBrtiSampler} from "../strike/v4/liveBrtiBuffer";
 import {openGtbVenue} from "../strike/v4/ownedExchange";

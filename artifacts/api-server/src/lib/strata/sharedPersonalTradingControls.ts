@@ -82,7 +82,7 @@ export const personalTradingSession = createBotRuntimeRouter(pool,
  (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedRuntime():warrenSession,
  strikeSession,v5DataSession,
  (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStrikeRuntime():createV5FundedSession(pool),
- (runtimeRole==='CHAMPION'||runtimeRole==='ROUTER')?closedStrikeRuntime():createGtbSession(pool));
+ runtimeRole==='WARREN'?createGtbSession(pool):closedStrikeRuntime());
 export const personalTradingControls = createDatabaseUserScopePort(pool, {
   session: personalTradingSession,
 });
