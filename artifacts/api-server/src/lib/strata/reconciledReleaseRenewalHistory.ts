@@ -1,3 +1,4 @@
+import {readGtbRenewalProofs,verifyGtbOrders,replayGtbOffset} from '../gtb/renewalHistory';
 import {readChampionLossPairs,championAccountingLosses} from './championArchivedLoss';
 import {accountingSettlements} from './retainedZeroFillOrderEvidence';
 import {currentExpectedHistoryRequests} from './retainedZeroFillOrderEvidence';
@@ -37,6 +38,7 @@ export async function readReconciledReleaseRenewalHistory(db:Query,account:strin
  const history=await readNeverPostedReleaseHistory(db,account,lock,{expiredExitOwnerId:owner,batchDischargeEvidence:batchLockedDischargeEvidence});
  requireProof(history.rows.length>0,fail);
  const economic=history.economicDischarges??[];
+ const gtbDigest=await readGtbRenewalProofs(db,history.rows,account,owner);
  const discharged=new Map(economic.map(d=>[String(d.exit_intent_id),d]));
  const excluded=new Set(history.neverPosted.map(x=>x.intentId));
  for(const i of history.rows){
@@ -51,6 +53,14 @@ export async function readReconciledReleaseRenewalHistory(db:Query,account:strin
   requireProof(i.account_id===account&&i.terminal===true&&String(i.reserved_micros)==='0'&&
    (excluded.has(String(i.id))?i.state==='BLOCKED':i.state==='TERMINAL'),fail);
   if(excluded.has(String(i.id)))continue;
+  if(i.gtb_source_id!=null){
+   // The source read above has verified an owner-authorized GTB entry, including
+   // its exact signed-order terms. Never broaden the legacy IOC path below.
+   const r=json(i.request);
+   requireProof(gtbDigest&&object(r)&&typeof i.exchange_order_id==='string'&&i.exchange_order_id.length>0&&
+     unsigned(i.filled_hundredths)&&BigInt(String(i.filled_hundredths))<=BigInt(Number(r.contracts))*100n,fail);
+   continue;
+  }
   const r=json(i.request),d=json(i.decision);
   requireProof(object(r)&&object(d)&&['ENTRY','EXIT'].includes(String(i.kind))&&
    r.clientOrderId===i.client_order_id&&r.clientOrderId===`v13p-${i.id}`&&
@@ -108,7 +118,7 @@ export async function readReconciledReleaseRenewalHistory(db:Query,account:strin
   history.rows.some(i=>i.id===p.id&&i.kind==='ENTRY'&&i.market===p.market&&i.side===p.side)),fail);
  requireProof(posted.filter(i=>i.kind==='ENTRY').every(i=>positions.some(p=>p.id===i.id)),fail);
  const pairs=await readChampionLossPairs(db,owner,account,history.retainedZeroFillOrders,events);
- const evidence=pairs.length?{championLossPairs:pairs}:{};
+ const evidence={...(pairs.length?{championLossPairs:pairs}:{}),...(gtbDigest?{gtbDigest}:{})};
  return {...history,events,positions,markers,receipts,accountingOnlyExitClients,...evidence,
   reconciliationDigest:digest({history:history.historyDigest,events,positions,markers,receipts,accountingOnlyExitClients,...evidence})};
 }
@@ -120,6 +130,7 @@ export function verifyReconciledReleaseRenewalSnapshot(history:ReconciledRelease
  const excluded=new Set(history.neverPosted.map(x=>x.clientOrderId));
  const currentExpected=currentExpectedHistoryRequests(history,snapshot);
  requireProof(!snapshot.orders.some(o=>excluded.has(o.request.clientOrderId))&&migrationFlatHistoryCheck(snapshot,currentExpected).ok,fail);
+ verifyGtbOrders(history.rows,snapshot);
  const clients=new Set(snapshot.orders.map(o=>o.request.clientOrderId));
  requireProof(clients.size===snapshot.orders.length&&new Set(snapshot.orders.map(o=>o.orderId)).size===snapshot.orders.length&&
   currentExpected.every(r=>clients.has(r.clientOrderId)),fail);
@@ -153,7 +164,13 @@ export function verifyReconciledReleaseRenewalSnapshot(history:ReconciledRelease
    Number.isSafeInteger(f.occurredAtMs)&&f.occurredAtMs<=snapshot.observedAtMs,fail);
   const id=String(i.id),parent=i.kind==='ENTRY'?id:String(i.parent_id),qty=BigInt(f.quantityHundredths),gross=BigInt(f.grossMicros),fee=BigInt(f.feeMicros),key=`fill:${f.id}`;
   let cash:bigint,pnl=0n;
-  if(i.kind==='ENTRY'){cash=-(gross+fee);basis.set(parent,(basis.get(parent)??0n)+gross+fee);remaining.set(parent,(remaining.get(parent)??0n)+qty);}
+  if(i.kind==='ENTRY'){
+   cash=-(gross+fee);basis.set(parent,(basis.get(parent)??0n)+gross+fee);remaining.set(parent,(remaining.get(parent)??0n)+qty);
+   if(i.gtb_source_id!=null){
+    const pair=replayGtbOffset(history.rows,i,remaining,basis,realized);
+    cash+=pair.payout;pnl=pair.profit;
+   }
+  }
   else {const available=remaining.get(parent)??0n;requireProof(available>=qty&&available>0n,fail);const removed=(basis.get(parent)??0n)*qty/available;cash=gross-fee;pnl=cash-removed;basis.set(parent,(basis.get(parent)??0n)-removed);remaining.set(parent,available-qty);realized.set(parent,(realized.get(parent)??0n)+pnl);}
   requireProof(!expected.has(key),fail);expected.set(key,{kind:'FILL',intentId:id,payload:f,cash,pnl,at:f.occurredAtMs});
   filled.set(id,(filled.get(id)??0n)+qty);
