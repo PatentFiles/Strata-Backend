@@ -70,7 +70,7 @@ export function verifiedWorkerManifest(revision){
 
 // This exact PG17 profile includes the original native and refusal predicates
 // with the paired guard pins, the run and policy checks, and the two held checks.
-const profileDigest='bdc921c5d62d2c131fa9ac8ef21fc867248088c72f19d9d147f29de8a8892422';
+const profileDigest='e0aa39c14f6ee8584929fd8ba8e69da68a616aede6fd49e82c209a01ff3a96af';
 const expected={
  worker_isolated:true,issuer_scoped:true,binding_guarded:true,worker_cannot_issue:true,
  receipt_read_only:true,policy_gate_pinned:true,held_gate_pinned:true,held_policy_guarded:true,

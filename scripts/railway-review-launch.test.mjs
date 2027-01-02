@@ -34,6 +34,9 @@ test('explicit paired selection binds both owner modules and both prerequisites 
  const selected={...env,STRATA_DIRECT_OWNER_REVIEW_ENABLED:'true',STRATA_DIRECT_HELD_CASH_ENABLED:'true'};
  const resolve=e=>reviewEnvironment(e,manifest,bytes,'private-owner');
  assert.equal(resolve(selected).STRATA_DIRECT_HELD_CASH_SHA,sha);
+ assert.equal(resolve({...selected,STRATA_DIRECT_HELD_LINK_SHA:sha}).STRATA_DIRECT_HELD_LINK_SHA,sha);
+ assert.throws(()=>resolve({...selected,STRATA_DIRECT_HELD_LINK_SHA:'d'.repeat(40)}),/conflicting_held_link_revision/);
+ assert.throws(()=>resolve({...env,STRATA_DIRECT_HELD_LINK_SHA:sha}),/conflicting_held_link_revision/);
  assert.equal(resolve(env).STRATA_DIRECT_HELD_CASH_SHA,undefined);
  for(const patch of [{STRATA_DIRECT_HELD_CASH_ENABLED:'yes'},{STRATA_DIRECT_HELD_CASH_SHA:'e'.repeat(40)},
   {STRATA_DIRECT_CHAMPION_IOC_V2_ENABLED:'false'},{STRATA_DIRECT_OWNER_RUN_ENABLED:'false'},

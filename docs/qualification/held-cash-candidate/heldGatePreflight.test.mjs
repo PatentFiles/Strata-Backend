@@ -121,3 +121,24 @@ test('the private service readiness path derives its installed profile from the 
  assert.equal(await checkIssuerRoles(stale,true),false);
  assert.equal(stale.calls.length,0);
 });
+
+test('independent linked profile requires exactly the held release and one digest column',async t=>{
+ scope(t);
+ for(const key of ['STRATA_DIRECT_HELD_CASH_SHA','STRATA_DIRECT_HELD_LINK_SHA']){
+   const old=process.env[key];
+   t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old});
+   process.env[key]=marker;
+ }
+ const linked=setup();
+ assert.equal(await checkIssuerRoles(linked,true,true),true);
+ const [run,pair,price]=linked.calls;
+ assert.equal(pair.v[1],'40781bd2e5ce040afa8ca2c8ba29ea99e0182977b357db823264201106addeef');
+ const rel='private.strata_held_renewal_link_v1';
+ assert.equal(JSON.parse(run.v[2]).some(x=>x.rel===rel),false);
+ assert.deepEqual(JSON.parse(price.v[0]).filter(x=>x.rel===rel).map(x=>[x.rd,x.ins,x.upd]),[['digest','','']]);
+ assert.equal(JSON.parse(pair.v[4]).length,41);
+ assert.ok(pair.q.includes("k.relname='strata_held_renewal_link_v1'"));
+ assert.equal(await checkIssuerRoles(setup('paired'),true,true),false);
+ process.env.STRATA_DIRECT_HELD_LINK_SHA='e'.repeat(40);
+ assert.equal(await checkIssuerRoles(setup(),true,true),false);
+});

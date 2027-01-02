@@ -30,6 +30,8 @@ export function reviewEnvironment(env,manifest,bundle,target){
  const held=env.STRATA_DIRECT_HELD_CASH_ENABLED;
  assert.ok(held===undefined||held==='false'||held==='true','invalid_held_selection');
  if(env.STRATA_C52_OWNER_PORTAL_ENABLED==='true')assert.equal(held,'true','portal_needs_held_editor');
+ const link=env.STRATA_DIRECT_HELD_LINK_SHA;
+ assert.ok(link===undefined||(held==='true'&&link===b.revision),'conflicting_held_link_revision');
  const supplied=env.STRATA_DIRECT_HELD_CASH_SHA;
  assert.ok(supplied===undefined||(held==='true'&&supplied===b.revision),'conflicting_held_revision');
  if(held==='true'){
