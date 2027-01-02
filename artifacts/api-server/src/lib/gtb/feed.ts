@@ -68,7 +68,7 @@ export function assessMarket(observation: Observation|string, budgetCents: numbe
   const result=plan(tape,inventory,budget,now,GTB.costAllowanceMicros);
   if (result.reason==="STALE"||result.reason==="INVALID_BOOK")
     return {...base,state:"WAIT",reason:result.reason,market:null} as const;
-  const bids=automatic(tape,inventory,{...budget,spent:0n},now);
+  const bids=automatic(tape,inventory,{...budget,spent:0n,yesPaid:0n,noPaid:0n},now);
   const bound=risk({...inventory,pending:bids},budget);
   if(result.action==="QUOTE"&&!bids.length){result.action="WAIT";result.reason="NO_SIZE";}
   return {...base,state:result.action,reason:result.reason,market:tape.market,

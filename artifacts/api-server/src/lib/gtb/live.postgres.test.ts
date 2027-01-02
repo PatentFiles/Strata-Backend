@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {Pool} from "pg";
-import {GTB_ID,GTB_HASH,GTB_CONSENT} from "./identity";
+import {GTB_ID,GTB_HASH,GTB_CONSENT,GTB_LEGACY_HASH,GTB_LEGACY_CONSENT} from "./identity";
 import {unresolvedGtbOrdersSql,consumeGtbPermit,GtbCustody,type Port,type Owner} from "./custody";
 import type {Snapshot,Request} from "../v13-production/types";
 import {automatic} from "./automatic";
@@ -61,6 +61,7 @@ test("only an exact GTB selection reaches the independent engine",async()=>{
  const owner=randomUUID();
  const row={bot_id:GTB_ID,bot_fingerprint:GTB_HASH,policy_hash:policy,release_sha:sha};
  assert.equal(verifiedBotChoice([row],owner,policy,sha),GTB_ID);
+ assert.throws(()=>verifiedBotChoice([{...row,bot_fingerprint:GTB_LEGACY_HASH}],owner,policy,sha));
  assert.throws(()=>verifiedBotChoice([{...row,bot_fingerprint:policy}],owner,policy,sha));
  const c={ok:true,currentBotId:GTB_ID,selectionRevision:2,currentPolicyVerified:true,
    bots:[{id:GTB_ID,parameterHash:GTB_HASH,status:"LIVE_AUTOMATIC"}]};
@@ -74,35 +75,49 @@ test("only an exact GTB selection reaches the independent engine",async()=>{
  assert.equal(entered,1);
 });
 
-test("auto sizes down for thinner edges, never rounds a fractional gap up or recycles the stake",()=>{
+test("independent half-stakes include fees, preserve price limits and round down",()=>{
  const now=Date.UTC(2027,0,1,20,4);
- const t=tape(now),p=flat(market),b={cash:15000000n,stake:15000000n,portfolioRoom:15000000n,spent:0n};
- const sizes=new Set<number>();
- for(let j=1;j<=1000;j++){
-   const v={...t,yesBid:10000*(j%49+1),noBid:10000*(j%48+1),yesDepth:1+j%19};
-   const q=automatic(v,p,b,now);
-   if(q.length){assert.equal(q[0]!.count,q[1]!.count);sizes.add(q[0]!.count);}
-   const r=risk({...p,pending:q},b);assert(r.within&&r.reserve<=b.stake);
+ const t={...tape(now),yesBid:390000,noBid:300000},p=flat(market);
+ const budget=(stake:bigint)=>({stake,cash:stake,portfolioRoom:stake,spent:0n,yesPaid:0n,noPaid:0n});
+ for(const [cents,y,n] of [[500,6,8],[1500,18,24],[10000,125,161],[743,9,11],[79,0,0]] as const){
+   const b=budget(BigInt(cents)*10000n);
+   const trace:DecisionTrace={};
+   const bids=automatic(t,p,b,now,trace);
+   assert.deepEqual(bids.map(q=>[q.side,q.price,q.count]),y?[["YES",390000,y],["NO",300000,n]]:[]);
+   if(!y)assert.equal(trace.reason,"gtb_size_below_one");
+   assert.deepEqual(bids,automatic(t,p,b,now));
+   const bound=risk({...p,pending:bids},b);
+   assert(bound.within&&bound.reserve<=b.stake);
  }
- assert(sizes.size>2);
- const gap={...p,yes100:290,netCost:1200000n};
- assert.deepEqual(automatic(t,gap,{...b,spent:gap.netCost},now).map(x=>[x.side,x.count]),[["NO",2]]);
- assert.equal(automatic(t,{...p,netCost:b.stake,yes100:2000,no100:2000},{...b,spent:b.stake},now).length,0);
- assert.equal(automatic({...t,bookMs:now-1001},p,b,now).length,0);
+ const b=budget(15000000n);
+ assert.deepEqual(automatic({...t,yesDepth:2},p,b,now).map(q=>q.count),[2,24]);
+ for(const v of [{yesDepth:0},{noDepth:0},{moveBps:6},{bookMs:now-1001},{sourceMs:now-3001}])
+   assert.deepEqual(automatic({...t,...v},p,b,now),[]);
+ assert.deepEqual(automatic(t,{...p,pending:automatic(t,p,b,now)},b,now),[]);
+ for(let j=1;j<=2000;j++){
+   const x={...t,yesBid:10000*(j%49+1),noBid:10000*(j%48+1),yesDepth:1+j%19};
+   const v={...budget(BigInt(j)*10000n),portfolioRoom:BigInt(j*4500),cash:BigInt(j*8100)};
+   const q=automatic(x,p,v,now);
+   if(q.length)assert.deepEqual(q.map(r=>r.side),["YES","NO"]);
+   for(const r of q)assert(BigInt(r.count*(r.price+r.feeEach))<=BigInt(Math.floor(j/2))*10000n);
+   const bound=risk({...p,pending:q},v);
+   assert(bound.within&&bound.reserve<=v.stake);
+ }
 });
 
-test("GTB applies the actual cent stake as a ceiling and explains zero size",()=>{
- const now=Date.UTC(2027,0,1,20,4);
- for(const cents of [500,517,743,1000,1500,3466]){
-   const stake=BigInt(cents)*10000n;
-   const b={stake,cash:34660000n,spent:0n,portfolioRoom:stake};
-   const p=flat(market),trace:DecisionTrace={};
-   const bids=automatic(tape(now),p,b,now,trace);
-   if(cents===500){assert.equal(bids.length,0);assert.equal(trace.reason,"gtb_size_below_one");}
-   if(cents===1500)assert(bids.length>0);
-   assert(risk({...p,pending:bids},b).reserve<=stake);
-   assert.deepEqual(bids,automatic(tape(now),p,b,now));
- }
+test("a restart cannot recycle payouts, overbuy an unmatched fraction or borrow the other half",()=>{
+ const now=Date.UTC(2027,0,1,20,4),t=tape(now);
+ const b={cash:50000000n,stake:15000000n,portfolioRoom:15000000n,
+   yesPaid:7100000n,noPaid:7000000n,spent:14100000n};
+ const p={...flat(market),yes100:2090,no100:1800,netCost:b.spent};
+ assert.deepEqual(automatic(t,p,b,now).map(q=>[q.side,q.count]),[["NO",1]]);
+ assert.deepEqual(automatic(t,{...p,yes100:1801},b,now),[]);
+ assert.deepEqual(automatic(t,{...p,yes100:1800},b,now),[]);
+ assert.deepEqual(automatic(t,p,{...b,noPaid:0n},now),[]);
+ const e={...b,yesPaid:6500000n,noPaid:7500000n,spent:14000000n};
+ assert.deepEqual(automatic(t,{...p,netCost:e.spent},e,now),[]);
+ assert.deepEqual(automatic(t,{...p,yes100:1800,no100:2090,netCost:e.spent},e,now)
+   .map(q=>[q.side,q.count]),[["YES",2]]);
 });
 
 test("GTB status ignores STRIKE, isolates leases, expires stalled cycles and retries only History",async()=>{
@@ -145,7 +160,7 @@ test("GTB status ignores STRIKE, isolates leases, expires stalled cycles and ret
 });
 
 // Disposable loopback database only. The test never constructs a live signer.
-for(const scenario of ["netted","canceled","refused"] as const)
+for(const scenario of ["netted","canceled","refused","split"] as const)
 test("atomic pair, racing starts, lost acknowledgement and ARM history replay - "+scenario,
  {skip:process.env.GTB_LOCAL_POSTGRES_TEST!=="1"},async()=>{
  const db=new Pool({host:"127.0.0.1",port:55921,user:"gtb_local",database:"gtb_automatic_local",
@@ -185,6 +200,8 @@ test("atomic pair, racing starts, lost acknowledgement and ARM history replay - 
   assert.equal(await writeLiveDecisionBatch(db,[row]),0);
   assert.equal(await writeLiveDecisionBatch(db,[{...row,id:randomUUID(),owner_user_id:randomUUID()}]),0);
   const observations=(await q("SELECT * FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1",[accountId])).rows;
+  assert.equal(observations[0].strategy_version,"2.0.0");
+  assert.equal(observations[0].facts.allocation,"equal_cash_50_50");
   assert.equal(observations.length,1);assert.equal(observations[0].facts.botId,GTB_ID);
   const observed=observations[0].facts,frame=note.observation.tape;
   assert.deepEqual([observed.yesDepth,observed.noDepth,observed.adverseYesMicros,observed.closeMs,observed.pricedAtMs,observed.observedSamples],
@@ -243,7 +260,20 @@ test("atomic pair, racing starts, lost acknowledgement and ARM history replay - 
     cancel:async()=>{cancels++;}};
   const c=new GtbCustody(db,ctx,()=>false);
   const meta={at:now,feeType:"quadratic" as const,multiplier:1 as const,priceGrid:"tapered_deci_cent",market};
-  const obs={tape:tape(now),brti:49000,strike:49000,observedSamples:0};
+  const obs={tape:scenario==="split"?{...tape(now),yesBid:390000,noBid:300000}:tape(now),
+    brti:49000,strike:49000,observedSamples:0};
+  if(scenario==="split"){
+    await assert.rejects(q("UPDATE private.strata_gtb_selection SET consent=$2 WHERE request_id=$1",
+      [selection,GTB_LEGACY_CONSENT]),/gtb_sizing_consent_v2/);
+    await q("UPDATE private.strata_gtb_selection SET parameter_hash=$2,consent=$3 WHERE request_id=$1",
+      [selection,GTB_LEGACY_HASH,GTB_LEGACY_CONSENT]);
+    await q("UPDATE private.strata_owner_bot_selection SET bot_fingerprint=$2 WHERE request_id=$1",
+      [selection,GTB_LEGACY_HASH]);
+    await assert.rejects(c.submit(obs,meta,port),/gtb_owner_selection_or_budget_changed/);
+    await q("UPDATE private.strata_gtb_selection SET parameter_hash=$2,consent=$3 WHERE request_id=$1",
+      [selection,GTB_HASH,GTB_CONSENT]);
+    await q("UPDATE private.strata_owner_bot_selection SET bot_fingerprint=$2 WHERE request_id=$1",[selection,GTB_HASH]);
+  }
   await assert.rejects(new GtbCustody(db,{...ctx,ownerId:randomUUID()},()=>false).submit(obs,meta,port));
   await assert.rejects(new GtbCustody(db,{...ctx,fence:"10"},()=>false).submit(obs,meta,port));
   await assert.rejects(new GtbCustody(db,ctx,()=>true).submit(obs,meta,port));
@@ -256,6 +286,12 @@ test("atomic pair, racing starts, lost acknowledgement and ARM history replay - 
   assert.equal((await q(unresolvedGtbOrdersSql(),[accountId])).rowCount,1);
   const restarted=new GtbCustody(db,ctx,()=>false);
   assert.equal(await restarted.submit(obs,meta,port),0);assert.equal(sends,2);
+  const evidence=(await q("SELECT evidence FROM private.strata_gtb_source WHERE account_id=$1",[accountId])).rows;
+  assert.equal(evidence.length,2);
+  for(const {evidence:v} of evidence){
+    assert.equal(v.budget.yesPaid,"0");assert.equal(v.budget.noPaid,"0");
+    assert.deepEqual(v.orders.map((x:{count:number})=>x.count),scenario==="split"?[62,80]:[60,60]);
+  }
   const stored=(await q("SELECT request FROM public.v13_production_intent WHERE account_id=$1 ORDER BY side DESC",[accountId])).rows;
   const orders=stored.map(({request}:{request:Request})=>({orderId:"order-"+request.side,request,terminal:true,
     filledHundredths:request.side==="YES"?"200":"100"}));
@@ -298,6 +334,29 @@ test("atomic pair, racing starts, lost acknowledgement and ARM history replay - 
     const incomplete=structuredClone(signed);incomplete.complete=false;
     assert.throws(()=>finalReleaseSnapshot(first,incomplete));
     assert.equal(sends,2);
+  }
+  if(scenario==="split"){
+    // The full $50 example buys 62 YES at 39 cents and 80 NO at 30 cents.
+    // After $62 returns, a new worker still has only $0.8199 on YES.
+    const filled=orders.map(o=>{
+      assert(typeof o.request.contracts==="number");
+      return {...o,filledHundredths:String(o.request.contracts*100)};
+    });
+    const actual:Snapshot={...snapshot,orders:filled,positions:[{market,side:"NO",quantityHundredths:"1800"}],
+      fills:snapshot.fills.map((f,i)=>({...f,quantityHundredths:filled[i]!.filledHundredths,
+        priceMicros:filled[i]!.request.limitMicros,grossMicros:f.side==="YES"?"24180000":"24000000"})),
+      cashMicros:"63819800"};
+    await restarted.reconcile(actual);await restarted.reconcile(actual);
+    const renewed=new GtbCustody(db,ctx,()=>false);
+    const trace:DecisionTrace={};
+    assert.equal(await renewed.submit(obs,meta,port,trace),1);
+    assert.equal(trace.yesPaidMicros,"24180100");assert.equal(trace.noPaidMicros,"24000100");
+    assert.equal(trace.yesContracts,2);assert.equal(trace.noContracts,undefined);
+    assert.equal(trace.proposedMicros,"800000");
+    assert.equal((await renewed.ledger.readAccount()).reserved_micros,"800000");
+    assert.equal(await renewed.submit(obs,meta,port),0);
+    assert.equal(sends,3);
+    return;
   }
   if(scenario!=="netted"){
     const empty={...snapshot,positions:[],fills:[],cashMicros:"50000000",

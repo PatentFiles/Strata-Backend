@@ -1,6 +1,6 @@
 /** GTB has its own identity and risk arithmetic. A quote is not an order or a fill. */
 export const GTB = Object.freeze({
-  id: "gtb-get-the-bag-v1", name: "GTB · Get the Bag", version: "1.0.0", series: "KXBTC15M",
+  id: "gtb-get-the-bag-v1", name: "GTB · Get the Bag", version: "2.0.0", series: "KXBTC15M",
   maxBookAgeMs: 1000, maxSourceAgeMs: 3000, withdrawBeforeCloseMs: 20000,
   // Price cushions are explicit engineering hypotheses, not inferred private wallet settings.
   minimumEdgeMicros: 2500, shockBps: 6, maxPerSide: 10000,
@@ -70,8 +70,8 @@ export function plan(t: Tape, p: Inventory, b: Budget, now: number, feeEach: num
   const gap=p.yes100-p.no100;
   const smaller: Side | null=gap>0?"NO":gap<0?"YES":null;
   const ordered: Side[]=smaller?[smaller]:["YES","NO"];
-  // Match share counts, not dollars. At widely different prices an equal
-  // cash split can create a large directional bet even if both legs fill.
+  // Verify that a minimum paired quote fits. The worker subsequently
+  // sizes the approved prices within independent side budgets.
   const legs: Bid[]=[];
   for (const side of ordered) {
     const yes=side==="YES";
