@@ -8,8 +8,8 @@ import {readStopExposure} from "../strata/stopExposure";
 import {isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
 import {approvedStrikeStakeMicros} from "../strike/v4/stakeBudget";
 import {encodeV5Order, type V5OrderRequest} from "../strike/v5/venueOrders";
-import {GTB_ID,GTB_HASH,GTB_CONSENT} from "./identity";
-import {automatic,halfStake,minBig,quoteLifeMs} from "./automatic";
+import {GTB_ID,GTB_HASH,GTB_CONSENT,splitSizing} from "./identity";
+import {automatic,legacyAutomatic,halfStake,minBig,quoteLifeMs} from "./automatic";
 import {risk, type Inventory} from "./engine";
 import type {DecisionTrace} from "./decisions";
 import type {Observation} from "./feed";
@@ -178,19 +178,19 @@ export class GtbCustody {
       const budget={stake:s.stake,cash,portfolioRoom:room,spent:inv.netCost,yesPaid,noPaid};
       const now=Date.now();
       trace.pricedAtMs=now;
-      const orders=automatic(t,inv,budget,now,trace);
+      const orders=(splitSizing?automatic:legacyAutomatic)(t,inv,budget,now,trace);
       if(!orders.length)return [];
       const bound=risk({...inv,pending:orders},budget);
       check(bound.within&&bound.reserve+inv.netCost<=s.stake,"gtb_risk_changed");
       const batch=randomUUID(),expiresMs=Math.floor(Math.min(now+quoteLifeMs,t.closeMs-20000)/1000)*1000;
       if(expiresMs-now<2000)return wait("gtb_closing");
       trace.proposedMicros=String(bound.reserve);
-      trace.sideCapMicros=String(halfStake(s.stake));
+      if(splitSizing)trace.sideCapMicros=String(halfStake(s.stake));
       trace.yesPaidMicros=String(yesPaid);
       trace.noPaidMicros=String(noPaid);
       for(const q of orders){
         const paid=q.side==="YES"?yesPaid:noPaid;
-        check(paid+BigInt(q.count)*BigInt(q.price+q.feeEach)<=halfStake(s.stake),"gtb_risk_changed");
+        if(splitSizing)check(paid+BigInt(q.count)*BigInt(q.price+q.feeEach)<=halfStake(s.stake),"gtb_risk_changed");
         if(q.side==="YES")trace.yesContracts=q.count;
         else trace.noContracts=q.count;
       }

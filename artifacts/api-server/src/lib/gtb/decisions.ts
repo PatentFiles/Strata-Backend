@@ -1,7 +1,7 @@
 import {randomUUID} from "node:crypto";
 import {writeLiveDecisionBatch} from "../v13-production/liveDecisionAnalytics";
 import {dedicatedTelemetryPool} from "../v13-production/telemetryWriterPool";
-import {GTB_ID,GTB_HASH} from "./identity";
+import {GTB_ID,GTB_HASH,splitSizing} from "./identity";
 import type {Owner} from "./custody";
 import type {Observation} from "./feed";
 import {gtbPulse,type CycleResult} from "./pulse";
@@ -54,8 +54,8 @@ export function historyRow(owner:Owner,trace:DecisionTrace,result:CycleResult,at
     market_ticker:t?.market??null,direction:"NONE",signal:trace.replies?.length?"WATCH":"PASS",
     direct_source_id:null,policy_hash:owner.policy,policy_revision:null,
     configured_stake_cents:owner.stake>0n?Number(owner.stake/10000n):null,
-    allocation_preset:null,strategy_version:"2.0.0",strategy_parameter_hash:GTB_HASH,
-    facts:{botId:GTB_ID,strategyId:GTB_ID,botParameterHash:GTB_HASH,allocation:"equal_cash_50_50",
+    allocation_preset:null,strategy_version:splitSizing?"2.0.0":"1.1.0",strategy_parameter_hash:GTB_HASH,
+    facts:{botId:GTB_ID,strategyId:GTB_ID,botParameterHash:GTB_HASH,allocation:splitSizing?"equal_cash_50_50":"automatic",
       brti:obs?.brti,strike:obs?.strike,bookAtMs:t?.bookMs,sourceAtMs:t?.sourceMs,
       fairYesPpm:t?.fairYes,uncertaintyPpm:t?.uncertainty,yesBidMicros:t?.yesBid,noBidMicros:t?.noBid,
       // Preserve the inputs needed to distinguish sub-contract sizing from
@@ -63,7 +63,7 @@ export function historyRow(owner:Owner,trace:DecisionTrace,result:CycleResult,at
       yesDepth:t?.yesDepth,noDepth:t?.noDepth,adverseYesMicros:t?.adverseYes,
       closeMs:t?.closeMs,pricedAtMs:trace.pricedAtMs,observedSamples:obs?.observedSamples,
       moveBps:t?.moveBps,committedMicros:trace.committedMicros,proposedMicros:trace.proposedMicros,
-      sideCapMicros:trace.sideCapMicros,yesPaidMicros:trace.yesPaidMicros,noPaidMicros:trace.noPaidMicros,
+      contractsPerLeg:splitSizing?undefined:trace.yesContracts??trace.noContracts,sideCapMicros:trace.sideCapMicros,yesPaidMicros:trace.yesPaidMicros,noPaidMicros:trace.noPaidMicros,
       yesContracts:trace.yesContracts,noContracts:trace.noContracts,acknowledgements:trace.replies?.filter(r=>r==="ACK").length}
   };
 }

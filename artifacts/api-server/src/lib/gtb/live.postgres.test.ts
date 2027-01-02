@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {Pool} from "pg";
-import {GTB_ID,GTB_HASH,GTB_CONSENT,GTB_LEGACY_HASH,GTB_LEGACY_CONSENT} from "./identity";
+import {GTB_ID,GTB_HASH,GTB_CONSENT,GTB_LEGACY_HASH,GTB_LEGACY_CONSENT,splitSizing,GTB_SPLIT_HASH} from "./identity";
 import {unresolvedGtbOrdersSql,consumeGtbPermit,GtbCustody,type Port,type Owner} from "./custody";
 import type {Snapshot,Request} from "../v13-production/types";
 import {automatic} from "./automatic";
@@ -61,7 +61,7 @@ test("only an exact GTB selection reaches the independent engine",async()=>{
  const owner=randomUUID();
  const row={bot_id:GTB_ID,bot_fingerprint:GTB_HASH,policy_hash:policy,release_sha:sha};
  assert.equal(verifiedBotChoice([row],owner,policy,sha),GTB_ID);
- assert.throws(()=>verifiedBotChoice([{...row,bot_fingerprint:GTB_LEGACY_HASH}],owner,policy,sha));
+ assert.throws(()=>verifiedBotChoice([{...row,bot_fingerprint:splitSizing?GTB_LEGACY_HASH:GTB_SPLIT_HASH}],owner,policy,sha));
  assert.throws(()=>verifiedBotChoice([{...row,bot_fingerprint:policy}],owner,policy,sha));
  const c={ok:true,currentBotId:GTB_ID,selectionRevision:2,currentPolicyVerified:true,
    bots:[{id:GTB_ID,parameterHash:GTB_HASH,status:"LIVE_AUTOMATIC"}]};
@@ -160,7 +160,7 @@ test("GTB status ignores STRIKE, isolates leases, expires stalled cycles and ret
 });
 
 // Disposable loopback database only. The test never constructs a live signer.
-for(const scenario of ["netted","canceled","refused","split"] as const)
+for(const scenario of ["netted","canceled","refused",...(splitSizing?["split"]:[])])
 test("atomic pair, racing starts, lost acknowledgement and ARM history replay - "+scenario,
  {skip:process.env.GTB_LOCAL_POSTGRES_TEST!=="1"},async()=>{
  const db=new Pool({host:"127.0.0.1",port:55921,user:"gtb_local",database:"gtb_automatic_local",
@@ -200,8 +200,8 @@ test("atomic pair, racing starts, lost acknowledgement and ARM history replay - 
   assert.equal(await writeLiveDecisionBatch(db,[row]),0);
   assert.equal(await writeLiveDecisionBatch(db,[{...row,id:randomUUID(),owner_user_id:randomUUID()}]),0);
   const observations=(await q("SELECT * FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1",[accountId])).rows;
-  assert.equal(observations[0].strategy_version,"2.0.0");
-  assert.equal(observations[0].facts.allocation,"equal_cash_50_50");
+  assert.equal(observations[0].strategy_version,splitSizing?"2.0.0":"1.1.0");
+  assert.equal(observations[0].facts.allocation,splitSizing?"equal_cash_50_50":"automatic");
   assert.equal(observations.length,1);assert.equal(observations[0].facts.botId,GTB_ID);
   const observed=observations[0].facts,frame=note.observation.tape;
   assert.deepEqual([observed.yesDepth,observed.noDepth,observed.adverseYesMicros,observed.closeMs,observed.pricedAtMs,observed.observedSamples],
@@ -290,7 +290,7 @@ test("atomic pair, racing starts, lost acknowledgement and ARM history replay - 
   assert.equal(evidence.length,2);
   for(const {evidence:v} of evidence){
     assert.equal(v.budget.yesPaid,"0");assert.equal(v.budget.noPaid,"0");
-    assert.deepEqual(v.orders.map((x:{count:number})=>x.count),scenario==="split"?[62,80]:[60,60]);
+    assert.deepEqual(v.orders.map((x:{count:number})=>x.count),scenario==="split"?[62,80]:splitSizing?[60,60]:[4,4]);
   }
   const stored=(await q("SELECT request FROM public.v13_production_intent WHERE account_id=$1 ORDER BY side DESC",[accountId])).rows;
   const orders=stored.map(({request}:{request:Request})=>({orderId:"order-"+request.side,request,terminal:true,

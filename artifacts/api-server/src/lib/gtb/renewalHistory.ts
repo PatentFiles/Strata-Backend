@@ -1,5 +1,5 @@
 import {canonical,digest,requireProof as check,type Snapshot} from "../v13-production/types";
-import {GTB_ID,GTB_HASH,GTB_CONSENT,GTB_LEGACY_HASH,GTB_LEGACY_CONSENT} from "./identity";
+import {GTB_ID,GTB_SPLIT_HASH,GTB_SPLIT_CONSENT,GTB_LEGACY_HASH,GTB_LEGACY_CONSENT} from "./identity";
 
 type Row=Record<string,unknown>;
 type Query={query(sql:string,args?:unknown[]):Promise<{rows:Row[]}>};
@@ -21,7 +21,7 @@ export function proveGtbEntry(i:Row,s:Row,account:string,owner:string){
     (i.side==="YES"||i.side==="NO")&&i.client_order_id==="gtb-"+i.id&&
     uuid(s.id)&&s.id===i.gtb_source_id&&s.id===d.sourceId&&s.account_id===account&&s.owner_id===owner&&
     s.policy_hash===i.policy_hash&&s.client_id===i.client_order_id&&s.market===i.market&&s.side===i.side&&
-    uuid(s.request_id)&&((s.parameter_hash===GTB_HASH&&s.consent===GTB_CONSENT)||
+    uuid(s.request_id)&&((s.parameter_hash===GTB_SPLIT_HASH&&s.consent===GTB_SPLIT_CONSENT)||
       (s.parameter_hash===GTB_LEGACY_HASH&&s.consent===GTB_LEGACY_CONSENT))&&
     uuid(s.batch_id)&&s.batch_id===d.batch&&i.crossing_key==="gtb:"+d.batch+":"+i.side&&
     d.strategyId===GTB_ID&&d.parameterHash===s.parameter_hash&&record(d.source)&&d.source.bot_strategy_id===GTB_ID&&

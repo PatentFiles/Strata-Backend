@@ -1,4 +1,4 @@
-import {GTB_ID,GTB_HASH,GTB_CONSENT,GTB_LEGACY_HASH} from '../gtb/identity';
+import {GTB_ID,GTB_HASH,GTB_CONSENT,GTB_LEGACY_HASH,splitSizing} from '../gtb/identity';
 import {trialRisk} from "../strike/v5/trialRisk";
 import {fixedReceipt} from "../strike/v5/fixedRelease";
 import {FIXED_ID,FIXED_HASH,FIXED_CONSENT,V5_TRIAL_ID,V5_TRIAL_HASH,TRIAL_CONSENT,WARREN_V5_BOT_ID,WARREN_V5_PARAMETER_HASH} from '../strike/v5/spec';
@@ -77,9 +77,9 @@ export async function readOwnerBotCatalog(owner:string,db:Q,includeGtb=false){
  w.state worker_state,w.arm_requested,w.account_kill,
  s.bot_id selected_bot,s.bot_fingerprint selected_fingerprint,s.policy_hash selected_policy_hash,
  s.release_sha selection_sha,s.revision selection_revision,
- (to_regclass('private.strata_gtb_source') IS NOT NULL AND EXISTS (
+ (to_regclass('private.strata_gtb_source') IS NOT NULL AND (${splitSizing?'false':'true'} OR EXISTS (
     SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('private.strata_gtb_selection')
-      AND conname='gtb_sizing_consent_v2' AND convalidated)) gtb_ready
+      AND conname='gtb_sizing_consent_v2' AND convalidated))) gtb_ready
  FROM public.v13_production_account a
  LEFT JOIN public.v13_live_money_policy p ON p.id=a.policy_id AND p.execution_account_id=a.id
  AND p.created_by=a.owner_user_id::text AND p.approved_by=a.owner_user_id::text
@@ -94,7 +94,7 @@ export async function readOwnerBotCatalog(owner:string,db:Q,includeGtb=false){
  const policyOk=a.policy_state==='APPROVED'&&a.strategy_parameter_set_id===expectedSet&&
    a.strategy_parameter_hash===expectedHash&&HEX.test(String(a.policy_hash));
  // Show earlier GTB choices for replacement. They can never start the new allocator.
- const priorGtb=selected===GTB_ID&&a.selected_fingerprint===GTB_LEGACY_HASH;
+ const priorGtb=splitSizing&&selected===GTB_ID&&a.selected_fingerprint===GTB_LEGACY_HASH;
  const selectionValid=!a.selected_bot||priorGtb||digest(selected)===a.selected_fingerprint;
  // Changing approved financial terms requires a fresh *separate* owner review.
  // Only a release SHA rotation with the exact unchanged policy is eligible
@@ -175,7 +175,7 @@ export async function readOwnerBotCatalog(owner:string,db:Q,includeGtb=false){
    !fresh?'owner_bot_cash_reconciliation_stale':'owner_bot_change_not_ready',
   bots:[{id:CHAMPION_BOT,name:'C52/C53',parameterHash:V13_CHAMPION_PARAMETER_HASH,status:'LIVE_QUALIFIED',description:'Brady original: immutable C52/C53.'},
   {id:STRIKE_WARREN_BOT,name:'Warren Buffett',parameterHash:STRIKE_WARREN_BOT_HASH,status:'LIVE_QUALIFIED',description:'STRIKE V4 quantitative algorithm. Independent of C52/C53 crossing, delayed confirmation and 52/53-cent ceilings.'},
-  ...((includeGtb||selected===GTB_ID)&&a.gtb_ready===true?[{id:GTB_ID,name:'GTB · Get the Bag',parameterHash:GTB_HASH,status:'LIVE_AUTOMATIC',description:'Kalshi BTC 15-minute passive quotes. The saved stake is the maximum including fees. Half the stake per side. Different contract counts can lose money even if both sides fill. Live profitability is unverified.'}]:[]),
+  ...((includeGtb||selected===GTB_ID)&&a.gtb_ready===true?[{id:GTB_ID,name:'GTB · Get the Bag',parameterHash:GTB_HASH,status:'LIVE_AUTOMATIC',description:!splitSizing?'Automatic sizing within the saved stake. Quotes can fill independently.':'Kalshi BTC 15-minute passive quotes. The saved stake is the maximum including fees. Half the stake per side. Different contract counts can lose money even if both sides fill. Live profitability is unverified.'}]:[]),
   ...(fixed?[{id:FIXED_ID,name:'STRIKE One-Second Reversal',parameterHash:FIXED_HASH,status:'LIVE_FIXED',
     description:'Live YES orders only. Up to 10 contracts at 10 cents or less, held to settlement. Cumulative loss stop of $15 including open risk.'}]:[]),
   ...(trial?[{id:V5_TRIAL_ID,name:'STRIKE V5 Live Trial',parameterHash:V5_TRIAL_HASH,status:'LIVE_TRIAL',
@@ -232,7 +232,7 @@ export async function selectOwnedBot(owner:string,raw:unknown,db:Db){
   if(prior.length>1)return error('bot_selection_ambiguous');
   const s=prior[0],old=s?String(s.bot_id):CHAMPION_BOT,revision=s?Number(s.revision):0;
   const requiresReauth=Boolean(s&&(s.policy_hash!==row.policy_hash||s.release_sha!==sha||
-    (old===GTB_ID&&s.bot_fingerprint===GTB_LEGACY_HASH)));
+    (splitSizing&&old===GTB_ID&&s.bot_fingerprint===GTB_LEGACY_HASH)));
   // One exact lost-ack replay may read its original saved revision. It never writes.
   if(s&&!requiresReauth&&s.request_id===b.requestId&&s.bot_id===bot&&s.bot_fingerprint===hash)return {ok:true as const,reason:'selection_previously_recorded',botId:bot,selectionRevision:revision,workerStarted:false,ordersSubmitted:false};
   if(revision!==b.expectedRevision)return error('bot_review_changed');
