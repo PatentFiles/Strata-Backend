@@ -22,11 +22,14 @@ export type Host=Readonly<{
  refresh:Gate['refresh'];
 }>;
 const heldSource='e03636fbe2a8f07344040820f09af2531dd5ef3b14cfddb59c6f7e01a1b09d9d';
+const linkedSource='40781bd2e5ce040afa8ca2c8ba29ea99e0182977b357db823264201106addeef';
 const runSource='481a74359c4a67ee9dc27106c8cf75dbc32bf13b5ded860bcc47a774d231236f';
 function requireTrue(ok:unknown):asserts ok {if(ok!==true)throw Error('held_stake_refused')}
 
 export async function verifyInstallation(c:PoolClient,scope:Scope,host:Host){
  const {binding}=scope;
+ const link=process.env.STRATA_DIRECT_HELD_LINK_SHA;
+ requireTrue(link===undefined||(link===binding.issuerRevision&&link===process.env.RAILWAY_GIT_COMMIT_SHA&&link===process.env.STRATA_DIRECT_HELD_CASH_SHA));
  requireTrue(scope.runMode===true&&binding.mode==='OWNER_ONLY'&&binding.documentationPolicyDigest===policyDigest&&
    binding.diagnostic.receiptDigest===retainedDiagnostic.receiptDigest);
  const result=await c.query(`SELECT session_user='strata_direct_review_service'
@@ -44,7 +47,7 @@ export async function verifyInstallation(c:PoolClient,scope:Scope,host:Host){
       AND NOT EXISTS(SELECT FROM aclexplode(coalesce(proc.proacl,acldefault('f',proc.proowner))) acl
        WHERE acl.privilege_type='EXECUTE' AND acl.grantee NOT IN
           (proc.proowner,(SELECT oid FROM pg_roles WHERE rolname=session_user))))
-  AS valid`,[heldSource,runSource]);
+  AS valid`,[link===undefined?heldSource:linkedSource,runSource]);
  requireTrue(result.rows.length===1&&result.rows[0].valid===true&&await host.approved(c,scope));
 }
 async function invoke(c:PoolClient,scope:Scope,owner:string,account:string|null,request:Row){

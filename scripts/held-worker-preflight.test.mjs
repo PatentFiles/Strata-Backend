@@ -66,6 +66,19 @@ test('native and refusal probes differ only in the four installed function pins'
   assert.ok(names.includes(name),name);
 });
 
+// PG resolves regrole and regclass literals before evaluating OR. The old
+// held profile has no link or queue dependency in this catalog probe.
+// Missing managed objects must leave the linked profile false. Require
+// precisely the same ownership, RLS and privilege checks as the installer.
+test('optional linked profile defers only managed owner and queue name lookup',()=>{
+ const strict=doc('held-cash-candidate/technicalLink.check.sql').trim();
+ const linked=strict.replaceAll("'postgres'::regrole","pg_catalog.to_regrole('postgres')")
+  .replace("'private.strata_held_cash_request_v1'::regclass","pg_catalog.to_regclass('private.strata_held_cash_request_v1')");
+ assert.equal(heldSql.split(linked).length,2);
+ assert.ok(!heldSql.includes("'postgres'::regrole"));
+ assert.ok(!heldSql.includes("'private.strata_held_cash_request_v1'::regclass"));
+});
+
 test('all 15 results must independently be present, unique and literally true',async()=>{
  const check=reply=>checkHeldWorker({query:async sql=>sql===heldSql?reply:{rows:[{queue_isolated:true}]}});
  assert.deepEqual(await check(result),row);

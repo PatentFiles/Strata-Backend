@@ -6,6 +6,44 @@ import type {PoolClient} from "pg";
 export const heldGate="private.strata_held_stake_gate_v1(uuid,jsonb,uuid,text,jsonb)";
 export const heldRunSource="481a74359c4a67ee9dc27106c8cf75dbc32bf13b5ded860bcc47a774d231236f";
 const heldSource="e03636fbe2a8f07344040820f09af2531dd5ef3b14cfddb59c6f7e01a1b09d9d";
+const linkedSource="40781bd2e5ce040afa8ca2c8ba29ea99e0182977b357db823264201106addeef";
+const linkedColumn=["private.strata_held_renewal_link_v1","digest","","",false] as const;
+const linkedAcl=`(EXISTS(SELECT FROM pg_class k JOIN pg_namespace n ON n.oid=k.relnamespace
+ JOIN pg_roles w ON w.rolname='strata_champion_policy_writer'
+ JOIN pg_attribute att ON att.attrelid=k.oid AND att.attnum=1
+ WHERE n.nspname='private' AND k.relname='strata_held_renewal_link_v1' AND k.relkind='r'
+   AND k.relpersistence='p' AND k.relowner='postgres'::regrole
+   AND k.relrowsecurity AND NOT k.relforcerowsecurity AND NOT k.relhassubclass AND NOT k.relispartition
+   AND NOT k.relhastriggers AND NOT k.relhasrules AND k.relnatts=1
+   AND att.attname='digest' AND att.atttypid='bytea'::regtype AND att.attnotnull
+   AND NOT att.attisdropped AND NOT att.atthasdef
+   AND NOT w.rolcanlogin AND NOT w.rolsuper AND NOT w.rolbypassrls AND NOT w.rolinherit
+   AND NOT EXISTS(SELECT FROM aclexplode(coalesce(k.relacl,acldefault('r',k.relowner))) x
+                  WHERE x.grantee<>k.relowner)
+   AND (SELECT count(*)=1 AND bool_and(x.grantor=k.relowner AND x.grantee=w.oid AND
+     x.privilege_type='SELECT' AND NOT x.is_grantable) FROM aclexplode(att.attacl) x)
+   AND (SELECT count(*)=1 AND bool_and(y.polname='held_renewal_link_reader' AND y.polcmd='r'
+      AND y.polpermissive AND y.polroles=ARRAY[w.oid] AND y.polwithcheck IS NULL
+      AND pg_get_expr(y.polqual,y.polrelid)='true') FROM pg_policy y WHERE y.polrelid=k.oid)
+   -- Exact ACLs above also exclude PUBLIC. Managed cluster-wide backup
+   -- readers do not acquire a grant from this migration. No role except
+   -- the nonlogin writer may inherit the policy, and no other application
+   -- identity may reach this table even by membership.
+   AND NOT EXISTS(SELECT FROM pg_roles r WHERE NOT r.rolsuper AND r.oid NOT IN (k.relowner,w.oid)
+      AND (pg_has_role(r.oid,w.oid,'SET') OR pg_has_role(r.oid,w.oid,'USAGE')))
+   AND NOT EXISTS(SELECT FROM pg_roles r WHERE NOT r.rolsuper AND r.oid<>k.relowner
+     AND (left(r.rolname,7)='strata_' OR r.rolname IN ('anon','authenticated','service_role')
+       OR (r.rolbypassrls AND pg_has_role(r.oid,'pg_write_all_data','USAGE')))
+     AND (has_table_privilege(r.oid,k.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+        OR has_any_column_privilege(r.oid,k.oid,'INSERT,UPDATE,REFERENCES')
+        OR (r.oid<>w.oid AND has_any_column_privilege(r.oid,k.oid,'SELECT')))))
+ AND EXISTS (SELECT FROM pg_policy x JOIN pg_class rel ON rel.oid=x.polrelid
+ WHERE x.polrelid='private.strata_held_cash_request_v1'::regclass AND rel.relrowsecurity
+ AND rel.relowner='postgres'::regrole AND NOT x.polpermissive AND x.polcmd='a'
+ AND x.polname='held_request_current_link' AND x.polroles=ARRAY['strata_direct_review_writer'::regrole::oid]
+ AND x.polqual IS NULL AND encode(sha256(convert_to(pg_get_expr(x.polwithcheck,x.polrelid,false),'UTF8')),'hex')=
+     '0ec3de8f2909d485cb72d900908d75eb98c8185b6c2e259f3e403acd9b71b096'))`;
+const linkSelected=()=>process.env.STRATA_DIRECT_HELD_LINK_SHA!==undefined;
 const controlled="private.strata_direct_run_gate_v2(uuid,jsonb,uuid,text,text)";
 
 // [relation, read, update, insert, lock only]. Wildcards preserve the reviewed
@@ -55,7 +93,7 @@ const policyColumns = [
   ["public.v13_production_observation","account_id,kind","","account_id,digest,id,kind,observed_at,payload",false],
 ] as const;
 export function heldColumns(role:"run"|"policy"){
-  return (role==="run"?directColumns:policyColumns).map(([rel,rd,upd,ins,lock])=>({
+  return (role==="run"?directColumns:linkSelected()?[...policyColumns,linkedColumn]:policyColumns).map(([rel,rd,upd,ins,lock])=>({
     rel,relation:rel,rd,upd,ins,lock_only:lock,
     writer:role==="run"?"strata_direct_review_writer":"strata_champion_policy_writer"
   }));
@@ -72,6 +110,9 @@ export function heldReleaseSelected(){
 // Do not accept an overload, an inherited grant or a second definer owner.
 export async function checkHeldGatePair(c:PoolClient){
   if(!heldReleaseSelected())return false;
+  const linked=linkSelected();
+  if(linked&&(process.env.STRATA_DIRECT_HELD_LINK_SHA!==process.env.RAILWAY_GIT_COMMIT_SHA||
+      process.env.STRATA_DIRECT_HELD_CASH_SHA!==process.env.RAILWAY_GIT_COMMIT_SHA))return false;
   const {rows}=await c.query(`WITH expected(signature,writer,source,arguments) AS (VALUES
     ('private.strata_held_cash_queue_v1(uuid,jsonb,uuid,text,jsonb)','strata_direct_review_writer','7147cc7aad17402eb5c772a1457f60c69d95a5e085098188ef5a1cbd8dd1c059',ARRAY['p_custody','p_binding','p_subject','p_account','p_input']),
     ($1::text,'strata_champion_policy_writer',$2::text,ARRAY['p_custody','p_binding','p_subject','p_account','p_input']),
@@ -113,7 +154,8 @@ export async function checkHeldGatePair(c:PoolClient){
    AND current_setting('session_replication_role')='origin' AND NOT pg_is_in_recovery()
    AND current_setting('server_version_num')::int/10000=17
    AND (SELECT count(*) FROM roles)=3 AND (SELECT count(DISTINCT oid) FROM gates)=3
-   AND (SELECT count(*) FROM expected_columns)=40
+   AND (SELECT count(*) FROM expected_columns)=${linked?41:40}
+   AND ${linked?linkedAcl:"to_regclass('private.strata_held_renewal_link_v1') IS NULL"}
    AND EXISTS(SELECT FROM pg_constraint k JOIN pg_class r ON k.conrelid=r.oid
     JOIN pg_namespace ns ON ns.oid=r.relnamespace
     WHERE ns.nspname='public' AND r.relname='v13_live_money_policy'
@@ -145,6 +187,6 @@ export async function checkHeldGatePair(c:PoolClient){
       OR (NOT e.lock_only AND e.upd<>'' AND EXISTS(SELECT FROM pg_policy z
         WHERE z.polrelid=e.relid AND z.polcmd IN ('w','*') AND NOT z.polpermissive
          AND (e.principal=ANY(z.polroles) OR 0::oid=ANY(z.polroles)) AND pg_get_expr(z.polwithcheck,z.polrelid)='false')))
-   AS paired`,[heldGate,heldSource,controlled,heldRunSource,JSON.stringify([...heldColumns("run"),...heldColumns("policy")])]);
+   AS paired`,[heldGate,linked?linkedSource:heldSource,controlled,heldRunSource,JSON.stringify([...heldColumns("run"),...heldColumns("policy")])]);
   return rows.length===1&&rows[0]?.paired===true;
 }
