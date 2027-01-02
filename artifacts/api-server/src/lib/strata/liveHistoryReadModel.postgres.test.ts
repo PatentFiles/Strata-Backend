@@ -858,3 +858,46 @@ test("latest stopped live run pins its owner, ignores failed ARM and spans repor
  assert.equal((await run()).latestLive,null);
  await assert.rejects(readHistorySessions(owner,{latestLive:"other"}),LiveHistoryRequestError);
 });
+
+test("GTB reports the offset BUY once, without adding a second flat trade",async()=>{
+ const {GTB_ID,GTB_HASH}=await import("../gtb/identity");
+ const identity=JSON.stringify({strategyId:GTB_ID,parameterHash:GTB_HASH,source:{bot_strategy_id:GTB_ID}});
+ const query=(suffix:string)=>readLiveHistory(owner,{period:"all",market:"KXBTC15M-GTB-"+suffix});
+ // qty, quantity netted on this purchase, fee on each leg, and price of the offset.
+ for(const [name,qty,matched,fee,price] of [
+   ["WIN",100,100,0,300000],["LOSS",100,100,10000,620000],
+   ["FLAT",100,100,0,610000],["PART",100,50,1000,300000],
+   ["OPEN",100,0,0,300000]
+ ] as const){
+  const market="KXBTC15M-GTB-"+name;
+  const net=matched*(1000000-390000-price)/100-fee-fee*matched/qty;
+  for(const [side,q,cost,credit,pnl] of [["YES",matched,390000,0,0],["NO",qty,price,matched*10000,net]] as const){
+   if(!q)continue;
+   const id=market+side;
+   await pool.query(`INSERT INTO public.v13_production_intent
+    (id,account_id,market,side,kind,state,terminal,created_at,filled_hundredths,exchange_order_id,decision,request,policy_hash)
+    VALUES($1,'account-a',$2,$3,'ENTRY','TERMINAL',true,clock_timestamp()-interval '1 second',$4,$1,$5::jsonb,'{}','policy-hash')`,
+    [id,market,side,q,identity]);
+   await pool.query("INSERT INTO public.v13_production_position VALUES($1,'account-a',$2,$3)",
+    [id,side==="YES"?0:qty-matched,side==="YES"?net:0]);
+   const gross=cost*q/100;
+   await pool.query(`INSERT INTO public.v13_production_event VALUES
+    ('account-a',$1,$1,'FILL',$2::jsonb,$3,$4,clock_timestamp()-interval '1 second')`,
+    [id,JSON.stringify({action:"BUY",priceMicros:cost,quantityHundredths:q,grossMicros:gross,feeMicros:fee}),credit-gross-fee,pnl]);
+  }
+  const page=await query(name);
+  assert.equal(page.summary.netPnlMicros,matched?String(net):null);
+  assert.equal(page.summary.feeMicros,String(fee*2));
+  assert.equal(page.summary.wins,Number(net>0));
+  assert.equal(page.summary.losses,Number(net<0));
+  assert.equal(page.summary.breakeven,Number(name==="FLAT"));
+  const closing=page.rows.find(r=>r.row_id==="intent:"+market+"NO")!;
+  assert.equal(closing.status,matched===qty?"FILLED_EXIT":"FILLED_OPEN");
+  assert.equal(closing.net_pnl_micros,matched?String(net):null);
+  const facts=closing.details as Record<string,unknown>;
+  assert.equal(facts.closedTradeNetPnlMicros,null);
+  assert.equal(facts.strategyParameterHash,GTB_HASH);
+  assert.equal(closing.strategy_version,null);
+  assert.equal((await readLiveHistory({subject:B,role:"STANDARD"},{period:"all",market})).rows.length,0);
+ }
+});
