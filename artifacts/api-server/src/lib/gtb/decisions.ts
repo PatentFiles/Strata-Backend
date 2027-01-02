@@ -7,7 +7,7 @@ import type {Observation} from "./feed";
 import {gtbPulse,type CycleResult} from "./pulse";
 
 export type DecisionTrace={
-  reason?:string; observation?:Observation; committedMicros?:string; proposedMicros?:string;
+  reason?:string; observation?:Observation; pricedAtMs?:number; committedMicros?:string; proposedMicros?:string;
   contracts?:number; replies?:("ACK"|"REJECTED"|"UNKNOWN")[];
 };
 const explain:Record<string,string>={
@@ -58,6 +58,10 @@ export function historyRow(owner:Owner,trace:DecisionTrace,result:CycleResult,at
     facts:{botId:GTB_ID,strategyId:GTB_ID,botParameterHash:GTB_HASH,allocation:"automatic",
       brti:obs?.brti,strike:obs?.strike,bookAtMs:t?.bookMs,sourceAtMs:t?.sourceMs,
       fairYesPpm:t?.fairYes,uncertaintyPpm:t?.uncertainty,yesBidMicros:t?.yesBid,noBidMicros:t?.noBid,
+      // Preserve the inputs needed to distinguish sub-contract sizing from
+      // a thin book, adverse price moves and late decisions in offline reviews.
+      yesDepth:t?.yesDepth,noDepth:t?.noDepth,adverseYesMicros:t?.adverseYes,
+      closeMs:t?.closeMs,pricedAtMs:trace.pricedAtMs,observedSamples:obs?.observedSamples,
       moveBps:t?.moveBps,committedMicros:trace.committedMicros,proposedMicros:trace.proposedMicros,
       contractsPerLeg:trace.contracts,acknowledgements:trace.replies?.filter(r=>r==="ACK").length}
   };
