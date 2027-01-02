@@ -8,7 +8,7 @@ import {issueSql,previewSql} from './stopped-signer-operator.mjs';
 function check(ok){if(!ok)throw Error('stopped_prepare_source_drift')}
 for(const [file,pin] of [
  ['stopped-signer-operator.mjs','fb58da17c43ee434fa52dc4b8c7c0e8c5cbc17ae0ecff3406dd26a51d390904c'],
- ['stopped-signer-plan.mjs','7c03c83d41c365998f9c1044dac80a2e772bc25e5dfcc47d76f4dfce7f962721'],
+ ['stopped-signer-plan.mjs','76f4d1f0d1e31b2a30244a7da212fa1beecf7ef74f215cb6e6f51da0b6e69c98'],
 ])check(createHash('sha256').update(readFileSync(new URL(file,import.meta.url))).digest('hex')===pin);
 function split(text,at){
  const pair=text.split(at);

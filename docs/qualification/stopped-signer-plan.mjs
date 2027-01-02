@@ -161,24 +161,61 @@ EXISTS (
 /* end stopped consent */`;
 }
 
+// Only the managed stopped signer may recognize a terminal peer. The older
+// observer keeps its original all-released rule. Reuse the held installer's
+// complete, pinned idle checks (including economic discharge), never just a
+// state label. The separate target predicate still demands a released lease.
+const allReleased=`NOT EXISTS(SELECT FROM private.kalshi_account_worker_lease
+    WHERE state IS DISTINCT FROM 'released' OR arm_requested IS DISTINCT FROM false OR account_kill IS DISTINCT FROM false)`;
+const held=pin('held-cash-candidate/heldTarget.fragment.sql','c154fccbae81177d6701f6eff308bb0dc3d0cbb7bcb5363a98bcc0694f90c21d');
+const idle=held.split('FROM (select clock_timestamp() as checked, ')[1]?.split(') readiness)')[0];
+check(idle?.startsWith('NOT EXISTS (SELECT FROM private.kalshi_account_worker_lease') &&
+ idle.endsWith(' AS withdrawals_idle')&&!idle.includes(';'));
+const terminalPeers=`(
+  (SELECT workers_idle AND starts_idle AND capital_idle AND intents_idle
+       AND protective_idle AND withdrawals_idle FROM (SELECT ${idle}) ready) IS TRUE
+  AND NOT EXISTS(SELECT FROM public.v13_production_account f
+    WHERE f.execution_enabled IS DISTINCT FROM false OR f.kill_switch IS DISTINCT FROM true)
+  AND NOT EXISTS(SELECT FROM private.kalshi_account_worker_lease l
+    LEFT JOIN public.v13_production_account f ON f.id=l.execution_account_id AND f.owner_user_id=l.owner_user_id
+    WHERE f.id IS NULL OR l.fencing_token IS NULL OR l.fencing_token<=0
+      OR l.released_at IS NULL OR NOT isfinite(l.released_at) OR l.released_at>statement_timestamp()
+      OR (l.state='killed' AND (f.id=a.id OR f.owner_user_id=a.owner_user_id)))
+  AND NOT EXISTS(SELECT FROM private.kalshi_owner_topups WHERE state='active')
+  AND NOT EXISTS(SELECT FROM private.kalshi_owner_shard_allocations WHERE state IN ('prepared','attempted','uncertain'))
+  AND NOT EXISTS(SELECT FROM private.kalshi_owner_pilot_transfers WHERE state IN ('prepared','attempted','uncertain'))
+)`;
+const stoppedFleet=`(${allReleased} OR ${terminalPeers})`;
+
+// Bind every lease, including the target, and the full independent account
+// roster even when a disabled account has never acquired a lease. A missing,
+// replaced or restored row changes the scope. No peer identifiers leave SQL.
+// The target account itself has its own before and expected-after projection.
+const roster=sqlHash(`jsonb_build_array('STOPPED_ROSTER_V1',
+ (SELECT jsonb_agg(jsonb_build_array(f.tableoid::text,f.xmin::text,f.ctid::text,to_jsonb(f)) ORDER BY f.id)
+  FROM public.v13_production_account f WHERE f.id<>a.id),
+ (SELECT jsonb_agg(jsonb_build_array(l.tableoid::text,l.xmin::text,l.ctid::text,to_jsonb(l)) ORDER BY l.execution_account_id)
+  FROM private.kalshi_account_worker_lease l))`);
+
 function inventory(p){
  const raw=fragment('inventory');
  // Retain the original credential, policy, flatness, role and expiry checks.
  const parts=raw.split('${relations}');
- check(parts.length===2);
- const predicates=parts[1].replace('${renewalTerms}',()=>linkedTerms(p))
+ check(parts.length===2 && parts[1].split(allReleased).length===2);
+ const predicates=parts[1].replace(allReleased,()=>stoppedFleet)
+   .replace('${renewalTerms}',()=>linkedTerms(p))
    .replace(/\$\{digestSql\('([^']+)'\)\}/g,(_,s)=>sqlHash(s))
    .replace('$1::uuid',"'"+p.old+"'::uuid").replace('$2::timestamptz',"'"+p.expired+"'::timestamptz")
    .replace('$3',"'"+p.previous+"'");
  check(!predicates.includes('${')&&!/\$[0-9]/.test(predicates));
  const scope=`jsonb_build_array(to_jsonb(a),a.xmin::text,a.ctid::text,w.xmin::text,w.ctid::text,p.xmin::text,
  st.xmin::text,cr.xmin::text,c.xmin::text,e.xmin::text,v.xmin::text,fa.xmin::text,pc.xmin::text,
- u.email_confirmed_at,u.banned_until,to_jsonb(c),${protectedRows},${history})`;
+ u.email_confirmed_at,u.banned_until,to_jsonb(c),${protectedRows},${history},${roster})`;
  const expected="to_jsonb(a)||jsonb_build_object('execution_enabled',false,'kill_switch',true,'owner_control_epoch',a.owner_control_epoch+1,'revision',a.revision+1)";
  return `SELECT a.id AS account,a.owner_user_id AS owner_id,a.owner_control_epoch AS epoch,p.policy_hash AS policy,
  st.revision AS stake_revision,st.configured_stake_cents AS stake_cents,
  a.execution_enabled AS prior_enabled,a.kill_switch AS prior_kill,${sqlHash(scope)} AS scope,
- ${sqlHash(protectedRows)} AS preserved,${sqlHash(expected)} AS expected
+ ${sqlHash(protectedRows)} AS preserved,${sqlHash(expected)} AS expected,${roster} AS roster
  ${relations}${predicates}`;
 }
 
@@ -274,6 +311,7 @@ export function planSql(input){
       AND s.owner_id=q.owner_id AND s.epoch=q.epoch AND s.policy=q.policy
       AND s.stake_revision=q.stake_revision AND s.stake_cents=q.stake_cents
      WHERE ${match} AND ${now}-q.created_ms BETWEEN 0 AND 5000 AND k.claimed_ms<=${now};
+   PERFORM set_config('strata.stopped_roster',candidate.roster,true);
    INSERT INTO private.stopped_signer_consumed_v1(nonce,account_projection,preserved)
      VALUES ('${nonce}',candidate.expected,candidate.preserved);
    UPDATE public.v13_production_account
@@ -286,6 +324,10 @@ export function planSql(input){
  SET CONSTRAINTS ALL IMMEDIATE;
  DO $final$ DECLARE started bigint; BEGIN
    SELECT r."createdMs"::bigint INTO STRICT started FROM (${confirmed}) r;
+   IF NOT EXISTS(SELECT FROM public.v13_production_account a WHERE a.id='${account}'
+       AND ${roster}=current_setting('strata.stopped_roster')
+       AND ${stoppedFleet})
+   THEN RAISE EXCEPTION 'stopped_roster_changed'; END IF;
    IF (${now}-started BETWEEN 0 AND 5000) IS NOT TRUE THEN RAISE EXCEPTION 'signed_scope_expired'; END IF;
  END $final$;
  COMMIT;`;

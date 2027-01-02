@@ -11,8 +11,10 @@ profile, perform a renewal on boot, or approve new economic terms.
   to its own manifest. Do not substitute the API bundle digest.
 * Follow [the enrollment checks](stopped-signer.md). Verify the two existing
   evidence migrations and restricted login in place. Exclude concurrent
-  starts and promotions and verify stopped, released and signed flat
-  accounts. Do not replace the serving API if any account needs recovery.
+  starts and promotions. Verify the target is released and the fleet
+  stopped and signed flat. Keep unrelated terminal kills in place under
+  the [terminal peer checks](stopped-signer.md#terminal-peer-checks).
+  Do not replace the serving API if any account needs recovery.
 * Use the existing Champion service only, in one coordinated maintenance
   window. Confirm one replica, no automatic restart, no routed handoff and
   no serialized session profile. If these prerequisites do not hold, stop.
