@@ -1,3 +1,4 @@
+import './ethBudget.test';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { secp256k1 } from '@noble/curves/secp256k1';

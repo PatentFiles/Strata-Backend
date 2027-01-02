@@ -96,3 +96,16 @@ export async function reserveBuy(pool:Pool,s:Scope,op:{id:string;strategy:Method
     return {created:true};
   });
 }
+
+export function basketState(pool:Pool,s:Scope){
+  return scoped(pool,s,async(db,[owner])=>{
+    // Read the durable stops and all outstanding reservations. A failed
+    // database read must never fall back to a clean in-memory owner.
+    const state=await db.query(`SELECT
+      COALESCE((SELECT state FROM private.strata_crypto_control_v1 WHERE owner_user_id=$1),'DISARMED') AS control,
+      COALESCE((SELECT sum(amount_wei) FROM private.strata_crypto_reservation_v1 WHERE owner_user_id=$1 AND released_at IS NULL),0)::text AS reserved`,[owner]);
+    const {control,reserved}=state.rows[0];
+    check(['DISARMED','ARMED','STARTED','KILLED','STOPPED'].includes(control),'balance_unavailable');
+    return {reserved:BigInt(reserved),control:String(control)};
+  });
+}
