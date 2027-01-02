@@ -1,4 +1,5 @@
 import {pool,type Pool} from "@workspace/db";
+import {GTB_ID} from '../gtb/identity';
 import {attributeHistoryPage} from './historyBotAttribution';
 import {resolveHistorySession} from './historySessions';
 import {V13_CHAMPION_PARAMETER_HASH,V13_CHAMPION_PARAMETER_SET} from '@workspace/v13-strategy';
@@ -111,6 +112,8 @@ WITH accounts AS MATERIALIZED (
  AND ($3::text IS NULL OR a.id=$3)
 ), intents AS MATERIALIZED (
  SELECT i.*,a.display_name,a.owner_user_id,
+  (i.kind='ENTRY' AND i.decision->>'strategyId'='${GTB_ID}'
+    AND i.decision#>>'{source,bot_strategy_id}'='${GTB_ID}') IS TRUE AS gtb_entry,
   CASE WHEN i.kind='EXIT' THEN i.decision->'ownedEvaluation'->'source'
     ELSE i.decision->'source' END AS history_source
  FROM public.v13_production_intent i JOIN accounts a ON a.id=i.account_id
@@ -140,6 +143,9 @@ WITH accounts AS MATERIALIZED (
    CASE
     WHEN i.state='BLOCKED' THEN 'BLOCKED'
     WHEN i.state='UNKNOWN' OR (i.state='DISPATCHED' AND i.exchange_order_id IS NULL) THEN 'SUBMISSION_UNCERTAIN'
+    -- A buy used entirely to offset a GTB position is a closing fill.
+    -- The original position already carries the pair's win, loss or flat.
+    WHEN offset_buy.complete THEN 'FILLED_EXIT'
     WHEN i.kind='ENTRY' AND i.filled_hundredths>0 AND i.terminal AND pos.id IS NOT NULL AND pos.quantity_hundredths=0
       THEN CASE WHEN pos.realized_pnl_micros=0 THEN 'BREAKEVEN'
         WHEN EXISTS (SELECT 1 FROM public.v13_production_event s WHERE s.account_id=i.account_id AND s.intent_id=i.id AND s.kind='SETTLEMENT')
@@ -156,7 +162,8 @@ WITH accounts AS MATERIALIZED (
    CASE WHEN obs.reason ~ '^[a-z][a-z0-9_]{0,127}$' THEN obs.reason
     WHEN no_send.reason IS NOT NULL THEN 'protective_exit_'||no_send.reason
     WHEN i.state='BLOCKED' THEN 'ledger_blocked_reason_unrecorded' ELSE NULL END AS reason_code,
-   CASE WHEN no_send.reason IS NOT NULL THEN
+   CASE WHEN offset_buy.complete THEN 'GTB bought the opposite side to close existing contracts. Net event P&L includes the matched pair once.'
+     WHEN no_send.reason IS NOT NULL THEN
      'Exit was not sent. '||CASE no_send.reason
        WHEN 'final_evidence_expired' THEN 'Required evidence expired before transmission; a new observation is required.'
        WHEN 'final_fence_no_exact_row_before_commit' THEN 'The final locked account/order checks no longer matched. The original order was not transmitted.'
@@ -213,7 +220,7 @@ WITH accounts AS MATERIALIZED (
          'Original refusal: the pre-send account/position marker could not be verified. '
        ELSE '' END||'The position remains open until a verified exit fill or settlement.'
      ELSE COALESCE(i.decision->'source'->>'reason',i.decision->'ownedEvaluation'->'decision'->>'reason') END AS reason_detail,
-   CASE WHEN i.decision->>'strategyId'='strike-quantitative-v4' THEN i.decision->>'version'
+   CASE WHEN i.gtb_entry OR i.decision->>'strategyId'='strike-quantitative-v4' THEN i.decision->>'version'
      ELSE COALESCE(i.decision->'policy'->>'strategyVersion',pol.strategy_version) END AS strategy_version,
    'LEDGER_INTENT'::text AS record_type,
    CASE WHEN i.exchange_order_id IS NOT NULL THEN 1 ELSE 0 END AS submitted_orders,
@@ -233,7 +240,7 @@ WITH accounts AS MATERIALIZED (
       WHEN parent.decision->'source'->>'bot_strategy_id' IS NOT NULL THEN 'parent_entry'
       WHEN ${recordedBotSql("(parent.decision->'source')")} IS NOT NULL THEN 'parent_entry_parameters' END,
     'policyHash',i.policy_hash,'policyRevision',pol.version,
-    'strategyParameterHash',CASE WHEN i.decision->>'strategyId'='strike-quantitative-v4'
+    'strategyParameterHash',CASE WHEN i.gtb_entry OR i.decision->>'strategyId'='strike-quantitative-v4'
       THEN i.decision->>'parameterHash' ELSE pol.strategy_parameter_hash END,
     'quotedEntryOffer',i.decision->'source'->>'entry_offer','orderLimitMicros',i.request->>'limitMicros',
     'evaluationAt',i.history_source->>'evaluated_at',
@@ -252,10 +259,10 @@ WITH accounts AS MATERIALIZED (
     'entryFillPriceMicros',ev.buy_price::text,'exitFillPriceMicros',CASE WHEN i.kind='ENTRY' THEN linked.sell_price::text ELSE ev.sell_price::text END,
     'entryAt',ev.first_buy,'exitAt',CASE WHEN i.kind='ENTRY' THEN linked.last_exit ELSE ev.last_exit END,'settledAt',ev.last_settlement,
     'entryFeesMicros',ev.buy_fees::text,'exitFeesMicros',CASE WHEN i.kind='ENTRY' THEN linked.exit_fees::text ELSE ev.exit_fees::text END,
-    'closedTradeNetPnlMicros',CASE WHEN i.kind='ENTRY' AND pos.quantity_hundredths=0 AND i.filled_hundredths>0 AND i.terminal THEN pos.realized_pnl_micros::text ELSE NULL END,
-    'closedTradeGrossPnlMicros',CASE WHEN i.kind='ENTRY' AND pos.quantity_hundredths=0 AND i.filled_hundredths>0 AND i.terminal
+    'closedTradeNetPnlMicros',CASE WHEN i.kind='ENTRY' AND NOT offset_buy.complete AND pos.quantity_hundredths=0 AND i.filled_hundredths>0 AND i.terminal THEN pos.realized_pnl_micros::text ELSE NULL END,
+    'closedTradeGrossPnlMicros',CASE WHEN i.kind='ENTRY' AND NOT offset_buy.complete AND pos.quantity_hundredths=0 AND i.filled_hundredths>0 AND i.terminal
      AND linked.net_pnl=pos.realized_pnl_micros AND linked.fees IS NOT NULL THEN (pos.realized_pnl_micros+linked.fees)::text ELSE NULL END,
-    'closedTradeTotalFeesMicros',CASE WHEN i.kind='ENTRY' AND pos.quantity_hundredths=0 AND i.filled_hundredths>0 AND i.terminal
+    'closedTradeTotalFeesMicros',CASE WHEN i.kind='ENTRY' AND NOT offset_buy.complete AND pos.quantity_hundredths=0 AND i.filled_hundredths>0 AND i.terminal
      AND linked.net_pnl=pos.realized_pnl_micros THEN linked.fees::text ELSE NULL END,
     'linkedExitEvents',COALESCE(linked.exit_events,'[]'::jsonb),
     'financialEvents',COALESCE(ev.events,'[]'::jsonb),'reasonObservationId',obs.id
@@ -350,7 +357,12 @@ WITH accounts AS MATERIALIZED (
  ) post ON true
  LEFT JOIN LATERAL (
   SELECT count(*) FILTER(WHERE e.kind='FILL') AS fill_count,
-   sum(e.pnl_micros) FILTER(WHERE e.kind='SETTLEMENT' OR (e.kind='FILL' AND e.payload->>'action'='SELL')) AS net_pnl,
+   -- GTB books realized P&L on the matching BUY. A plain opening BUY
+   -- has no realized event. Keep genuine zero-profit matches visible.
+   sum(e.pnl_micros) FILTER(WHERE e.kind='SETTLEMENT' OR (e.kind='FILL' AND e.payload->>'action'='SELL')
+     OR (i.gtb_entry AND e.kind='FILL' AND e.payload->>'action'='BUY'
+       AND (e.pnl_micros<>0 OR matched.released>0))) AS net_pnl,
+   sum(matched.released) AS matched_micros,
    CASE WHEN bool_and(COALESCE(e.payload->>'feeMicros','') ~ '^\\d+$') THEN sum((e.payload->>'feeMicros')::numeric) END AS fees,
    sum(CASE WHEN e.payload->>'grossMicros' ~ '^\\d+$' THEN (e.payload->>'grossMicros')::numeric END) FILTER(WHERE e.kind='FILL' AND e.payload->>'action'='BUY') AS buy_gross,
    sum(CASE WHEN e.payload->>'priceMicros' ~ '^\\d+$' AND e.payload->>'quantityHundredths' ~ '^\\d+$' THEN (e.payload->>'priceMicros')::numeric*(e.payload->>'quantityHundredths')::numeric END) FILTER(WHERE e.kind='FILL' AND e.payload->>'action'='BUY')/
@@ -367,8 +379,21 @@ WITH accounts AS MATERIALIZED (
     'grossMicros',e.payload->>'grossMicros','feeMicros',e.payload->>'feeMicros','payoutMicros',e.payload->>'payoutMicros',
     'cashDeltaMicros',e.cash_delta_micros::text,'pnlMicros',e.pnl_micros::text)
     ORDER BY e.occurred_at,e.event_id) AS events
-  FROM public.v13_production_event e WHERE e.account_id=i.account_id AND e.intent_id=i.id
+  FROM public.v13_production_event e
+  CROSS JOIN LATERAL (
+   -- netGtbFill credits exactly $1 per matched contract. Add back the
+   -- recorded gross debit and fee to recover that credit, including fractions.
+   SELECT CASE WHEN i.gtb_entry AND e.kind='FILL' AND e.payload->>'action'='BUY'
+     AND e.payload->>'grossMicros' ~ '^[0-9]{1,20}$' AND e.payload->>'feeMicros' ~ '^[0-9]{1,20}$'
+     THEN e.cash_delta_micros+(e.payload->>'grossMicros')::numeric+(e.payload->>'feeMicros')::numeric END AS released
+  ) matched
+  WHERE e.account_id=i.account_id AND e.intent_id=i.id
  ) ev ON true
+ CROSS JOIN LATERAL (
+  SELECT (i.gtb_entry AND i.terminal AND i.filled_hundredths>0 AND pos.quantity_hundredths=0
+    AND pos.realized_pnl_micros=0 AND ev.last_settlement IS NULL
+    AND ev.matched_micros=i.filled_hundredths::numeric*10000) IS TRUE AS complete
+ ) offset_buy
  LEFT JOIN LATERAL (
   -- Position P&L includes child exit fills and settlement on the parent.
   -- Aggregate linked fees for display only. The summary above counts each

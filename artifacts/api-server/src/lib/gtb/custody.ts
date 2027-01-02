@@ -162,7 +162,9 @@ export class GtbCustody {
       trace.committedMicros=String(inv.netCost);
       if(room<=0n||cash<=0n)return wait("gtb_risk");
       const budget={stake:s.stake,cash,portfolioRoom:room,spent:inv.netCost};
-      const now=Date.now(),orders=automatic(t,inv,budget,now,trace);
+      const now=Date.now();
+      trace.pricedAtMs=now;
+      const orders=automatic(t,inv,budget,now,trace);
       if(!orders.length)return [];
       const bound=risk({...inv,pending:orders},budget);
       check(bound.within&&bound.reserve+inv.netCost<=s.stake,"gtb_risk_changed");

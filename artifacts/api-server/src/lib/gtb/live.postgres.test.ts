@@ -179,13 +179,16 @@ test("atomic pair, racing starts, lost acknowledgement and ARM history replay - 
     reason_detail text,market_ticker text,direction text,signal text,direct_source_id text,policy_hash text,
     policy_revision integer,configured_stake_cents integer,allocation_preset text,strategy_version text,
     strategy_parameter_hash text,facts jsonb not null,recorded_at timestamptz default clock_timestamp())`);
-  const note={reason:"gtb_size_below_one",observation:{tape:tape(now),brti:49999,strike:50000,observedSamples:121}};
+  const note={reason:"gtb_size_below_one",pricedAtMs:now,observation:{tape:tape(now),brti:49999,strike:50000,observedSamples:121}};
   const row=historyRow({...ctx,stake:5000000n},note,decision(note),now);
   assert.equal(await writeLiveDecisionBatch(db,[row]),1);
   assert.equal(await writeLiveDecisionBatch(db,[row]),0);
   assert.equal(await writeLiveDecisionBatch(db,[{...row,id:randomUUID(),owner_user_id:randomUUID()}]),0);
   const observations=(await q("SELECT * FROM private.strata_live_decision_log_v1 WHERE execution_account_id=$1",[accountId])).rows;
   assert.equal(observations.length,1);assert.equal(observations[0].facts.botId,GTB_ID);
+  const observed=observations[0].facts,frame=note.observation.tape;
+  assert.deepEqual([observed.yesDepth,observed.noDepth,observed.adverseYesMicros,observed.closeMs,observed.pricedAtMs,observed.observedSamples],
+    [frame.yesDepth,frame.noDepth,frame.adverseYes,frame.closeMs,now,121]);
   assert.equal(observations[0].market_ticker,market);assert.equal(observations[0].configured_stake_cents,500);
   assert.equal(observations[0].outcome,"PASS");assert.equal(observations[0].stage,"OBSERVATION");
   const requestId=randomUUID();
