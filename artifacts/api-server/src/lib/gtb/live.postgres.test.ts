@@ -16,6 +16,7 @@ import {ownerArmBotBinding} from "../strata/ownerArmBotBinding";
 import {verifiedBotChoice} from "../strategies/ownerBotCatalog";
 import {createBotRuntimeRouter} from "../strata/botRuntimeRouting";
 import {gtbReply} from "./venue";
+import {finalReleaseHistory,finalReleaseSnapshot} from "../strata/inAppProtectiveRelease";
 import {createGtbSession} from "./session";
 import {withOwnerArmFence} from "../strata/ownerArmContext";
 import {stopStrikeLiveBrtiSampler} from "../strike/v4/liveBrtiBuffer";
@@ -144,7 +145,8 @@ test("GTB status ignores STRIKE, isolates leases, expires stalled cycles and ret
 });
 
 // Disposable loopback database only. The test never constructs a live signer.
-test("atomic pair, racing starts, lost acknowledgement, netting, settlement and replay",
+for(const scenario of ["netted","canceled","refused"] as const)
+test("atomic pair, racing starts, lost acknowledgement and ARM history replay - "+scenario,
  {skip:process.env.GTB_LOCAL_POSTGRES_TEST!=="1"},async()=>{
  const db=new Pool({host:"127.0.0.1",port:55921,user:"gtb_local",database:"gtb_automatic_local",
    ssl:false,max:5,connectionTimeoutMillis:2000});
@@ -232,7 +234,9 @@ test("atomic pair, racing starts, lost acknowledgement, netting, settlement and 
       assert.throws(()=>consumeGtbPermit(port,{...wire},expiry),/gtb_missing_dispatch_permit/);
       consumeGtbPermit(port,wire,expiry);
       assert.throws(()=>consumeGtbPermit(port,wire,expiry),/gtb_missing_dispatch_permit/);
-      sends++;if(wire.side==="YES")throw Error("timeout");return {kind:"ACK",id:"order-NO"};},
+      sends++;
+      if(scenario==="refused"&&wire.side==="YES")return {kind:"REJECTED"};
+      if(wire.side==="YES")throw Error("timeout");return {kind:"ACK",id:"order-NO"};},
     cancel:async()=>{cancels++;}};
   const c=new GtbCustody(db,ctx,()=>false);
   const meta={at:now,feeType:"quadratic" as const,multiplier:1 as const,priceGrid:"tapered_deci_cent",market};
@@ -261,12 +265,57 @@ test("atomic pair, racing starts, lost acknowledgement, netting, settlement and 
      clientOrderId:o.request.clientOrderId,quantityHundredths:o.filledHundredths,priceMicros:400000,
      grossMicros:String(Number(o.filledHundredths)*4000),feeMicros:"100",occurredAtMs:now-1})),
    cashMicros:"49799800"};
+  async function verifyRenewal(signed:Snapshot){
+    const first=await finalReleaseHistory(db,accountId,ownerId,false);
+    assert.equal(first.mode,"retained");
+    finalReleaseSnapshot(first,signed);
+    const client=await db.connect();
+    try{
+      await client.query("BEGIN");
+      const locked=await finalReleaseHistory(client,accountId,ownerId,true);
+      assert.equal(locked.reconciliationDigest,first.reconciliationDigest);
+      finalReleaseSnapshot(locked,signed);
+      // Simulate a changed source in the disposable DB. A valid signed order
+      // alone must not override a broken original authorization.
+      await client.query(`UPDATE private.strata_gtb_source
+        SET evidence=jsonb_set(evidence,'{expiresMs}','0') WHERE account_id=$1`,[accountId]);
+      await assert.rejects(finalReleaseHistory(client,accountId,ownerId,true),/owner_renewal_reconciled_history_unverified/);
+    }finally{await client.query("ROLLBACK");client.release();}
+    await assert.rejects(finalReleaseHistory(db,accountId,randomUUID(),false));
+    const wrong=structuredClone(signed);wrong.orders[0]!.orderId="unrelated";
+    assert.throws(()=>finalReleaseSnapshot(first,wrong));
+    const changed=structuredClone(signed);changed.orders[0]!.request.limitMicros+=10000;
+    assert.throws(()=>finalReleaseSnapshot(first,changed));
+    const missing=structuredClone(signed);missing.orders.pop();
+    assert.throws(()=>finalReleaseSnapshot(first,missing));
+    const open=structuredClone(signed);open.orders[0]!.terminal=false;
+    assert.throws(()=>finalReleaseSnapshot(first,open));
+    const duplicate=structuredClone(signed);duplicate.orders.push(duplicate.orders[0]!);
+    assert.throws(()=>finalReleaseSnapshot(first,duplicate));
+    const incomplete=structuredClone(signed);incomplete.complete=false;
+    assert.throws(()=>finalReleaseSnapshot(first,incomplete));
+    assert.equal(sends,2);
+  }
+  if(scenario!=="netted"){
+    const empty={...snapshot,positions:[],fills:[],cashMicros:"50000000",
+      orders:orders.filter(o=>scenario==="canceled"||o.request.side==="NO").map(o=>({...o,filledHundredths:"0"}))};
+    await assert.rejects(finalReleaseHistory(db,accountId,ownerId,false));
+    await restarted.reconcile(empty);
+    await verifyRenewal(empty);
+    assert.equal((await c.ledger.readAccount()).reserved_micros,"0");
+    if(scenario==="refused"){
+      const history=await finalReleaseHistory(db,accountId,ownerId,false);
+      assert.throws(()=>finalReleaseSnapshot(history,{...empty,orders:orders.map(o=>({...o,filledHundredths:"0"}))}));
+    }
+    return;
+  }
   await restarted.reconcile(snapshot);
   await restarted.reconcile(snapshot);
   assert.equal((await q(unresolvedGtbOrdersSql(),[accountId])).rowCount,0);
   const settled={...snapshot,positions:[],cashMicros:"50799800",settlements:[{market,id:"event-"+market,
     side:"YES" as const,result:"YES" as const,feeMicros:"0",occurredAtMs:now,payoutMicros:"1000000",quantityHundredths:"100"}]};
   await restarted.reconcile(settled);await restarted.reconcile(settled);
+  await verifyRenewal(settled);
   const a=await c.ledger.readAccount();
   assert.equal(a.cash_micros,"50799800");assert.equal(a.reserved_micros,"0");assert.equal(a.blocked_reason,null);
   assert.equal((await q("SELECT count(*) n FROM public.v13_production_event WHERE account_id=$1",[accountId])).rows[0].n,"3");

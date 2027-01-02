@@ -25,6 +25,10 @@ ALTER TABLE public.v13_production_event ADD PRIMARY KEY(account_id,event_id);
 ALTER TABLE public.v13_production_position ADD PRIMARY KEY(id);
 ALTER TABLE private.strata_owner_bot_selection ADD UNIQUE(execution_account_id),ADD CONSTRAINT strata_owner_bot_selection_bot_id_check CHECK (((bot_id = ANY (ARRAY['v13-champion-2-c52-confirm53'::text, 'warren-buffett-delayed-cross-v1'::text, 'strike-quantitative-v4'::text])) OR (bot_id = ANY (ARRAY['strike-quantitative-v5-data'::text, 'strike-quantitative-v5'::text])) OR (bot_id = 'strike-quantitative-v5-trial'::text) OR (bot_id = 'strike-fixed-reversal-ten'::text)));
 CREATE TABLE private.strata_emergency_exit_reservations(execution_account_id text, state text,client_order_id text);
+ALTER TABLE private.strata_emergency_exit_reservations ADD COLUMN reservation_id uuid,
+ ADD FOREIGN KEY(execution_account_id) REFERENCES public.v13_production_account(id);
+CREATE TABLE private.strata_protective_exit_reconciliations(
+ execution_account_id text REFERENCES public.v13_production_account(id),reservation_id uuid);
 CREATE TABLE private.strata_owner_cash_flow_receipt(execution_account_id text,owner_user_id uuid,delta_micros bigint);
 CREATE TABLE private.kalshi_owner_topups(execution_account_id text,owner_user_id uuid,state text);
 GRANT USAGE ON SCHEMA private TO strata_api_runtime;

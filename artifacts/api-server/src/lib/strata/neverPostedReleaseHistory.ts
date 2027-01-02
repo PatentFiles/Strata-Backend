@@ -1,3 +1,4 @@
+import {readGtbRenewalProofs} from '../gtb/renewalHistory';
 import {readHeldIntents} from './heldIntentSnapshot';
 import {readStrikeZeroSources,type StrikeZeroSource} from './strikeZeroFillHistory';
 import {reviewedDecemberOrders,type ReviewedZero,readRetainedZeroFillOrders,type RetainedZeroFillOrder} from './retainedZeroFillOrderEvidence';
@@ -64,6 +65,17 @@ export async function readNeverPostedReleaseHistory(db:Query,accountId:string,lo
   FROM public.v13_production_observation WHERE account_id=$1
   AND kind IN ('PROVEN_NOT_POSTED','POST_ATTEMPT','POST_UNCERTAIN'${diagnostic?",'CANCEL_ATTEMPT'":''}) AND payload->>'id'=ANY($2::text[])
   ORDER BY id LIMIT 3001`,[accountId,ids])).rows;
+ // A GTB refusal is a distinct immutable receipt. An unknown submission
+ // cannot be inferred from the absence of an exchange order.
+ const gtbBlocked=candidates.filter(i=>i.gtb_source_id!=null);
+ if(gtbBlocked.length){
+  if(!diagnostic?.expiredExitOwnerId)throw Error('release_never_posted_evidence_invalid_or_contradictory');
+  await readGtbRenewalProofs(db,gtbBlocked,accountId,diagnostic.expiredExitOwnerId);
+  const additional=await db.query(`SELECT id,account_id,kind,payload,digest,observed_at,xmin::text AS row_revision
+    FROM public.v13_production_observation WHERE account_id=$1 AND kind='GTB_NO_ORDER'
+    AND payload->>'id'=ANY($2::text[]) ORDER BY id LIMIT 1001`,[accountId,gtbBlocked.map(i=>i.id)]);
+  observations.push(...additional.rows);
+ }
  if(observations.length>3000)throw Error('release_history_bound_exceeded');
  const events=batch?.events??(await db.query(`SELECT 1 AS present FROM public.v13_production_event
   WHERE account_id=$1 AND intent_id=ANY($2::text[]) LIMIT 1`,[accountId,ids])).rows;
@@ -89,6 +101,20 @@ export async function readNeverPostedReleaseHistory(db:Query,accountId:string,lo
   const r=json(i.request) as Row,d=json(i.decision);
   const matches=observations.filter(o=>{const p=json(o.payload);return object(p)&&p.id===i.id;});
   const receipt=matches[0],payload=receipt?json(receipt.payload):null;
+  if(i.gtb_source_id!=null){
+   const rejected=receipt?.kind==='GTB_NO_ORDER'&&i.dispatch_at!=null&&object(payload)&&
+     (payload.reason==='NEVER_SENT'||payload.reason==='VENUE_REJECTED');
+   const expired=receipt?.kind==='PROVEN_NOT_POSTED'&&i.dispatch_at===null&&object(payload)&&
+     payload.reason==='production_prepared_entry_expired'&&object(d)&&object(d.source)&&object(d.policy)&&
+     payload.sourceAtMs===Date.parse(String(d.source.evaluated_at))&&payload.maxQuoteAgeMs===d.policy.maxQuoteAgeMs&&
+     Number.isSafeInteger(payload.evidenceObservedAtMs)&&Number(payload.evidenceObservedAtMs)>Number(payload.sourceAtMs)+Number(payload.maxQuoteAgeMs);
+   if(i.exchange_order_id!==null||!zero(i.filled_hundredths)||i.cancel_attempted!==false||
+      matches.length!==1||!receipt||receipt.account_id!==accountId||receipt.digest!==digest(payload)||(!rejected&&!expired))
+     throw Error('release_never_posted_evidence_invalid_or_contradictory');
+   neverPosted.push({intentId:String(i.id),clientOrderId:String(i.client_order_id),requestDigest:digest(r),
+    capabilityDigest:String(i.capability_digest),observationId:String(receipt.id),observationDigest:String(receipt.digest)});
+   continue;
+  }
   if(isStrikeExitNoSendCandidate(i)){
    const proof=validateStrikeExitNoSend(i,rows,matches,markers,localNoSends,accountId,diagnostic!.expiredExitOwnerId);
    neverPosted.push({intentId:String(i.id),clientOrderId:String(i.client_order_id),requestDigest:digest(r),
