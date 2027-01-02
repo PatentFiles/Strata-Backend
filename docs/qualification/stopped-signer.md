@@ -9,8 +9,10 @@ remains read-only and cannot trigger renewal.
 ## Enroll a stopped release
 
 1. Verify the approved commit on main, the independently deployed owner issuer
-   revision and source digest, the held policy, released leases and empty
-   reservations. Keep all three execution flags false. Run the rollback fixture
+   revision and source digest, the held policy, released target lease and
+   empty reservations. Verify all other leases are released or meet the
+   [terminal peer checks](#terminal-peer-checks). Keep all three execution
+   flags false. Run the rollback fixture
    on disposable PG17 and check the results before applying
    `stopped-signer.review.sql` and then `stopped-prepare.review.sql` as separate managed migrations. Skip an already installed migration only after confirming its tables, roles, policies and triggers. These migrations install
    only the evidence channel. It requires the existing, authorized API login
@@ -27,6 +29,34 @@ remains read-only and cannot trigger renewal.
    The authenticated database role and the separately verified release and
    deployment identify the source. There is one signing attempt per boot.
    It closes after 30 minutes or on failure.
+
+## Terminal peer checks
+
+This is idle maintenance only. A killed lease must belong to another
+owner, match its account and retain its release time, positive fence, kill
+flag and cleared ARM request. Keep the target released and unarmed. Verify
+the complete account and lease roster independently before preview, including
+any accounts that have never acquired a lease. Stop on an unexplained absence,
+an active worker, an account needing recovery, or a concurrent start.
+Never change a peer to make this check pass.
+
+The signer checks the held installer’s idle criteria, disabled execution,
+account kill switches and transfers when a terminal peer is present. The
+technical plan binds every lease and every other account to its row version.
+A changed roster invalidates the reviewed scope even if values are restored.
+The operator checks it under the original transaction locks and again after
+deferred constraints. NOWAIT refuses contention at acquisition. These locks
+can still block later writers, so exclude concurrent use throughout.
+
+Use a fresh preview after upgrading the operator. Do not reuse a previous
+confirmation. The existing claim is single-use even if the locked check
+then refuses. Follow the independent inspection procedure on ambiguity.
+Historical readback still checks the original target and receipt.
+
+In a clean, isolated PG17 test checkout run `stopped-handoff.fixture.sh`
+with the checkout, PG17 bin directory, Node 24 binary and one case per fresh
+cluster. Use `terminalPeer`, `peerRace`, `peerDelete`, `peerTrigger`, `ok`
+and `negative`. No provider or production credentials are needed.
 
 ## Review and confirm
 

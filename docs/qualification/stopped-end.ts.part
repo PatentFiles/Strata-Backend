@@ -1,11 +1,19 @@
 
 await choose(2000);await makeDb();
 await c.query('UPDATE public.v13_production_account SET cash_micros=12000000 WHERE id=$1',[account]);
+const scenario=process.argv[2];
+const peerCase=['terminalPeer','peerRace','peerDelete','peerTrigger'].includes(scenario);
+if(peerCase){
+ await c.query(`UPDATE public.v13_production_account SET execution_enabled=false,kill_switch=true;
+ INSERT INTO private.kalshi_account_worker_lease
+   (execution_account_id,owner_user_id,financial_account_id,state,account_kill,arm_requested)
+ SELECT id,owner_user_id,kalshi_connection_id,'killed',true,false FROM public.v13_production_account WHERE id='untouched'`);
+}
 const restricted=await client('strata_api_login_20261125');
 const snapshot=async()=> (await c.query(`SELECT
  (select to_jsonb(a)-array['revision','owner_control_epoch','execution_enabled','kill_switch'] from public.v13_production_account a where id=$1) stable,
  (select to_jsonb(a) from public.v13_production_account a where id='untouched') unrelated,
- (select jsonb_agg(to_jsonb(w)) from private.kalshi_account_worker_lease w) leases,
+ (select jsonb_agg(to_jsonb(w) ORDER BY w.execution_account_id) from private.kalshi_account_worker_lease w) leases,
  (select jsonb_agg(to_jsonb(s)) from public.strata_configured_stake s) stakes,
  (select jsonb_agg(to_jsonb(r)) from private.strata_class_review_v2 r) approvals,
  (select jsonb_agg(to_jsonb(t)) from public.v13_live_money_policy t) policies,
@@ -33,6 +41,39 @@ const change=async()=>{
 const {args,key}=await change();
 let tests=0;
 const passed=(s:string)=>{tests++;console.log('PASS '+s)};
+if(scenario==='terminalPeer'){
+ const reject=async (sql:string)=>{
+  await race.query('BEGIN');
+  try{
+   await race.query(sql);
+   const {previewSql}=await import('./stopped-signer-operator.mjs');
+   // Select the exact generated inventory on this disposable connection
+   // without nesting the preview transaction or committing any test edits.
+   const preview=previewSql(args);
+   const start=preview.indexOf(' SELECT account,');assert.ok(start>0);
+   assert.ok(preview.endsWith(' ROLLBACK;'));
+   await race.query("SELECT set_config('strata.direct_review_account',$1,true)",[account]);
+   const result=await race.query(preview.slice(start,-' ROLLBACK;'.length));
+   assert.equal(result.rowCount,0);
+  }finally{await race.query('ROLLBACK')}
+ };
+ for(const change of ["state='owned',account_kill=false,released_at=NULL","arm_requested=true","state='unknown'",
+   "account_kill=false","account_kill=NULL","fencing_token=0","released_at=NULL",
+   "released_at='-infinity'","released_at=now()+interval '1 hour'","owner_user_id=gen_random_uuid()"]){
+  await reject("UPDATE private.kalshi_account_worker_lease SET "+change+" WHERE execution_account_id='untouched'");
+ }
+ await reject("UPDATE private.kalshi_account_worker_lease SET state='killed',account_kill=true WHERE execution_account_id<>'untouched'");
+ await reject(`WITH peer AS (
+   UPDATE public.v13_production_account SET owner_user_id=(SELECT owner_user_id FROM public.v13_production_account WHERE id<>'untouched')
+   WHERE id='untouched' RETURNING owner_user_id)
+  UPDATE private.kalshi_account_worker_lease SET owner_user_id=(SELECT owner_user_id FROM peer) WHERE execution_account_id='untouched'`);
+ await reject("UPDATE public.v13_production_account SET execution_enabled=true,kill_switch=false WHERE id='untouched'");
+ await reject("UPDATE public.v13_production_account SET reserved_micros=1 WHERE id='untouched'");
+ await reject("INSERT INTO private.strata_owner_arm_attempt (request_id,execution_account_id,control_epoch,state,expires_at) SELECT gen_random_uuid(),id,owner_control_epoch,'READY',now()+interval '1 minute' FROM public.v13_production_account WHERE id='untouched'");
+ await reject("INSERT INTO public.v13_production_position VALUES ('untouched',1,0)");
+ await reject("INSERT INTO private.strata_manual_profit_withdrawals VALUES ('untouched','pending')");
+ passed('active, malformed, wrong owner, killed target, unfenced, pending start, funded and unsettled cases refused');
+}
 const row=await op.preview(c,args);
 assert.equal(row.stakeCents,'2000');assert.equal(row.stakeRevision,'2');
 passed('sealed 2000-cent preview on synthetic stopped account with lower cash');
@@ -81,6 +122,16 @@ const resultFor=async (mode:string,args:any,key:any,row:any)=>{
   if(final){submitted++;
     const f=join(journal,row.plan+'.claim');
     assert.equal(statSync(f).mode&0o777,0o600);assert.ok(JSON.parse(readFileSync(f,'utf8')).inspect.includes('CONFIRMED_STOPPED'));
+    if(mode==='peerRace'){
+     await race.query(`UPDATE private.kalshi_account_worker_lease SET fencing_token=fencing_token+1 WHERE execution_account_id='untouched';
+       UPDATE private.kalshi_account_worker_lease SET fencing_token=fencing_token-1 WHERE execution_account_id='untouched'`);
+    }
+    if(mode==='peerDelete')await race.query("DELETE FROM private.kalshi_account_worker_lease WHERE execution_account_id='untouched'");
+    if(mode==='peerTrigger')await race.query(`
+     CREATE FUNCTION private.fixture_peer_change() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN UPDATE private.kalshi_account_worker_lease SET fencing_token=fencing_token+1 WHERE execution_account_id='untouched'; RETURN NEW; END $$;
+     CREATE CONSTRAINT TRIGGER peer_change AFTER INSERT ON private.stopped_signer_consumed_v1 DEFERRABLE INITIALLY DEFERRED
+       FOR EACH ROW EXECUTE FUNCTION private.fixture_peer_change();`);
     if(mode==='expired')await new Promise(r=>setTimeout(r,5010));
   }
   const x=await t.query(...v);
@@ -94,6 +145,22 @@ const resultFor=async (mode:string,args:any,key:any,row:any)=>{
  }:typeof t[k]==='function'?t[k].bind(t):t[k]});
  const start=performance.now();
  const [s,r]=await Promise.allSettled([receive(),op.once(writer,race,journal,args,row,demo)]);
+ if(['peerRace','peerDelete','peerTrigger'].includes(mode)){
+   assert.equal(s.status,'fulfilled');assert.equal(submitted,1);
+   if(r.status!=='rejected')throw Error('peer change accepted');
+   // Refuse incidental failures. Race and deletion must invalidate the
+   // locked signed selection. The deferred write must hit the final check.
+   if(mode==='peerTrigger')assert.equal(r.reason.message,'stopped_roster_changed');
+   else assert.equal(r.reason.code,'P0002');
+   await c.query('ROLLBACK');
+   const state=(await race.query(`SELECT
+     (SELECT count(*)::int FROM private.stopped_signer_claim_v1) claims,
+     (SELECT count(*)::int FROM private.stopped_signer_consumed_v1) consumed,
+     (SELECT count(*)::int FROM private.strata_direct_review_custody_v1 WHERE revoked_at IS NULL AND id=$1) original,
+     (SELECT count(*)::int FROM private.strata_direct_review_custody_v1 WHERE id=$2) replacements`,[old,args.next])).rows[0];
+   assert.deepEqual(state,{claims:1,consumed:0,original:1,replacements:0});
+   passed('peer drift after signature spends one claim without consumption or custody replacement');return;
+ }
  if(r.status==='rejected'&&!['preWriteLate','signature','expired','lost','delay','prepLost','issueLost'].includes(mode))throw r.reason;
  if(s.status==='rejected')throw s.reason;
  const total=Math.round(performance.now()-start);
@@ -153,8 +220,12 @@ const resultFor=async (mode:string,args:any,key:any,row:any)=>{
 };
 await restricted.query('LISTEN strata_stopped_prepare_v1; LISTEN strata_stopped_signer_v1');
 const mode=process.argv[2];
-assert.ok(['ok','slowProof','preWriteLate','lost','negative','late','delay','prepLost','issueLost'].includes(mode));
-if(['preWriteLate','negative','late','prepLost','issueLost'].includes(mode)){
+assert.ok(['terminalPeer','peerRace','peerDelete','peerTrigger','ok','slowProof','preWriteLate','lost','negative','late','delay','prepLost','issueLost'].includes(mode));
+if(['peerRace','peerDelete','peerTrigger'].includes(mode)){
+ await resultFor(mode,args,key,row);
+ assert.deepEqual((await c.query('SELECT revision,owner_control_epoch FROM public.v13_production_account WHERE id=$1',[account])).rows[0],original);
+ if(mode==='peerDelete')baseline.leases=baseline.leases.filter((w:any)=>w.execution_account_id!=='untouched');
+}else if(['preWriteLate','negative','late','prepLost','issueLost'].includes(mode)){
  await resultFor(mode==='negative'?'signature':mode==='late'?'expired':mode,args,key,row);
  assert.equal((await c.query('SELECT count(*)::int AS n FROM private.stopped_signer_claim_v1')).rows[0].n,0);
  assert.equal((await c.query('SELECT count(*)::int AS n FROM private.strata_direct_review_custody_v1 WHERE revoked_at IS NULL AND id=$1',[old])).rows[0].n,1);
@@ -172,7 +243,7 @@ if(['preWriteLate','negative','late','prepLost','issueLost'].includes(mode)){
  passed('one claim, one consumption, stopped, predecessor linked');
 }
 assert.deepEqual(await snapshot(),baseline);
-passed('policy, cash, approvals, stake, leases, unrelated account preserved');
+passed('policy, cash, approvals, stake and unrelated rows match independently expected state');
 console.log(JSON.stringify({mode,tests,orders:0,production:false}));
 await Promise.all([restricted.end(),race.end(),c.end(),root.end()]);
 

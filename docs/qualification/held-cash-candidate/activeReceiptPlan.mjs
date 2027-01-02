@@ -23,7 +23,7 @@ const basis=read('technicalLinkPlan.mjs');
 need(hash(basis)==='adafc5ccf27d5c933cb06bd3ebb86548904605899e13d4e7085b533fea849b0a');
 const base='docs/qualification/';
 for(const [name,sha] of Object.entries({
- [base+'stopped-signer-plan.mjs']:'7c03c83d41c365998f9c1044dac80a2e772bc25e5dfcc47d76f4dfce7f962721',
+ [base+'stopped-signer-plan.mjs']:'76f4d1f0d1e31b2a30244a7da212fa1beecf7ef74f215cb6e6f51da0b6e69c98',
  [planner]:'00110b222313255e341900ad2bd08af3a904168f488b5b5d8aab450d5c17062c',
  [base+'direct-review-bind.sql']:'72e294d150e0f6f6d3f4c12c55be2ce9b8e052395faff1c2e4954e019d28c09a',
  [base+'direct-review-install.sql']:'ec0195ebbb1911fd4b67482430c553cc1c6ab0fe969568e553a55895dd09588f',

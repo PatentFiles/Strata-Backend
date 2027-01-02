@@ -23,6 +23,8 @@ trap cleanup EXIT
 mkdir -p "$scratch/docs/qualification" "$scratch/artifacts/api-server/scripts" "$scratch/journal"
 cp docs/qualification/direct-review-{bind,install,renew}.sql docs/qualification/direct-rounding-{review-audit,custody}.sql docs/qualification/owner-maintenance{.fixture,}.sql "$scratch/docs/qualification/"
 cp docs/qualification/{renewal-host.mjs,stopped-signer-operator.mjs,stopped-prepare-operator.mjs,stopped-signer-plan.mjs,renew-reconcile.review.ts,stopped-signer.review.sql,stopped-prepare.review.sql} "$scratch/docs/qualification/"
+mkdir -p "$scratch/docs/qualification/held-cash-candidate"
+cp docs/qualification/held-cash-candidate/heldTarget.fragment.sql "$scratch/docs/qualification/held-cash-candidate/"
 cp artifacts/api-server/scripts/direct-review-plan.mjs "$scratch/artifacts/api-server/scripts/"
 cp "$here/stopped-operator.review.mjs" "$here/stopped-terminal.review.mjs" "$scratch/docs/qualification/"
 ln -s "$root/artifacts/api-server/node_modules" "$scratch/node_modules"
