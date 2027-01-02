@@ -8,6 +8,7 @@ export const GTB_SPLIT_CONSENT='I_SELECT_GTB_POST_ONLY_GTC_EQUAL_CASH_PER_SIDE_W
 
 // A candidate build must not silently replace the sizing the owner selected.
 // The production default keeps existing accounts on the last approved terms.
-export const splitSizing = process.env.STRATA_GTB_SIZING === 'equal-cash-v2';
+declare const GTB_EQUAL_CASH_TEST_BUILD: boolean;
+export const splitSizing = typeof GTB_EQUAL_CASH_TEST_BUILD !== 'undefined' && GTB_EQUAL_CASH_TEST_BUILD === true;
 export const GTB_HASH = splitSizing ? GTB_SPLIT_HASH : GTB_LEGACY_HASH;
 export const GTB_CONSENT = splitSizing ? GTB_SPLIT_CONSENT : GTB_LEGACY_CONSENT;
