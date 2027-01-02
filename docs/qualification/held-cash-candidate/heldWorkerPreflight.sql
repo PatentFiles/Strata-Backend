@@ -208,7 +208,7 @@ SELECT worker.isolated
  JOIN pg_roles w ON w.rolname='strata_champion_policy_writer'
  JOIN pg_attribute att ON att.attrelid=k.oid AND att.attnum=1
  WHERE n.nspname='private' AND k.relname='strata_held_renewal_link_v1' AND k.relkind='r'
-   AND k.relpersistence='p' AND k.relowner='postgres'::regrole
+   AND k.relpersistence='p' AND k.relowner=pg_catalog.to_regrole('postgres')
    AND k.relrowsecurity AND NOT k.relforcerowsecurity AND NOT k.relhassubclass AND NOT k.relispartition
    AND NOT k.relhastriggers AND NOT k.relhasrules AND k.relnatts=1
    AND att.attname='digest' AND att.atttypid='bytea'::regtype AND att.attnotnull
@@ -234,8 +234,8 @@ SELECT worker.isolated
         OR has_any_column_privilege(r.oid,k.oid,'INSERT,UPDATE,REFERENCES')
         OR (r.oid<>w.oid AND has_any_column_privilege(r.oid,k.oid,'SELECT')))))
  AND EXISTS (SELECT FROM pg_policy x JOIN pg_class rel ON rel.oid=x.polrelid
- WHERE x.polrelid='private.strata_held_cash_request_v1'::regclass AND rel.relrowsecurity
- AND rel.relowner='postgres'::regrole AND NOT x.polpermissive AND x.polcmd='a'
+ WHERE x.polrelid=pg_catalog.to_regclass('private.strata_held_cash_request_v1') AND rel.relrowsecurity
+ AND rel.relowner=pg_catalog.to_regrole('postgres') AND NOT x.polpermissive AND x.polcmd='a'
  AND x.polname='held_request_current_link' AND x.polroles=ARRAY['strata_direct_review_writer'::regrole::oid]
  AND x.polqual IS NULL AND encode(sha256(convert_to(pg_get_expr(x.polwithcheck,x.polrelid,false),'UTF8')),'hex')=
      '0ec3de8f2909d485cb72d900908d75eb98c8185b6c2e259f3e403acd9b71b096'))))) AS held_gate_pinned,
