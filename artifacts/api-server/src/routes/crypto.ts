@@ -21,6 +21,7 @@ import {advisoryStatus} from '../lib/crypto/advisory';
 import {spreads} from '../lib/crypto/venues';
 import {addressOf,check} from '../lib/crypto/mandate';
 import {planFor,walletScope} from '../lib/crypto/planStore';
+import {basketFor} from '../lib/crypto/ethBasket';
 import {lens,roundTrip} from '../lib/crypto/marketLens';
 
 const attempts = new Map<string,{start:number;calls:number}>();
@@ -35,7 +36,7 @@ const feature = (work:(request:import('express').Request,owner:string)=>Promise<
     if(++count.calls>36){res.status(429).json({reason:'rate_limited'});return;}
     res.json(jsonSafe(await work(req,owner)));
   }catch(e){
-    const allowed=['verify_wallet','revision_conflict','over_budget','unsettled_activity','balance_unavailable','invalid_rule','invalid_budget','invalid_percent','invalid_usdc','invalid_address','missing_contract','excluded_contract','quotes_unsupported','no_buy_quote','no_verified_pool','no_fresh_sell_quote','stale_books','insufficient_ask_depth','insufficient_bid_depth','invalid_filter','costs_required','bad_amount','bad_route','chain_not_supported_for_usdc','save_first','invalid_size','book_cooldown','bad_cost'];
+    const allowed=['invalid_list','verify_wallet','revision_conflict','over_budget','unsettled_activity','balance_unavailable','invalid_rule','invalid_budget','invalid_percent','invalid_usdc','invalid_address','missing_contract','excluded_contract','quotes_unsupported','no_buy_quote','no_verified_pool','no_fresh_sell_quote','stale_books','insufficient_ask_depth','insufficient_bid_depth','invalid_filter','costs_required','bad_amount','bad_route','chain_not_supported_for_usdc','save_first','invalid_size','book_cooldown','bad_cost'];
     const reason=e instanceof Error&&allowed.includes(e.message)?e.message:'crypto_data_unavailable';
     res.status(reason==='crypto_data_unavailable'?503:reason==='revision_conflict'?409:400).json({reason,executionEnabled:false});
   }
@@ -134,6 +135,7 @@ export function createCryptoPublicRouter(): IRouter {
 export function createCryptoOwnerRouter(requireUser: RequestHandler): IRouter {
   const router = Router();
   router.use(requireUser);
+  router.post('/eth-basket',feature(async(req,owner)=>basketFor(pool,walletScope(owner,req.body),req.body)));
   router.get('/discover',feature(async req=>discover(String(req.query.network??'all'),String(req.query.q??'').trim(),String(req.query.sector??'all'))));
   router.get('/screen',feature(async req=>security(String(req.query.network),String(req.query.token))));
   router.get('/depth',feature(async req=>spreads(req.query)));

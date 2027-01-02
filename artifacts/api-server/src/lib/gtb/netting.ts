@@ -1,5 +1,5 @@
 import type {PoolClient} from "@workspace/db";
-import {GTB_ID,GTB_HASH} from "./identity";
+import {GTB_ID,GTB_SPLIT_HASH,GTB_LEGACY_HASH} from "./identity";
 import {requireProof} from "../v13-production/types";
 
 /** The venue reports a signed net position. Consume exact opposite inventory
@@ -11,7 +11,7 @@ export async function netGtbFill(tx:PoolClient,account:string,market:string,id:s
     ON i.account_id=p.account_id AND i.id=p.id WHERE p.account_id=$1 AND p.market=$2
     AND p.quantity_hundredths>0 ORDER BY p.id FOR UPDATE OF p`,[account,market])).rows;
   requireProof(rows.every(r=>r.gtb_source_id&&r.decision?.strategyId===GTB_ID&&
-    r.decision.parameterHash===GTB_HASH&&r.decision.sourceId===r.gtb_source_id),"gtb_mixed_inventory");
+    (r.decision.parameterHash===GTB_SPLIT_HASH||r.decision.parameterHash===GTB_LEGACY_HASH)&&r.decision.sourceId===r.gtb_source_id),"gtb_mixed_inventory");
   const added=rows.find(r=>r.id===id&&r.side===side);
   requireProof(added&&rows.length<=2,"gtb_inventory_ambiguous");
   const other=rows.find(r=>r.id!==id);

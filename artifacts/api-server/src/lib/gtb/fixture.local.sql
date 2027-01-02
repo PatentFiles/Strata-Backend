@@ -1,7 +1,7 @@
 \set ON_ERROR_STOP on
 -- Disposable database, never a migration. No customer data.
 SELECT 1 / (current_database()='gtb_automatic_local' and inet_server_addr()='127.0.0.1'::inet and inet_server_port()=55921 and current_user='gtb_local')::int;
-DO $ DECLARE r text; BEGIN FOREACH r IN ARRAY ARRAY['strata_api_runtime','anon','authenticated','service_role'] LOOP IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=r) THEN EXECUTE format('CREATE ROLE %I',r); END IF; END LOOP; END $$;
+DO $$ DECLARE r text; BEGIN FOREACH r IN ARRAY ARRAY['strata_api_runtime','anon','authenticated','service_role'] LOOP IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=r) THEN EXECUTE format('CREATE ROLE %I',r); END IF; END LOOP; END $$;
 CREATE SCHEMA private;
 CREATE TABLE private.kalshi_account_worker_lease (execution_account_id text NOT NULL,owner_user_id uuid NOT NULL,financial_account_id uuid NOT NULL,provider_connection_id uuid NOT NULL,holder_id text NOT NULL,fencing_token bigint NOT NULL,state text NOT NULL,heartbeat_at timestamp with time zone NOT NULL,acquired_at timestamp with time zone DEFAULT now() NOT NULL,released_at timestamp with time zone,account_kill boolean DEFAULT false NOT NULL,arm_requested boolean DEFAULT false NOT NULL,credential_fingerprint text NOT NULL,vault_secret_id uuid NOT NULL);
 CREATE TABLE private.strata_owner_bot_selection (execution_account_id text NOT NULL,owner_user_id uuid NOT NULL,bot_id text NOT NULL,bot_fingerprint text NOT NULL,policy_hash text NOT NULL,release_sha text NOT NULL,revision bigint DEFAULT 1 NOT NULL,request_id uuid NOT NULL,approved_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL);

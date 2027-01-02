@@ -8,8 +8,8 @@ import {readStopExposure} from "../strata/stopExposure";
 import {isNoHistoricalLossLimitPresetId} from "../strata/sharedPresets";
 import {approvedStrikeStakeMicros} from "../strike/v4/stakeBudget";
 import {encodeV5Order, type V5OrderRequest} from "../strike/v5/venueOrders";
-import {GTB_ID,GTB_HASH,GTB_CONSENT} from "./identity";
-import {automatic,minBig,quoteLifeMs} from "./automatic";
+import {GTB_ID,GTB_HASH,GTB_CONSENT,splitSizing} from "./identity";
+import {automatic,legacyAutomatic,halfStake,minBig,quoteLifeMs} from "./automatic";
 import {risk, type Inventory} from "./engine";
 import type {DecisionTrace} from "./decisions";
 import type {Observation} from "./feed";
@@ -142,13 +142,27 @@ export class GtbCustody {
         WHERE q.account_id=$1 AND q.quantity_hundredths>0`,[a.id])).rows;
       if(positions.length>1||positions.some(v=>v.market!==t.market||!v.gtb_source_id))return wait("gtb_position");
       if(active&&(!positions.length||(await tx.query(unresolvedGtbOrdersSql(),[a.id])).rows.length))return wait("gtb_pending");
-      const stats=(await tx.query(`SELECT coalesce(sum(i.filled_hundredths) FILTER (WHERE side='YES'),0) y,
-        coalesce(sum(i.filled_hundredths) FILTER (WHERE side='NO'),0) n,
-        coalesce(sum((SELECT sum((e.payload->>'grossMicros')::bigint+(e.payload->>'feeMicros')::bigint)
-          FROM public.v13_production_event e WHERE e.account_id=i.account_id AND e.intent_id=i.id AND e.kind='FILL')),0) paid,
-        bool_or(i.gtb_source_id IS NULL) mixed
-        FROM public.v13_production_intent i WHERE i.account_id=$1 AND market=$2 AND kind='ENTRY'`,[a.id,t.market])).rows[0];
-      const inv:Inventory={market:t.market,yes100:Number(stats.y),no100:Number(stats.n),netCost:BigInt(stats.paid),pending:[]};
+      // Rebuild both gross budgets from confirmed account/market fills under
+      // the same account lock that creates reservations. Never subtract a
+      // matched payout. A restart or a new quote must not refill a side.
+      const stats=(await tx.query(`SELECT
+        coalesce(sum(i.filled_hundredths) FILTER (WHERE i.side='YES'),0) y,
+        coalesce(sum(i.filled_hundredths) FILTER (WHERE i.side='NO'),0) n,
+        coalesce(sum(f.paid) FILTER (WHERE i.side='YES'),0) yes_paid,
+        coalesce(sum(f.paid) FILTER (WHERE i.side='NO'),0) no_paid,
+        bool_or(i.gtb_source_id IS NULL OR i.side NOT IN ('YES','NO') OR
+          i.filled_hundredths<>coalesce(f.qty,0) OR f.invalid) mixed
+        FROM public.v13_production_intent i
+        CROSS JOIN LATERAL (
+          SELECT sum((e.payload->>'grossMicros')::bigint+(e.payload->>'feeMicros')::bigint) paid,
+            sum((e.payload->>'quantityHundredths')::bigint) qty,
+            bool_or(((e.payload->>'grossMicros')::bigint>0 AND (e.payload->>'feeMicros')::bigint>=0
+              AND (e.payload->>'quantityHundredths')::bigint>0 AND e.payload->>'side'=i.side) IS NOT TRUE) invalid
+          FROM public.v13_production_event e
+          WHERE e.account_id=i.account_id AND e.intent_id=i.id AND e.kind='FILL'
+        ) f WHERE i.account_id=$1 AND i.market=$2 AND i.kind='ENTRY'`,[a.id,t.market])).rows[0];
+      const yesPaid=BigInt(stats.yes_paid),noPaid=BigInt(stats.no_paid);
+      const inv:Inventory={market:t.market,yes100:Number(stats.y),no100:Number(stats.n),netCost:yesPaid+noPaid,pending:[]};
       const held=positions[0];
       if(stats.mixed||inv.yes100-inv.no100!==(held?Number(held.quantity_hundredths)*(held.side==="YES"?1:-1):0))return wait("gtb_position");
       let room=s.stake;
@@ -161,17 +175,25 @@ export class GtbCustody {
       const cash=BigInt(a.cash_micros);
       trace.committedMicros=String(inv.netCost);
       if(room<=0n||cash<=0n)return wait("gtb_risk");
-      const budget={stake:s.stake,cash,portfolioRoom:room,spent:inv.netCost};
+      const budget={stake:s.stake,cash,portfolioRoom:room,spent:inv.netCost,yesPaid,noPaid};
       const now=Date.now();
       trace.pricedAtMs=now;
-      const orders=automatic(t,inv,budget,now,trace);
+      const orders=(splitSizing?automatic:legacyAutomatic)(t,inv,budget,now,trace);
       if(!orders.length)return [];
       const bound=risk({...inv,pending:orders},budget);
       check(bound.within&&bound.reserve+inv.netCost<=s.stake,"gtb_risk_changed");
       const batch=randomUUID(),expiresMs=Math.floor(Math.min(now+quoteLifeMs,t.closeMs-20000)/1000)*1000;
       if(expiresMs-now<2000)return wait("gtb_closing");
       trace.proposedMicros=String(bound.reserve);
-      trace.contracts=orders[0]!.count;
+      if(splitSizing)trace.sideCapMicros=String(halfStake(s.stake));
+      trace.yesPaidMicros=String(yesPaid);
+      trace.noPaidMicros=String(noPaid);
+      for(const q of orders){
+        const paid=q.side==="YES"?yesPaid:noPaid;
+        if(splitSizing)check(paid+BigInt(q.count)*BigInt(q.price+q.feeEach)<=halfStake(s.stake),"gtb_risk_changed");
+        if(q.side==="YES")trace.yesContracts=q.count;
+        else trace.noContracts=q.count;
+      }
       const data={observation,budget,orders,expiresMs,fees,inventory:inv,fence:s.fence};
       const claims:Claim[]=[];
       for(const q of orders){
